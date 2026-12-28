@@ -11,14 +11,10 @@
 //! compiles as its own crate and sees nothing such a gate creates, which would leave the
 //! integration tests maintaining a second capturing host of their own.
 
-// This module is test scaffolding that happens to be compiled as a library module, so the lints
-// written for production code do not apply to it: a fixture builder whose result is dropped is a
-// test bug the test itself reveals, and `panic` is how a fixture reports one.
-#![allow(
+#![cfg_attr(coverage_nightly, coverage(off))]
+#![expect(
     clippy::must_use_candidate,
-    clippy::missing_const_for_fn,
-    clippy::panic,
-    reason = "test scaffolding, not production code"
+    reason = "dropping a fixture result makes incomplete test setup apparent through test behavior"
 )]
 
 use core::cell::{Cell, RefCell};
@@ -35,8 +31,86 @@ use std::{fs, panic, thread};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
+use crate::HashMap;
 use crate::commands::Host;
 use crate::exec::Workspace;
+
+mod project;
+
+#[doc(inline)]
+pub use project::{write_fixture, write_project};
+
+/// Removes repository-local Git variables from an owned fixture subprocess.
+#[cfg(not(miri))]
+pub fn clear_git_environment(command: &mut Command) {
+    // Match `git rev-parse --local-env-vars` without starting another process.
+    for name in [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(name);
+    }
+}
+
+/// Runs Git in the fixture, independent of repository-local environment inherited from a hook.
+#[cfg(not(miri))]
+pub fn git_fixture_command(root: &Utf8Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    clear_git_environment(&mut command);
+    command
+}
+
+/// Commits `pathspec` in a new fixture repository without inherited hooks or signing.
+///
+/// Returns its HEAD and panics if native Git cannot complete fixture setup.
+#[cfg(not(miri))]
+pub fn commit_git_fixture(root: &Utf8Path, pathspec: &str) -> String {
+    let git = |args: &[&str]| {
+        let output = git_fixture_command(root)
+            .args(args)
+            .output()
+            .expect("the native Git fixture requires git on PATH");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+    };
+    git(&["init", "--quiet", "--template="]);
+    // Override user hooks in this throwaway repository, including for linked worktrees.
+    git(&["config", "--local", "core.hooksPath", ".git/fixture-hooks"]);
+    // Fixture files are written with LF. Linked worktrees must also check them out unchanged.
+    git(&["config", "--local", "core.autocrlf", "input"]);
+    git(&["add", "--", pathspec]);
+    git(&[
+        "-c",
+        "user.name=cargo-gamma test",
+        "-c",
+        "user.email=cargo-gamma@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        "fixture",
+        "-m",
+        "Co-authored-by: Copilot App <223556219+Copilot@users.noreply.github.com>",
+    ]);
+    String::from_utf8(git(&["rev-parse", "HEAD"]))
+        .expect("Git object names are ASCII")
+        .trim()
+        .to_owned()
+}
 
 type PauseChannels = (mpsc::SyncSender<usize>, mpsc::Receiver<()>);
 
@@ -53,6 +127,8 @@ static WORKSPACE_PREPARATION_PAUSES: Pauses = OnceLock::new();
 thread_local! {
     /// The cache home owned by the integration-test workspace on this thread.
     static CACHE_HOME: RefCell<Option<Utf8PathBuf>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static AMBIENT_CACHE_HOME: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The environment variable inherited by nested Cargo Gamma processes in tests.
@@ -90,9 +166,30 @@ pub fn production_gamma_base(root: &Utf8Path) -> Utf8PathBuf {
 
 /// The active private cache home, when this process is executing test scaffolding.
 pub(crate) fn cache_home(root: &Utf8Path) -> Option<Utf8PathBuf> {
+    #[cfg(test)]
+    if AMBIENT_CACHE_HOME.with(Cell::get) {
+        return None;
+    }
     let active = CACHE_HOME.with(|home| home.borrow().clone());
 
     active.or_else(|| cfg!(test).then(|| owned_cache_home(root)))
+}
+
+// Only isolated subprocess fixtures with explicitly owned environment cache paths use this scope.
+#[cfg(all(test, not(miri)))]
+#[cfg_attr(loom, expect(dead_code, reason = "loom excludes the native workspace subprocess fixtures"))]
+pub(crate) fn with_ambient_cache_home<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AMBIENT_CACHE_HOME.with(|active| active.set(self.0));
+        }
+    }
+
+    let previous = AMBIENT_CACHE_HOME.with(|active| active.replace(true));
+    let _restore = Restore(previous);
+    operation()
 }
 
 /// Adds the private cache home to a child command without changing this process's environment.
@@ -144,7 +241,8 @@ pub(crate) fn with_cache_home_at<T>(home: Utf8PathBuf, operation: impl FnOnce() 
 }
 
 fn owned_cache_home(root: &Utf8Path) -> Utf8PathBuf {
-    crate::exec::absolute_test_path(root).join("target/cargo-gamma-test-cache")
+    // Keep nested runtime-library and linker paths below Windows' legacy path limit.
+    crate::exec::absolute_test_path(root).join("target/g")
 }
 
 /// A deterministic pause at a registered command boundary.
@@ -159,13 +257,15 @@ impl CommandPause {
     /// Waits until the command reaches the registered boundary and returns the cache-lock identity
     /// carried into that boundary.
     pub fn wait(&mut self) -> usize {
-        let observation = self
-            .reached
-            .recv_timeout(Duration::from_mins(2))
-            .expect("the command should reach its registered pause before the test budget expires");
+        self.wait_timeout(Duration::from_mins(2))
+            .expect("the command should reach its registered pause before the test budget expires")
+    }
+
+    pub(crate) fn wait_timeout(&mut self, timeout: Duration) -> Result<usize, mpsc::RecvTimeoutError> {
+        let observation = self.reached.recv_timeout(timeout)?;
         self.waiting = true;
 
-        observation
+        Ok(observation)
     }
 
     /// Allows the paused command to continue.
@@ -195,7 +295,7 @@ fn hold_at(pauses: &'static Pauses, root: Utf8PathBuf) -> CommandPause {
     let (reached_sender, reached) = mpsc::sync_channel(0);
     let (release, release_receiver) = mpsc::sync_channel(0);
     let prior = pauses
-        .get_or_init(|| Mutex::new(crate::HashMap::default()))
+        .get_or_init(|| Mutex::new(HashMap::default()))
         .lock()
         .expect("a prior command-pause test panicked while registering its pause")
         .insert(root, (reached_sender, release_receiver));
@@ -217,6 +317,37 @@ pub fn hold_after_cache_adoption(root: Utf8PathBuf) -> CommandPause {
 /// Registers a workspace-preparation pause for one workspace root.
 pub fn hold_during_workspace_preparation(root: Utf8PathBuf) -> CommandPause {
     hold_at(&WORKSPACE_PREPARATION_PAUSES, root)
+}
+
+/// Registers an exclusive root-keyed, pre-released pause and returns any observation without waiting.
+/// Registration is removed on return or unwind, even when preparation never reaches the pause.
+#[cfg(any(test, feature = "internals"))]
+pub(crate) fn observe_workspace_preparation<T>(root: &Utf8Path, operation: impl FnOnce() -> T) -> (T, Option<usize>) {
+    struct Remove(Utf8PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _removed = WORKSPACE_PREPARATION_PAUSES
+                .get()
+                .expect("registering the observer initialized the registry")
+                .lock()
+                .expect("workspace-preparation callbacks do not run while the registry is locked")
+                .remove(&self.0);
+        }
+    }
+    let (reached, observed) = mpsc::sync_channel(1);
+    let (release, released) = mpsc::sync_channel(1);
+    release
+        .send(())
+        .expect("the new release channel has capacity and its receiver is alive");
+    let previous = WORKSPACE_PREPARATION_PAUSES
+        .get_or_init(|| Mutex::new(HashMap::default()))
+        .lock()
+        .expect("workspace-preparation callbacks do not run while the registry is locked")
+        .insert(root.to_owned(), (reached, released));
+    assert!(previous.is_none(), "a workspace cannot have two preparation observers");
+    let _remove = Remove(root.to_owned());
+    let output = operation();
+    (output, observed.try_recv().ok())
 }
 
 fn pause_at(pauses: &Pauses, root: &Utf8Path, observation: usize) {
@@ -255,7 +386,6 @@ pub struct Sink {
     /// Everything written to the diagnostic stream.
     pub err: Vec<u8>,
 
-    terminal: bool,
     width: Option<u16>,
     env: Vec<(String, String)>,
 }
@@ -264,9 +394,17 @@ impl Sink {
     /// Presents the host as a terminal of the given width.
     #[must_use]
     pub fn terminal(mut self, width: u16) -> Self {
-        self.terminal = true;
         self.width = Some(width);
         self
+    }
+
+    /// Changes the width reported by this terminal.
+    pub fn resize_terminal(&mut self, width: u16) {
+        assert!(
+            self.width.is_some(),
+            "Sink::resize_terminal requires a Sink constructed with Sink::terminal"
+        );
+        self.width = Some(width);
     }
 
     /// Adds a variable to the fake environment.
@@ -299,7 +437,7 @@ impl Host for Sink {
     }
 
     fn is_terminal(&self) -> bool {
-        self.terminal
+        self.width.is_some()
     }
 
     fn terminal_width(&self) -> Option<u16> {
@@ -407,220 +545,129 @@ pub fn shell_workspace(prefix: &str, body: &str) -> (tempfile::TempDir, Workspac
 /// one would be claiming that the semantics the tool has to compose with do not exist. A
 /// `--gamma-step=` argument naming no known directive exits 97, so a typo in a fixture is loud
 /// rather than silently passing.
-const HELPER_SOURCE: &str = r#"
-use std::io::Write as _;
+const HELPER_SOURCE: &str = include_str!("../tests/support/gamma-helper.rs");
 
-thread_local! {
-    /// Whatever `eat` faulted in, kept alive so the pages stay resident until the process ends.
-    static HELD: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn main() {
-    let mut code = 0;
-
-    for argument in std::env::args().skip(1) {
-        let Some(directive) = argument.strip_prefix("--gamma-step=") else {
-            continue;
-        };
-
-        if let Some(status) = step(directive) {
-            code = status;
-            break;
-        }
-    }
-
-    let _ = std::io::stdout().flush();
-    std::process::exit(code);
-}
-
-fn step(directive: &str) -> Option<i32> {
-    let (name, payload) = directive.split_once(':').unwrap_or((directive, ""));
-
-    match name {
-        "print" => {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "{payload}");
-            let _ = out.flush();
-            None
-        }
-        "sleep" => {
-            let ms = payload.parse().unwrap_or(0);
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            None
-        }
-        "exit" => Some(payload.parse().unwrap_or(0)),
-        "require-file" => {
-            if std::path::Path::new(payload).is_file() {
-                None
-            } else {
-                Some(1)
-            }
-        }
-        "wait-file" => {
-            let (path, timeout) = payload.split_once('|').unwrap_or((payload, "0"));
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_millis(timeout.parse().unwrap_or(0));
-
-            while !std::path::Path::new(path).is_file() && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-
-            if std::path::Path::new(path).is_file() {
-                None
-            } else {
-                Some(1)
-            }
-        }
-        "write-env" => {
-            let mut parts = payload.split('|');
-            let file = parts.next().unwrap_or_default();
-            let values: Vec<String> = parts.map(|name| std::env::var(name).unwrap_or_default()).collect();
-            let _ = std::fs::write(file, values.join(" "));
-            None
-        }
-        "write-le" => {
-            let mut parts = payload.split('|');
-            let file = std::env::var(parts.next().unwrap_or_default()).unwrap_or_default();
-            let bytes: Vec<u8> = parts
-                .flat_map(|word| word.parse::<u32>().unwrap_or(0).to_le_bytes())
-                .collect();
-            let _ = std::fs::write(file, bytes);
-            None
-        }
-        "flood" => {
-            let wanted: usize = payload.parse().unwrap_or(0);
-            let line = [b'y'; 64];
-            let mut out = std::io::stdout();
-            let mut written = 0;
-
-            while written < wanted {
-                let _ = out.write_all(&line[..63]);
-                let _ = out.write_all(b"\n");
-                written += line.len();
-            }
-
-            let _ = out.flush();
-            None
-        }
-        "touch" => {
-            let _ = std::fs::write(payload, b"");
-            None
-        }
-        // The grandchild the containment tests need: it outlives its parent deliberately, which is
-        // the shape that leaves an orphan holding the scratch tree when a kill reaches only the
-        // process it was aimed at.
-        "spawn" => {
-            let mut child = std::process::Command::new(std::env::current_exe().expect("the helper knows its own path"));
-
-            for inner in payload.split('|') {
-                let _ = child.arg(format!("--gamma-step={inner}"));
-            }
-
-            let spawned = child.spawn().expect("the helper can start another copy of itself");
-            let mut out = std::io::stdout();
-            let _ = writeln!(out, "spawned {}", spawned.id());
-            let _ = out.flush();
-            None
-        }
-        // Touched a page at a time, because a ceiling is enforced against pages a process has
-        // really faulted in rather than against an allocator's bookkeeping.
-        "eat" => {
-            let mib: usize = payload.parse().unwrap_or(0);
-            let mut held: Vec<Vec<u8>> = Vec::new();
-
-            for _ in 0..mib {
-                let mut block = vec![0_u8; 1024 * 1024];
-
-                for at in (0..block.len()).step_by(4096) {
-                    block[at] = 1;
-                }
-
-                held.push(block);
-            }
-
-            HELD.with(|slot| slot.borrow_mut().extend(held));
-            None
-        }
-        "when-env" => match payload.split_once('|') {
-            Some((name, inner)) if std::env::var_os(name).is_some() => step(inner),
-            Some(_) => None,
-            None => Some(97),
-        },
-        "when-arg" => match payload.split_once('|') {
-            Some((target, inner)) if std::env::args().any(|arg| arg == target) => step(inner),
-            Some(_) => None,
-            None => Some(97),
-        },
-        _ => Some(97),
-    }
-}
-"#;
+/// Environment variable supplying a prebuilt stand-in test helper executable.
+///
+/// When set, [`helper_binary_path`] validates that the value is an absolute UTF-8 path to an
+/// existing file and skips on-demand compilation with `rustc`.
+const TEST_HELPER_VAR: &str = "CARGO_GAMMA_TEST_HELPER";
+const BUILT_HELPER: Option<&str> = option_env!("CARGO_GAMMA_BUILT_HELPER");
 
 /// Bumped whenever [`HELPER_SOURCE`] changes, so a binary left behind by an older tree is replaced
 /// rather than reused.
 const HELPER_VERSION: u32 = 7;
 
-/// The compiled stand-in test binary, built on first use and shared by every test in the process.
+/// Resolves the explicit override, same-host hint, or runtime fallback in that order.
 ///
-/// Built rather than declared as a second `[[bin]]` target so that the fixture is entirely a
-/// property of the test scaffolding: a binary target would be produced for every `cargo build` any
-/// consumer of this crate ever ran, and would have to be excluded from the tool's own sweeps by
-/// hand.
+/// A configured override must be an absolute UTF-8 path to an existing file; invalid or missing
+/// overrides fail loudly rather than falling back to compilation or `PATH`.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn resolve_helper_binary_path(
+    explicit: Option<OsString>,
+    build_hint: Option<&str>,
+    is_file: impl FnOnce(&Path) -> bool,
+    build: impl FnOnce() -> Utf8PathBuf,
+) -> Utf8PathBuf {
+    if let Some(raw) = explicit {
+        let path = Utf8PathBuf::from_path_buf(raw.into()).unwrap_or_else(|non_utf8| {
+            panic!("{TEST_HELPER_VAR} must be a valid UTF-8 path: {}", non_utf8.display());
+        });
+        assert!(path.is_absolute(), "{TEST_HELPER_VAR} must be an absolute path: {path}");
+        assert!(
+            is_file(path.as_std_path()),
+            "{TEST_HELPER_VAR} does not name an existing file: {path}"
+        );
+        return path;
+    }
+
+    if let Some(hint) = build_hint.map(Utf8Path::new)
+        && hint.is_absolute()
+        && is_file(hint.as_std_path())
+    {
+        return hint.to_owned();
+    }
+
+    build()
+}
+
+/// The stand-in test binary override, same-host Cargo build output, or runtime fallback.
+///
+/// Same-host Cargo builds copy the build-script executable under the helper's private name.
+/// Only test scaffolding uses that path; if the executable is unavailable in the test
+/// environment, the standalone source is compiled on first use instead.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn helper_binary_path() -> &'static camino::Utf8Path {
     static BUILT: OnceLock<Utf8PathBuf> = OnceLock::new();
 
     BUILT
         .get_or_init(|| {
-            let work = Utf8PathBuf::from_path_buf(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-work"))
-                .expect("the target path is UTF-8");
-
-            fs::create_dir_all(work.as_std_path()).expect("the test work directory should be creatable");
-
-            let suffix = if cfg!(windows) { ".exe" } else { "" };
-            let helper = work.join(format!("gamma-helper-{HELPER_VERSION}{suffix}"));
-
-            if helper.exists() {
-                return helper;
+            let explicit = std::env::var_os(TEST_HELPER_VAR);
+            #[cfg(test)]
+            let mut source = if explicit.is_some() { "override" } else { "build-script" };
+            let path = resolve_helper_binary_path(explicit, BUILT_HELPER, Path::is_file, || {
+                #[cfg(test)]
+                {
+                    source = "runtime-fallback";
+                }
+                build_helper_binary(&test_work())
+            });
+            #[cfg(test)]
+            if std::env::var_os("CARGO_GAMMA_TRACE_TEST_HELPER").is_some() {
+                eprintln!("gamma helper: {source} {path}");
             }
-
-            // Compiled to a name nothing else can be holding and then moved into place, because
-            // another test process may be doing the same thing at the same moment and a half-written
-            // executable is refused with `ETXTBSY` on Unix and a sharing violation on Windows.
-            let staging = tempfile::Builder::new()
-                .prefix("gamma-helper-build")
-                .tempdir_in(work.as_std_path())
-                .expect("the staging directory should be creatable");
-            let source = staging.path().join("helper.rs");
-            let staged = staging.path().join(format!("helper{suffix}"));
-
-            fs::write(&source, HELPER_SOURCE).expect("the helper source should be writable");
-
-            let built = Command::new("rustc")
-                .arg("--edition")
-                .arg("2024")
-                .arg("-C")
-                .arg("debuginfo=0")
-                .arg("-o")
-                .arg(&staged)
-                .arg(&source)
-                .output()
-                .expect("rustc should be on the path of anything running these tests");
-
-            assert!(
-                built.status.success(),
-                "the test helper should compile: {}",
-                String::from_utf8_lossy(&built.stderr)
-            );
-
-            // A rename that loses the race is not an error: whoever won wrote the same bytes from the
-            // same source, and the loser's copy goes with the staging directory.
-            let _moved = fs::rename(&staged, helper.as_std_path());
-
-            assert!(helper.exists(), "the test helper should be in place at {helper}");
-
-            helper
+            path
         })
         .as_path()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn build_helper_binary(work: &Utf8Path) -> Utf8PathBuf {
+    fs::create_dir_all(work.as_std_path()).expect("the test work directory should be creatable");
+
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let helper = work.join(format!("gamma-helper-{HELPER_VERSION}{suffix}"));
+
+    if helper.exists() {
+        return helper;
+    }
+
+    // Compiled to a name nothing else can be holding and then moved into place, because
+    // another test process may be doing the same thing at the same moment and a half-written
+    // executable is refused with `ETXTBSY` on Unix and a sharing violation on Windows.
+    let staging = tempfile::Builder::new()
+        .prefix("gamma-helper-build")
+        .tempdir_in(work.as_std_path())
+        .expect("the staging directory should be creatable");
+    let source = staging.path().join("helper.rs");
+    let staged = staging.path().join(format!("helper{suffix}"));
+
+    fs::write(&source, HELPER_SOURCE).expect("the helper source should be writable");
+
+    let built = Command::new("rustc")
+        .arg("--edition")
+        .arg("2024")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-o")
+        .arg(&staged)
+        .arg(&source)
+        .output()
+        .expect("rustc should be on the path of anything running these tests");
+
+    assert!(
+        built.status.success(),
+        "the test helper should compile: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    // A rename that loses the race is not an error: whoever won wrote the same bytes from the
+    // same source, and the loser's copy goes with the staging directory.
+    let _moved = fs::rename(&staged, helper.as_std_path());
+
+    assert!(helper.exists(), "the test helper should be in place at {helper}");
+
+    helper
 }
 
 /// Wraps a scratch directory as a workspace whose test binary is the portable helper.
@@ -669,11 +716,14 @@ pub fn helper() -> crate::exec::TestBinary {
 pub fn test_binary(path: &str) -> crate::exec::TestBinary {
     crate::exec::TestBinary {
         path: Utf8PathBuf::from(path),
+        functions: None,
         package: String::new(),
         package_id: String::new(),
         target: String::new(),
+        target_kind: String::new(),
         manifest_dir: Utf8PathBuf::new(),
         linked_sources: None,
+        libtest: Some(true),
         baseline: Duration::ZERO,
         budget: None,
         tests: None,
@@ -697,11 +747,17 @@ pub struct Recorder {
     /// Number of workload entries and worker lanes announced for the sweep.
     pub sweep_plan: Option<(usize, usize)>,
 
-    /// Run-local ordinals announced as workers started them.
-    pub mutant_starts: Vec<(u32, core::time::Duration)>,
+    /// Number of mutant-start events announced by workers.
+    pub mutant_starts: usize,
+
+    /// Number of quiet-sweep heartbeat events.
+    pub heartbeats: usize,
 
     /// Every warning the run raised, in order.
     pub warnings: Vec<String>,
+
+    /// Every compiler-unviability census update, in publication order.
+    pub convergence: Vec<usize>,
 }
 
 impl crate::exec::Events for Recorder {
@@ -721,19 +777,48 @@ impl crate::exec::Events for Recorder {
         self.sweep_plan = Some((work.len(), jobs));
     }
 
-    fn mutant_started(&mut self, ordinal: u32, elapsed: core::time::Duration) {
-        self.mutant_starts.push((ordinal, elapsed));
+    fn mutant_started(&mut self) {
+        self.mutant_starts = self.mutant_starts.saturating_add(1);
+    }
+
+    fn heartbeat(&mut self) {
+        self.heartbeats = self.heartbeats.saturating_add(1);
+    }
+
+    fn convergence_progress(&mut self, unviable: usize) {
+        self.convergence.push(unviable);
     }
 }
 
-/// Creates a temporary directory under the workspace target directory.
+/// Shares a scratch directory with other test binaries built in the same target tree.
+fn test_work() -> Utf8PathBuf {
+    let exe = std::env::current_exe().expect("the running test binary has an executable path");
+    test_work_for(Utf8Path::from_path(&exe).expect("the target path is UTF-8"))
+}
+
+fn test_work_for(exe: &Utf8Path) -> Utf8PathBuf {
+    let directory = exe.parent().expect("the running executable has a containing directory");
+    // Both `<profile>/deps` and `<profile>/build/<crate>/<hash>/out` contain test binaries.
+    let artifacts = if directory.ends_with("out") {
+        directory.ancestors().nth(3).filter(|dir| dir.ends_with("build"))
+    } else {
+        Some(directory).filter(|dir| dir.ends_with("deps"))
+    };
+    let target = artifacts.and_then(|dir| dir.ancestors().nth(2)).map_or(directory, |target| {
+        // Keep target triples and tool-specific cache keys out of nested linker paths.
+        target.ancestors().find(|dir| dir.ends_with("target")).unwrap_or(target)
+    });
+    target.join("test-work")
+}
+
+/// Creates a temporary directory under Cargo's target directory.
 ///
 /// Tests that shell out to cargo need their scratch space on the same file system as the target
 /// directory, and keeping it there also means `cargo clean` sweeps up anything a panicking test
 /// leaked.
 #[must_use]
 pub fn workdir(prefix: &str) -> tempfile::TempDir {
-    let work = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-work");
+    let work = test_work();
 
     fs::create_dir_all(&work).expect("the test work directory should be creatable");
     tempfile::Builder::new()
@@ -778,6 +863,7 @@ pub fn private_system_tempdir(prefix: &str) -> tempfile::TempDir {
 /// run.
 ///
 /// Returns `true`, so a caller can write `if unsupported(…) { return; }` and read it as a sentence.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn standing_down(what: &str, why: &str) -> bool {
     let count = STOOD_DOWN.fetch_add(1, Ordering::Relaxed) + 1;
     let line = format!("standing down ({count}): {what} — {why}\n");
@@ -794,6 +880,7 @@ static STOOD_DOWN: AtomicUsize = AtomicUsize::new(0);
 /// The one place the check is written, so that the reason a test skipped is the reason the tool
 /// itself would give a user.
 #[must_use]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn without_memory_support(what: &str) -> bool {
     match crate::exec::memory_support() {
         Ok(()) => false,
@@ -838,6 +925,7 @@ pub const WATCHDOG: Duration = Duration::from_mins(1);
 ///
 /// If `body` does not finish within `budget`, or panics. A panic inside `body` is re-raised here so
 /// that it fails the test rather than being swallowed by the worker thread.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn within<T: Send + 'static>(budget: Duration, what: &str, body: impl FnOnce() -> T + Send + 'static) -> T {
     if std::env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
         return body();
@@ -958,12 +1046,327 @@ pub fn fails_at_every_line<E: fmt::Display>(lines: usize, run: impl Fn(&mut Flak
     }
 }
 
+#[cfg(all(test, not(miri)))]
+#[path = "../tests/support/helper_target.rs"]
+mod helper_target;
+
+#[cfg(test)]
+mod resolver_tests {
+    use super::*;
+
+    fn absolute_helper() -> &'static str {
+        if cfg!(windows) {
+            r"C:\target\gamma-helper.exe"
+        } else {
+            "/target/gamma-helper"
+        }
+    }
+
+    #[test]
+    fn prebuilt_helper_skips_compilation() {
+        let helper = absolute_helper();
+        let resolved = resolve_helper_binary_path(
+            Some(OsString::from(helper)),
+            Some(if cfg!(windows) { r"C:\other\helper.exe" } else { "/other/helper" }),
+            |path| path == Path::new(helper),
+            || panic!("a prebuilt helper must skip compilation"),
+        );
+
+        assert_eq!(resolved, Utf8Path::new(helper));
+    }
+
+    #[test]
+    #[should_panic(expected = "must be an absolute path")]
+    fn relative_prebuilt_helper_is_rejected() {
+        _ = resolve_helper_binary_path(
+            Some(OsString::from("gamma-helper")),
+            Some(absolute_helper()),
+            |_path| true,
+            || panic!("a configured helper must skip compilation"),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "does not name an existing file")]
+    fn missing_prebuilt_helper_is_rejected() {
+        let helper = if cfg!(windows) {
+            r"C:\target\missing-helper.exe"
+        } else {
+            "/target/missing-helper"
+        };
+
+        _ = resolve_helper_binary_path(
+            Some(OsString::from(helper)),
+            Some(absolute_helper()),
+            |path| path == Path::new(absolute_helper()),
+            || panic!("a configured helper must skip compilation"),
+        );
+    }
+
+    #[test]
+    fn same_host_hint_skips_the_runtime_fallback() {
+        let helper = absolute_helper();
+        let resolved = resolve_helper_binary_path(
+            None,
+            Some(helper),
+            |path| path == Path::new(helper),
+            || panic!("a usable build hint must skip the runtime fallback"),
+        );
+        assert_eq!(resolved, Utf8Path::new(helper));
+    }
+
+    #[test]
+    fn unavailable_build_hint_uses_the_runtime_fallback() {
+        let resolved = resolve_helper_binary_path(
+            None,
+            Some(absolute_helper()),
+            |path| {
+                assert_eq!(path, Path::new(absolute_helper()));
+                false
+            },
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
+    }
+
+    #[test]
+    fn absent_build_hint_uses_the_runtime_fallback_without_probing() {
+        let resolved = resolve_helper_binary_path(
+            None,
+            None,
+            |path| panic!("must not probe a host executable: {}", path.display()),
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn cross_target_build_excludes_a_potential_host_helper() {
+        use std::ffi::OsStr;
+
+        let out = Path::new("synthetic-out");
+        let host = OsStr::new("aarch64-pc-windows-msvc");
+        let target = OsStr::new("x86_64-pc-windows-msvc");
+
+        let cross = helper_target::helper_output_dir(host, target, out);
+        assert!(cross.is_none(), "must not bind a host executable for a different target");
+        let resolved = resolve_helper_binary_path(
+            None,
+            cross.and_then(Path::to_str),
+            |path| panic!("must not probe a host executable: {}", path.display()),
+            || Utf8PathBuf::from("runtime-helper"),
+        );
+        assert_eq!(resolved, Utf8Path::new("runtime-helper"));
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(miri))]
 mod tests {
+    use super::*;
+
+    fn parity_helper_path(hint: Option<&str>, is_file: impl FnOnce(&Utf8Path) -> bool) -> Option<&Utf8Path> {
+        let path = Utf8Path::new(hint?);
+        assert!(is_file(path), "configured build helper is not a file: {path}");
+        Some(path)
+    }
+
+    #[test]
+    fn parity_helper_path_skips_an_absent_hint_without_probing() {
+        assert!(parity_helper_path(None, |_| panic!("an absent hint must not be probed")).is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "configured build helper is not a file: synthetic-missing-helper")]
+    fn parity_helper_path_rejects_a_configured_non_file() {
+        _ = parity_helper_path(Some("synthetic-missing-helper"), |_| false);
+    }
+
+    #[test]
+    fn parity_helper_path_keeps_the_configured_file() {
+        let hint = "synthetic-present-helper";
+        assert_eq!(
+            parity_helper_path(Some(hint), |path| path == Utf8Path::new(hint)),
+            Some(Utf8Path::new(hint))
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn build_bound_helper_matches_the_runtime_fallback_as_a_direct_executable() {
+        let Some(bound) = parity_helper_path(BUILT_HELPER, Utf8Path::is_file) else {
+            eprintln!("no same-host build helper is available for direct invocation parity");
+            return;
+        };
+        if std::env::var_os(TEST_HELPER_VAR).is_none() {
+            assert_eq!(helper_binary_path(), bound);
+        }
+
+        let directory = workdir("gamma-helper-parity-");
+        let work = Utf8Path::from_path(directory.path()).expect("the fixture work directory is UTF-8");
+        let fallback = resolve_helper_binary_path(None, Some(bound.as_str()), |_| false, || build_helper_binary(work));
+        assert_ne!(bound, fallback.as_path());
+
+        let invoke = |binary: &Utf8Path, args: &[&str]| {
+            Command::new(binary)
+                .current_dir(work)
+                .args(args)
+                .output()
+                .expect("run the helper by path")
+        };
+        for (args, code, stdout) in [
+            (&[][..], 0, ""),
+            (&["--nocapture"][..], 0, ""),
+            (&["--gamma-step=unknown"][..], 97, ""),
+            (&["--gamma-step=print:known", "--gamma-step=exit:23"][..], 23, "known\n"),
+            (
+                &["--nocapture", "--gamma-step=when-arg:--nocapture|print:matched"][..],
+                0,
+                "matched\n",
+            ),
+        ] {
+            let actual = invoke(bound, args);
+            let reference = invoke(&fallback, args);
+            assert_eq!(actual.status.code(), Some(code), "{args:?}");
+            assert_eq!(actual.status, reference.status, "{args:?}");
+            assert_eq!(actual.stdout, stdout.as_bytes(), "{args:?}");
+            assert_eq!(actual.stdout, reference.stdout, "{args:?}");
+            assert!(actual.stderr.is_empty(), "{args:?}: {:?}", actual.stderr);
+            assert_eq!(actual.stderr, reference.stderr, "{args:?}");
+        }
+
+        for binary in [bound, fallback.as_path()] {
+            let output = invoke(
+                binary,
+                &["--gamma-step=spawn:print:recursive|touch:done", "--gamma-step=wait-file:done|5000"],
+            );
+            assert_eq!(output.status.code(), Some(0), "{binary}");
+            assert!(output.stderr.is_empty(), "{binary}: {:?}", output.stderr);
+            let stdout = String::from_utf8(output.stdout).expect("helper prints UTF-8");
+            let mut lines: Vec<_> = stdout.lines().collect();
+            lines.sort_unstable();
+            let ["recursive", spawned] = lines.as_slice() else {
+                panic!("{binary} produced unexpected recursive output: {stdout:?}");
+            };
+            assert!(
+                spawned
+                    .strip_prefix("spawned ")
+                    .and_then(|pid| pid.parse::<u32>().ok())
+                    .is_some_and(|pid| pid > 0)
+            );
+            fs::remove_file(work.join("done")).expect("the recursive helper acknowledged completion");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    fn older_build_bound_helper_runs_during_a_new_publication() {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        let Some(bound) = parity_helper_path(BUILT_HELPER, Utf8Path::is_file) else {
+            eprintln!("no same-host build helper is available for the paused-copy regression");
+            return;
+        };
+        let directory = workdir("gamma-paused-copy-");
+        let out = directory.path();
+        let invoke = |binary: &Path, print: &str, expected: &[u8]| {
+            let mut child = Command::new(binary)
+                .current_dir(out)
+                .args([print, "--gamma-step=exit:23"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("launch the published helper by path");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let output = loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break child.wait_with_output().expect("collect the helper output"),
+                    Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    result => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("helper {} did not exit within the deadline: {result:?}", binary.display());
+                    }
+                }
+            };
+            assert_eq!(output.status.code(), Some(23), "{}", binary.display());
+            assert_eq!(output.stdout, expected, "{}", binary.display());
+            assert!(output.stderr.is_empty(), "{}: {:?}", binary.display(), output.stderr);
+        };
+
+        let mut first = Vec::new();
+        helper_target::publish_bound_helper(
+            bound.as_std_path(),
+            out,
+            |path| fs::create_dir(path),
+            |from, to| fs::copy(from, to),
+            |line| first.push(line),
+        );
+        let old = helper_target::published_helper_path(&first);
+        let original = fs::read(old).expect("snapshot the first published image");
+        let second = RefCell::new(Vec::new());
+        helper_target::publish_bound_helper(
+            bound.as_std_path(),
+            out,
+            |path| fs::create_dir(path),
+            |from, to| {
+                fs::write(to, b"incomplete")?;
+                assert!(second.borrow().is_empty(), "the second copy is not complete");
+                assert_eq!(fs::read(old)?, original);
+                invoke(old, "--gamma-step=print:old", b"old\n");
+                fs::copy(from, to)
+            },
+            |line| second.borrow_mut().push(line),
+        );
+
+        let second = second.into_inner();
+        let new = helper_target::published_helper_path(&second);
+        assert_ne!(old, new);
+        assert_eq!(fs::read(new).expect("read the completed second image"), original);
+        invoke(old, "--gamma-step=print:old", b"old\n");
+        invoke(new, "--gamma-step=print:new", b"new\n");
+        eprintln!("launched the old helper during the paused copy and both helpers after publication");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn fixture_owned_caches_leave_room_for_nested_runtime_artifacts() {
+        let checkout = Utf8Path::new(r"D:\copilot\copilot-worktrees\ox-tools-gh\long-descriptive-worktree-for-gamma-tests");
+        for (prefix, binary) in [
+            ("run-contradicted-", "target/debug/deps/test.exe"),
+            (
+                "run-in-diff-mnemonic-",
+                "target/aarch64-pc-windows-msvc/debug/build/cargo-gamma-lib/779e7cd6219f7a8a/out/test.exe",
+            ),
+            (
+                "run-contradicted-",
+                concat!(
+                    "target/anvil/careful/",
+                    "def957107bdfd09bad157459b04b48fd1775e2e28c23e10ff7cc536eccd39cfb",
+                    "/debug/deps/test.exe",
+                ),
+            ),
+        ] {
+            let root = test_work_for(&checkout.join(binary)).join(format!("{prefix}abcdef"));
+            let home = owned_cache_home(&root);
+            let runtime =
+                gamma_base(&root).join("target/debug/build/cargo-gamma-rt/0123456789abcdef/out/libgamma_rt-0123456789abcdef.rlib");
+
+            assert!(home.starts_with(&root), "the fixture must own its cache: {home}");
+            assert!(runtime.starts_with(&home), "the runtime must stay in the fixture cache: {runtime}");
+            assert!(
+                runtime.as_str().encode_utf16().count() < 260,
+                "nested runtime paths must fit legacy Windows linkers: {runtime}"
+            );
+            assert_ne!(home, owned_cache_home(&root.with_file_name("another-fixture")));
+        }
+    }
 
     /// The watchdog returns what the closure returned, and does it on the closure's own thread.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_closure_that_finishes_gets_its_value_back() {
         if std::env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -984,6 +1387,7 @@ mod tests {
     /// this body is *meant* to be late — and the hung thread is left running, which is exactly what
     /// the helper promises to do.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_body_that_never_finishes_is_reported_as_hung() {
         if std::env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -1028,8 +1432,6 @@ mod tests {
         assert_eq!(message, "the assertion the body made");
     }
 
-    use super::*;
-
     /// A default sink looks like a redirected pipe and captures both streams.
     #[test]
     fn a_default_sink_captures_both_streams_and_reports_no_terminal() {
@@ -1054,6 +1456,12 @@ mod tests {
         assert_eq!(sink.terminal_width(), Some(80));
         assert_eq!(sink.env("CI").as_deref(), Some("true"));
         assert_eq!(sink.env("OTHER"), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "Sink::resize_terminal requires a Sink constructed with Sink::terminal")]
+    fn a_redirected_sink_cannot_be_resized_into_a_mixed_terminal_state() {
+        Sink::default().resize_terminal(80);
     }
 
     #[test]
@@ -1208,12 +1616,14 @@ pub mod ci_fixture {
             original: "a > b".into(),
             replacement: "a >= b".into(),
             shape: Shape::Expr,
+            confidence: cargo_gamma_engine::ops::collect::Confidence::Proven,
             outcome,
             suppression: None,
             expectation: None,
             test_timeout_multiplier: None,
             elapsed_ms: 0,
             killed_by: None,
+            killer: None,
             note: None,
         }
     }
@@ -1251,12 +1661,14 @@ pub mod advise_fixture {
             original: "a".into(),
             replacement: "b".into(),
             shape: Shape::Expr,
+            confidence: cargo_gamma_engine::ops::collect::Confidence::Proven,
             outcome,
             suppression: None,
             expectation: None,
             test_timeout_multiplier: None,
             elapsed_ms: ms,
             killed_by: None,
+            killer: None,
             note: None,
         }
     }
@@ -1273,11 +1685,14 @@ pub mod advise_fixture {
     pub fn binary(package: &str, target: &str, baseline: u64, tests: Option<usize>) -> TestBinary {
         TestBinary {
             path: Utf8PathBuf::from(format!("/target/{target}")),
+            functions: None,
             package: package.to_owned(),
             package_id: format!("path+file:///w/{package}#0.0.0"),
             target: target.to_owned(),
+            target_kind: String::new(),
             manifest_dir: Utf8PathBuf::from(format!("/w/{package}")),
             linked_sources: None,
+            libtest: Some(true),
             baseline: Duration::from_secs(baseline),
             tests,
             budget: None,
@@ -1317,12 +1732,14 @@ pub mod discover_fixture {
             original: "a > b".into(),
             replacement: "a >= b".into(),
             shape: collect::Shape::Expr,
+            confidence: cargo_gamma_engine::ops::collect::Confidence::Proven,
             outcome: Outcome::Survived,
             suppression: None,
             expectation: None,
             test_timeout_multiplier: None,
             elapsed_ms: 0,
             killed_by: None,
+            killer: None,
             note: None,
         }
     }

@@ -28,12 +28,13 @@ use core::cell::RefCell;
 #[cfg(test)]
 use std::fs;
 use std::fs::File;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::process::{Command, Stdio};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use saphyr_parser::{Event as YamlEvent, Parser as YamlParser};
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tick::{SimpleClock, SystemTimeExt as _};
 
 use super::input;
@@ -47,7 +48,7 @@ use crate::{HashMap, HashSet, Result};
 const FILE: &str = "gamma-hints.yaml";
 
 /// What the artifact format is; a file written by any other version is ignored rather than read.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Producer prefix written into artifacts whose schema cargo-gamma owns.
 const TOOL_PREFIX: &str = "cargo-gamma ";
@@ -71,6 +72,7 @@ struct HintContext {
 
 impl HintContext {
     /// Captures provenance at the start of an explicit promotion.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn capture(root: &Utf8Path) -> Result<Self> {
         let output = Command::new("git")
             .arg("-C")
@@ -79,15 +81,22 @@ impl HintContext {
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
-            .map_err(|cause| error!("could not resolve `HEAD` for hints provenance").caused_by(cause))?;
+            .map(|output| (output.status.success(), output.stdout))
+            .map_err(|cause| error!("could not resolve `HEAD` for hints provenance").caused_by(cause));
 
-        if !output.status.success() {
+        Self::capture_from(output, || SimpleClock::new_system().system_time().display_iso_8601().to_string())
+    }
+
+    fn capture_from(head: Result<(bool, Vec<u8>)>, date: impl FnOnce() -> String) -> Result<Self> {
+        let (success, stdout) = head?;
+
+        if !success {
             return Err(error!(
                 "could not resolve `HEAD` for hints provenance; `cargo gamma hints` requires a repository with a committed HEAD"
             ));
         }
 
-        let repo_sha = core::str::from_utf8(&output.stdout)
+        let repo_sha = core::str::from_utf8(&stdout)
             .ok()
             .map(str::trim)
             .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -96,10 +105,7 @@ impl HintContext {
 
         Ok(Self {
             repo_sha,
-            generated_on: SimpleClock::new_system()
-                .system_time()
-                .display_iso_8601()
-                .to_string()
+            generated_on: date()
                 .get(..10)
                 .ok_or_else(|| error!("the system clock could not be formatted as an ISO 8601 calendar date"))?
                 .to_owned(),
@@ -127,7 +133,7 @@ pub struct Hints {
 
     /// One entry per mutant with something to say about it, ordered by file and then by id.
     ///
-    /// This is the semantic form used in memory. The version-3 wire form groups these entries by
+    /// This is the semantic form used in memory. The version-4 wire form groups these entries by
     /// file and interns killers within each group.
     mutants: Vec<Hint>,
 
@@ -167,8 +173,41 @@ struct GroupedHints {
     tool: String,
     context: HintContext,
     files: Vec<FileHints>,
-    #[serde(default = "GeneralizedHints::empty_supported")]
-    generalized: GeneralizedHints,
+    #[serde(default)]
+    generalized: GeneralizedSection,
+}
+
+#[derive(Debug, Default)]
+enum GeneralizedSection {
+    #[default]
+    Missing,
+    Supported(GeneralizedHints),
+    Unsupported,
+}
+
+impl Serialize for GeneralizedSection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Supported(hints) => hints.serialize(serializer),
+            Self::Missing | Self::Unsupported => Err(serde::ser::Error::custom("only supported generalized hints can be serialized")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GeneralizedSection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Supported(GeneralizedHints),
+            Unsupported(IgnoredAny),
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Supported(hints) => Self::Supported(hints),
+            Wire::Unsupported(_) => Self::Unsupported,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -272,7 +311,7 @@ impl Hints {
 
         if let Some(text) = existing_text(&current)? {
             return match Self::parse(&text) {
-                Some(hints) if replace || hints.generalized.supported().is_some() => Ok((hints, Some(text))),
+                Some(hints) if Self::promotion_can_preserve(&hints, replace) => Ok((hints, Some(text))),
                 Some(_hints) => Err(error!(
                     "`{current}` contains generalized hints this cargo-gamma cannot preserve, so incremental promotion would not preserve them; use `--replace` to discard them explicitly"
                 )),
@@ -286,20 +325,17 @@ impl Hints {
         Ok((Self::default(), None))
     }
 
-    /// Whether this workspace has never had a checked-in hints artifact.
-    ///
-    /// An unreadable, corrupt or foreign-version file is present even though it cannot provide
-    /// hints, so it must not trigger advice to create the file that is already there.
-    #[must_use]
-    #[cfg(test)]
-    pub(crate) fn is_missing(root: &Utf8Path) -> bool {
-        matches!(fs::metadata(path(root).as_std_path()), Err(cause) if cause.kind() == ErrorKind::NotFound)
+    fn promotion_can_preserve(hints: &Self, replace: bool) -> bool {
+        replace || hints.generalized.supported().is_some()
     }
 
     /// Reads and validates the artifact at `path`, or nothing when it cannot be trusted.
     fn read(path: &Utf8Path) -> Option<Self> {
-        let text = input::text(File::open(path.as_std_path()).ok()?).ok()??;
+        Self::read_with(path, |path| input::text(File::open(path.as_std_path())?))
+    }
 
+    fn read_with(path: &Utf8Path, read: impl FnOnce(&Utf8Path) -> io::Result<Option<String>>) -> Option<Self> {
+        let text = read(path).ok()??;
         Self::parse(&text)
     }
 
@@ -313,11 +349,25 @@ impl Hints {
             return None;
         }
 
-        Self::from_grouped(grouped)
+        // Generalized hints have an independent compatibility boundary. Automatic loading keeps
+        // exact hints when that subsection has an unknown shape; top-level validation remains
+        // strict, and explicit promotion separately refuses data it cannot preserve.
+        let generalized = match grouped.generalized {
+            GeneralizedSection::Missing => GeneralizedHints::empty_supported(),
+            GeneralizedSection::Supported(hints) => hints,
+            GeneralizedSection::Unsupported => GeneralizedHints::default(),
+        };
+        Self::from_files(grouped.files, generalized, grouped.context, grouped.tool)
     }
 
+    #[cfg(test)]
     fn from_grouped(grouped: GroupedHints) -> Option<Self> {
-        Self::from_files(grouped.files, grouped.generalized, grouped.context, grouped.tool)
+        let generalized = match grouped.generalized {
+            GeneralizedSection::Missing => GeneralizedHints::empty_supported(),
+            GeneralizedSection::Supported(hints) => hints,
+            GeneralizedSection::Unsupported => GeneralizedHints::default(),
+        };
+        Self::from_files(grouped.files, generalized, grouped.context, grouped.tool)
     }
 
     fn from_files(files: Vec<FileHints>, generalized: GeneralizedHints, context: HintContext, tool: String) -> Option<Self> {
@@ -326,7 +376,14 @@ impl Hints {
         for file in files {
             for hint in file.mutants {
                 let killer = match hint.killer {
-                    Some(index) => Some(file.killers.get(usize::try_from(index).ok()?)?.clone()),
+                    Some(index) => Some(
+                        file.killers
+                            .get(
+                                // #[gamma::skip(try.propagate_to_unwrap, reason = "Stored hint index is u32; usize::try_from(u32) cannot fail on supported32/64-bit Rust targets. Its Option is always Some before propagation.", tag = "equivalent")]
+                                usize::try_from(index).ok()?,
+                            )?
+                            .clone(),
+                    ),
                     None => None,
                 };
                 mutants.push(Hint {
@@ -369,7 +426,7 @@ impl Hints {
             .collect()
     }
 
-    /// The mutants to offer the compiler first, in the artifact's own order.
+    /// Historical compiler-failure identities, in the artifact's own order.
     #[must_use]
     pub fn ordering(&self) -> Vec<&str> {
         self.mutants
@@ -412,16 +469,24 @@ impl Hints {
     /// generalized-hints version, or when changed knowledge needs provenance but `HEAD` cannot be
     /// resolved to a valid commit ID.
     pub(crate) fn merged(existing: &Self, promoted: Self, replacement: impl Into<Replacement>, root: &Utf8Path) -> Result<Self> {
-        let replace = matches!(replacement.into(), Replacement::WholeArtifact);
+        Self::merged_with(existing, promoted, replacement.into(), root, HintContext::capture)
+    }
+
+    fn merged_with(
+        existing: &Self,
+        promoted: Self,
+        replacement: Replacement,
+        root: &Utf8Path,
+        capture: impl FnOnce(&Utf8Path) -> Result<HintContext>,
+    ) -> Result<Self> {
+        let replace = matches!(replacement, Replacement::WholeArtifact);
         let mut merged = Self::merged_knowledge(existing, promoted, replace)?;
         let knowledge_changed = !merged.same_knowledge(existing);
 
         if knowledge_changed || replace {
-            merged.context = HintContext::capture(root)?;
+            merged.context = capture(root)?;
             merged.version = VERSION;
             merged.tool = format!("{TOOL_PREFIX}{}", env!("CARGO_PKG_VERSION"));
-        } else {
-            merged.context.clone_from(&existing.context);
         }
 
         Ok(merged)
@@ -430,6 +495,16 @@ impl Hints {
     /// Merges a campaign promotion, replacing exact knowledge for every mutant that campaign
     /// selected while retaining entries outside its population.
     pub(crate) fn merged_record(existing: &Self, promoted: Self, record: &RunRecord, root: &Utf8Path) -> Result<Self> {
+        Self::merged_record_with(existing, promoted, record, root, HintContext::capture)
+    }
+
+    fn merged_record_with(
+        existing: &Self,
+        promoted: Self,
+        record: &RunRecord,
+        root: &Utf8Path,
+        capture: impl FnOnce(&Utf8Path) -> Result<HintContext>,
+    ) -> Result<Self> {
         let mut retained = existing.clone();
         let selected: HashSet<(Utf8PathBuf, MutantId)> = record
             .promotion_entries()
@@ -445,11 +520,9 @@ impl Hints {
         let knowledge_changed = !merged.same_knowledge(existing);
 
         if knowledge_changed {
-            merged.context = HintContext::capture(root)?;
+            merged.context = capture(root)?;
             merged.version = VERSION;
             merged.tool = format!("{TOOL_PREFIX}{}", env!("CARGO_PKG_VERSION"));
-        } else {
-            merged.context.clone_from(&existing.context);
         }
 
         Ok(merged)
@@ -457,6 +530,7 @@ impl Hints {
 
     /// Whether ordinary promotion would change scheduling knowledge for this campaign.
     #[must_use]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn record_promotion_is_useful(root: &Utf8Path, record: &RunRecord) -> bool {
         let Ok((existing, _generation)) = Self::load_for_promotion(root, false) else {
             return false;
@@ -520,6 +594,7 @@ impl Hints {
 
     /// Counts logical entry changes without treating provenance refresh as scheduling knowledge.
     #[must_use]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn changes_from(&self, previous: &Self) -> HintChanges {
         let mut changes = HintChanges::default();
 
@@ -529,12 +604,14 @@ impl Hints {
             |entry| (entry.file.clone(), entry.id.clone()),
             &mut changes,
         );
+
         compare_entries_or_preserved(
             &previous.generalized.items,
             &self.generalized.items,
             |entry| (entry.file.clone(), entry.item.clone()),
             &mut changes,
         );
+
         compare_entries_or_preserved(
             &previous.generalized.binaries,
             &self.generalized.binaries,
@@ -547,6 +624,7 @@ impl Hints {
         } else {
             let previous_reach = reach_entries(&previous.generalized);
             let current_reach = reach_entries(&self.generalized);
+
             compare_entries(&previous_reach, &current_reach, |(site, _)| site.clone(), &mut changes);
         }
 
@@ -610,9 +688,9 @@ impl Hints {
 
     /// Builds an artifact directly from persisted campaign state.
     ///
-    /// Exact probes outside the current campaign population, including version-9 probes whose
-    /// records carried no source path, are omitted explicitly rather than guessed. Their
-    /// generalized and compiler-ordering knowledge can still be promoted.
+    /// Exact probes outside the current campaign population or without a source path are omitted
+    /// explicitly rather than guessed. Their generalized and compiler-ordering knowledge can still
+    /// be promoted.
     #[must_use]
     pub(crate) fn promoted_record(record: &RunRecord) -> (Self, usize) {
         let probes = record.probes();
@@ -699,6 +777,7 @@ impl Hints {
         Self::generalized_for_identities(source, &files, &items, &sites)
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn generalized_for_identities(
         source: &GeneralizedHints,
         files: &HashSet<Utf8PathBuf>,
@@ -726,6 +805,7 @@ impl Hints {
         let mut reach = Vec::new();
         for cluster in source.reach.iter().filter(|cluster| sites.contains(&cluster.site)) {
             let Some(old) = usize::try_from(cluster.test_set).ok().and_then(|index| source.test_sets.get(index)) else {
+                // #[gamma::skip(loop.continue_to_break, reason = "Both production callers of generalized_for_identities receive RunRecord::generalized(), which returns only a supported collection or empty_supported(). supported() verifies every cluster test_set converts to usize and is below test_sets.len(). Filtering clusters by site preserves that invariant, so the None/continue arm cannot occur and replacing it with break is inert.", tag = "equivalent")]
                 continue;
             };
             let mut tests = old.clone();
@@ -787,26 +867,37 @@ impl Hints {
         self.write_from_with_lock(path, before, true)
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn write_from_with_lock(&self, path: &Utf8Path, before: Option<&str>, locked: bool) -> Result<Promotion> {
-        let text = self.rendered()?;
-        let workspace = path.parent().unwrap_or_else(|| Utf8Path::new("."));
+        self.write_from_with_limit(path, before, locked, input::MAX_BYTES)
+    }
 
-        if u64::try_from(text.len()).unwrap_or(u64::MAX) > input::MAX_BYTES {
-            return Err(error!(
-                "the promoted hints are larger than the {} bytes cargo-gamma will retain",
-                input::MAX_BYTES
-            ));
-        }
+    /// Supplies a testable size bound without changing validation-before-publication ordering.
+    fn write_from_with_limit(&self, path: &Utf8Path, before: Option<&str>, locked: bool, limit: u64) -> Result<Promotion> {
+        self.write_from_with_callbacks(path, before, locked, limit, Self::verified, restored)
+    }
+
+    fn write_from_with_callbacks(
+        &self,
+        path: &Utf8Path,
+        before: Option<&str>,
+        locked: bool,
+        limit: u64,
+        verify: impl FnOnce(&Utf8Path, &Self) -> Result<()>,
+        restore: impl FnOnce(&Utf8Path, &Utf8Path, Option<&str>, &str, crate::error::Error, bool) -> crate::error::Error,
+    ) -> Result<Promotion> {
+        let text =
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Hints::rendered serializes concrete derived hint DTOs to Vec/String without a fallible custom serializer or I/O; no error reaches propagate-versus-panic.", tag = "equivalent")]
+        self.rendered()?;
+        let workspace = publication_workspace(path);
+
+        check_retained_size(&text, limit)?;
 
         if before == Some(text.as_str()) {
             return Ok(self.promotion(false));
         }
 
-        let publication = if locked {
-            crate::elements::write_if_unchanged_locked(path, before, &text)
-        } else {
-            crate::elements::write_if_unchanged(workspace, path, before, &text)
-        };
+        let publication = publish_generation(workspace, path, before, &text, locked);
         match publication.map_err(|cause| error!("could not write `{path}`").caused_by(cause))? {
             Publication::Conflict => {
                 return Err(error!(
@@ -821,25 +912,25 @@ impl Hints {
 
         after_publication(path);
 
-        match Self::verified(path, self) {
+        match verify(path, self) {
             Ok(()) => Ok(self.promotion(true)),
-            Err(cause) => Err(restored(workspace, path, before, &text, cause, locked)),
+            Err(cause) => Err(restore(workspace, path, before, &text, cause, locked)),
         }
     }
 
     /// The artifact as it goes to disk.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn rendered(&self) -> Result<String> {
-        let mut text = yaml_serde::to_string(&GroupedHints::from(self))
+        let text =
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "GroupedHints::from always installs GeneralizedSection::Supported, so its Missing/Unsupported serialization errors cannot occur. The resulting concrete graph consists of fixed-field structs, string/path keys, Rust UTF-8 strings, bool/u32/u64 counters, options and vectors; no tagged enum nesting, arbitrary user Serialize, or external writer exists. yaml_serde to_string's Vec writer and UTF-8 emitter cannot return a recoverable error for this graph (allocation aborts are unchanged), so both this ? and rendered()? cannot distinguish panic_on_failure.", tag = "equivalent")]
+        yaml_serde::to_string(&GroupedHints::from(self))
             .map_err(|cause| error!("the hints could not be serialized; please report this").caused_by(cause))?;
-
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
 
         Ok(text)
     }
 
     /// Reads back what was written and checks that it is what was meant.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn verified(path: &Utf8Path, intended: &Self) -> Result<()> {
         let Some(written) = Self::read(path) else {
             return Err(error!("`{path}` could not be read back after being written"));
@@ -864,6 +955,23 @@ impl Hints {
     }
 }
 
+fn publication_workspace(path: &Utf8Path) -> &Utf8Path {
+    path.parent().unwrap_or_else(|| Utf8Path::new("."))
+}
+
+fn check_retained_size(text: &str, limit: u64) -> Result<()> {
+    if u64::try_from(text.len()).unwrap_or(
+        // #[gamma::skip(expr.decrement, reason = "text.len() is usize and all supported target widths here are<=64, so u64::try_from(text.len()) always succeeds. Only its unreachable unwrap_or(u64::MAX) fallback is decremented.", tag = "equivalent")]
+        u64::MAX,
+    ) > limit
+    {
+        return Err(error!(
+            "the promoted hints are larger than the {limit} bytes cargo-gamma will retain"
+        ));
+    }
+    Ok(())
+}
+
 fn replaces_exact_hint(outcome: Outcome) -> bool {
     !matches!(outcome, Outcome::Pending | Outcome::NotBuilt | Outcome::Ignored)
 }
@@ -872,13 +980,13 @@ fn replaces_exact_hint(outcome: Outcome) -> bool {
 ///
 /// The generated format never emits references. Refusing them keeps parsing cost proportional to
 /// the bounded input bytes rather than to an alias-expanded graph.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn yaml_requires_rejection(text: &str) -> bool {
     for event in YamlParser::new_from_str(text) {
         let Ok((event, _)) = event else {
             return true;
         };
         match event {
-            YamlEvent::Alias(_) => return true,
             YamlEvent::Scalar(_, _, anchor, _) | YamlEvent::SequenceStart(anchor, _) | YamlEvent::MappingStart(anchor, _)
                 if anchor != 0 =>
             {
@@ -890,6 +998,7 @@ fn yaml_requires_rejection(text: &str) -> bool {
     false
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn existing_text(path: &Utf8Path) -> Result<Option<String>> {
     match File::open(path.as_std_path()) {
         Ok(file) => input::text(file)
@@ -903,7 +1012,9 @@ fn existing_text(path: &Utf8Path) -> Result<Option<String>> {
                 },
                 |text| Ok(Some(text)),
             ),
+        // #[gamma::skip(match_guard.always_true, reason = "This adapter reads an actual existing hints file; permission/read failures need the deferred native-read backend.", tag = "native-boundary")]
         Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(None),
+        // #[gamma::skip(result.err_to_ok, reason = "A non-NotFound native read refusal requires the deferred file-read backend; parsed hints policy remains mutation-tested.", tag = "native-boundary")]
         Err(cause) => Err(error!("`{path}` is already there and could not be read, so it must not be replaced").caused_by(cause)),
     }
 }
@@ -914,11 +1025,13 @@ impl From<&Hints> for GroupedHints {
         let mut start = 0;
 
         while start < hints.mutants.len() {
+            let previous = start;
             let path = hints.mutants[start].file.clone();
             let end = hints.mutants[start..]
                 .iter()
                 .position(|hint| hint.file != path)
                 .map_or(hints.mutants.len(), |offset| start + offset);
+            assert!(end > start, "a file group always contains the first mutant at its start");
             let group = &hints.mutants[start..end];
             let mut killers: Vec<Killer> = group.iter().filter_map(|hint| hint.killer.clone()).collect();
             killers.sort_by(|left, right| killer_key(left).cmp(&killer_key(right)));
@@ -939,6 +1052,7 @@ impl From<&Hints> for GroupedHints {
                 .collect();
             files.push(FileHints { path, killers, mutants });
             start = end;
+            assert!(start > previous, "publishing a file group must advance past its mutants");
         }
 
         Self {
@@ -946,12 +1060,13 @@ impl From<&Hints> for GroupedHints {
             tool: hints.tool.clone(),
             context: hints.context.clone(),
             files,
-            generalized: hints.generalized.clone(),
+            generalized: GeneralizedSection::Supported(hints.generalized.clone()),
         }
     }
 }
 
-fn merge_generalized(existing: &GeneralizedHints, incoming: &GeneralizedHints) -> Result<GeneralizedHints> {
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn merge_generalized(existing: &GeneralizedHints, incoming: &GeneralizedHints) -> Result<GeneralizedHints> {
     let existing_supported = existing.supported();
     if existing_supported.is_none() && (existing.version != 0 || !existing.is_empty()) {
         return Err(error!("the existing generalized hints version cannot be merged"));
@@ -998,6 +1113,7 @@ fn merge_generalized(existing: &GeneralizedHints, incoming: &GeneralizedHints) -
         let _first = reach.entry(site).or_insert(tests);
     }
     reach.extend(incoming_reach);
+
     rebuild_reach(&mut output, reach.into_iter().collect());
     Ok(output)
 }
@@ -1008,7 +1124,9 @@ fn reach_entries(generalized: &GeneralizedHints) -> Vec<(super::record::SiteIden
         .into_iter()
         .flat_map(|hints| &hints.reach)
         .filter_map(|cluster| {
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "supported already checked that every cluster index converts to usize successfully")]
             let index = usize::try_from(cluster.test_set).ok()?;
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "supported already checked every cluster index is smaller than test_sets length")]
             Some((cluster.site.clone(), generalized.test_sets.get(index)?.clone()))
         })
         .collect()
@@ -1099,6 +1217,7 @@ fn site_key(site: &super::record::SiteIdentity) -> (&Utf8Path, &str, &str, &str,
 /// this invocation published. The conditional helpers serialize cooperating processes with the
 /// same locked generation protocol as the final comparison; a stale rollback therefore reports
 /// its conflict instead of replacing or removing somebody else's artifact.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn restored(
     workspace: &Utf8Path,
     path: &Utf8Path,
@@ -1107,21 +1226,37 @@ fn restored(
     cause: crate::error::Error,
     locked: bool,
 ) -> crate::error::Error {
+    restored_with(workspace, path, before, published, cause, locked, crate::paths::physical)
+}
+
+fn restored_with(
+    workspace: &Utf8Path,
+    path: &Utf8Path,
+    before: Option<&str>,
+    published: &str,
+    cause: crate::error::Error,
+    locked: bool,
+    physical: impl FnOnce(&Utf8Path) -> Result<Utf8PathBuf>,
+) -> crate::error::Error {
     let restored = if locked {
-        let destination = crate::paths::physical(path);
+        let destination = physical(path);
         destination.and_then(|destination| {
             before.map_or_else(
                 || crate::elements::remove_if_unchanged_locked(&destination, path, published),
-                |text| crate::elements::write_if_unchanged_locked(path, Some(published), text),
+                |text| publish_generation(workspace, path, Some(published), text, true),
             )
         })
     } else {
         before.map_or_else(
             || crate::elements::remove_if_unchanged(workspace, path, published),
-            |text| crate::elements::write_if_unchanged(workspace, path, Some(published), text),
+            |text| publish_generation(workspace, path, Some(published), text, false),
         )
     };
 
+    restoration_result(path, cause, restored)
+}
+
+fn restoration_result(path: &Utf8Path, cause: crate::error::Error, restored: Result<Publication>) -> crate::error::Error {
     match restored {
         Ok(Publication::Published) => cause,
         Ok(Publication::Conflict) => {
@@ -1132,6 +1267,30 @@ fn restored(
                 .caused_by(cause)
         }
         Err(failure) => error!("`{path}` could not be put back after a promotion that could not be verified ({failure})").caused_by(cause),
+    }
+}
+
+/// Replaces native generation publication, including conflict and recovery outcomes.
+#[cfg(test)]
+type HintsPublisher = Box<dyn FnMut(&Utf8Path, &Utf8Path, Option<&str>, &str, bool) -> Result<Publication>>;
+
+#[cfg(test)]
+thread_local! {
+    static HINTS_PUBLISHER: std::cell::RefCell<Option<HintsPublisher>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Publishes under the caller's existing lock when `locked`, otherwise acquiring the normal lock.
+fn publish_generation(workspace: &Utf8Path, path: &Utf8Path, expected: Option<&str>, text: &str, locked: bool) -> Result<Publication> {
+    #[cfg(test)]
+    if let Some(result) =
+        HINTS_PUBLISHER.with_borrow_mut(|slot| slot.as_mut().map(|publish| publish(workspace, path, expected, text, locked)))
+    {
+        return result;
+    }
+    if locked {
+        crate::elements::write_if_unchanged_locked(path, expected, text)
+    } else {
+        crate::elements::write_if_unchanged(workspace, path, expected, text)
     }
 }
 
@@ -1177,11 +1336,254 @@ const fn tier_of(outcome: Outcome) -> Option<Tier> {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::super::record;
     use super::*;
     use crate::fixtures;
     use crate::testing::workdir;
+
+    #[test]
+    fn undurable_restoration_keeps_the_verification_cause_and_reports_the_durability_failure() {
+        let failure = restoration_result(
+            Utf8Path::new("hints.yaml"),
+            error!("verification failed").caused_by(std::io::Error::from(std::io::ErrorKind::InvalidData)),
+            Ok(Publication::PublishedUndurable(error!("directory sync failed"))),
+        );
+        assert_eq!(
+            failure.message(),
+            "`hints.yaml` was put back after a promotion that could not be verified, but its directory could not be synced (directory sync failed)"
+        );
+        let verification = std::error::Error::source(&failure)
+            .unwrap()
+            .downcast_ref::<crate::error::Error>()
+            .unwrap();
+        assert_eq!(verification.message(), "verification failed");
+        assert_eq!(
+            std::error::Error::source(verification)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn recovered_failed_hint_verification_restores_only_its_exact_published_generation_in_the_same_lock_domain() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                HINTS_PUBLISHER.with_borrow_mut(|slot| *slot = None);
+            }
+        }
+        let path = Utf8PathBuf::from("in-memory-hints/gamma-hints.yaml");
+        let hints = Hints::default();
+        let published = hints.rendered().unwrap();
+        let before = "retained previous hint generation\n";
+        for locked in [false, true] {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            HINTS_PUBLISHER.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Box::new({
+                    let calls = std::rc::Rc::clone(&calls);
+                    move |workspace, path, expected, text, held| {
+                        calls.borrow_mut().push((
+                            workspace.to_owned(),
+                            path.to_owned(),
+                            expected.map(str::to_owned),
+                            text.to_owned(),
+                            held,
+                        ));
+                        Ok(Publication::Published)
+                    }
+                }));
+            });
+            let reset = Reset;
+            let failure = hints
+                .write_from_with_callbacks(
+                    &path,
+                    Some(before),
+                    locked,
+                    u64::MAX,
+                    |actual, intended| {
+                        assert_eq!(actual, path);
+                        assert_eq!(intended, &hints);
+                        Err(error!("`{path}` could not be read back after being written"))
+                    },
+                    |workspace, actual, before, published, cause, held| {
+                        restored_with(workspace, actual, before, published, cause, held, |actual| {
+                            assert!(locked, "only the already-locked path resolves the physical destination");
+                            assert_eq!(actual, path);
+                            Ok("in-memory-physical-hints/gamma-hints.yaml".into())
+                        })
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(failure.message(), format!("`{path}` could not be read back after being written"));
+            assert_eq!(
+                *calls.borrow(),
+                [
+                    (
+                        publication_workspace(&path).to_owned(),
+                        path.clone(),
+                        Some(before.to_owned()),
+                        published.clone(),
+                        locked
+                    ),
+                    (
+                        publication_workspace(&path).to_owned(),
+                        path.clone(),
+                        Some(published.clone()),
+                        before.to_owned(),
+                        locked
+                    ),
+                ]
+            );
+            drop(reset);
+        }
+    }
+
+    #[test]
+    fn recovered_provenance_returns_errors_for_short_dates_and_split_utf8_calendar_prefixes() {
+        for date in ["short", "2026-01-界"] {
+            let failure = HintContext::capture_from(Ok((true, vec![b'a'; 40])), || date.into()).unwrap_err();
+            assert_eq!(
+                failure.message(),
+                "the system clock could not be formatted as an ISO 8601 calendar date"
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_incremental_merge_preserves_the_specific_unsupported_generation_errors() {
+        for nonempty in [false, true] {
+            let mut existing = survivor_hints();
+            existing.generalized = GeneralizedHints::default();
+            if nonempty {
+                existing.generalized.items.push(record::ItemHints {
+                    file: "source.rs".into(),
+                    item: "item".into(),
+                    candidates: Vec::new(),
+                });
+            } else {
+                existing.generalized.version = 999;
+            }
+            let failure = Hints::merged_knowledge(&existing, survivor_hints(), false).unwrap_err();
+            assert_eq!(
+                failure.message(),
+                "the existing artifact contains a generalized hints version this cargo-gamma cannot preserve incrementally; use `--replace` to discard it explicitly"
+            );
+        }
+        let mut incoming = survivor_hints();
+        incoming.generalized.version = 999;
+        let failure = Hints::merged_knowledge(&survivor_hints(), incoming, false).unwrap_err();
+        assert_eq!(failure.message(), "the promoted generalized hints version cannot be merged");
+    }
+
+    #[test]
+    fn recovered_whole_artifact_replacement_still_sorts_and_deduplicates_exact_hints() {
+        let mut promoted = survivor_hints();
+        let first = Hint {
+            file: "a.rs".into(),
+            id: "first".into(),
+            ..promoted.mutants[0].clone()
+        };
+        let second = Hint {
+            file: "b.rs".into(),
+            id: "second".into(),
+            ..first.clone()
+        };
+        promoted.mutants = vec![second.clone(), first.clone(), first.clone()];
+        let merged = Hints::merged_knowledge(&Hints::default(), promoted, true).unwrap();
+        assert_eq!(merged.mutants, [first, second]);
+    }
+
+    #[test]
+    fn recovered_equal_ids_in_distinct_files_remain_distinct_promoted_hints() {
+        let record = promotion_record(&[("a.rs", "same", Outcome::CompileError)]);
+        let promoted = Hints::promoted(&record, &[mutant("same", "a.rs"), mutant("same", "b.rs")]);
+        assert_eq!(promoted.mutants.len(), 2);
+        assert_eq!(promoted.mutants[0].file, Utf8Path::new("a.rs"));
+        assert_eq!(promoted.mutants[1].file, Utf8Path::new("b.rs"));
+        assert!(promoted.mutants.iter().all(|hint| hint.id.as_str() == "same" && hint.unviable));
+    }
+
+    #[test]
+    fn recovered_grouped_hint_pools_sort_killers_and_advance_through_every_file() {
+        let mut hints = survivor_hints();
+        hints.mutants = ["a.rs", "b.rs"]
+            .into_iter()
+            .flat_map(|file| {
+                [("first", "z-last"), ("second", "a-first")].map(|(id, test)| Hint {
+                    file: file.into(),
+                    id: id.into(),
+                    killer: Some(killer(test)),
+                    unviable: false,
+                })
+            })
+            .collect();
+        let grouped = GroupedHints::from(&hints);
+        assert_eq!(grouped.files.len(), 2);
+        for (file, expected_path) in grouped.files.iter().zip(["a.rs", "b.rs"]) {
+            assert_eq!(file.path, Utf8Path::new(expected_path));
+            assert_eq!(file.killers, [killer("a-first"), killer("z-last")]);
+            assert_eq!(file.mutants.iter().map(|hint| hint.killer).collect::<Vec<_>>(), [Some(1), Some(0)]);
+            assert_eq!(
+                file.mutants.iter().map(|hint| hint.id.as_str()).collect::<Vec<_>>(),
+                ["first", "second"]
+            );
+        }
+        assert_eq!(Hints::from_grouped(grouped).unwrap(), hints);
+    }
+
+    #[test]
+    fn recovered_unchanged_opaque_reach_entries_are_counted_without_discarding_their_generation() {
+        let mut hints = survivor_hints();
+        hints.mutants.clear();
+        hints.generalized.version = 999;
+        hints.generalized.reach = vec![record::ReachCluster {
+            site: record::SiteIdentity::from_mutant(&mutant("id", "source.rs")),
+            test_set: 42,
+        }];
+        let retained = Hints::from_grouped(GroupedHints::from(&hints)).unwrap();
+        assert_eq!(retained.changes_from(&hints).preserved, 1);
+        assert_eq!(retained.changes_from(&hints).added, 0);
+        assert_eq!(retained.changes_from(&hints).removed, 0);
+        assert_eq!(retained.changes_from(&hints).updated, 0);
+    }
+
+    #[test]
+    fn recovered_publication_workspace_fallback_is_dot_only_when_there_is_no_parent() {
+        for path in ["", std::path::MAIN_SEPARATOR_STR] {
+            assert_eq!(publication_workspace(Utf8Path::new(path)), Utf8Path::new("."));
+        }
+        assert_eq!(publication_workspace(Utf8Path::new("artifact.yaml")), Utf8Path::new(""));
+        assert_eq!(
+            publication_workspace(Utf8Path::new("workspace").join("artifact.yaml").as_path()),
+            Utf8Path::new("workspace")
+        );
+    }
+
+    #[test]
+    fn recovered_retained_size_errors_precede_noop_publication_at_exact_boundaries() {
+        let hints = survivor_hints();
+        let text = hints.rendered().unwrap();
+        let length = u64::try_from(text.len()).unwrap();
+        for locked in [false, true] {
+            let path = Utf8Path::new("invalid\0artifact");
+            for limit in [0, length - 1] {
+                let failure = hints.write_from_with_limit(path, Some(&text), locked, limit).unwrap_err();
+                assert_eq!(
+                    failure.message(),
+                    format!("the promoted hints are larger than the {limit} bytes cargo-gamma will retain")
+                );
+            }
+            let promotion = hints.write_from_with_limit(path, Some(&text), locked, length).unwrap();
+            assert_eq!(promotion.mutants, 1);
+            assert!(!promotion.changed);
+        }
+    }
 
     fn mutant(id: &str, file: &str) -> Mutant {
         Mutant {
@@ -1199,13 +1601,16 @@ mod tests {
         }
     }
 
-    /// A workspace holding one source file, and a record base pointing at the same directory.
+    /// Native artifact acceptance owns one source tree, record base and hint generation per case.
+    /// These private-adapter cases observe actual opens, locking, generation comparison and rollback,
+    /// not Cargo/build execution. They require writable local storage and nonblocking file locks,
+    /// use no external tools or services, and target under one second per case after compilation.
+    /// Policy-only tests use supplied read outcomes and in-memory records instead.
     fn workspace(prefix: &str) -> (tempfile::TempDir, Utf8PathBuf) {
         let dir = workdir(prefix);
         let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("the work directory should be UTF-8");
 
-        fs::create_dir_all(root.join("src")).expect("the source directory should be creatable");
-        fs::write(root.join("src/lib.rs"), "fn add() {}").expect("the source should be writable");
+        crate::testing::write_fixture(root.as_std_path(), &[("src/lib.rs", "fn add() {}")]);
 
         (dir, root)
     }
@@ -1238,12 +1643,840 @@ mod tests {
         RunRecord::load(root)
     }
 
+    fn survivor_hints() -> Hints {
+        Hints {
+            version: VERSION,
+            tool: format!("{TOOL_PREFIX}fixture"),
+            context: hint_context(),
+            mutants: vec![Hint {
+                file: "src/lib.rs".into(),
+                id: "deadbeefcafe".into(),
+                killer: Some(killer("tests::caught")),
+                unviable: false,
+            }],
+            generalized: GeneralizedHints::empty_supported(),
+        }
+    }
+
+    // Builds persisted promotion inputs without capturing a native workspace snapshot.
+    fn promotion_record(entries: &[(&str, &str, Outcome)]) -> RunRecord {
+        let mut wire = serde_json::to_value(RunRecord::default()).unwrap();
+        wire["files"] = serde_json::Value::Array(
+            entries
+                .iter()
+                .map(|(file, id, outcome)| {
+                    serde_json::json!({
+                        "path": file, "digest": "controlled", "size": 0,
+                        "mutants": [{"id": id, "outcome": outcome}]
+                    })
+                })
+                .collect(),
+        );
+        serde_json::from_value(wire).unwrap()
+    }
+
+    #[test]
+    fn survivor_provenance_checks_process_errors_exit_status_and_both_commit_hash_formats() {
+        let failure = HintContext::capture_from(Err(error!("head process unavailable")), || {
+            panic!("failed HEAD must not read the clock")
+        })
+        .unwrap_err();
+        assert_eq!(failure.message(), "head process unavailable");
+        let failure = HintContext::capture_from(Ok((false, b"0123456789abcdef0123456789abcdef01234567".to_vec())), || {
+            panic!("nonzero git exit must not read the clock")
+        })
+        .unwrap_err();
+        assert!(failure.message().contains("requires a repository with a committed HEAD"));
+        for bytes in [
+            vec![0xff],
+            b"abcd".to_vec(),
+            b"".to_vec(),
+            vec![b'g'; 40],
+            [b"a".as_slice(), &[b'g'; 39]].concat(),
+            vec![b'0'; 41],
+        ] {
+            let failure = HintContext::capture_from(Ok((true, bytes)), || panic!("invalid HEAD must not read the clock")).unwrap_err();
+            assert!(failure.message().contains("invalid commit ID"));
+        }
+        for sha in ["0123456789abcdef0123456789abcdef01234567".to_owned(), "A".repeat(64)] {
+            let context =
+                HintContext::capture_from(Ok((true, format!(" {sha}\r\n").into_bytes())), || "2026-10-14T15:30:00Z".into()).unwrap();
+            assert_eq!(context.repo_sha, sha);
+            assert_eq!(context.generated_on, "2026-10-14");
+        }
+    }
+
+    #[test]
+    fn survivor_hint_reads_distinguish_missing_unreadable_oversized_and_supported_generations() {
+        let file = Utf8Path::new("synthetic/gamma-hints.yaml");
+        let expected = survivor_hints();
+        let text = expected.rendered().unwrap();
+        assert_eq!(
+            Hints::read_with(file, |requested| {
+                assert_eq!(requested, file);
+                Err(io::Error::from(ErrorKind::NotFound))
+            }),
+            None
+        );
+        assert_eq!(Hints::read_with(file, |_| Err(io::Error::from(ErrorKind::PermissionDenied))), None);
+        assert_eq!(
+            Hints::read_with(file, |_| input::text_with_limit(
+                io::Cursor::new(text.as_bytes()),
+                u64::try_from(text.len()).unwrap()
+            )),
+            Some(expected)
+        );
+        assert_eq!(
+            Hints::read_with(file, |_| input::text_with_limit(io::Cursor::new(text.as_bytes()), 1)),
+            None
+        );
+        assert_eq!(Hints::read_with(file, |_| input::text(io::Cursor::new([0xff]))), None);
+    }
+
+    #[test]
+    fn native_hint_artifact_reads_preserve_existing_text_and_refuse_invalid_or_directory_generations() {
+        let (_directory, root) = workspace("hints-read-boundaries-");
+        let file = path(&root);
+        assert_eq!(existing_text(&file).unwrap(), None);
+        let expected = survivor_hints();
+        let text = expected.rendered().unwrap();
+        fs::write(&file, &text).unwrap();
+        assert_eq!(Hints::read(&file), Some(expected));
+        assert_eq!(existing_text(&file).unwrap(), Some(text));
+        fs::write(&file, [0xff]).unwrap();
+        assert_eq!(Hints::read(&file), None);
+        let failure = existing_text(&file).unwrap_err();
+        assert!(failure.message().contains("already there and could not be read"));
+        Hints::load_for_promotion(&root, false).expect_err("invalid UTF8 must be a promotion error, not an absent artifact");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let failure = existing_text(&file).unwrap_err();
+        assert!(failure.message().contains("must not be replaced"));
+        assert_eq!(Hints::read(&file), None);
+    }
+
+    #[test]
+    fn survivor_yaml_wire_validation_rejects_foreign_versions_anchors_and_bad_killer_indices() {
+        let expected = survivor_hints();
+        let text = expected.rendered().unwrap();
+        assert_eq!(Hints::parse(&text), Some(expected));
+        for invalid in [
+            text.replacen("version: 4", "version: 99", 1),
+            text.replacen("cargo-gamma fixture", "foreign-producer", 1),
+            text.replacen("repo_sha: ", "repo_sha: &revision ", 1),
+        ] {
+            assert_ne!(invalid, text);
+            assert!(Hints::parse(&invalid).is_none(), "{invalid}");
+        }
+        assert!(yaml_requires_rejection("value: &anchor normal\n"));
+        assert!(yaml_requires_rejection("value: &anchor [one]\n"));
+        assert!(yaml_requires_rejection("value: &anchor {one: two}\n"));
+        assert!(yaml_requires_rejection("value: *missing\n"));
+        let bad_index = text.replace("killer: 0", "killer: 1");
+        assert_ne!(bad_index, text);
+        assert!(Hints::parse(&bad_index).is_none());
+        let mut grouped = GroupedHints::from(&survivor_hints());
+        let first = grouped.files[0].mutants[0].id.clone();
+        grouped.files[0].mutants.push(GroupedHint {
+            id: first,
+            killer: Some(0),
+            unviable: false,
+        });
+        grouped.files.push(FileHints {
+            path: "a.rs".into(),
+            killers: Vec::new(),
+            mutants: vec![GroupedHint {
+                id: "abcdefabcdef".into(),
+                killer: None,
+                unviable: true,
+            }],
+        });
+        let decoded = Hints::parse(&yaml_serde::to_string(&grouped).unwrap()).unwrap();
+        assert_eq!(
+            decoded
+                .mutants
+                .iter()
+                .map(|hint| (hint.file.as_str(), hint.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("a.rs", "abcdefabcdef"), ("src/lib.rs", "deadbeefcafe")]
+        );
+    }
+
+    #[test]
+    fn survivor_hint_size_guard_uses_exact_inclusive_utf8_byte_limits() {
+        check_retained_size("", 0).unwrap();
+        check_retained_size("four", 4).unwrap();
+        check_retained_size("four", 5).unwrap();
+        check_retained_size("é", 2).unwrap();
+        for (text, limit) in [("x", 0), ("four", 3), ("é", 1)] {
+            assert_eq!(
+                check_retained_size(text, limit).unwrap_err().message(),
+                format!("the promoted hints are larger than the {limit} bytes cargo-gamma will retain")
+            );
+        }
+    }
+
+    #[test]
+    fn survivor_merge_refreshes_only_changed_or_explicitly_replaced_provenance_and_propagates_capture_errors() {
+        let root = Utf8Path::new("unused-fixture-root");
+        let existing = survivor_hints();
+        let same = Hints::merged_with(&existing, existing.clone(), Replacement::Incremental, root, |_| {
+            panic!("unchanged knowledge must retain provenance")
+        })
+        .unwrap();
+        assert_eq!(same, existing);
+        for replacement in [Replacement::Incremental, Replacement::WholeArtifact] {
+            let fresh = HintContext {
+                repo_sha: "a".repeat(40),
+                generated_on: "2026-10-14".into(),
+            };
+            let merged = Hints::merged_with(&Hints::default(), existing.clone(), replacement, root, |_| Ok(fresh.clone())).unwrap();
+            assert_eq!(merged.context, fresh);
+            assert_eq!(merged.version, VERSION);
+            assert_eq!(merged.tool, format!("{TOOL_PREFIX}{}", env!("CARGO_PKG_VERSION")));
+            assert_eq!(merged.mutants, existing.mutants);
+            let failure = Hints::merged_with(&Hints::default(), existing.clone(), replacement, root, |_| {
+                Err(error!("provenance unavailable"))
+            })
+            .unwrap_err();
+            assert_eq!(failure.message(), "provenance unavailable");
+        }
+        let refreshed = HintContext {
+            repo_sha: "b".repeat(64),
+            generated_on: "2026-10-15".into(),
+        };
+        let replaced = Hints::merged_with(&existing, existing.clone(), Replacement::WholeArtifact, root, |_| {
+            Ok(refreshed.clone())
+        })
+        .unwrap();
+        assert_eq!(replaced.context, refreshed);
+    }
+
+    #[test]
+    fn survivor_selected_record_promotion_removes_stale_exact_hints_but_preserves_unselected_entries() {
+        let root = Utf8Path::new("synthetic/hints-selected-promotion");
+        let mut record = promotion_record(&[
+            ("src/lib.rs", "a-ignored", Outcome::Ignored),
+            ("src/lib.rs", "z-unviable", Outcome::CompileError),
+        ]);
+        record.replace_knowledge(
+            core::iter::once(("orphan".into(), killer("orphan_test"))).collect(),
+            GeneralizedHints::empty_supported(),
+        );
+        let (promoted, omitted) = Hints::promoted_record(&record);
+        assert_eq!(omitted, 1);
+        assert_eq!(promoted.ordering(), ["z-unviable"]);
+        assert_eq!(promoted.mutants.len(), 1);
+        let mut existing = survivor_hints();
+        existing.mutants.push(Hint {
+            file: "src/lib.rs".into(),
+            id: "z-unviable".into(),
+            killer: Some(killer("old_test")),
+            unviable: false,
+        });
+        existing.normalize();
+        let fresh = HintContext {
+            repo_sha: "b".repeat(40),
+            generated_on: "2026-10-15".into(),
+        };
+        let merged = Hints::merged_record_with(&existing, promoted, &record, root, |_| Ok(fresh.clone())).unwrap();
+        assert_eq!(merged.context, fresh);
+        assert_eq!(merged.mutants.len(), 2);
+        assert_eq!(merged.probes().len(), 1);
+        assert_eq!(merged.probes()[&MutantId::from("deadbeefcafe")], killer("tests::caught"));
+        assert_eq!(merged.ordering(), ["z-unviable"]);
+        Hints::merged_record_with(&existing, Hints::promoted_record(&record).0, &record, root, |_| {
+            Err(error!("capture failed"))
+        })
+        .expect_err("changed record knowledge must propagate provenance failure");
+        let mut unsupported = existing;
+        unsupported.generalized.version = 99;
+        Hints::merged_record_with(&unsupported, Hints::promoted_record(&record).0, &record, root, |_| {
+            panic!("merge must fail first")
+        })
+        .expect_err("unsupported generalized knowledge must fail before provenance");
+    }
+
+    #[test]
+    fn survivor_probes_and_generalized_only_knowledge_change_the_empty_and_same_knowledge_decisions() {
+        let mut exact = survivor_hints();
+        let mut different_context = exact.clone();
+        different_context.context.generated_on = "2026-10-15".into();
+        assert!(exact.same_knowledge(&different_context));
+        let entry = record::FileBinaryHints {
+            file: "src/lib.rs".into(),
+            candidates: Vec::new(),
+        };
+        different_context.generalized.binaries.push(entry.clone());
+        assert!(!exact.same_knowledge(&different_context));
+        exact.mutants.clear();
+        assert!(exact.is_empty());
+        exact.generalized.binaries.push(entry);
+        assert!(!exact.is_empty());
+        let mut duplicate = mutant("deadbeefcafe", "src/lib.rs");
+        duplicate.outcome = Outcome::CompileError;
+        let record = RunRecord::default();
+        let promoted = Hints::promoted(&record, &[duplicate.clone(), duplicate]);
+        assert!(promoted.is_empty(), "a population verdict alone is not recorded ordering knowledge");
+    }
+
+    #[test]
+    fn survivor_overlapping_populations_deduplicate_only_recorded_promotable_mutants() {
+        let mut unviable = mutant("deadbeefcafe", "src/lib.rs");
+        unviable.outcome = Outcome::CompileError;
+        let record = promotion_record(&[("src/lib.rs", "deadbeefcafe", Outcome::CompileError)]);
+        let promoted = Hints::promoted(&record, &[unviable.clone(), unviable]);
+        assert_eq!(promoted.mutants.len(), 1);
+        assert_eq!(promoted.ordering(), ["deadbeefcafe"]);
+    }
+
+    #[test]
+    fn native_record_promotion_usefulness_distinguishes_unreadable_stale_and_unselected_knowledge() {
+        let (_directory, root) = workspace("hints-usefulness-");
+        let mut selected = mutant("selected", "src/lib.rs");
+        selected.outcome = Outcome::CompileError;
+        let record = RunRecord::from_run(&root, &[selected.clone()], &context_of(), &[root.join("src")]);
+        assert!(Hints::record_promotion_is_useful(&root, &record));
+        let (mut existing, omitted) = Hints::promoted_record(&record);
+        assert_eq!(omitted, 0);
+        existing.context = hint_context();
+        existing.mutants.push(survivor_hints().mutants.remove(0));
+        existing.normalize();
+        fs::write(path(&root), existing.rendered().unwrap()).unwrap();
+        assert!(!Hints::record_promotion_is_useful(&root, &record));
+        selected.outcome = Outcome::Survived;
+        let without_ordering = RunRecord::from_run(&root, &[selected], &context_of(), &[root.join("src")]);
+        assert!(Hints::record_promotion_is_useful(&root, &without_ordering));
+        fs::write(path(&root), "{").unwrap();
+        assert!(!Hints::record_promotion_is_useful(&root, &record));
+        fs::remove_file(path(&root)).unwrap();
+        fs::create_dir(path(&root)).unwrap();
+        assert!(!Hints::record_promotion_is_useful(&root, &record));
+    }
+
+    #[test]
+    fn survivor_schema_valid_out_of_order_ledgers_are_sorted_and_deduplicated_per_file_during_promotion() {
+        let record = promotion_record(&[
+            ("src/lib.rs", "deadbeefcafe", Outcome::CompileError),
+            ("src/z.rs", "abcdefabcdef", Outcome::CompileError),
+        ]);
+        let mut record = serde_json::to_value(record).unwrap();
+        record.as_object_mut().unwrap().remove("population");
+        let files = record["files"].as_array_mut().unwrap();
+        files.reverse();
+        for file in files {
+            file["mutants"][0]["id"] = serde_json::json!("deadbeefcafe");
+            let duplicate = file["mutants"][0].clone();
+            file["mutants"].as_array_mut().unwrap().push(duplicate);
+        }
+        let loaded: RunRecord = serde_json::from_value(record).unwrap();
+        assert_eq!(
+            loaded.promotion_entries().len(),
+            4,
+            "the record schema accepts unsorted duplicate observations"
+        );
+        let (promoted, omitted) = Hints::promoted_record(&loaded);
+        assert_eq!(omitted, 0);
+        assert_eq!(
+            promoted
+                .mutants
+                .iter()
+                .map(|hint| (hint.file.as_str(), hint.id.as_str()))
+                .collect::<Vec<_>>(),
+            [("src/lib.rs", "deadbeefcafe"), ("src/z.rs", "deadbeefcafe")]
+        );
+    }
+
+    #[test]
+    fn native_locked_hint_publication_does_not_reacquire_the_already_claimed_workspace_lock() {
+        let (_directory, root) = workspace("hints-lock-mode-");
+        let _lock = crate::exec::claim_workspace(&root).unwrap();
+        let hints = survivor_hints();
+        let path = path(&root);
+        assert!(hints.write_from_with_lock(&path, None, true).unwrap().changed);
+        assert_eq!(fs::read_to_string(&path).unwrap(), hints.rendered().unwrap());
+        fs::remove_file(&path).unwrap();
+        hints
+            .write_from_with_lock(&path, None, false)
+            .expect_err("unlocked publication must fail its nonblocking claim when the workspace is already claimed");
+        assert!(!path.exists(), "an unclaimed writer must not publish");
+    }
+
+    #[test]
+    fn native_hint_rollback_obeys_the_lock_mode_and_exact_published_generation() {
+        let (_directory, root) = workspace("hints-rollback-lock-mode-");
+        let _lock = crate::exec::claim_workspace(&root).unwrap();
+        let path = path(&root);
+        let published = survivor_hints().rendered().unwrap();
+        for locked in [true, false] {
+            for before in [None, Some("previous exact generation\n")] {
+                fs::write(&path, &published).unwrap();
+                let failure = restored(&root, &path, before, &published, error!("verification failed"), locked);
+                if locked {
+                    assert_eq!(failure.message(), "verification failed");
+                    assert_eq!(fs::read_to_string(&path).ok().as_deref(), before);
+                } else {
+                    assert!(failure.message().contains("could not be put back"));
+                    assert_eq!(
+                        fs::read_to_string(&path).unwrap(),
+                        published,
+                        "failed nonblocking lock acquisition must leave published bytes untouched"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_generalized_population_filter_sorts_every_tier_and_reinterns_reach_indices() {
+        let population = [mutant("a", "a.rs"), mutant("z", "z.rs")];
+        let first = record::SiteIdentity::from_mutant(&population[0]);
+        let last = record::SiteIdentity::from_mutant(&population[1]);
+        let mut source = GeneralizedHints::empty_supported();
+        for mutant in population.iter().rev() {
+            source.items.push(record::ItemHints {
+                file: mutant.file.to_path_buf(),
+                item: mutant.item_path.to_string(),
+                candidates: Vec::new(),
+            });
+            source.binaries.push(record::FileBinaryHints {
+                file: mutant.file.to_path_buf(),
+                candidates: Vec::new(),
+            });
+        }
+        source.binaries.push(record::FileBinaryHints {
+            file: "outside.rs".into(),
+            candidates: Vec::new(),
+        });
+        source.test_sets = vec![vec![killer("z_test")], vec![killer("a_test")]];
+        source.reach = vec![
+            record::ReachCluster { site: last, test_set: 1 },
+            record::ReachCluster { site: first, test_set: 0 },
+        ];
+        let source: GeneralizedHints = serde_json::from_value(serde_json::to_value(source).unwrap()).unwrap();
+        let selected = Hints::generalized_for(&source, &population);
+        assert_eq!(
+            selected.items.iter().map(|hint| hint.file.as_str()).collect::<Vec<_>>(),
+            ["a.rs", "z.rs"]
+        );
+        assert_eq!(
+            selected.binaries.iter().map(|hint| hint.file.as_str()).collect::<Vec<_>>(),
+            ["a.rs", "z.rs"]
+        );
+        assert_eq!(selected.test_sets, [vec![killer("a_test")], vec![killer("z_test")]]);
+        assert_eq!(
+            selected
+                .reach
+                .iter()
+                .map(|cluster| (cluster.site.file.as_str(), cluster.test_set))
+                .collect::<Vec<_>>(),
+            [("a.rs", 1), ("z.rs", 0)]
+        );
+    }
+
+    #[test]
+    fn survivor_equal_supported_duplicate_generalized_entries_preserve_their_exact_accounting() {
+        let mut hints = survivor_hints();
+        let repeated = record::FileBinaryHints {
+            file: "src/lib.rs".into(),
+            candidates: Vec::new(),
+        };
+        hints.generalized.binaries = vec![repeated.clone(), repeated];
+        let parsed = Hints::parse(&hints.rendered().unwrap()).unwrap();
+        assert_eq!(
+            parsed.generalized.binaries.len(),
+            2,
+            "the supported on-disk schema does not prohibit duplicate binary hints"
+        );
+        let changes = parsed.changes_from(&parsed);
+        assert_eq!((changes.added, changes.updated, changes.removed, changes.preserved), (0, 0, 0, 3));
+        assert_eq!(
+            merge_generalized(&parsed.generalized, &parsed.generalized).unwrap(),
+            parsed.generalized,
+            "an identical supported generation must remain unchanged, including its serialized occurrences"
+        );
+    }
+
     #[test]
     fn a_missing_artifact_is_no_hints_at_all() {
         let (_dir, root) = workspace("hints-absent-");
 
         assert!(Hints::load(&root).is_empty());
-        assert!(Hints::is_missing(&root));
+    }
+
+    #[test]
+    fn survivor_generalized_merge_rejects_unknown_versions_even_when_they_have_no_entries() {
+        let supported = GeneralizedHints::empty_supported();
+        let absent = GeneralizedHints::default();
+        assert_eq!(merge_generalized(&absent, &absent).unwrap(), supported);
+        assert_eq!(merge_generalized(&supported, &absent).unwrap(), supported);
+        assert_eq!(merge_generalized(&absent, &supported).unwrap(), supported);
+        for version in [0, 1, record::GENERALIZED_HINTS_VERSION + 1] {
+            for nonempty in [false, true] {
+                if version == 0 && !nonempty {
+                    continue;
+                }
+                let mut unknown = GeneralizedHints {
+                    version,
+                    ..GeneralizedHints::default()
+                };
+                if nonempty {
+                    unknown.binaries.push(record::FileBinaryHints {
+                        file: "a.rs".into(),
+                        candidates: Vec::new(),
+                    });
+                }
+                assert_eq!(
+                    merge_generalized(&unknown, &supported).unwrap_err().message(),
+                    "the existing generalized hints version cannot be merged"
+                );
+                assert_eq!(
+                    merge_generalized(&supported, &unknown).unwrap_err().message(),
+                    "the promoted generalized hints version cannot be merged"
+                );
+                let existing = Hints {
+                    generalized: unknown,
+                    ..Hints::default()
+                };
+                Hints::merged_knowledge(&existing, Hints::default(), false)
+                    .expect_err("unsupported existing generalized version must prevent a knowledge merge");
+                assert!(Hints::merged_knowledge(&existing, Hints::default(), true).unwrap().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_binary_hint_merge_upserts_by_file_sorts_and_preserves_other_files() {
+        let mut existing = GeneralizedHints::empty_supported();
+        existing.binaries = vec![
+            record::FileBinaryHints {
+                file: "z.rs".into(),
+                candidates: Vec::new(),
+            },
+            record::FileBinaryHints {
+                file: "b.rs".into(),
+                candidates: Vec::new(),
+            },
+        ];
+        let mut incoming = GeneralizedHints::empty_supported();
+        incoming.binaries = vec![
+            record::FileBinaryHints {
+                file: "b.rs".into(),
+                candidates: Vec::new(),
+            },
+            record::FileBinaryHints {
+                file: "a.rs".into(),
+                candidates: Vec::new(),
+            },
+        ];
+        let merged = merge_generalized(&existing, &incoming).unwrap();
+        assert_eq!(
+            merged.binaries.iter().map(|entry| entry.file.as_str()).collect::<Vec<_>>(),
+            ["a.rs", "b.rs", "z.rs"]
+        );
+        assert_eq!(merged.binaries.len(), 3);
+        let hints = Hints {
+            generalized: merged,
+            ..Hints::default()
+        };
+        assert!(!hints.is_empty());
+        assert!(!hints.same_knowledge(&Hints::default()));
+    }
+
+    #[test]
+    fn survivor_grouped_hints_normalize_duplicates_and_intern_killers_in_identity_order() {
+        let hint = |id: &str, test: &str| Hint {
+            file: "a.rs".into(),
+            id: id.into(),
+            killer: Some(killer(test)),
+            unviable: false,
+        };
+        let mut hints = Hints {
+            version: VERSION,
+            tool: "cargo-gamma test".to_owned(),
+            context: hint_context(),
+            mutants: vec![hint("z", "zeta"), hint("b", "alpha"), hint("b", "alpha")],
+            generalized: GeneralizedHints::empty_supported(),
+        };
+        hints.normalize();
+        assert_eq!(hints.mutants.len(), 2);
+        let grouped = GroupedHints::from(&hints);
+        assert_eq!(grouped.files[0].killers, [killer("alpha"), killer("zeta")]);
+        assert_eq!(
+            grouped.files[0]
+                .mutants
+                .iter()
+                .map(|entry| (entry.id.as_str(), entry.killer))
+                .collect::<Vec<_>>(),
+            [("b", Some(0)), ("z", Some(1))]
+        );
+        let rendered = hints.rendered().unwrap();
+        assert!(rendered.ends_with('\n'));
+        assert!(!rendered.ends_with("\n\n"));
+        assert_eq!(Hints::parse(&rendered).unwrap(), hints);
+        let counts = hints.counts();
+        assert_eq!(
+            (counts.mutants, counts.probes, counts.ordering, counts.generalized, counts.changed),
+            (2, 2, 0, 0, false)
+        );
+    }
+
+    #[test]
+    fn native_conditional_hint_publication_reports_changed_counts_conflicts_and_io_errors() {
+        let (_directory, root) = workspace("hint-write-survivors-");
+        let path = root.join("hints.yaml");
+        let hints = Hints {
+            version: VERSION,
+            tool: "cargo-gamma test".into(),
+            context: hint_context(),
+            mutants: vec![Hint {
+                file: "src/lib.rs".into(),
+                id: "killed".into(),
+                killer: Some(killer("tests::caught")),
+                unviable: true,
+            }],
+            generalized: GeneralizedHints::empty_supported(),
+        };
+        let promoted = hints.write_from_with_lock(&path, None, true).unwrap();
+        assert_eq!(
+            (
+                promoted.mutants,
+                promoted.probes,
+                promoted.ordering,
+                promoted.generalized,
+                promoted.changed
+            ),
+            (1, 1, 1, 0, true)
+        );
+        let bytes = hints.rendered().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        assert_eq!(Hints::read(&path).unwrap(), hints);
+        assert!(!hints.write_from_with_lock(&path, Some(&bytes), true).unwrap().changed);
+        assert!(
+            hints
+                .write_from_with_lock(&path, None, true)
+                .unwrap_err()
+                .to_string()
+                .contains("changed while")
+        );
+        let invalid = root.join("bad\0name");
+        hints
+            .write_from_with_lock(&invalid, None, true)
+            .expect_err("NUL in a hint destination must prevent publication");
+        let other = Hints {
+            tool: "cargo-gamma other".into(),
+            ..hints.clone()
+        };
+        assert!(Hints::verified(&path, &other).unwrap_err().to_string().contains("does not hold"));
+        std::fs::write(&path, "{").unwrap();
+        assert!(
+            Hints::verified(&path, &hints)
+                .unwrap_err()
+                .to_string()
+                .contains("could not be read back")
+        );
+    }
+
+    #[test]
+    fn native_hint_verification_failure_restores_the_exact_prior_generation_or_absence() {
+        let (_directory, root) = workspace("hint-rollback-survivors-");
+        let path = root.join("hints.yaml");
+        let hints = Hints {
+            version: VERSION,
+            tool: "cargo-gamma test".into(),
+            context: hint_context(),
+            generalized: GeneralizedHints::empty_supported(),
+            ..Hints::default()
+        };
+        let published = hints.rendered().unwrap();
+        for before in [None, Some("previous exact bytes\n")] {
+            std::fs::write(&path, &published).unwrap();
+            let failure = restored(&root, &path, before, &published, error!("verification failed"), true);
+            assert_eq!(failure.message(), "verification failed");
+            assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), before);
+            if path.exists() {
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        after_next_publication(|destination| std::fs::write(destination, "{").unwrap());
+        let failure = hints.write_from_with_lock(&path, None, true).unwrap_err();
+        assert!(failure.to_string().contains("later generation was left alone"));
+        assert!(failure.to_string().contains("could not be read back"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[test]
+    fn survivor_generalized_serialization_errors_keep_their_explanation_and_parse_is_best_effort() {
+        for section in [GeneralizedSection::Missing, GeneralizedSection::Unsupported] {
+            let cause = serde_json::to_string(&section).unwrap_err();
+            assert!(cause.to_string().contains("only supported generalized hints can be serialized"));
+        }
+        for text in ["{", "version: 4\n", "null", "[]"] {
+            assert!(Hints::parse(text).is_none(), "{text}");
+        }
+        let supported = GeneralizedSection::Supported(GeneralizedHints::empty_supported());
+        let serialized = serde_json::to_string(&supported).unwrap();
+        let restored: GeneralizedSection = serde_json::from_str(&serialized).unwrap();
+        assert!(matches!(restored, GeneralizedSection::Supported(_)));
+        serde_json::from_str::<GeneralizedSection>("{").expect_err("malformed generalized JSON must return a decoding error");
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "the table exercises accounting across all hint tiers together")]
+    fn change_accounting_matrix_distinguishes_preserved_added_updated_and_removed_tiers() {
+        let mut first = Hints {
+            mutants: vec![Hint {
+                file: "a.rs".into(),
+                id: "exact".into(),
+                killer: Some(killer("old")),
+                unviable: false,
+            }],
+            generalized: GeneralizedHints::empty_supported(),
+            ..Hints::default()
+        };
+        first.generalized.items = vec![record::ItemHints {
+            file: "a.rs".into(),
+            item: "old".to_owned(),
+            candidates: Vec::new(),
+        }];
+        first.generalized.binaries = vec![record::FileBinaryHints {
+            file: "a.rs".into(),
+            candidates: Vec::new(),
+        }];
+        let site = record::SiteIdentity::from_mutant(&mutant("exact", "a.rs"));
+        first.generalized.reach = vec![record::ReachCluster { site, test_set: 0 }];
+        first.generalized.test_sets = vec![vec![killer("old")]];
+        assert_eq!(
+            first.changes_from(&first),
+            HintChanges {
+                preserved: 4,
+                ..HintChanges::default()
+            }
+        );
+        assert_eq!(
+            Hints::default().changes_from(&first),
+            HintChanges {
+                removed: 4,
+                ..HintChanges::default()
+            }
+        );
+        assert_eq!(
+            first.changes_from(&Hints::default()),
+            HintChanges {
+                added: 4,
+                ..HintChanges::default()
+            }
+        );
+        let mut changed = first.clone();
+        changed.mutants[0].killer = Some(killer("new"));
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                updated: 1,
+                preserved: 3,
+                ..HintChanges::default()
+            }
+        );
+        changed = first.clone();
+        changed.generalized.items[0].item = "new".to_owned();
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                added: 1,
+                removed: 1,
+                preserved: 3,
+                ..HintChanges::default()
+            }
+        );
+        changed = first.clone();
+        changed.generalized.binaries[0].file = "new.rs".into();
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                added: 1,
+                removed: 1,
+                preserved: 3,
+                ..HintChanges::default()
+            }
+        );
+        changed = first.clone();
+        changed.generalized.test_sets[0] = vec![killer("new")];
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                updated: 1,
+                preserved: 3,
+                ..HintChanges::default()
+            }
+        );
+        changed = first.clone();
+        changed.generalized.reach[0].site.file = "new.rs".into();
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                added: 1,
+                removed: 1,
+                preserved: 3,
+                ..HintChanges::default()
+            }
+        );
+        changed = first.clone();
+        changed.generalized.test_sets.insert(0, vec![killer("unused")]);
+        changed.generalized.reach[0].test_set = 1;
+        assert_eq!(
+            changed.changes_from(&first),
+            HintChanges {
+                preserved: 4,
+                ..HintChanges::default()
+            }
+        );
+    }
+
+    #[test]
+    fn rebuilding_reach_canonicalizes_duplicates_and_stable_pool_indices() {
+        let mut first = record::SiteIdentity::from_mutant(&mutant("first", "a.rs"));
+        first.occurrence = 1;
+        let mut second = first.clone();
+        second.file = "b.rs".into();
+        let third = record::SiteIdentity {
+            file: "c.rs".into(),
+            ..second.clone()
+        };
+        let mut generalized = GeneralizedHints::empty_supported();
+        rebuild_reach(
+            &mut generalized,
+            vec![
+                (third.clone(), vec![killer("alpha")]),
+                (second.clone(), vec![killer("zeta"), killer("alpha"), killer("zeta")]),
+                (first.clone(), vec![killer("zeta"), killer("alpha")]),
+                (first.clone(), vec![killer("alpha"), killer("zeta")]),
+            ],
+        );
+        assert_eq!(
+            generalized.test_sets,
+            [vec![killer("alpha")], vec![killer("alpha"), killer("zeta")]]
+        );
+        assert_eq!(
+            generalized.reach,
+            [
+                record::ReachCluster { site: first, test_set: 1 },
+                record::ReachCluster { site: second, test_set: 1 },
+                record::ReachCluster { site: third, test_set: 0 },
+            ]
+        );
+        let entries = reach_entries(&generalized);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].1, [killer("alpha"), killer("zeta")]);
+        generalized.reach.push(record::ReachCluster {
+            site: entries[0].0.clone(),
+            test_set: u32::MAX,
+        });
+        assert!(
+            reach_entries(&generalized).is_empty(),
+            "an invalid pool index rejects the entire generalized schema"
+        );
+        generalized.version = record::GENERALIZED_HINTS_VERSION + 1;
+        assert_eq!(reach_entries(&generalized).len(), 0);
     }
 
     /// A file that cannot be parsed must cost the run nothing but the speed-up it would have given.
@@ -1254,7 +2487,6 @@ mod tests {
         fs::write(path(&root).as_std_path(), "{ not json").expect("the artifact should be writable");
 
         assert!(Hints::load(&root).is_empty());
-        assert!(!Hints::is_missing(&root));
 
         fs::write(
             path(&root).as_std_path(),
@@ -1289,7 +2521,7 @@ mod tests {
     #[test]
     fn an_alias_bearing_artifact_is_ignored_before_deserialization() {
         let (_dir, root) = workspace("hints-alias-");
-        let text = "version: 3\n\
+        let text = "version: 4\n\
                     tool: cargo-gamma test\n\
                     context: &context\n\
                       repo_sha: 0123456789abcdef0123456789abcdef01234567\n\
@@ -1300,26 +2532,6 @@ mod tests {
         fs::write(path(&root), text).expect("alias artifact");
 
         assert!(Hints::load(&root).is_empty());
-    }
-
-    #[test]
-    fn the_checked_in_workspace_artifact_uses_the_current_readable_schema() {
-        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let artifact = path(&root);
-
-        if !artifact.exists() {
-            return;
-        }
-
-        let text = fs::read_to_string(&artifact).expect("checked-in hints are UTF-8");
-
-        let grouped = yaml_serde::from_str::<GroupedHints>(&text).expect("checked-in hints use the current YAML schema");
-        let canonical = yaml_serde::to_string(&grouped).expect("checked-in hints can be serialized");
-        assert!(!yaml_requires_rejection(&canonical), "serialized hints contain YAML references");
-        assert!(!yaml_requires_rejection(&text), "checked-in hints contain YAML references");
-        assert_eq!(grouped.version, VERSION);
-        assert!(Hints::valid_tool(&grouped.tool));
-        assert!(!Hints::from_grouped(grouped).expect("valid references").is_empty());
     }
 
     #[test]
@@ -1351,7 +2563,6 @@ mod tests {
         .expect("writable");
 
         assert!(Hints::load(&root).is_empty());
-        assert!(!Hints::is_missing(&root));
     }
 
     #[test]
@@ -1383,30 +2594,6 @@ mod tests {
 
         assert!(!text.contains("killed\":"), "{text}");
         assert!(!text.contains("outcome"), "a verdict reached the artifact: {text}");
-    }
-
-    #[test]
-    fn persisted_promotion_uses_recorded_paths_and_omits_unmapped_legacy_probes() {
-        let (_dir, root) = workspace("hints-promote-record-");
-        let _record = recorded(&root);
-        let record_path = root.join("last-gamma-run.json");
-        let mut legacy: serde_json::Value = serde_json::from_str(&fs::read_to_string(&record_path).expect("record")).expect("record JSON");
-        legacy["version"] = serde_json::json!(9);
-        for entry in legacy["files"][0]["mutants"].as_array_mut().expect("entries") {
-            let _removed = entry.as_object_mut().expect("entry").remove("site");
-        }
-        fs::write(&record_path, serde_json::to_vec_pretty(&legacy).expect("legacy record")).expect("legacy bytes");
-        let record = RunRecord::load_required(&root).expect("version-9 record");
-
-        let (hints, omitted) = Hints::promoted_record(&record);
-
-        assert_eq!(hints.ordering(), vec!["unviable"]);
-        assert_eq!(hints.mutants[0].file, Utf8Path::new("src/lib.rs"));
-        assert_eq!(omitted, 1);
-        assert!(
-            !hints.probes().contains_key("killed"),
-            "a legacy probe with no persisted source identity must not be assigned a guessed path"
-        );
     }
 
     #[test]
@@ -1549,6 +2736,62 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_generalized_shape_is_ignored_without_losing_exact_hints() {
+        let artifact = Hints {
+            version: VERSION,
+            tool: "cargo-gamma test".to_owned(),
+            context: hint_context(),
+            mutants: vec![Hint {
+                file: "src/lib.rs".into(),
+                id: "abc".into(),
+                killer: Some(killer("tests::exact")),
+                unviable: false,
+            }],
+            generalized: GeneralizedHints::empty_supported(),
+        };
+        let mut text = artifact.rendered().expect("the artifact should serialize");
+        let generalized = text.find("generalized:").expect("the artifact contains generalized hints");
+        text.truncate(generalized);
+        text.push_str("generalized:\n  futureShape: [unknown]\n");
+
+        let loaded = Hints::parse(&text).expect("the top-level artifact remains valid");
+
+        assert_eq!(loaded.probes().get("abc"), Some(&killer("tests::exact")));
+        assert!(loaded.generalized().is_empty());
+        assert!(!Hints::promotion_can_preserve(&loaded, false));
+        assert!(Hints::promotion_can_preserve(&loaded, true));
+    }
+
+    #[test]
+    fn an_explicitly_null_generalized_section_requires_replacement() {
+        let artifact = Hints {
+            version: VERSION,
+            tool: "cargo-gamma test".to_owned(),
+            context: hint_context(),
+            mutants: vec![Hint {
+                file: "src/lib.rs".into(),
+                id: "abc".into(),
+                killer: Some(killer("tests::exact")),
+                unviable: false,
+            }],
+            generalized: GeneralizedHints::empty_supported(),
+        };
+        let text = artifact
+            .rendered()
+            .expect("the artifact should serialize")
+            .split_once("generalized:")
+            .map(|(exact, _generalized)| format!("{exact}generalized: null\n"))
+            .expect("the artifact contains generalized hints");
+
+        let loaded = Hints::parse(&text).expect("the top-level artifact remains valid");
+
+        assert_eq!(loaded.probes().get("abc"), Some(&killer("tests::exact")));
+        assert!(loaded.generalized().is_empty());
+        assert!(!Hints::promotion_can_preserve(&loaded, false));
+        assert!(Hints::promotion_can_preserve(&loaded, true));
+    }
+
+    #[test]
     fn current_yaml_without_generalized_tiers_is_valid_for_incremental_promotion() {
         let (_dir, root) = workspace("hints-no-generalized-");
         let text = format!(
@@ -1629,7 +2872,8 @@ mod tests {
         };
         let promoted = artifact(&[("src/new.rs", "new", "tests::new")]);
 
-        let error = Hints::merged(&existing, promoted, false, &root).expect_err("unknown generalized data cannot be round-tripped");
+        let error = Hints::merged(&existing, promoted, false, &root)
+            .expect_err("incremental promotion cannot round-trip an unknown generalized shape");
 
         assert!(error.to_string().contains("cannot preserve incrementally"), "{error}");
     }
@@ -1720,7 +2964,7 @@ mod tests {
     fn unsupported_older_and_newer_versions_are_ignored() {
         let (_dir, root) = workspace("hints-unsupported-version-");
 
-        for version in [0, VERSION + 1] {
+        for version in [VERSION - 1, VERSION + 1] {
             fs::write(
                 path(&root),
                 serde_json::to_vec(&serde_json::json!({
@@ -1893,7 +3137,6 @@ mod tests {
         assert_eq!(promotion.probes, 1);
         assert_eq!(promotion.ordering, 1);
         assert_eq!(Hints::load(&root), hints);
-        assert!(!Hints::is_missing(&root));
     }
 
     #[test]

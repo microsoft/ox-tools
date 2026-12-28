@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use camino::Utf8PathBuf;
 
+use crate::discover::Plan;
 use crate::elements::{FileResult, Framework, Location, MutantResult, Position, Report, RunInfo, ShardInfo, Thresholds};
 use crate::model::{Mutant, Outcome};
 use crate::ops::collect::Shape;
@@ -35,6 +36,23 @@ pub(crate) const UNRESOLVED_LINK_SOURCE: &str = "unsafe extern \"C\" {\n\
     \x20\x20\x20\x20assert!(less(1, 2));\n\
     \x20\x20\x20\x20assert_eq!(touch(), 0);\n\
     }\n";
+
+/// A synthetic discovery plan whose only selected inputs are the supplied mutants.
+pub(crate) fn plan(mutants: Vec<Mutant>) -> Plan {
+    Plan {
+        root: "workspace".into(),
+        files: Vec::new(),
+        mutants,
+        suppressed: 0,
+        idle: Vec::new(),
+        sharded_out: 0,
+        settled_out: 0,
+        digests: crate::HashMap::default(),
+        skipped: Vec::new(),
+        reach: crate::HashMap::default(),
+        specs: crate::HashMap::default(),
+    }
+}
 
 /// A killed `relational.lt_to_le` mutant of `a` to `b`, at line 1 of `src/lib.rs` in `subject`.
 pub(crate) fn mutant() -> Mutant {
@@ -54,12 +72,14 @@ pub(crate) fn mutant() -> Mutant {
         original: "a".to_owned().into(),
         replacement: "b".to_owned().into(),
         shape: Shape::Expr,
+        confidence: cargo_gamma_engine::ops::collect::Confidence::Proven,
         outcome: Outcome::Killed,
         suppression: None,
         expectation: None,
         test_timeout_multiplier: None,
         elapsed_ms: 0,
         killed_by: None,
+        killer: None,
         note: None,
     }
 }
@@ -138,6 +158,8 @@ pub(crate) fn report_with(shard: Option<(u32, u32)>, started_at: u64, mutants: V
             started_at,
             mutant_id_version: Some(crate::model::MUTANT_ID_VERSION),
             merged: false,
+            population_complete: shard.is_none(),
+            name_filtered: false,
             shard: shard.map(|(index, count)| ShardInfo { index, count }),
             tests: None,
             not_built: None,
@@ -149,16 +171,29 @@ pub(crate) fn report_with(shard: Option<(u32, u32)>, started_at: u64, mutants: V
 }
 
 pub(crate) fn crate_dir(name: &str, source: &str) -> (tempfile::TempDir, Utf8PathBuf) {
-    let dir = crate::testing::workdir(name);
+    crate_dir_in(crate::testing::workdir(name), source)
+}
+
+#[cfg(not(miri))]
+pub(crate) use crate::testing::{commit_git_fixture, git_fixture_command};
+
+pub(crate) fn private_crate_dir(name: &str, source: &str) -> (tempfile::TempDir, Utf8PathBuf) {
+    crate_dir_in(crate::testing::private_system_tempdir(name), source)
+}
+
+fn crate_dir_in(dir: tempfile::TempDir, source: &str) -> (tempfile::TempDir, Utf8PathBuf) {
     let root = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("utf8");
 
-    std::fs::create_dir(root.join("src")).expect("src");
-    std::fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
-    )
-    .expect("manifest");
-    std::fs::write(root.join("src/lib.rs"), source).expect("lib");
+    crate::testing::write_project(
+        root.as_std_path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+            ),
+            ("src/lib.rs", source),
+        ],
+    );
 
     (dir, root)
 }

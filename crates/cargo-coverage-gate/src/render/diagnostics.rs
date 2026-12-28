@@ -31,14 +31,19 @@ pub(crate) fn diagnostic_line_count(outcome: &PackageOutcome) -> usize {
 }
 
 pub(crate) fn displayed_diagnostics(outcome: &PackageOutcome) -> Vec<(&std::path::Path, &[u32])> {
+    displayed_diagnostics_from(&outcome.diagnostics)
+}
+
+fn displayed_diagnostics_from<'a>(
+    diagnostics: impl IntoIterator<Item = &'a crate::verdict::LineDiagnostic>,
+) -> Vec<(&'a std::path::Path, &'a [u32])> {
     let mut remaining = MAX_DIAGNOSTIC_LINES;
     let mut displayed_diagnostics = Vec::new();
+    let mut diagnostics = diagnostics.into_iter();
 
-    for diagnostic in &outcome.diagnostics {
-        if remaining == 0 {
-            break;
-        }
-
+    while remaining > 0
+        && let Some(diagnostic) = diagnostics.next()
+    {
         let displayed = diagnostic.lines.len().min(remaining);
         if displayed == 0 {
             continue;
@@ -99,6 +104,23 @@ mod tests {
     }
 
     #[test]
+    fn empty_diagnostics_are_skipped_but_single_lines_are_displayed() {
+        let mut fixture = outcome(Status::Fail);
+        fixture.diagnostics = vec![
+            LineDiagnostic {
+                path: "empty.rs".into(),
+                lines: Vec::new(),
+            },
+            LineDiagnostic {
+                path: "one.rs".into(),
+                lines: vec![42],
+            },
+        ];
+        let displayed = displayed_diagnostics(&fixture);
+        assert_eq!(displayed, vec![(std::path::Path::new("one.rs"), &[42_u32][..])]);
+    }
+
+    #[test]
     fn line_ranges_compress_only_adjacent_lines() {
         assert_eq!(format_line_ranges(&[]), "");
         assert_eq!(format_line_ranges(&[7]), "7");
@@ -128,6 +150,85 @@ mod tests {
         assert_eq!(displayed.len(), 1);
         assert_eq!(displayed[0].0, std::path::Path::new("first.rs"));
         assert_eq!(displayed[0].1, (1..=100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_last_diagnostic_slot_is_filled_after_an_empty_entry() {
+        let diagnostics = [
+            LineDiagnostic {
+                path: "first.rs".into(),
+                lines: (1..=99).collect(),
+            },
+            LineDiagnostic {
+                path: "empty.rs".into(),
+                lines: Vec::new(),
+            },
+            LineDiagnostic {
+                path: "last.rs".into(),
+                lines: vec![100, 101],
+            },
+        ];
+
+        let displayed = displayed_diagnostics_from(&diagnostics);
+
+        assert_eq!(
+            displayed,
+            vec![
+                (std::path::Path::new("first.rs"), diagnostics[0].lines.as_slice()),
+                (std::path::Path::new("last.rs"), &[100_u32][..]),
+            ]
+        );
+    }
+
+    #[test]
+    fn displayed_diagnostics_use_the_remaining_partial_budget_once() {
+        let mut outcome = outcome(Status::Fail);
+        outcome.diagnostics = vec![
+            LineDiagnostic {
+                path: "first.rs".into(),
+                lines: (1..=60).collect(),
+            },
+            LineDiagnostic {
+                path: "second.rs".into(),
+                lines: (61..=120).collect(),
+            },
+            LineDiagnostic {
+                path: "third.rs".into(),
+                lines: vec![121],
+            },
+        ];
+
+        let displayed = displayed_diagnostics(&outcome);
+
+        assert_eq!(displayed.len(), 2);
+        assert_eq!(displayed[0].1, (1..=60).collect::<Vec<_>>());
+        assert_eq!(displayed[1].1, (61..=100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn displayed_diagnostics_stop_requesting_items_when_the_budget_is_exhausted() {
+        let diagnostics = [
+            LineDiagnostic {
+                path: "first.rs".into(),
+                lines: (1..=60).collect(),
+            },
+            LineDiagnostic {
+                path: "second.rs".into(),
+                lines: (61..=120).collect(),
+            },
+        ];
+        let iterator = diagnostics
+            .iter()
+            .map(Some)
+            .chain(std::iter::once_with(|| {
+                panic!("the exhausted traversal requested another diagnostic")
+            }))
+            .map(|diagnostic| diagnostic.expect("the finite diagnostics are present"));
+
+        let displayed = displayed_diagnostics_from(iterator);
+
+        assert_eq!(displayed.len(), 2);
+        assert_eq!(displayed[1].1, (61..=100).collect::<Vec<_>>());
     }
 
     #[test]

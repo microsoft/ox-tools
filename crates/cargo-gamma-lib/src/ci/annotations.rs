@@ -100,14 +100,24 @@ fn escape_property(text: &str) -> String {
 /// remainder into log noise. The second layer no longer has a return or a newline to find, and is
 /// kept because it is what the syntax requires rather than a consequence of the first.
 fn escape_data(text: &str) -> String {
-    encode_controls(text).replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A")
+    encode_controls(text).replace('%', "%25")
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::model::Outcome;
     use crate::testing::ci_fixture::{mutant, root};
+
+    #[test]
+    fn survivor_annotation_cap_does_not_announce_truncation_at_exactly_ten() {
+        let mutants: Vec<_> = (1..=10).map(|line| mutant("/w/src/x.rs", line, "m", Outcome::Survived)).collect();
+        let lines = annotations(&mutants, &root());
+        assert_eq!(lines.len(), 10);
+        assert!(lines.iter().all(|line| line.starts_with("::warning ")));
+        assert_eq!(escape_data("x%0D\r\n"), r"x%250D\r\n");
+    }
 
     #[test]
     fn an_annotation_points_at_a_relative_path() {
@@ -151,7 +161,7 @@ mod tests {
     fn nothing_survived_means_nothing_to_annotate() {
         let mutants = vec![mutant("/w/src/a.rs", 1, "relational.gt_to_ge", Outcome::Killed)];
 
-        assert!(annotations(&mutants, &root()).is_empty());
+        assert_eq!(annotations(&mutants, &root()).len(), 0);
     }
 
     #[test]
@@ -178,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_path_cannot_escape_its_file_property() {
         let mutants = vec![mutant("/w/src/a,b:c\r\n.rs", 12, "relational.gt_to_ge", Outcome::Survived)];
         let lines = annotations(&mutants, &root());

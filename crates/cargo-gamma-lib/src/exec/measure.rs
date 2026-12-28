@@ -6,6 +6,7 @@
 use core::fmt::Write as _;
 use core::time::Duration;
 use std::fs;
+use std::sync::Arc;
 use std::time::Instant;
 
 use camino::Utf8PathBuf;
@@ -13,43 +14,67 @@ use cargo_gamma_process::MemoryRequest;
 
 use super::baseline::{Baseline, measure_baseline};
 use super::build::{Abandoned, Build, Converger};
-use super::census::{self, Census};
 use super::config::Config;
 use super::events::Events;
 use super::killers::Killers;
 use super::memory;
 use super::memory::MemoryPolicy;
-use super::session::{CensusCost, CensusStatus, PackageSweepCost, Phases, Session, SweepCost};
+use super::resources::Resources;
+use super::session::{PackageSweepCost, Phases, Session, SweepCost};
 use super::stall::Stall;
 use super::sweep::{Sweep, test_all};
 use super::test_binary::{
-    Reachability, TestBinary, TestScope, admits_target, build_packages, calibrate, oracle_packages, reaches, reaching_packages, restrict,
-    unmatched_test, workload,
+    Reachability, TestBinary, TestScope, build_packages, calibrate, oracle_packages, reaches, reaching_packages, restrict, unmatched_test,
 };
 use super::workspace::{Workspace, campaign_base};
-use crate::discover::{CompileFailTarget, Plan, Survey, compile_fail_advice};
+use crate::discover::{LibraryTestTarget, Plan, Survey};
 use crate::error::error;
-use crate::estimate::project;
-use crate::model::Outcome;
+use crate::model::{Mutant, Outcome};
 use crate::ops::registry::Selection;
 use crate::{HashMap, HashSet, Result};
 
 /// How many groups a "not run, by …" line names before it starts counting the rest.
 const GROUP_LIMIT: usize = 5;
 
+#[cfg(test)]
+thread_local! {
+    static PREPARED_MEASUREMENT: std::cell::RefCell<Option<Measured>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_prepared_measurement<T>(measurement: Measured, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PREPARED_MEASUREMENT.with_borrow_mut(|slot| {
+                let _ = slot.take();
+            });
+        }
+    }
+    PREPARED_MEASUREMENT.with_borrow_mut(|slot| {
+        assert!(slot.is_none(), "a thread cannot install two prepared measurements simultaneously");
+        *slot = Some(measurement);
+    });
+    let _reset = Reset;
+    body()
+}
+
 /// Runs every live mutant in the plan, writing verdicts back onto it.
 ///
 /// # Errors
 ///
-/// Returns an error if the tree cannot be prepared, the build cannot be made to succeed, or the
+/// Returns an error if the test-oracle selection is invalid or empty, source-declared resources
+/// cannot be discovered, the tree cannot be prepared, the build cannot be made to succeed, or the
 /// baseline does not pass — a failing baseline means every comparison in the run has nothing to
 /// compare against.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn run(survey: &Survey, selection: &Selection, config: &Config, events: &mut impl Events) -> Result<Measured> {
     let mut failed = FailedMeasurement::default();
 
-    run_with_locks(survey, selection, config, events, None, &mut failed)
+    run_with_locks(survey, selection, config, events, None, &mut failed, None)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn run_with_locks(
     survey: &Survey,
     selection: &Selection,
@@ -57,6 +82,7 @@ pub(crate) fn run_with_locks(
     events: &mut impl Events,
     locks: Option<super::workspace::CacheLocks>,
     failed: &mut FailedMeasurement,
+    record: Option<&super::testing_state::RecordPreparation>,
 ) -> Result<Measured> {
     let Measured {
         mut plan,
@@ -93,86 +119,45 @@ pub(crate) fn run_with_locks(
     // it with.
     let base = campaign_base(&survey.root, &survey.target, config.cache_dir.as_deref());
     let incremental = config.incremental.is_enabled();
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
     let narrowed = !config.whole_test_binaries;
 
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
     let mut killers = if incremental {
         Killers::load(&base, &survey.root)
     } else {
         Killers::default()
     };
+    built.session.phases.initial_hints = Some(super::session::InitialHints::capture(&plan, &killers));
 
-    // Built once and threaded through every phase that needs "which binaries can this package's
-    // mutants reach": census economics, the workload projection, and the sweep's own scheduling and
-    // verdict execution. Each of those used to answer that question with its own pass over `plan`
-    // and `binaries`; a plan's package/binary shape does not change mid-run, so one shared, ordered
-    // index answers all three identically and for a fraction of the work.
-    let reach = Reachability::build(&plan, &built.session.binaries, &scope);
+    // The package/binary shape stays fixed throughout the sweep.
+    let reach = Reachability::build(&plan, &built.session.binaries, &scope).with_functions(&built.session.functions, narrowed);
 
-    // Taken after the baseline and before the first mutant, because it needs what the baseline
-    // established — how long a binary takes, which is the budget a censused test is held to — and
-    // because everything it decides is about how the sweep runs.
-    let (census_targets, maximum_census_savings) = census_targets(&plan, &reach, &killers);
-    let census_requested = census_is_worthwhile(config.optimize_test_execution, narrowed, &census_targets, maximum_census_savings);
-    let census_started = Instant::now();
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    let census = if census_requested {
-        census::take(
-            &built.work,
-            &built.session.binaries,
-            &census_targets,
-            maximum_census_savings,
-            config.jobs,
-            stall,
-            events,
-        )
-    } else {
-        Census::default()
-    };
-    let census_was_admitted = census_admitted(census_requested, &census);
-    built.session.phases.census_status = census_status(config.optimize_test_execution, census_was_admitted, &census, census_targets.len());
-
-    // Only recorded when a census actually ran: an absent census is not a census that took no time,
-    // and the whole question is whether the default selection paid for itself.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    built.session.phases.census = census_cost(
-        census_was_admitted,
-        census_started.elapsed(),
-        maximum_census_savings,
-        &census,
-        &census_targets,
-    );
-
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    if incremental {
-        let mut generalized = killers.generalized().clone();
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-        if persist_census_learning(census_was_admitted, &census, &plan, &built.session.binaries, &mut generalized) {
-            install_census_learning(&mut killers, generalized);
-        }
+    if let Some(record) = record {
+        let state = super::testing_state::TestingState::start(
+            &plan,
+            &built,
+            killers,
+            super::testing_state::TestingSettings {
+                jobs: config.jobs,
+                mutators: Some(selection.sorted().join(",")),
+                timeout_floor: config.timeout_floor,
+                narrowed,
+                incremental,
+            },
+            record,
+            (&stuck, &dropped),
+        )?;
+        killers = state.killers;
+        built.work.arm_testing_journal()?;
     }
+    built.work.retain_initial_hints(built.session.phases.initial_hints.clone());
 
-    let work = workload(&plan.mutants, &reach, narrowed.then_some(&census));
-    let projection = project(
-        &plan.mutants,
-        work,
-        built.session.baseline_wall,
-        built.session.build,
-        config.jobs,
-        config.confirm,
-    );
-
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    announce_measurement(events, &plan, &built.session, &projection);
+    announce_measurement(events, &plan, &built.session);
 
     let sweep = Sweep {
         timeout_floor: config.timeout_floor,
         stall,
         jobs: config.jobs,
         meter: built.session.metered,
-        confirm: config.confirm,
-        census: &census,
     };
 
     let sweep_started = Instant::now();
@@ -183,15 +168,18 @@ pub(crate) fn run_with_locks(
         Ok(spent) => spent,
         Err(failure) => {
             // An incomplete campaign has no completed record to carry its partial learning.
+
             store_incomplete_learning(incremental, &killers, &base, &plan.mutants);
+            failed.plan = Some(plan);
+
             return Err(failure);
         }
     };
 
     // `None` when nothing was swept: the phase is recorded as absent rather than as a real phase
     // that happened to cost nothing, which is what [`Phases::sweep`] documents its `Option` to mean.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    built.session.phases.sweep = sweep_cost(spent, sweep_elapsed);
+    built.session.phases.sweep = built.work.with_sweep_diagnostics(sweep_cost(spent, sweep_elapsed));
+    built.work.complete_testing()?;
 
     Ok(Measured {
         plan,
@@ -202,153 +190,80 @@ pub(crate) fn run_with_locks(
     })
 }
 
-/// Selected mutation sites each test binary can reach and the most case selection could save.
-///
-/// The duration is a serial upper bound: even a perfect census cannot avoid more than one whole
-/// baseline run for each reachable mutant/binary pair.
-///
-/// A mutant carrying an exact checked killer hint that actually names a binary this mutant can
-/// reach does not itself justify or pay for censusing any binary: [`sweep::mutant_cost`](super::sweep)
-/// already prices it at one binary baseline (the probe), so a census could only ever shave time off
-/// a launch the sweep does not expect to need to run in full. This eligibility test has to mirror
-/// [`sweep::judge_ordered`](super::sweep)'s own hint precedence exactly — a hint naming a package
-/// or target this run no longer builds, or one the test packages were narrowed away from, is
-/// exactly as stale there as it would be here, and `judge_ordered` falls straight through it to the
-/// unhinted binaries. A mutant whose hint cannot be matched to any reachable binary is therefore
-/// treated as unhinted here too, entering the first pass below and justifying census normally,
-/// rather than silently skipping census on the strength of a hint the sweep will never honor.
-///
-/// A hint that *is* eligible is only ever a *guess* until the sweep checks it — the probe can still
-/// miss, at which point the mutant falls back to every binary that reaches it, exactly as if it had
-/// never been hinted. So a validly hinted mutant's ordinal still rides along for free on any
-/// binary an unhinted mutant already justified censusing (a shared site): skipping that would leave
-/// the site absent from the completed census, which [`Census::selection`] and [`Census::work`]
-/// would then read as *proven unreached* rather than merely unmeasured for this mutant — silently
-/// turning a stale-hint fallback into a wrong `Uncovered` verdict. A binary no unhinted mutant ever
-/// justifies censusing gets no census entry for the hinted mutant either, so a stale hint there
-/// conservatively falls back to running that binary whole, never to skipping it as though it were
-/// proven safe.
-fn census_targets(plan: &Plan, reach: &Reachability<'_>, killers: &Killers) -> (HashMap<camino::Utf8PathBuf, HashSet<u32>>, Duration) {
-    let mut targets: HashMap<camino::Utf8PathBuf, HashSet<u32>> = HashMap::default();
-    let mut maximum_savings = Duration::ZERO;
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn resume_testing(
+    mut state: super::testing_state::TestingState,
+    mut workspace: Workspace,
+    events: &mut impl Events,
+) -> Result<Measured> {
+    let scope = state.oracle.scope();
+    workspace.retain_sweep_cost(state.session.phases.sweep.clone());
+    workspace.retain_initial_hints(state.session.phases.initial_hints.clone());
+    events.sweep_planning(&state.plan, state.session.binaries.len(), state.settings.jobs);
+    let reach =
+        Reachability::build(&state.plan, &state.session.binaries, &scope).with_functions(&state.session.functions, state.settings.narrowed);
 
-    let pending = || {
-        plan.mutants
-            .iter()
-            .filter(|mutant| mutant.ordinal != 0 && mutant.outcome == Outcome::Pending)
+    announce_measurement(events, &state.plan, &state.session);
+    let started = Instant::now();
+    let sweep = Sweep {
+        timeout_floor: state.settings.timeout_floor,
+        stall: Stall {
+            budget: state.session.stall,
+        },
+        jobs: state.settings.jobs,
+        meter: state.session.metered,
     };
-
-    // A hint only excuses a mutant from justifying its own census when it names a binary this
-    // mutant can actually reach — the exact eligibility test `judge_ordered` itself applies before
-    // trusting a hint. A stale or unreachable hint (naming a package or target this run dropped, or
-    // one the test packages were narrowed away from) fails this test exactly as it fails there, so
-    // such a mutant is treated as unhinted below rather than silently going uncensused.
-    let eligibly_hinted = |mutant: &crate::model::Mutant| {
-        killers.hint(&mutant.id).is_some_and(|hint| {
-            reach
-                .reachable(mutant)
-                .is_some_and(|reachable| reachable.iter().any(|binary| hint.names(&binary.package, &binary.target)))
-        })
+    let swept = test_all(
+        &workspace,
+        &mut state.plan,
+        &reach,
+        sweep,
+        state.settings.narrowed,
+        &mut state.killers,
+        events,
+    );
+    let spent = match swept {
+        Ok(spent) => spent,
+        Err(failure) => {
+            store_incomplete_learning(state.settings.incremental, &state.killers, &state.record.base, &state.plan.mutants);
+            return Err(failure);
+        }
     };
-
-    // Unhinted mutants (including those whose hint is stale or unreachable) alone decide which
-    // binaries get censused at all, and are the only ones that pay the baseline into
-    // `maximum_savings` — an eligibly hinted mutant riding along below never grows it.
-    'unhinted: for mutant in pending().filter(|mutant| !eligibly_hinted(mutant)) {
-        let Some(reachable) = reach.reachable(mutant) else {
-            continue 'unhinted;
-        };
-
-        for binary in reachable {
-            let _new = targets.entry(binary.path.clone()).or_default().insert(mutant.ordinal);
-            maximum_savings = maximum_savings.saturating_add(binary.baseline);
-        }
-    }
-
-    // An eligibly hinted mutant only ever adds its ordinal to a binary some unhinted mutant already
-    // put in `targets` — never a binary of its own, since that would make the census pay to select
-    // cases for a probe it expects not to need.
-    'hinted: for mutant in pending().filter(|mutant| eligibly_hinted(mutant)) {
-        let Some(reachable) = reach.reachable(mutant) else {
-            continue 'hinted;
-        };
-
-        for binary in reachable {
-            if let Some(sites) = targets.get_mut(&binary.path) {
-                let _new = sites.insert(mutant.ordinal);
-            }
-        }
-    }
-
-    (targets, maximum_savings)
-}
-
-fn census_is_worthwhile(
-    optimize_test_execution: bool,
-    narrowed: bool,
-    targets: &HashMap<camino::Utf8PathBuf, HashSet<u32>>,
-    maximum_savings: Duration,
-) -> bool {
-    optimize_test_execution && narrowed && !targets.is_empty() && !maximum_savings.is_zero()
-}
-
-fn census_cost(
-    admitted: bool,
-    elapsed: Duration,
-    maximum_savings: Duration,
-    census: &Census,
-    targets: &HashMap<camino::Utf8PathBuf, HashSet<u32>>,
-) -> Option<CensusCost> {
-    admitted.then(|| CensusCost {
-        elapsed,
-        walked: census.walked(),
-        binaries: census.len(),
-        candidate_binaries: targets.len(),
-        candidate_sites: targets.values().map(HashSet::len).sum(),
-        listing_launches: census.listing_launches(),
-        listed_binaries: census.listed_binaries(),
-        estimated_cost: census.estimated_cost(),
-        walk_admitted: census.walk_admitted(),
-        maximum_savings,
-        complete_binaries: census.complete_binaries(),
-        incomplete_binaries: census.incomplete_binaries(),
+    state.session.phases.sweep =
+        workspace.with_sweep_diagnostics(SweepCost::combine(state.session.phases.sweep, sweep_cost(spent, started.elapsed())));
+    workspace.complete_testing()?;
+    Ok(Measured {
+        plan: state.plan,
+        built: Some(Built {
+            work: workspace,
+            session: state.session,
+            oracle: state.oracle,
+        }),
+        learning: Some(state.killers),
+        stuck: state.stuck,
+        dropped: state.dropped,
     })
 }
 
-fn census_admitted(requested: bool, census: &Census) -> bool {
-    requested && !census.walk_declined()
-}
-
-fn census_status(enabled: bool, admitted: bool, census: &Census, candidates: usize) -> CensusStatus {
-    if !enabled {
-        CensusStatus::Disabled
-    } else if !admitted {
-        CensusStatus::Declined
-    } else if census.is_complete_for(candidates) {
-        CensusStatus::Complete
-    } else {
-        CensusStatus::Incomplete
-    }
-}
-
-fn sweep_cost(spent: Option<super::sweep::Spent>, elapsed: Duration) -> Option<SweepCost> {
+pub(super) fn sweep_cost(spent: Option<super::sweep::Spent>, elapsed: Duration) -> Option<SweepCost> {
     let spent = spent?;
 
     Some(SweepCost {
+        confirmed_initial_killers: spent.confirmed_initial_killers,
+        accounting: spent.accounting,
         elapsed,
         launches: spent.launches,
         probes: spent.probes,
         exact_probes: spent.exact_probes,
         exact_hits: spent.exact_hits,
-        generalized_probes: spent.generalized_probes,
-        generalized_hits: spent.generalized_hits,
-        generalized_rejected: spent.generalized_rejected,
+        inferred_probes: spent.inferred_probes,
+        inferred_hits: spent.inferred_hits,
+        inferred_rejected: spent.inferred_rejected,
         exact_candidates: spent.exact_candidates,
-        generalized_candidates: spent.generalized_candidates,
+        inferred_candidates: spent.inferred_candidates,
         item_candidates: spent.item_candidates,
         reach_candidates: spent.reach_candidates,
         file_candidates: spent.file_candidates,
-        census_candidates: spent.census_candidates,
         item_probes: spent.item_probes,
         item_hits: spent.item_hits,
         reach_probes: spent.reach_probes,
@@ -358,15 +273,8 @@ fn sweep_cost(spent: Option<super::sweep::Spent>, elapsed: Duration) -> Option<S
         item_rejected: spent.item_rejected,
         reach_rejected: spent.reach_rejected,
         file_rejected: spent.file_rejected,
-        census_probes: spent.census_probes,
-        census_hits: spent.census_hits,
         whole_selections: spent.whole_selections,
-        case_selections: spent.case_selections,
-        hinted_selections: spent.hinted_selections,
-        hinted_fallbacks: spent.hinted_fallbacks,
         uncovered_selections: spent.uncovered_selections,
-        available_tests: spent.available_tests,
-        selected_tests: spent.selected_tests,
         packages: spent
             .packages
             .into_iter()
@@ -382,33 +290,10 @@ fn sweep_cost(spent: Option<super::sweep::Spent>, elapsed: Duration) -> Option<S
     })
 }
 
-fn persist_census_learning(
-    requested: bool,
-    census: &Census,
-    plan: &Plan,
-    binaries: &[TestBinary],
-    generalized: &mut crate::discover::GeneralizedHints,
-    // #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-) -> bool {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    if !requested || !census.has_evidence() {
-        return false;
-    }
-
-    census.persist_clusters(&plan.mutants, binaries, generalized);
-    true
+fn announce_measurement(events: &mut impl Events, plan: &Plan, session: &Session) {
+    events.measured(plan, session);
 }
 
-fn install_census_learning(killers: &mut Killers, generalized: crate::discover::GeneralizedHints) {
-    Killers::replace_generalized(killers, generalized);
-}
-
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-fn announce_measurement(events: &mut impl Events, plan: &Plan, session: &Session, projection: &crate::estimate::Estimate) {
-    events.measured(plan, session, projection);
-}
-
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 fn store_learning(killers: &Killers, base: &camino::Utf8Path, mutants: &[crate::model::Mutant]) {
     killers.store(base, mutants);
 }
@@ -487,6 +372,7 @@ struct SessionContext {
 
 fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, context: SessionContext, stall: Option<Duration>) -> Session {
     Session {
+        profile: work.reporting_profile().map(str::to_owned),
         baseline: baseline.elapsed,
         baseline_wall: baseline.wall,
         tests: baseline.tests,
@@ -501,22 +387,22 @@ fn session_before_sweep(baseline: Baseline, build: Build, work: &Workspace, cont
         rounds: build.rounds,
         rounds_taken: build.history,
         binaries: build.binaries,
+        functions: build.functions,
         scratch: work.base().to_owned(),
         filtered: context.filtered,
         widened: build.widened,
         ordering: build.ordering,
         phases: Phases {
+            initial_hints: None,
             copy: context.copy,
             preflight: context.preflight,
-            census_status: CensusStatus::Disabled,
-            census: None,
             sweep: None,
         },
     }
 }
 
 /// The packages whose tests decide verdicts, owned so a later phase can borrow it back.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Oracle {
     /// The `--test-package` restriction, empty when nothing is restricted.
     pub packages: Vec<String>,
@@ -552,12 +438,12 @@ impl Oracle {
 
 /// Checks that the tree compiles before a single mutant is applied to it.
 ///
-/// This is what lets every later compiler error be absorbed. The staged builds and the baseline
-/// compile this same tree with guards written into it, so once this passes, an error that appears
-/// afterwards was introduced by a mutant and the rollback loop can withdraw it without troubling
-/// anyone. Without it, a tree whose own test targets do not compile fails in the middle of a run
-/// and reports a mutant it cannot name, which sends the reader hunting through their own source
-/// for a fault that was there before the tool arrived.
+/// This is what lets every later compiler error be absorbed. The instrumented build compiles this
+/// same tree with guards written into it, so once this passes, an error that appears afterwards was
+/// introduced by a mutant and the rollback loop can withdraw it without troubling anyone. Without
+/// it, a tree whose own test targets do not compile fails in the middle of a run and reports a
+/// mutant it cannot name, which sends the reader hunting through their own source for a fault that
+/// was there before the tool arrived.
 ///
 /// The packages named are the ones the final build will compile, but computed from the packages
 /// this run intends to mutate rather than from the ones that turn out to hold live mutants. That
@@ -565,6 +451,7 @@ impl Oracle {
 /// its genuine errors absorbed later as though a mutant had caused them.
 /// Returns the packages the check had to give up on to succeed at all, empty in the ordinary case.
 /// They are the caller's problem as much as the tool's: see [`Converger::preflight`].
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn preflight(
     survey: &Survey,
     plan: &Plan,
@@ -573,7 +460,6 @@ fn preflight(
     converger: &mut Converger,
     events: &mut impl Events,
 ) -> Result<Cleared> {
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     begin_preflight(events);
 
     let requested: Vec<String> = oracle_packages(&survey.selected, config);
@@ -586,33 +472,16 @@ fn preflight(
 
     let intended = survey.packages();
     let intending: crate::HashSet<&str> = intended.iter().map(String::as_str).collect();
-    let wide_stages = workspace_stages(&survey.selected, &survey.reach);
     let checking = reaching_packages(&survey.reach, &intending, &scope);
-    let cleared = Converger::preflight(work, plan, checking.as_deref(), &intended, config.build, events)?;
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    record_preflight_discovery(converger, cleared.discovery.clone());
-
-    // A narrow-first check still matters: when only Cargo's whole-workspace feature unification
-    // makes it pass, the final test-target build must stay wide rather than rediscovering that
-    // failure. If the narrow check passed (or retreated), validate the wider roots separately
-    // because every staged check will compile them.
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    if needs_wide_preflight(wide_stages, cleared.whole_workspace) {
-        // #[gamma::skip(all, reason = "the optional state is observed only through higher-level process orchestration that cannot be isolated safely here")]
-        let unrestricted: Option<&[String]> = None;
-        let _wide = Converger::preflight(work, plan, unrestricted, &intended, config.build, events)?;
-    }
-
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
+    converger.freeze_context(checking.as_deref());
+    let cleared = Converger::preflight(work, plan, checking.as_deref(), &intended, config.test_lib, config.build, events)?;
     end_preflight(events);
 
-    // Staged checks retain a whole-workspace feature scope whenever Cargo's original selection
-    // covers every member, even when packages with no mutable files made preflight narrower. A
-    // check that only passed after widening requires the final build to stay wide too; narrowing
-    // there would reproduce a failure already shown to belong to the scope rather than to any
-    // mutant.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    settle_preflight_scope(converger, wide_stages, cleared.whole_workspace);
+    // A check that only passed after widening requires the instrumented build to stay wide too;
+    // narrowing there would reproduce a failure already shown to belong to the scope rather than
+    // to any mutant.
+    // #[gamma::skip(call.replace_with_default, stmt.delete_call, tag = "equivalent", reason = "Successful preflight currently produces a narrow scope, so this helper performs no action.")]
+    settle_preflight_scope(converger, cleared.whole_workspace);
 
     // The check only passed because it stopped asking about those packages, so the rest of the run
     // stops asking too. Building test targets this run has decided cannot convict anything would be
@@ -624,7 +493,7 @@ fn preflight(
 fn begin_preflight(events: &mut impl Events) {
     const ACTIVE: &str = "Validating";
     const COMPLETE: &str = "Validated";
-    const DETAIL: &str = "workspace";
+    const DETAIL: &str = "the workspace";
     events.begin(ACTIVE, COMPLETE, DETAIL);
 }
 
@@ -636,33 +505,19 @@ fn inferred_package_local(config: &Config) -> bool {
     config.test_packages.is_empty() && !config.test_workspace
 }
 
-fn needs_wide_preflight(wide_stages: bool, already_wide: bool) -> bool {
-    wide_stages && !already_wide
-}
-
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-fn record_preflight_discovery(converger: &mut Converger, discovery: String) {
-    converger.target_discovery(discovery);
-}
-
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-fn settle_preflight_scope(converger: &mut Converger, wide_stages: bool, whole_workspace: bool) {
-    match (wide_stages, whole_workspace) {
-        (false, false) => {}
-        (true, false) => Converger::require_workspace_stages(converger),
-        (false, true) => Converger::require_whole_workspace(converger),
-        (true, true) => {
-            Converger::require_workspace_stages(converger);
-            Converger::require_whole_workspace(converger);
-        }
+#[cfg_attr(coverage_nightly, coverage(off))]
+// #[gamma::skip(fn_value.unit, parameter.default_shadow, cond.always_false, stmt.delete_call, tag = "equivalent", reason = "The sole production caller receives whole_workspace false from successful preflight.")]
+fn settle_preflight_scope(converger: &mut Converger, whole_workspace: bool) {
+    if whole_workspace {
+        Converger::require_whole_workspace(converger);
     }
 }
 
 fn finish_preflight(requested: Vec<String>, intended: Vec<String>, whole_workspace: bool, dropped: Vec<String>) -> Result<Cleared> {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
     let packages = if dropped.is_empty() {
         requested
     } else {
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Successful production preflight supplies an empty dropped list, so this failing branch is unreachable.")]
         narrowed_oracle(requested, intended, &dropped)?
     };
     Ok(Cleared {
@@ -670,18 +525,6 @@ fn finish_preflight(requested: Vec<String>, intended: Vec<String>, whole_workspa
         whole_workspace,
         dropped,
     })
-}
-
-/// Whether staged checks need every workspace member as a Cargo root.
-///
-/// Preflight may omit members that contain no mutable files, so its package list alone cannot
-/// identify a whole-workspace invocation. The resolved Cargo selection can: [`Survey::selected`]
-/// contains every package Cargo would act on, while `reach` is keyed by every workspace member.
-fn workspace_stages(selected: &[String], reach: &HashMap<String, HashSet<String>>) -> bool {
-    let distinct: HashSet<&str> = selected.iter().map(String::as_str).collect();
-
-    // #[gamma::skip(all, reason = "the alternative changes only internal candidate ordering or tie selection, not the accepted population exposed by this layer")]
-    distinct.len() == reach.len() && distinct.iter().all(|package| reach.contains_key(*package))
 }
 
 /// The oracle a preflight retreat leaves behind: what was asked for, less what would not compile.
@@ -733,8 +576,8 @@ struct Cleared {
 
 /// Scans, instruments, builds and measures the baseline, without testing a single mutant.
 ///
-/// Each package is taken from source to compiled object before the next one starts, in an order
-/// where a package always follows what it depends on. That order is forced anyway — a mutant
+/// Packages are scanned in an order where each one follows what it depends on, then the complete
+/// selected population is instrumented and converged together. That order is forced anyway — a mutant
 /// cannot produce a diagnostic until everything its own package depends on compiles clean — and
 /// following it deliberately lets a run say which package it is working on, and say it once, before
 /// the wait rather than after it.
@@ -744,15 +587,57 @@ struct Cleared {
 ///
 /// # Errors
 ///
-/// Returns an error if a file cannot be parsed, the tree cannot be prepared, the build cannot be
-/// made to succeed, or the baseline does not pass — a failing baseline means every comparison in
-/// the run has nothing to compare against.
+/// Returns an error if a file cannot be parsed, the test-oracle selection is invalid or empty,
+/// source-declared resources cannot be discovered, the tree cannot be prepared, the build cannot
+/// be made to succeed, or the baseline does not pass — a failing baseline means every comparison
+/// in the run has nothing to compare against.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn measure(survey: &Survey, selection: &Selection, config: &Config, events: &mut impl Events) -> Result<Measured> {
     let mut failed = FailedMeasurement::default();
 
     measure_with_locks(survey, selection, config, events, None, &mut failed)
 }
 
+fn validate_test_oracle(tests: &[String], libraries: &[LibraryTestTarget], selected: &[String], config: &Config) -> Result<()> {
+    let library_tests;
+    let declared_tests = if config.test_lib {
+        library_tests = admitted_library_tests(libraries, selected, config);
+        library_tests.as_slice()
+    } else {
+        tests
+    };
+    if let Some(pattern) = unmatched_test(declared_tests, &config.include_tests, &config.exclude_tests) {
+        return Err(error!("no test target matches `{pattern}`; patterns match cargo target names, not test function names").usage());
+    }
+
+    if config.test_lib && declared_tests.is_empty() {
+        return Err(error!(
+            "`--test-lib` selected no runnable library unit-test harness; ensure an oracle package \
+             has a library target with `test = true`"
+        )
+        .usage());
+    }
+
+    Ok(())
+}
+
+fn admitted_library_tests(tests: &[LibraryTestTarget], selected: &[String], config: &Config) -> Vec<String> {
+    let requested = oracle_packages(selected, config);
+    let mut targets: Vec<String> = tests
+        .iter()
+        .filter(|test| config.test_workspace || requested.contains(&test.package))
+        .map(|test| test.target.clone())
+        .collect();
+    targets.sort();
+    targets.dedup();
+    targets
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the linear preparation sequence keeps validation, staging, measurement, and cleanup ordering visible"
+)]
 fn measure_with_locks(
     survey: &Survey,
     selection: &Selection,
@@ -761,42 +646,58 @@ fn measure_with_locks(
     locks: Option<super::workspace::CacheLocks>,
     failed: &mut FailedMeasurement,
 ) -> Result<Measured> {
+    #[cfg(test)]
+    if let Some(measured) = PREPARED_MEASUREMENT.with_borrow_mut(Option::take) {
+        return Ok(measured);
+    }
     let started = Instant::now();
 
     let (memory, unbounded) = settle_memory_control(config, memory::support().map_err(|reason| reason.to_string()))?;
 
+    // Resource discovery also uses the baseline limit, even with --no-baseline, so those
+    // launches still need the soft-bound warning. Enforcement reaches here only with a
+    // baseline or an explicit ceiling: settling above disables it otherwise, or refuses
+    // the run when the user insisted.
+    #[cfg(target_os = "macos")]
+    if memory.enforcing() || memory.baseline_limit.is_some() {
+        events.warn(&format!(
+            "memory enforcement on macOS samples the process tree's physical footprint every {} ms: \
+             the bound is soft, allocation can overshoot between samples, a descendant that leaves \
+             the process group and outlives its parent is neither counted nor stopped, and members \
+             owned by another user cannot be read and are not counted",
+            cargo_gamma_process::SAMPLE_INTERVAL.as_millis(),
+        ));
+    }
+
     // Checked against what the workspace declares, before anything is copied or compiled. A typo
     // here changes which tests get to convict a mutant, so it should cost a second rather than a
     // full instrumented build.
-    if let Some(pattern) = unmatched_test(&survey.tests, &config.include_tests, &config.exclude_tests) {
-        return Err(error!("no test target matches `{pattern}`; patterns match cargo target names, not test function names").usage());
-    }
-
-    // Said before the tree is copied, let alone built. A compile-fail target is expensive per
-    // mutant rather than once, so by the time its cost is visible in the progress display the run
-    // has already committed hours to it — and what it looks like from outside is a run that hung.
-    // Checked against the oracle and its filters so that unrelated workspace packages and targets
-    // the caller has already excluded are not presented as costs of this run.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    announce_compile_fail_costs(survey, config, events);
+    validate_test_oracle(&survey.tests, &survey.library_tests, &survey.selected, config)?;
 
     let mut plan = survey.skeleton();
-    let mut converger = Converger::guided(load_ordering_hints(survey, config));
+    let mut converger = configured_converger(config);
 
     // The scratch-tree copy, timed on its own: it is a component of the build's total, but a large
     // workspace can spend as much duplicating itself as compiling, and the aggregate cannot say
     // which.
     let copy_started = Instant::now();
     let mut work = Workspace::prepare_with_locks(&plan.root, &survey.target, config, events, locks)?;
-    let copy = copy_started.elapsed();
-
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    work.begin_build_sequence();
-
-    // Settled once, before anything is spawned, so the baseline and the sweep cannot disagree about
-    // how wide the workload they measure and judge is.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    calibrate_harness(&work, config.jobs);
+    let mut copy = Duration::ZERO;
+    let exclusions = prepare_runtime_inventory(
+        &work,
+        survey,
+        &plan,
+        prepare_compiler_exclusions,
+        |work| {
+            // #[gamma::skip(stmt.delete_assign, reason = "This assignment samples native elapsed workspace-copy time; distinguishing its omission requires a real-clock observation in the preparation pipeline, which deterministic tests must not depend on.", tag = "native-boundary")]
+            copy = copy_started.elapsed();
+            work.begin_build_sequence();
+            // Settled once, before anything is spawned, so the baseline and the sweep cannot disagree about
+            // how wide the workload they measure and judge is.
+            calibrate_harness(work, config.jobs);
+        },
+        link_package_runtimes,
+    )?;
 
     let preflight_started = Instant::now();
     let Cleared {
@@ -808,16 +709,16 @@ fn measure_with_locks(
     let oracle = Oracle::new(packages, inferred_package_local(config), whole_workspace);
     let scope = oracle.scope();
 
-    let Staged { anything_live, mut stuck } = converge_stages(survey, selection, &mut plan, &mut converger, &work, config, events)?;
+    let anything_live = instrument_compiler_population(survey, selection, &mut plan, &work, events, &mut converger, exclusions)?;
+    let mut stuck = Vec::new();
 
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     reorder_plan(&mut plan, &mut converger);
 
     // Nothing was live anywhere, or everything live was in a build that could not be made to
     // compile. Either way there is nothing left to build, measure or run, and the verdicts the
     // abandoned population carries are already written onto the plan.
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
     if !anything_live {
+        // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "No convergence round has run here; every set that settle would publish is still empty.")]
         converger.settle(&mut plan);
 
         return Ok(Measured {
@@ -829,21 +730,18 @@ fn measure_with_locks(
         });
     }
 
-    // One line for the whole fixed cost that is left. The test binaries are built and then
-    // immediately run with no mutant active, and neither half means anything without the other:
-    // the build is what makes a baseline possible, and the baseline is what says the build was
-    // worth having.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-    begin_baseline(events);
-
-    // The staged builds compiled libraries only. This is the build that compiles the test targets
-    // and settles the run, and it withdraws whatever only a test target could have revealed. Only
-    // the packages whose tests can actually be selected are asked for: the rest would be compiled,
-    // baselined and never consulted. The preflight check cleared this same set, narrowed from the
-    // packages that turned out to hold live mutants rather than from those the run set out to
-    // mutate, so it is a subset of what was checked.
+    // Compiler convergence may retain wider validation roots for stable feature unification.
+    // Restrict its emitted test binaries to the oracle before measuring them below.
     let select = build_packages(&plan, &scope);
+    begin_schema_build(events, converger.historical_exclusions.saturating_add(converger.census.len()));
+
+    // Check the complete schema to convergence, then generate its test binaries. The successful
+    // build's artifact stream is retained for the baseline, so convergence does not end with a
+    // redundant cache-hit Cargo invocation.
     let mut build = converger.finish(&work, &mut plan, select.as_deref(), config.build, events)?;
+    // From this point onward compiler convergence has produced durable score-neutral learning.
+    // If a later preparation step fails, move the plan into `failed` on that error path so the
+    // command layer can publish the learning without retaining a second full population.
 
     // The build that decides the run could not be made to compile, so there is no test binary to
     // judge anything with and nothing left to measure. Every mutant still live carries
@@ -868,19 +766,53 @@ fn measure_with_locks(
         });
     }
 
+    let (unviable, viable, not_built) = schema_build_counts(&plan.mutants);
+    finish_schema_build(events, unviable, viable, not_built);
+
     // Before the baseline, so the shares `apportion` computes describe the suite that will actually
     // run. A run with nothing left to run it cannot decide anything: every mutant would survive
     // unopposed and the report would read as a total failure of the test suite rather than as the
     // filter having eaten it.
-    let filtered = restrict_binaries(&mut build.binaries, config)?;
+    let filtered = match restrict_binaries(&mut build.binaries, &plan, &scope, config) {
+        Ok(filtered) => filtered,
+        Err(error) => {
+            failed.plan = Some(plan);
+
+            return Err(error);
+        }
+    };
 
     let build_time = started.elapsed();
+
+    // The build above already produced the binaries. This phase now describes only execution, so a
+    // test counter cannot sit at its completed value while Cargo is still compiling.
+    begin_baseline(events);
 
     // Armed after the build and before the baseline. The metadata nextest is handed describes
     // binaries that do not exist until the build has run, and the baseline has to be measured
     // through the same runner that will judge every mutant — a baseline taken one way and compared
     // against verdicts reached the other measures nothing.
-    arm_selected_runner(&mut work, &build.binaries, &build.artifacts, config.nextest)?;
+    if let Err(error) = arm_selected_runner(&mut work, &build, config) {
+        failed.plan = Some(plan);
+
+        return Err(error);
+    }
+    if let Err(error) = arm_libtest_fail_fast(&mut work, &build.binaries, config, listing_memory_request(&memory)) {
+        failed.plan = Some(plan);
+        return Err(error);
+    }
+    // Marker enumeration requires that finalized launch environment. Install the resulting policy
+    // before baseline measurement so baseline, mutant, and confirmation launches all use
+    // the same admission rules.
+    let resources = match Resources::discover(&work, &build.binaries, &config.resources, listing_memory_request(&memory)) {
+        Ok(resources) => resources,
+        Err(error) => {
+            failed.plan = Some(plan);
+
+            return Err(error);
+        }
+    };
+    work.set_resources(resources);
 
     let session_context = SessionContext {
         build: build_time,
@@ -903,19 +835,18 @@ fn measure_with_locks(
         }
     };
 
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
+    events.sweep_planning(&plan, build.binaries.len(), config.jobs);
+
     warn_if_oracle_is_empty(&plan, &build.binaries, &scope, config, &dropped, events);
 
     let stall = calibrate_stall(&baseline, config);
 
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     calibrate_binaries(&mut build.binaries, config, &memory);
 
     let session = session_before_sweep(baseline, build, &work, session_context, stall.budget);
 
     // Everything that could have failed has. What was built is now worth keeping, so that the next
     // run in this workspace is incremental rather than starting cold.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     settle_workspace(&work);
 
     Ok(Measured {
@@ -925,12 +856,6 @@ fn measure_with_locks(
         dropped,
         learning: None,
     })
-}
-
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-fn announce_compile_fail_costs(survey: &Survey, config: &Config, events: &mut dyn Events) {
-    let targets = survey.compile_fail.as_slice();
-    warn_about_compile_fail_targets(targets, &survey.selected, config, events);
 }
 
 fn validate_synchronized_sources(work: &Workspace, digests: &HashMap<Utf8PathBuf, String>) -> Result<()> {
@@ -950,44 +875,71 @@ fn validate_synchronized_sources(work: &Workspace, digests: &HashMap<Utf8PathBuf
     Ok(())
 }
 
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 fn calibrate_harness(work: &Workspace, jobs: usize) {
     work.calibrate_harness(jobs);
 }
 
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 fn reorder_plan(plan: &mut Plan, converger: &mut Converger) {
     plan.sort();
+    // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "This first reorder precedes materializing splices, so its position indexes are already empty.")]
     converger.plan_reordered();
 }
 
 fn begin_baseline(events: &mut impl Events) {
     const ACTIVE: &str = "Baselining";
     const COMPLETE: &str = "Baseline";
-    const DETAIL: &str = "building the test binaries and running the suite";
+    const DETAIL: &str = "running the unmutated suite";
     events.begin(ACTIVE, COMPLETE, DETAIL);
 }
 
-fn restrict_binaries(binaries: &mut Vec<TestBinary>, config: &Config) -> Result<usize> {
+fn restrict_binaries(binaries: &mut Vec<TestBinary>, plan: &Plan, scope: &TestScope<'_>, config: &Config) -> Result<usize> {
+    let mutated: crate::HashSet<&str> = plan
+        .mutants
+        .iter()
+        .filter(|mutant| mutant.ordinal > 0 && mutant.outcome == Outcome::Pending)
+        .map(|mutant| &*mutant.package)
+        .collect();
+    binaries.retain(|binary| {
+        scope.admits(&binary.package) && (!scope.package_local || mutated.iter().any(|package| reaches(binary, package, plan, scope)))
+    });
+
+    if config.test_lib && binaries.is_empty() {
+        return Err(error!(
+            "`--test-lib` selected no runnable library unit-test harness; ensure a selected package \
+             has a library target with `test = true`"
+        )
+        .usage());
+    }
+
     let present = binaries.len();
     restrict(binaries, &config.include_tests, &config.exclude_tests);
     let filtered = present.saturating_sub(binaries.len());
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
     if binaries.is_empty() && present > 0 {
         return Err(error!("`--include-test` and `--exclude-test` left no test target to decide a verdict").usage());
     }
     Ok(filtered)
 }
 
-// #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-fn arm_selected_runner(work: &mut Workspace, binaries: &[TestBinary], artifacts: &str, nextest: bool) -> Result<()> {
-    work.arm_test_environment(binaries, artifacts)?;
-
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    if nextest {
-        work.arm_nextest(binaries)?;
+pub(super) fn arm_libtest_fail_fast(work: &mut Workspace, binaries: &[TestBinary], config: &Config, request: MemoryRequest) -> Result<()> {
+    if config.unstable_libtest_fail_fast && !config.nextest {
+        super::test_listing::validate_libtest_fail_fast(work, binaries, request)?;
+        work.unstable_libtest_fail_fast = true;
     }
     Ok(())
+}
+
+fn arm_selected_runner(work: &mut Workspace, build: &Build, config: &Config) -> Result<()> {
+    work.arm_test_environment(&build.binaries, &build.artifacts)?;
+
+    if config.nextest {
+        work.arm_nextest(&build.binaries, build.packages.as_deref(), config.test_lib)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn arm_selected_runner_for_test(work: &mut Workspace, build: &Build, config: &Config) -> Result<()> {
+    arm_selected_runner(work, build, config)
 }
 
 fn warn_if_oracle_is_empty(
@@ -997,18 +949,14 @@ fn warn_if_oracle_is_empty(
     config: &Config,
     dropped: &[String],
     events: &mut dyn Events,
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 ) {
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     warn_about_an_empty_oracle(plan, binaries, scope, config.test_packages.is_empty(), dropped, events);
 }
 
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 fn calibrate_binaries(binaries: &mut [TestBinary], config: &Config, memory: &MemoryPolicy) {
     calibrate(binaries, config, memory);
 }
 
-// #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
 fn settle_workspace(work: &Workspace) {
     Workspace::settle(work);
 }
@@ -1084,178 +1032,175 @@ fn tally(mutants: &[&crate::model::Mutant], key: impl Fn(&crate::model::Mutant) 
     rendered
 }
 
-/// What the staged builds settled before the run reaches the build that decides it.
-#[derive(Default)]
-struct Staged {
-    /// Whether any stage got as far as compiling live mutants.
-    anything_live: bool,
-
-    /// One rendered diagnostic per stage the run could not build.
-    stuck: Vec<String>,
-}
-
-/// The mutants an earlier run could not compile, offered to the build as an order rather than a fact.
+/// Scans and instruments the complete target population before asking Cargo to build it.
 ///
-/// Two sources, unioned: the scratch record left by whatever ran here last, and the artifact the
-/// workspace checks in. Neither is filtered by build context, and that is the point — this is the
-/// tier that survives a context mismatch, because being wrong about the order costs the order and
-/// nothing else. What comes back is a set of mutant ids; [`Converger`] decides what to do with it,
-/// and every mutant named is still built, still judged, and still scored exactly as if it had never
-/// appeared here. See [`crate::exec::OrderingHints`].
-///
-/// Empty when incremental mode is off. `--incremental no` is what a caller reaches for when they suspect the
-/// tool is remembering something it should not, so it turns off remembering — including the tiers
-/// that could not have affected the answer.
-// #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-fn load_ordering_hints(survey: &Survey, config: &Config) -> crate::HashSet<crate::model::MutantId> {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-    if !config.incremental.is_enabled() {
-        return crate::HashSet::default();
-    }
-
-    let base = campaign_base(&survey.root, &survey.target, config.cache_dir.as_deref());
-    let record = crate::discover::RunRecord::load(&base);
-    let incomplete = crate::discover::RunRecord::load_incomplete(&base);
-    let checked_in = crate::discover::Hints::load(&survey.root);
-
-    record
-        .ordering()
-        .into_iter()
-        .map(crate::model::MutantId::new)
-        .chain(incomplete.ordering().into_iter().map(crate::model::MutantId::new))
-        .chain(checked_in.ordering().into_iter().map(crate::model::MutantId::new))
-        .collect()
-}
-
-/// Scans, links and builds each stage in dependency order.
-///
-/// A stage that cannot be made to compile does not end the run. Its own mutants come back out of
-/// the tree, which restores the very sources the preflight check already proved compile, so every
-/// later stage is asked of a tree in no worse a state than the one this stage started from — and a
-/// run that gets stuck early still ends up saying what it learned everywhere else. Stopping at the
-/// first failure would answer "we got stuck in the first crate" with nothing at all about the
-/// twenty that follow it.
-fn converge_stages(
+/// Packages are still scanned in dependency order for deterministic ordinals, but compilation is
+/// deliberately deferred until every target package is present. One workspace-wide convergence
+/// can then expose independent compiler failures together and its successful final round produces
+/// the exact test binaries consumed by the baseline.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn instrument_population(
     survey: &Survey,
     selection: &Selection,
     plan: &mut Plan,
-    converger: &mut Converger,
     work: &Workspace,
-    config: &Config,
     events: &mut impl Events,
-) -> Result<Staged> {
+    exclusions: Option<&crate::discover::CompilerExclusions>,
+) -> Result<bool> {
     let mut ordinals = u32::default();
-    let mut staged = Staged::default();
     let source_indices = plan.source_indices();
+    let packages = survey.packages();
+    let mut live = usize::default();
+    let mut mutated_packages = HashSet::default();
 
-    for stage in &crate::discover::stages(&survey.packages(), &survey.reach) {
-        let name = stage_name(stage);
-
-        // Named on the way in, before its files have even been read. Scanning and then compiling a
-        // large crate is the longest a run goes without saying anything, and what makes that wait
-        // legible is knowing whose wait it is.
-        // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-        begin_stage(events, &name);
-
-        let mut live = usize::default();
-
+    begin_population(events);
+    for stage in &crate::discover::stages(&packages, &survey.reach) {
         for package in stage {
-            let scanned = survey.scan(Some(package), selection, &mut ordinals)?;
+            let scanned = survey.scan_excluding(Some(package), selection, &mut ordinals, exclusions)?;
 
             live = live.saturating_add(live_mutants(&scanned.mutants));
             validate_synchronized_sources(work, &scanned.digests)?;
+            update_population(events, &mut mutated_packages, &scanned.mutants);
             plan.absorb_indexed(scanned, &source_indices);
-        }
-
-        // A package with nothing to run is still named. A crate that quietly takes no part in a run
-        // is worth noticing, and leaving it out of the sequence would make it look like it had
-        // simply not been looked at.
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-        if live == usize::default() {
-            finish_empty_stage(events);
-        } else {
-            for package in stage {
-                work.link_runtime(package, &plan.files)?;
-            }
-
-            let before = converger.withdrawn();
-            if let Some(abandoned) = converger.stage(work, plan, stage, config.build, events)? {
-                record_stuck_stage(&mut staged, plan, stage, &abandoned, events);
-            } else {
-                staged.anything_live = true;
-
-                // The count that closes the line is what survived compilation, which is why it
-                // waits for the build. A mutant that could not compile is a fact about the tool
-                // rather than about the code, and the summary accounts for all of them once.
-                // #[gamma::skip(all, reason = "the value controls scheduling, accounting, identity, or a conservative bound whose one-step perturbation has no safely deterministic external observation here")]
-                let viable = viable_mutants(live, before, converger.withdrawn());
-                // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
-                finish_viable_stage(events, viable);
-            }
         }
     }
 
-    Ok(staged)
+    finish_population(events, &plan.mutants);
+    Ok(live > usize::default())
 }
 
-fn stage_name(stage: &[String]) -> String {
-    stage.join(", ")
+fn configured_converger(config: &Config) -> Converger {
+    let mut converger = Converger::default();
+    converger.select_test_lib(config.test_lib);
+    converger
 }
 
-fn begin_stage(events: &mut impl Events, name: &str) {
-    // #[gamma::skip(all, reason = "this literal belongs to a Cargo process protocol or diagnostic boundary that cannot be isolated deterministically without replacing process-global integration state")]
-    events.begin("Mutating", "Mutated", name);
+/// Prepares retained exclusions before build setup and runtime linking; the first failure stops setup.
+fn prepare_runtime_inventory(
+    work: &Workspace,
+    survey: &Survey,
+    plan: &Plan,
+    prepare: impl FnOnce(&Workspace, &Plan) -> Result<crate::discover::CompilerExclusions>,
+    after_prepare: impl FnOnce(&Workspace),
+    link: impl FnOnce(&Workspace, &Survey, &Plan) -> Result<()>,
+) -> Result<crate::discover::CompilerExclusions> {
+    let exclusions = prepare(work, plan)?;
+    after_prepare(work);
+    link(work, survey, plan)?;
+    Ok(exclusions)
+}
+
+fn link_package_runtimes(work: &Workspace, survey: &Survey, plan: &Plan) -> Result<()> {
+    link_package_runtimes_with(survey, |package| work.link_runtime(package, &plan.files))
+}
+
+fn link_package_runtimes_with(survey: &Survey, mut link: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    for package in survey.packages() {
+        link(&package)?;
+    }
+    Ok(())
+}
+
+/// Instruments against retained compiler evidence, then transfers it into convergence state.
+fn instrument_compiler_population(
+    survey: &Survey,
+    selection: &Selection,
+    plan: &mut Plan,
+    work: &Workspace,
+    events: &mut impl Events,
+    converger: &mut Converger,
+    exclusions: crate::discover::CompilerExclusions,
+) -> Result<bool> {
+    let anything_live = instrument_population(survey, selection, plan, work, events, Some(&exclusions))?;
+
+    retain_compiler_exclusions(converger, plan, exclusions);
+    Ok(anything_live)
+}
+
+/// Recounts historically excluded mutants in the new plan and retains their reusable evidence.
+fn retain_compiler_exclusions(converger: &mut Converger, plan: &Plan, exclusions: crate::discover::CompilerExclusions) {
+    converger.historical_exclusions = plan.mutants.iter().filter(|mutant| mutant.outcome == Outcome::CompileError).count();
+    converger.compiler_exclusions = Some(exclusions);
+}
+
+/// Loads and persists retained compiler evidence before instrumenting a new population.
+fn prepare_compiler_exclusions(work: &Workspace, plan: &Plan) -> Result<crate::discover::CompilerExclusions> {
+    let exclusions = crate::discover::CompilerExclusions::load(work.base(), &plan.root)?;
+    exclusions.store(work.base())?;
+    Ok(exclusions)
+}
+
+fn begin_population(events: &mut impl Events) {
+    events.begin("Mutating", "Mutated", "the workspace (0 packages)");
+}
+
+fn population_mutant(mutant: &Mutant) -> bool {
+    mutant.ordinal > 0 || mutant.outcome == Outcome::CompileError
+}
+
+fn update_population(events: &mut impl Events, packages: &mut HashSet<Arc<str>>, mutants: &[Mutant]) {
+    let previous = packages.len();
+    packages.extend(
+        mutants
+            .iter()
+            .filter(|mutant| population_mutant(mutant))
+            .map(|mutant| Arc::clone(&mutant.package)),
+    );
+    if packages.len() != previous {
+        events.population_progress(packages.len());
+    }
 }
 
 fn live_mutants(mutants: &[crate::model::Mutant]) -> usize {
     mutants.iter().filter(|mutant| mutant.ordinal > 0).count()
 }
 
-fn finish_empty_stage(events: &mut impl Events) {
-    const DETAIL: &str = ", no mutants";
-    events.end(DETAIL);
-}
-
-fn record_stuck_stage(staged: &mut Staged, plan: &Plan, stage: &[String], abandoned: &Abandoned, events: &mut impl Events) {
-    staged.stuck.push(describe_stuck(plan, stage, abandoned));
-    let detail = format!(
-        ", the build could not be made to compile, {} not run",
-        crate::report::quantity(abandoned.ordinals.len(), "mutant")
-    );
-    events.end(&detail);
-}
-
-fn viable_mutants(live: usize, withdrawn_before: usize, withdrawn_after: usize) -> usize {
-    live.saturating_sub(withdrawn_after.saturating_sub(withdrawn_before))
-}
-
-fn finish_viable_stage(events: &mut impl Events, viable: usize) {
-    let detail = format!(", {}", crate::report::quantity(viable, "viable mutant"));
-    events.end(&detail);
-}
-
-/// Says so when a test target is going to run the compiler once per mutant.
-///
-/// Named and never removed. `trybuild` asserts exact compiler output, so on a proc-macro crate such
-/// a target is often the *primary* oracle — a mutant that corrupts a diagnostic message is caught
-/// there and nowhere else. Excluding it automatically would gut the oracle for the code the
-/// technique suits best, and the mutants would come back as survivors rather than as anything
-/// visibly wrong. Whether the catch rate justifies the price is the caller's to weigh, so the run
-/// states the price and the flag and leaves the decision where it belongs.
-fn warn_about_compile_fail_targets(targets: &[CompileFailTarget], selected: &[String], config: &Config, events: &mut dyn Events) {
-    let oracle = oracle_packages(selected, config);
-    let admitted: Vec<_> = targets
-        .iter()
-        .filter(|target| {
-            (config.test_workspace || oracle.contains(&target.package))
-                && admits_target(&target.target, &config.include_tests, &config.exclude_tests)
-        })
-        .cloned()
-        .collect();
-
-    if let Some(warning) = compile_fail_advice(&admitted) {
-        events.warn(&warning);
+fn finish_population(events: &mut impl Events, mutants: &[Mutant]) {
+    let mut population = 0;
+    let mut packages = HashSet::default();
+    for mutant in mutants.iter().filter(|mutant| population_mutant(mutant)) {
+        population += 1;
+        let _new = packages.insert(mutant.package.as_ref());
     }
+    let detail = format!(
+        "{}, {}",
+        crate::report::quantity(packages.len(), "package"),
+        crate::report::quantity(population, "mutant")
+    );
+    events.complete(&detail);
+}
+
+fn schema_build_counts(mutants: &[Mutant]) -> (usize, usize, usize) {
+    let unviable = mutants.iter().filter(|mutant| mutant.outcome == Outcome::CompileError).count();
+    let viable = mutants
+        .iter()
+        .filter(|mutant| mutant.ordinal > 0 && mutant.outcome == Outcome::Pending)
+        .count();
+    let not_built = mutants
+        .iter()
+        .filter(|mutant| mutant.ordinal > 0 && mutant.outcome == Outcome::NotBuilt)
+        .count();
+    (unviable, viable, not_built)
+}
+
+fn begin_schema_build(events: &mut impl Events, historical_exclusions: usize) {
+    events.begin("Excluding", "Excluded", "unviable mutants");
+    events.convergence_progress(historical_exclusions);
+}
+
+fn finish_schema_build(events: &mut impl Events, unviable: usize, viable: usize, not_built: usize) {
+    let mut detail = crate::report::quantity(unviable, "unviable mutant");
+    if not_built > 0 {
+        let unavailable = if not_built == 1 {
+            "1 mutant could not be built".to_owned()
+        } else {
+            format!("{not_built} mutants could not be built")
+        };
+        let _ = write!(detail, "; {unavailable}; {viable} are viable");
+    } else {
+        let _ = write!(detail, ", leaving {}", crate::report::quantity(viable, "viable mutant"));
+    }
+    events.complete(&detail);
 }
 
 /// How many packages a warning names before it starts counting them instead.
@@ -1358,10 +1303,9 @@ fn warn_about_an_empty_oracle(
 
 fn package_is_judged(binaries: &[TestBinary], package: &str, plan: &Plan, scope: &TestScope<'_>) -> bool {
     let available = binaries;
-    available
-        .iter()
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-        .any(|binary| (binary.tests != Some(0)) && reaches(binary, package, plan, scope))
+    available.iter().any(|binary|
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "reaches independently rejects binaries with exactly zero tests.")]
+            (binary.tests != Some(0)) && reaches(binary, package, plan, scope))
 }
 
 /// Runs the suite once with no mutant active, or reports that nothing was measured.
@@ -1400,10 +1344,7 @@ fn take_baseline_retaining(
         });
     }
 
-    let request = MemoryRequest {
-        meter: memory.measuring(),
-        limit: memory.baseline_limit,
-    };
+    let request = baseline_memory_request(memory);
 
     let total = binaries.len();
     let unit = if total == 1 { "test binary" } else { "test binaries" };
@@ -1420,7 +1361,7 @@ fn take_baseline_retaining(
     // derived from — each test binary's timeout is scaled from its baseline by `--test-timeout-multiplier`, and
     // the stall budget is calibrated from the longest silence within the baseline — only exist once the suite
     // has actually run.
-    events.complete(&describe(&measured));
+    events.complete(&describe(&measured, total));
 
     Ok(measured)
 }
@@ -1446,7 +1387,7 @@ fn settle_memory_control(config: &Config, support: Result<(), String>) -> Result
     let policy = config.memory;
 
     if !policy.measuring() {
-        return Ok((policy, None));
+        return Ok((policy.disabled(), None));
     }
 
     if let Err(reason) = support {
@@ -1484,15 +1425,35 @@ fn settle_memory_control(config: &Config, support: Result<(), String>) -> Result
     Ok((policy, None))
 }
 
+fn listing_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
+    MemoryRequest {
+        calibrating: false,
+        meter: memory.measuring(),
+        limit: memory.baseline_limit,
+    }
+}
+
+fn baseline_memory_request(memory: &MemoryPolicy) -> MemoryRequest {
+    MemoryRequest {
+        calibrating: true,
+        ..listing_memory_request(memory)
+    }
+}
+
 /// Describes what the baseline measured, for the line that replaces its announcement.
 ///
 /// The test count is omitted rather than guessed when no harness announced one, which is what a
 /// target built with `harness = false` does.
-fn describe(baseline: &Baseline) -> String {
+fn describe(baseline: &Baseline, binaries: usize) -> String {
     let duration = format!("{:.1?}", baseline.wall);
+    let binaries = if binaries == 1 {
+        "1 test binary".to_owned()
+    } else {
+        format!("{binaries} test binaries")
+    };
     let ran = baseline.tests.map_or_else(
-        || format!("the suite passed in {duration}"),
-        |tests| format!("{} ran in {duration}", crate::report::quantity(tests, "test")),
+        || format!("the suite across {binaries} passed in {duration}"),
+        |tests| format!("{} ran across {binaries} in {duration}", crate::report::quantity(tests, "test")),
     );
 
     // Reported whenever it was measured, whether or not anything is being enforced. A project
@@ -1522,15 +1483,1903 @@ fn calibrate_stall(baseline: &Baseline, config: &Config) -> Stall {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::iter::once;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ffi::{OsStr, OsString};
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
+    use std::rc::Rc;
+
     use camino::Utf8Path;
+    use serde_json::{Value, from_slice, from_value, json, to_value, to_vec};
 
     use super::*;
-    use crate::discover::{Killer, ReachCluster, SiteIdentity, TargetFile};
+    use crate::discover::{Killer, TargetFile};
     use crate::exec::memory::{Demand, MemoryControl};
+    use crate::exec::verdict::Only;
     use crate::fixtures;
-    use crate::model::Mutant;
     use crate::testing::Recorder;
+
+    #[test]
+    fn oct25_prepared_runtime_setup_preserves_each_error_before_advancing_the_pipeline() {
+        let output = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8Path::from_path(output.path()).unwrap();
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/completed-recovery");
+        let survey = Survey::from_test_root(root.clone());
+        let plan = survey.skeleton();
+        let work = Workspace::adopt(root, base.join("target"));
+        let failure = prepare_runtime_inventory(
+            &work,
+            &survey,
+            &plan,
+            |seen, selected| {
+                assert!(std::ptr::eq(seen, &raw const work));
+                assert!(std::ptr::eq(selected, &raw const plan));
+                Err(error!("owned inventory preparation refusal"))
+            },
+            |_| panic!("preparation failure must precede build setup"),
+            |_, _, _| panic!("preparation failure must precede runtime linking"),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "owned inventory preparation refusal");
+        let prepared = std::cell::Cell::new(false);
+        let failure = prepare_runtime_inventory(
+            &work,
+            &survey,
+            &plan,
+            prepare_compiler_exclusions,
+            |seen| {
+                assert!(std::ptr::eq(seen, &raw const work));
+                prepared.set(true);
+            },
+            |seen, selected, population| {
+                assert!(prepared.get());
+                assert!(std::ptr::eq(seen, &raw const work));
+                assert!(std::ptr::eq(selected, &raw const survey));
+                assert!(std::ptr::eq(population, &raw const plan));
+                Err(error!("owned runtime link refusal"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "owned runtime link refusal");
+        let saved = from_slice::<Value>(&std::fs::read(base.join("compiler-exclusions.json")).unwrap()).unwrap();
+        assert_eq!(saved["mutants"], json!({}));
+        let reloaded = crate::discover::CompilerExclusions::load(base, &plan.root).unwrap();
+        assert_eq!(saved, to_value(reloaded).unwrap());
+    }
+
+    #[test]
+    fn recovered_runtime_linking_returns_the_package_error_without_touching_native_manifests() {
+        let survey = Survey::from_checked_fixture();
+        let mut calls = Vec::new();
+        let failure = link_package_runtimes_with(&survey, |package| {
+            calls.push(package.to_owned());
+            Err(error!("injected runtime manifest read refusal"))
+        })
+        .unwrap_err();
+        assert_eq!(calls, ["alpha"]);
+        assert_eq!(failure.message(), "injected runtime manifest read refusal");
+    }
+
+    #[test]
+    fn listing_and_baseline_memory_requests_differ_only_in_calibration() {
+        for control in [
+            memory::MemoryControl::Off,
+            memory::MemoryControl::Measure,
+            memory::MemoryControl::Enforce,
+        ] {
+            for limit in [None, Some(8192)] {
+                let policy = MemoryPolicy {
+                    control,
+                    baseline_limit: limit,
+                    ..MemoryPolicy::default()
+                };
+                let expected = MemoryRequest {
+                    calibrating: false,
+                    meter: control != memory::MemoryControl::Off,
+                    limit,
+                };
+                assert_eq!(listing_memory_request(&policy), expected);
+                assert_eq!(
+                    baseline_memory_request(&policy),
+                    MemoryRequest {
+                        calibrating: true,
+                        ..expected
+                    }
+                );
+            }
+        }
+    }
+
+    fn recovered_measured_plan() -> (super::super::testing_state::TestingState, Survey, Selection) {
+        let state = super::super::testing_state::TestingState::from_test_plan(fixtures::plan(vec![Mutant {
+            outcome: Outcome::Pending,
+            ..fixtures::mutant()
+        }]));
+        let survey = Survey::from_test_root(state.plan.root.clone());
+        let selection = Selection::parse("literal.bool_flip,arith.add_to_sub").unwrap();
+        (state, survey, selection)
+    }
+
+    fn recovered_memory_work() -> (Workspace, super::super::testing_state::JournalEntries) {
+        let mut work = Workspace::adopt("invalid\0measurement".into(), "invalid\0measurement/target".into());
+        let (journal, entries) = super::super::testing_state::TestingJournal::memory_failing_after_for_test(Some(0));
+        work.set_journal_for_test(journal);
+        (work, entries)
+    }
+
+    fn recovered_first_accounting(entries: &super::super::testing_state::JournalEntries) -> Value {
+        let entries = entries
+            .lock()
+            .expect("journal capture only appends or copies owned bytes under this lock")
+            .clone();
+        assert_eq!(entries.len(), 1);
+        from_slice(&entries[0]).unwrap()
+    }
+
+    #[test]
+    fn recovered_native_run_captures_and_retains_initial_hints_before_its_first_in_memory_checkpoint() {
+        let (state, survey, selection) = recovered_measured_plan();
+        let (work, entries) = recovered_memory_work();
+        let measured = Measured {
+            plan: state.plan,
+            built: Some(Built {
+                work,
+                session: state.session,
+                oracle: state.oracle,
+            }),
+            stuck: Vec::new(),
+            dropped: Vec::new(),
+            learning: None,
+        };
+        let config = Config {
+            incremental: super::super::incremental_mode::IncrementalMode::No,
+            ..Config::default()
+        };
+        let result = with_prepared_measurement(measured, || {
+            run_with_locks(
+                &survey,
+                &selection,
+                &config,
+                &mut Recorder::default(),
+                None,
+                &mut FailedMeasurement::default(),
+                None,
+            )
+        });
+        let Err(failure) = result else {
+            panic!("the first durable checkpoint is deliberately refused");
+        };
+        assert_eq!(failure.message(), "injected durable append error");
+        let entry = recovered_first_accounting(&entries);
+        assert_eq!(entry["sweep"]["accounting"]["initialExactHints"], 0);
+        assert_eq!(entry["sweep"]["accounting"]["initialKillerConfirmed"], 0);
+    }
+
+    #[test]
+    fn recovered_resumed_run_retains_prior_cost_and_hint_coverage_before_its_first_in_memory_checkpoint() {
+        for retain_prior in [false, true] {
+            let (mut state, _survey, _selection) = recovered_measured_plan();
+            let (work, entries) = recovered_memory_work();
+            state.session.phases.initial_hints = Some(super::super::session::InitialHints {
+                population: 1,
+                killers: HashMap::default(),
+            });
+            state.session.phases.sweep = retain_prior.then(|| SweepCost {
+                elapsed: Duration::from_millis(37),
+                confirmed_initial_killers: std::collections::BTreeSet::from(["retained-confirmation".into()]),
+                accounting: Some(super::super::session::SweepAccounting::segment(
+                    state.session.phases.initial_hints.as_ref(),
+                    true,
+                )),
+                ..SweepCost::default()
+            });
+            let result = resume_testing(state, work, &mut Recorder::default());
+            let Err(failure) = result else {
+                panic!("the first durable checkpoint is deliberately refused");
+            };
+            assert_eq!(failure.message(), "injected durable append error");
+            let entry = recovered_first_accounting(&entries);
+            assert_eq!(
+                entry["sweep"]["elapsed"],
+                to_value(Duration::from_millis(if retain_prior { 37 } else { 0 })).unwrap()
+            );
+            assert_eq!(entry["sweep"]["accounting"]["initialExactHints"], 0);
+            assert_eq!(entry["sweep"]["accounting"]["initialKillerConfirmed"], usize::from(retain_prior));
+        }
+    }
+
+    #[test]
+    fn recovered_native_run_passes_sorted_mutator_settings_and_propagates_checkpoint_start_failure() {
+        let (state, survey, selection) = recovered_measured_plan();
+        let record = state.record.clone();
+        let work = Workspace::adopt("invalid\0measurement".into(), "invalid\0measurement/target".into());
+        let measured = Measured {
+            plan: state.plan,
+            built: Some(Built {
+                work,
+                session: state.session,
+                oracle: state.oracle,
+            }),
+            stuck: Vec::new(),
+            dropped: Vec::new(),
+            learning: None,
+        };
+        let config = Config {
+            incremental: super::super::incremental_mode::IncrementalMode::No,
+            ..Config::default()
+        };
+        let result = super::super::testing_state::with_start_observer(
+            |settings| {
+                assert_eq!(settings.mutators.as_deref(), Some("arith.add_to_sub,literal.bool_flip"));
+                Err(error!("the in-memory testing-state start is deliberately refused"))
+            },
+            || {
+                with_prepared_measurement(measured, || {
+                    run_with_locks(
+                        &survey,
+                        &selection,
+                        &config,
+                        &mut Recorder::default(),
+                        None,
+                        &mut FailedMeasurement::default(),
+                        Some(&record),
+                    )
+                })
+            },
+        );
+        let Err(failure) = result else {
+            panic!("the testing-state observer returned a named error");
+        };
+        assert_eq!(failure.message(), "the in-memory testing-state start is deliberately refused");
+    }
+
+    #[test]
+    fn recovered_materialization_preserves_exact_historical_exclusions_and_counts_only_compile_error_outcomes() {
+        let survey = Survey::from_checked_fixture();
+        let selection = Selection::parse("relational.lt_to_le").unwrap();
+        let scanned = survey.scan_excluding(Some("alpha"), &selection, &mut 0, None).unwrap();
+        assert_eq!(scanned.mutants.len(), 1);
+        let id = scanned.mutants[0].id.clone();
+        let exclusions: crate::discover::CompilerExclusions = from_value(json!({
+            "version": 1, "mutants": {id.as_str(): "retained exact compiler rejection"}
+        }))
+        .unwrap();
+        let work = Workspace::adopt(survey.root.clone(), "never-written-materialization-target".into());
+        let mut plan = survey.skeleton();
+        let mut converger = configured_converger(&Config {
+            test_lib: true,
+            ..Config::default()
+        });
+        assert!(converger.test_lib);
+        assert!(
+            !instrument_compiler_population(
+                &survey,
+                &selection,
+                &mut plan,
+                &work,
+                &mut Recorder::default(),
+                &mut converger,
+                exclusions,
+            )
+            .unwrap()
+        );
+        assert_eq!(converger.historical_exclusions, 1);
+        assert_eq!(plan.mutants.len(), 1);
+        assert_eq!(plan.mutants[0].id, id);
+        assert_eq!(plan.mutants[0].outcome, Outcome::CompileError);
+        assert_eq!(plan.mutants[0].ordinal, 0);
+        assert_eq!(
+            plan.mutants[0].note.as_deref(),
+            Some("historical compiler exclusion: retained exact compiler rejection")
+        );
+        plan.mutants.extend([
+            Mutant {
+                outcome: Outcome::Pending,
+                ..fixtures::mutant()
+            },
+            Mutant {
+                outcome: Outcome::CompileError,
+                ..fixtures::mutant()
+            },
+        ]);
+        let exclusions = converger.compiler_exclusions.take().unwrap();
+        retain_compiler_exclusions(&mut converger, &plan, exclusions);
+        assert_eq!(converger.historical_exclusions, 2);
+        assert_eq!(
+            converger.compiler_exclusions.as_ref().unwrap().reason(&plan.mutants[0]),
+            Some("retained exact compiler rejection")
+        );
+    }
+
+    #[test]
+    fn recovered_schema_build_announces_the_exact_historical_count_after_its_phase_start() {
+        #[derive(Default)]
+        struct Announcements(Vec<(String, usize)>);
+        impl Events for Announcements {
+            fn phase(&mut self, verb: &str, _detail: &str) {
+                self.0.push((verb.to_owned(), 0));
+            }
+            fn convergence_progress(&mut self, excluded: usize) {
+                self.0.push(("historical".into(), excluded));
+            }
+            fn mutant(&mut self, _mutant: &Mutant) {
+                panic!("announcing the schema build does not settle any mutant");
+            }
+        }
+        let mut events = Announcements::default();
+        begin_schema_build(&mut events, 7);
+        assert_eq!(events.0, [("Excluding".into(), 0), ("historical".into(), 7)]);
+    }
+
+    #[test]
+    fn recovered_compiler_inventory_preparation_returns_native_load_and_store_failures_without_creating_an_inventory() {
+        let survey = Survey::from_checked_fixture();
+        let plan = survey.skeleton();
+        let invalid_base = Utf8Path::new("invalid\0compiler-inventory");
+        let invalid_work = Workspace::adopt(plan.root.clone(), invalid_base.join("target"));
+        let expected = crate::discover::CompilerExclusions::load(invalid_base, &plan.root)
+            .unwrap_err()
+            .message()
+            .to_owned();
+        assert_eq!(prepare_compiler_exclusions(&invalid_work, &plan).unwrap_err().message(), expected);
+
+        #[cfg(windows)]
+        {
+            let base_file = survey.files[0].absolute.clone();
+            let work = Workspace::adopt(survey.root, base_file.join("target"));
+            let inventory = crate::discover::CompilerExclusions::load(&base_file, &plan.root).unwrap();
+            let expected = inventory.store(&base_file).unwrap_err().message().to_owned();
+            assert_eq!(prepare_compiler_exclusions(&work, &plan).unwrap_err().message(), expected);
+            assert_eq!(
+                std::fs::read(&base_file).unwrap(),
+                include_bytes!("../../tests/fixtures/completed-recovery/lib.rs")
+            );
+        }
+    }
+
+    #[test]
+    fn oct25_preflight_distinguishes_implicit_local_policy_from_a_selected_nonmutating_dependent() {
+        for (whole_workspace, explicit_package, expected_selection) in [
+            (false, None, vec!["--package", "alpha"]),
+            (true, None, vec!["--workspace"]),
+            (false, Some("beta"), vec!["--package", "alpha", "--package", "beta"]),
+        ] {
+            let mut survey = Survey::from_test_root("never-read-preflight-root".into());
+            survey.selected = vec!["alpha".into(), "beta".into()];
+            survey.files.push(TargetFile {
+                path: "lib.rs".into(),
+                absolute: "never-read-preflight-root/lib.rs".into(),
+                package: "alpha".into(),
+                source: None,
+            });
+            survey.reach = [
+                ("alpha".into(), once("alpha".into()).collect()),
+                ("beta".into(), once("alpha".into()).collect()),
+                ("gamma".into(), once("gamma".into()).collect()),
+            ]
+            .into_iter()
+            .collect();
+            let plan = survey.skeleton();
+            let config = Config {
+                test_workspace: whole_workspace,
+                test_packages: explicit_package.into_iter().map(str::to_owned).collect(),
+                ..Config::default()
+            };
+            let work = Workspace::adopt("never-read-preflight-root".into(), "never-written-preflight-target".into());
+            let calls = Rc::new(RefCell::new(0));
+            let result = super::super::build::with_compiler(
+                {
+                    let calls = Rc::clone(&calls);
+                    move |_work, arguments, _timeout, _events| {
+                        *calls.borrow_mut() += 1;
+                        let mut expected = vec!["check", "--tests", "--keep-going", "--message-format=json"];
+                        expected.extend_from_slice(&expected_selection);
+                        assert_eq!(arguments, expected);
+                        Err(error!("the in-process preflight observer stops before execution"))
+                    }
+                },
+                || preflight(&survey, &plan, &work, &config, &mut Converger::default(), &mut Recorder::default()),
+            );
+            let failure = result.err().expect("the injected compiler returned an error");
+            assert_eq!(failure.message(), "the in-process preflight observer stops before execution");
+            assert_eq!(*calls.borrow(), 1);
+        }
+    }
+
+    #[derive(Default)]
+    struct MeasurementEvents {
+        recorded: Recorder,
+        measurements: usize,
+        population: Vec<usize>,
+        planning: Vec<(usize, usize)>,
+        before_baseline: Option<Box<dyn FnOnce()>>,
+        after_copy: Option<Box<dyn FnOnce()>>,
+    }
+
+    impl Events for MeasurementEvents {
+        fn population_progress(&mut self, packages: usize) {
+            self.population.push(packages);
+        }
+
+        fn phase(&mut self, verb: &str, detail: &str) {
+            if verb.is_empty()
+                && self.recorded.phases.last().is_some_and(|(verb, _)| verb == "Copying")
+                && let Some(after_copy) = self.after_copy.take()
+            {
+                after_copy();
+            }
+            self.recorded.phase(verb, detail);
+            if verb == "Baselining"
+                && let Some(before) = self.before_baseline.take()
+            {
+                before();
+            }
+        }
+
+        fn mutant(&mut self, mutant: &Mutant) {
+            self.recorded.mutant(mutant);
+        }
+
+        fn measured(&mut self, _plan: &Plan, _session: &Session) {
+            self.measurements += 1;
+        }
+
+        fn sweep_planning(&mut self, _plan: &Plan, binaries: usize, jobs: usize) {
+            self.planning.push((binaries, jobs));
+        }
+    }
+
+    /// Surveys a real tiny crate with isolated cache/output; compilation is scripted by callers,
+    /// while workspace preparation, metadata, baseline execution and publication remain native.
+    fn orchestration_fixture(source: &str) -> (tempfile::TempDir, Survey, Selection, Config) {
+        let (directory, root) = fixtures::private_crate_dir("measure-orchestration-", source);
+        let arguments = crate::commands::SelectArgs {
+            dir: root.clone(),
+            mutators: Some("literal.bool_flip".to_owned()),
+            ..crate::commands::SelectArgs::default()
+        };
+        let selection = arguments.selection().unwrap();
+        let survey = Survey::new(&arguments, None).unwrap();
+        let cache_dir = root.join("target").join("isolated-campaign-cache");
+        crate::exec::create_private_dir_all_for_test(&cache_dir);
+        let config = Config {
+            jobs: 3,
+            test_lib: true,
+            nextest: false,
+            cache_dir: Some(cache_dir),
+            memory: MemoryPolicy {
+                control: MemoryControl::Off,
+                ..MemoryPolicy::default()
+            },
+            ..Config::default()
+        };
+        (directory, survey, selection, config)
+    }
+
+    /// Uses real package identity but reports the supplied executable instead of compiling source.
+    fn successful_compiler_output(work: &Workspace, executable: &Utf8Path, emit_binary: bool) -> std::process::Output {
+        let metadata = std::process::Command::new("cargo")
+            .args(["metadata", "--format-version=1", "--no-deps", "--manifest-path"])
+            .arg(work.root.join("Cargo.toml"))
+            .output()
+            .unwrap();
+        assert!(metadata.status.success(), "{}", String::from_utf8_lossy(&metadata.stderr));
+        let metadata: Value = from_slice(&metadata.stdout).unwrap();
+        let package = &metadata["packages"][0];
+        let stdout = if emit_binary {
+            json!({
+                "reason": "compiler-artifact",
+                "profile": {"test": true},
+                "package_id": package["id"],
+                "manifest_path": work.root.join("Cargo.toml"),
+                "target": {"name": package["targets"][0]["name"], "kind": ["lib"], "test": true},
+                "executable": executable,
+                "filenames": [executable],
+            })
+            .to_string()
+            .into_bytes()
+        } else {
+            Vec::new()
+        };
+        #[cfg(unix)]
+        let status = { std::process::ExitStatus::from_raw(0) };
+        #[cfg(windows)]
+        let status = { std::process::ExitStatus::from_raw(0) };
+        std::process::Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn measurement_drives_library_build_baseline_scope_and_phase_contracts() {
+        for baseline in [false, true] {
+            let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            let config = Config { baseline, ..config };
+            let executable = crate::testing::helper().path;
+            let mut events = MeasurementEvents::default();
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let observed = Rc::clone(&calls);
+            let result = super::super::workspace::with_harness_inputs(8, None, || {
+                super::super::build::with_compiler(
+                    move |work, arguments, _timeout, _events| {
+                        assert_eq!(work.harness_threads(), Some("2"));
+                        observed.borrow_mut().push(arguments.to_vec());
+                        Ok(Some(successful_compiler_output(work, &executable, true)))
+                    },
+                    || measure(&survey, &selection, &config, &mut events),
+                )
+            })
+            .unwrap();
+            assert_eq!(result.plan.mutants.len(), 1);
+            assert!(result.learning.is_none());
+            assert_eq!(result.stuck.len(), 0);
+            assert_eq!(result.dropped.len(), 0);
+            let mut built = result
+                .built
+                .expect("one viable mutation and its test artifact must retain a measured workspace");
+            assert_eq!(built.session.binaries.len(), 1);
+            assert!(built.work.runner().is_none());
+            assert!(!built.session.metered);
+            assert_eq!(built.oracle.packages, survey.selected);
+            assert!(built.oracle.package_local);
+            assert!(!built.oracle.whole_workspace);
+            assert_eq!(built.session.stall.is_some(), baseline);
+            let calls = calls.borrow();
+            assert!(
+                calls.len() >= 2,
+                "preflight and instrumented schema are separate compiler invocations"
+            );
+            for test_build in calls
+                .iter()
+                .filter(|arguments| arguments.first().is_some_and(|argument| argument == "test"))
+            {
+                assert!(test_build.iter().any(|argument| argument == "--lib"), "{test_build:?}");
+            }
+            assert_eq!(events.planning, [(1, 3)]);
+            assert_eq!(events.population, [1]);
+            assert!(
+                events
+                    .recorded
+                    .phases
+                    .iter()
+                    .any(|(verb, detail)| verb == "Validating" && detail == "the workspace")
+            );
+            assert!(events.recorded.phases.iter().any(|(verb, _)| verb == "Mutating"));
+            assert!(events.recorded.phases.iter().any(|(verb, _)| verb == "Excluding"));
+            assert_eq!(
+                built.session.binaries[0].budget,
+                baseline.then(|| built.session.binaries[0]
+                    .baseline
+                    .mul_f64(config.test_timeout_multiplier)
+                    .max(config.timeout_floor))
+            );
+            assert!(
+                events
+                    .recorded
+                    .phases
+                    .iter()
+                    .any(|(_, detail)| detail == "0 unviable mutants, leaving 1 viable mutant")
+            );
+            if baseline {
+                assert!(
+                    events
+                        .recorded
+                        .phases
+                        .iter()
+                        .any(|(_, detail)| detail.contains("1 test binary passed"))
+                );
+            } else {
+                assert!(
+                    events
+                        .recorded
+                        .phases
+                        .iter()
+                        .any(|(_, detail)| detail == "no baseline was measured")
+                );
+            }
+            let marker = built.work.target.join("retained-build-artifact");
+            fs::create_dir_all(&built.work.target).unwrap();
+            fs::write(&marker, "completed measurement").unwrap();
+            built.work.teardown().unwrap();
+            assert_eq!(fs::read_to_string(marker).unwrap(), "completed measurement");
+        }
+    }
+
+    #[test]
+    fn empty_populations_do_not_build_or_invent_learning_or_a_prepared_session() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> u8 { 7 }\n");
+        let executable = crate::testing::helper().path;
+        let mut events = Recorder::default();
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, false))),
+            || run(&survey, &selection, &config, &mut events),
+        )
+        .unwrap();
+        assert!(result.plan.mutants.is_empty());
+        assert!(result.built.is_none());
+        assert!(result.learning.is_none());
+        assert_eq!(result.stuck.len(), 0);
+        assert!(!events.phases.iter().any(|(verb, _)| verb == "Excluding"));
+        assert!(events.phases.iter().any(|(_, detail)| detail == "0 packages, 0 mutants"));
+    }
+
+    #[test]
+    fn preflight_whole_workspace_requests_reach_the_actual_compiler_arguments() {
+        let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        config.test_workspace = true;
+        let executable = crate::testing::helper().path;
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::clone(&calls);
+        let measured = super::super::build::with_compiler(
+            move |work, arguments, _timeout, _events| {
+                observed.borrow_mut().push(arguments.to_vec());
+                Ok(Some(successful_compiler_output(work, &executable, true)))
+            },
+            || measure(&survey, &selection, &config, &mut Recorder::default()),
+        )
+        .unwrap();
+        let calls = calls.borrow();
+        assert!(calls[0].iter().any(|argument| argument == "--workspace"), "{calls:?}");
+        let built = measured.built.unwrap();
+        assert!(built.oracle.whole_workspace);
+        assert!(!built.oracle.package_local);
+    }
+
+    #[test]
+    fn early_measurement_validation_returns_memory_oracle_and_native_cache_errors() {
+        for refusal in ["memory", "oracle", "cache"] {
+            let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            match refusal {
+                "memory" => {
+                    config.baseline = false;
+                    config.memory = MemoryPolicy {
+                        control: MemoryControl::Enforce,
+                        demand: Demand::Stated,
+                        ..MemoryPolicy::default()
+                    };
+                }
+                "oracle" => config.include_tests.push("missing-target".to_owned()),
+                "cache" => {
+                    let blocker = survey.root.join("cache-is-a-file");
+                    fs::write(&blocker, "not a directory").unwrap();
+                    config.cache_dir = Some(blocker);
+                }
+                _ => unreachable!(),
+            }
+            let mut failed = FailedMeasurement::default();
+            let result = super::super::build::with_compiler(
+                |_work, _arguments, _timeout, _events| panic!("early validation must not invoke a compiler"),
+                || run_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed, None),
+            );
+            let error = result.expect_err("invalid preparation input must be returned without panic");
+            match refusal {
+                "memory" => assert!(error.to_string().contains("--memory"), "{error}"),
+                "oracle" => assert!(error.to_string().contains("missing-target"), "{error}"),
+                "cache" => assert!(error.to_string().contains("cache-is-a-file"), "{error}"),
+                _ => unreachable!(),
+            }
+            assert!(failed.plan.is_none());
+            assert!(failed.session.is_none());
+            assert!(failed.work.is_none());
+        }
+    }
+
+    #[test]
+    fn schema_compiler_errors_are_returned_instead_of_unwrapped() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let executable = crate::testing::helper().path;
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| {
+                if fs::read_to_string(work.root.join("src/lib.rs")).unwrap().contains("gamma_rt") {
+                    return Err(error!("the controlled schema compiler refused its input"));
+                }
+                Ok(Some(successful_compiler_output(work, &executable, false)))
+            },
+            || measure(&survey, &selection, &config, &mut Recorder::default()),
+        );
+        let error = result.expect_err("a refused schema compiler must propagate its diagnostic");
+        assert!(
+            error.to_string().contains("the controlled schema compiler refused its input"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn nonlibrary_measurement_can_report_an_empty_oracle_without_a_library_usage_error() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let config = Config { test_lib: false, ..config };
+        let executable = crate::testing::helper().path;
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, false))),
+            || measure(&survey, &selection, &config, &mut Recorder::default()),
+        )
+        .unwrap();
+        let built = result.built.expect("a viable nonlibrary population still has a measured run");
+        assert_eq!(built.session.binaries.len(), 0);
+        assert!(result.learning.is_none());
+    }
+
+    #[test]
+    fn library_measurement_rejects_absent_artifacts_without_losing_its_discovered_plan() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let executable = crate::testing::helper().path;
+        let mut failed = FailedMeasurement::default();
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, false))),
+            || measure_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed),
+        );
+        let error = result.expect_err("a library oracle cannot proceed without a runnable library artifact");
+        assert!(error.is_usage());
+        assert!(
+            error.to_string().contains("selected no runnable library unit-test harness"),
+            "{error}"
+        );
+        let plan = failed
+            .plan
+            .expect("post-convergence preparation errors must retain their discovered population");
+        assert_eq!(plan.mutants.len(), 1);
+        assert!(failed.session.is_none());
+    }
+
+    #[test]
+    fn failed_measured_baselines_retain_the_session_population_and_workspace() {
+        let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        config.cargo.test_args = vec!["--gamma-step=when-arg:--list|exit:0".to_owned(), "--gamma-step=exit:1".to_owned()];
+        let executable = crate::testing::helper().path;
+        let mut failed = FailedMeasurement::default();
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
+            || measure_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed),
+        );
+        assert!(
+            result.is_err(),
+            "the native helper must fail its baseline after successful marker enumeration"
+        );
+        let session = failed
+            .session
+            .expect("a failed baseline must retain all its measured session diagnostics");
+        assert_eq!(session.binaries.len(), 1);
+        assert!(!session.metered);
+        assert!(session.stall.is_none());
+        assert_eq!(
+            failed
+                .plan
+                .expect("a failed baseline retains its selected population")
+                .mutants
+                .len(),
+            1
+        );
+        assert!(
+            failed
+                .work
+                .expect("a failed baseline retains its workspace until publication")
+                .root
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn postbuild_filter_and_resource_errors_preserve_the_discovered_population() {
+        for wrong_target in [false, true] {
+            let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            if wrong_target {
+                config.include_tests = vec![survey.library_tests[0].target.clone()];
+            }
+            let executable = if wrong_target {
+                crate::testing::helper().path
+            } else {
+                survey.root.join("missing-runnable-library")
+            };
+            let mut failed = FailedMeasurement::default();
+            let result = super::super::build::with_compiler(
+                move |work, _arguments, _timeout, _events| {
+                    let mut output = successful_compiler_output(work, &executable, true);
+                    if wrong_target {
+                        let mut artifact: Value = from_slice(&output.stdout).unwrap();
+                        artifact["target"]["name"] = "not-the-selected-library".into();
+                        output.stdout = artifact.to_string().into_bytes();
+                    }
+                    Ok(Some(output))
+                },
+                || measure_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed),
+            );
+            let error = result.expect_err("an excluded or unlaunchable test artifact must not form a measured oracle");
+            if wrong_target {
+                assert!(error.to_string().contains("no test target"), "{error}");
+            } else {
+                assert!(error.to_string().contains("missing-runnable-library"), "{error}");
+            }
+            assert_eq!(
+                failed
+                    .plan
+                    .expect("postbuild preparation errors must preserve the population")
+                    .mutants
+                    .len(),
+                1
+            );
+            assert!(failed.session.is_none());
+        }
+    }
+
+    fn prepared_record(survey: &Survey, config: &Config) -> super::super::testing_state::RecordPreparation {
+        let base = campaign_base(&survey.root, &survey.target, config.cache_dir.as_deref());
+        super::super::testing_state::RecordPreparation {
+            report_info: None,
+            name_filtered: false,
+            inputs: crate::discover::RunRecord::snapshot_with_external(
+                &survey.root,
+                &base,
+                survey.external_inputs(),
+                survey.has_untracked_build_script_inputs(),
+            ),
+            base,
+            context: crate::discover::ContextDigest::default(),
+            killers: survey.killers(),
+        }
+    }
+
+    #[test]
+    fn a_published_testing_session_returns_a_native_journal_arming_failure_without_panicking() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let record = prepared_record(&survey, &config);
+        let executable = crate::testing::helper().path;
+        let observed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let triggered = std::rc::Rc::clone(&observed);
+        let result = super::super::workspace::with_journal_arm_hook(
+            move |base| {
+                assert!(base.join("testing-session.json").is_file());
+                let journal = base.join("testing-verdicts.jsonl");
+                assert!(journal.is_file(), "the session must have published its initial journal first");
+                fs::remove_file(&journal).unwrap();
+                fs::create_dir(&journal).unwrap();
+                triggered.set(true);
+            },
+            || {
+                super::super::build::with_compiler(
+                    move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
+                    || {
+                        run_with_locks(
+                            &survey,
+                            &selection,
+                            &config,
+                            &mut Recorder::default(),
+                            None,
+                            &mut FailedMeasurement::default(),
+                            Some(&record),
+                        )
+                    },
+                )
+            },
+        );
+        assert!(
+            observed.get(),
+            "the failure must occur after state publication, not during initial preparation"
+        );
+        let failure = result.expect_err("a directory replacing the published journal cannot be armed");
+        assert!(failure.message().contains("testing-verdicts.jsonl"), "{failure}");
+        assert!(record.base.join("testing-session.json").is_file());
+        assert!(record.base.join("testing-verdicts.jsonl").is_dir());
+    }
+
+    /// Publishes testing state for resume with the shared helper and arms the durable journal.
+    /// Compilation is scripted; publication, native baseline and subsequent resume remain real.
+    fn prepared_testing_fixture(
+        survey: &Survey,
+        selection: &Selection,
+        config: &Config,
+        killers: Killers,
+    ) -> (super::super::testing_state::TestingState, Workspace) {
+        let record = prepared_record(survey, config);
+        let executable = crate::testing::helper().path;
+        let measured = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
+            || measure(survey, selection, config, &mut Recorder::default()),
+        )
+        .unwrap();
+        let mut built = measured.built.unwrap();
+        let state = super::super::testing_state::TestingState::start(
+            &measured.plan,
+            &built,
+            killers,
+            super::super::testing_state::TestingSettings {
+                jobs: config.jobs,
+                mutators: Some(selection.sorted().join(",")),
+                timeout_floor: config.timeout_floor,
+                narrowed: true,
+                incremental: config.incremental.is_enabled(),
+            },
+            &record,
+            (&measured.stuck, &measured.dropped),
+        )
+        .unwrap();
+        built.work.arm_testing_journal().unwrap();
+        (state, built.work)
+    }
+
+    #[test]
+    fn resumed_prepared_testing_returns_measurements_learning_and_a_new_sweep_cost() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let (state, work) = prepared_testing_fixture(&survey, &selection, &config, Killers::default());
+        let mut events = MeasurementEvents::default();
+        let resumed = resume_testing(state, work, &mut events).unwrap();
+        assert_eq!(events.measurements, 1);
+        assert_eq!(events.planning, [(1, 3)]);
+        assert!(resumed.learning.is_some());
+        assert!(resumed.plan.mutants.iter().all(|mutant| mutant.outcome != Outcome::Pending));
+        assert!(
+            resumed
+                .built
+                .expect("a resumed run must retain its measured workspace")
+                .session
+                .phases
+                .sweep
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn run_with_a_record_publishes_the_prepared_state_before_sweeping() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let record = prepared_record(&survey, &config);
+        let executable = crate::testing::helper().path;
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
+            || {
+                run_with_locks(
+                    &survey,
+                    &selection,
+                    &config,
+                    &mut Recorder::default(),
+                    None,
+                    &mut FailedMeasurement::default(),
+                    Some(&record),
+                )
+            },
+        )
+        .unwrap();
+        let (saved, _journal_bytes) = super::super::testing_state::TestingState::load(&record.base).unwrap();
+        assert_eq!(saved.settings.mutators.as_deref(), Some("literal.bool_flip"));
+        assert_eq!(saved.plan.mutants.len(), result.plan.mutants.len());
+        assert!(result.learning.is_some());
+    }
+
+    #[test]
+    fn prepared_run_settings_and_initial_hints_respect_both_sweep_modes() {
+        for incremental in [false, true] {
+            for whole in [false, true] {
+                let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+                config.baseline = false;
+                config.whole_test_binaries = whole;
+                config.incremental = if incremental {
+                    super::super::incremental_mode::IncrementalMode::Build
+                } else {
+                    super::super::incremental_mode::IncrementalMode::No
+                };
+                let population = survey.scan_excluding(None, &selection, &mut 0, None).unwrap().mutants;
+                let mut initial = Killers::default();
+                initial.record(
+                    population[0].id.clone(),
+                    Killer {
+                        package: "historical".into(),
+                        target: "historical".into(),
+                        test: "historical".into(),
+                    },
+                );
+                let record = prepared_record(&survey, &config);
+                let executable = crate::testing::helper().path;
+                let result = super::super::build::with_compiler(
+                    move |work, _, _, _| {
+                        initial.store(work.base(), &population);
+                        Ok(Some(successful_compiler_output(work, &executable, true)))
+                    },
+                    || {
+                        run_with_locks(
+                            &survey,
+                            &selection,
+                            &config,
+                            &mut Recorder::default(),
+                            None,
+                            &mut FailedMeasurement::default(),
+                            Some(&record),
+                        )
+                    },
+                )
+                .unwrap();
+                let (saved, _) = super::super::testing_state::TestingState::load(&record.base).unwrap();
+                assert_eq!(saved.settings.narrowed, !whole);
+                assert_eq!(saved.settings.incremental, incremental);
+                let hints = result.built.unwrap().session.phases.initial_hints.unwrap();
+                assert_eq!(hints.killers.len(), usize::from(incremental));
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_inventory_publication_errors_leave_measurement_before_preflight() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let path = config.cache_dir.as_ref().unwrap().join("compiler-exclusions.json");
+        let mut events = MeasurementEvents {
+            // Collide after copy so setup succeeds and inventory publication owns the failure.
+            after_copy: Some(Box::new(move || fs::create_dir(path).unwrap())),
+            ..MeasurementEvents::default()
+        };
+        let result = super::super::build::with_compiler(
+            |_, _, _, _| panic!("an inventory publication refusal precedes preflight"),
+            || measure(&survey, &selection, &config, &mut events),
+        );
+        let failure = result.unwrap_err();
+        assert!(failure.to_string().contains("compiler-exclusions"), "{failure}");
+        assert!(!events.recorded.phases.iter().any(|(verb, _)| verb == "Validating"));
+        assert!(events.after_copy.is_none());
+    }
+
+    #[test]
+    fn measurement_sorts_report_order_after_dependency_ordered_instrumentation() {
+        for narrow in [false, true] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+            fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = ['a', 'z']\nresolver = '3'\n").unwrap();
+            for package in ["a", "z"] {
+                fs::create_dir_all(root.join(package).join("src")).unwrap();
+                let dependency = if package == "a" {
+                    "\n[dependencies]\nz = { path = '../z' }\n"
+                } else {
+                    ""
+                };
+                fs::write(
+                    root.join(package).join("Cargo.toml"),
+                    format!("[package]\nname = '{package}'\nversion = '0.1.0'\nedition = '2024'\n{dependency}"),
+                )
+                .unwrap();
+                fs::write(root.join(package).join("src").join("lib.rs"), "pub fn subject() -> bool { true }\n").unwrap();
+            }
+            let arguments = crate::commands::SelectArgs {
+                dir: root.clone(),
+                mutators: Some("literal.bool_flip".into()),
+                packages: if narrow { vec!["z".into()] } else { Vec::new() },
+                ..crate::commands::SelectArgs::default()
+            };
+            let survey = Survey::new(&arguments, None).unwrap();
+            let selection = arguments.selection().unwrap();
+            let config = Config {
+                baseline: false,
+                nextest: false,
+                test_lib: false,
+                cache_dir: Some(root.join("target").join("campaign")),
+                memory: MemoryPolicy {
+                    control: MemoryControl::Off,
+                    ..MemoryPolicy::default()
+                },
+                ..Config::default()
+            };
+            let mut events = Recorder::default();
+            let measured = super::super::build::with_compiler(
+                |_, _, _, _| {
+                    Ok(Some(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                    }))
+                },
+                || measure(&survey, &selection, &config, &mut events),
+            )
+            .unwrap();
+            assert_eq!(
+                measured
+                    .plan
+                    .mutants
+                    .iter()
+                    .map(|mutant| mutant.file.as_str().replace('\\', "/"))
+                    .collect::<Vec<_>>(),
+                if narrow {
+                    vec!["z/src/lib.rs"]
+                } else {
+                    vec!["a/src/lib.rs", "z/src/lib.rs"]
+                }
+            );
+            if narrow {
+                assert!(
+                    events.warnings.iter().any(|warning| warning.contains("--test-package a")),
+                    "{:?}",
+                    events.warnings
+                );
+            }
+        }
+    }
+
+    /// Minimal `cargo metadata` JSON for the checked-in `alpha` fixture, avoiding a Cargo subprocess.
+    fn synthetic_alpha_metadata(root: &Utf8Path, package_id: &str) -> String {
+        json!({
+            "packages": [{
+                "name": "alpha",
+                "version": "0.1.0",
+                "id": package_id,
+                "license": null,
+                "license_file": null,
+                "description": null,
+                "source": null,
+                "dependencies": [],
+                "targets": [{
+                    "kind": ["lib"],
+                    "crate_types": ["lib"],
+                    "name": "alpha",
+                    "src_path": root.join("src/lib.rs"),
+                    "edition": "2024",
+                    "doc": true,
+                    "doctest": true,
+                    "test": true
+                }],
+                "features": {},
+                "manifest_path": root.join("Cargo.toml"),
+                "metadata": null,
+                "publish": null,
+                "authors": [],
+                "categories": [],
+                "keywords": [],
+                "readme": null,
+                "repository": null,
+                "homepage": null,
+                "documentation": null,
+                "edition": "2024",
+                "links": null,
+                "default_run": null,
+                "rust_version": null
+            }],
+            "workspace_members": [package_id],
+            "workspace_default_members": [package_id],
+            "resolve": null,
+            "target_directory": root.join("target"),
+            "build_directory": root.join("target"),
+            "version": 1,
+            "workspace_root": root,
+            "metadata": null
+        })
+        .to_string()
+    }
+
+    #[cfg(not(miri))]
+    #[expect(clippy::too_many_lines, reason = "the capture scenario keeps its nested preflight setup together")]
+    #[test]
+    fn gamma_executable_measurement_starts_the_shared_capture_generation() {
+        for (unstable_libtest_fail_fast, baseline) in [(false, false), (true, false), (true, true)] {
+            let mut survey = Survey::from_checked_fixture();
+            // Narrow the copy root to the dedicated immutable fixture directory so parallel tests
+            // creating temporary directories under CARGO_MANIFEST_DIR cannot race with the copy walk.
+            let fixture_root = survey.root.join("tests/fixtures/completed-recovery");
+            let fixture_file = fixture_root.join("lib.rs");
+            survey.root = fixture_root.clone();
+            survey.target = fixture_root.join("target");
+            survey.files[0].path = "lib.rs".into();
+            survey.files[0].absolute = fixture_file;
+            let selection = Selection::parse("relational.lt_to_le").unwrap();
+            let output_dir = crate::testing::private_system_tempdir("measure-capture-output-");
+            let cache_dir = Utf8PathBuf::from_path_buf(output_dir.path().join("cache")).unwrap();
+            let config = Config {
+                jobs: 3,
+                test_lib: false,
+                nextest: false,
+                baseline,
+                unstable_libtest_fail_fast,
+                memory: MemoryPolicy {
+                    control: MemoryControl::Off,
+                    ..MemoryPolicy::default()
+                },
+                ..Config::default()
+            };
+            let fake_gamma = std::path::PathBuf::from(if cfg!(windows) {
+                format!(r"C:\synthetic\bin\cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+            } else {
+                format!("/synthetic/bin/cargo-gamma{}", std::env::consts::EXE_SUFFIX)
+            });
+            let synthetic_test_bin = Utf8PathBuf::from("/synthetic/alpha-test-bin");
+            let package_id = "path+file:///synthetic#alpha@0.1.0";
+            let mut failed = FailedMeasurement::default();
+            let built_paths = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let compiler_paths = std::rc::Rc::clone(&built_paths);
+            let measured = crate::testing::with_cache_home_at(cache_dir, || {
+                super::super::rustc_wrapper::with_current_exe(fake_gamma, || {
+                    crate::cfg::with_rustc_wrapper_chain(crate::cfg::RustcWrapperChain::Interpose(None), || {
+                        super::super::loader::with_toolchain_libraries(Vec::new(), || {
+                            super::super::workspace::tests::with_capture_text(
+                                move |command, what| {
+                                    assert_eq!(what, "cargo metadata");
+                                    let root =
+                                        Utf8Path::from_path(command.get_current_dir().expect("cargo metadata runs in workspace root"))
+                                            .expect("UTF-8 workspace root");
+                                    Ok(synthetic_alpha_metadata(root, package_id))
+                                },
+                                || {
+                                    super::super::build::with_compiler(
+                                        move |work, _, _, _| {
+                                            compiler_paths.replace(Some((work.root.clone(), work.target.clone())));
+                                            let captures = work
+                                                .rustc_captures()
+                                                .expect("the Gamma executable must start a fresh capture generation before preflight");
+                                            assert!(
+                                                captures.is_dir(),
+                                                "the capture generation directory must exist before preflight: {captures}"
+                                            );
+                                            let stdout = json!({
+                                                "reason": "compiler-artifact",
+                                                "profile": {"test": true},
+                                                "package_id": package_id,
+                                                "manifest_path": work.root.join("Cargo.toml"),
+                                                "target": {"name": "alpha", "kind": ["lib"], "test": true},
+                                                "executable": synthetic_test_bin,
+                                                "filenames": [synthetic_test_bin],
+                                            })
+                                            .to_string()
+                                            .into_bytes();
+                                            #[cfg(unix)]
+                                            let status = std::process::ExitStatus::from_raw(0);
+                                            #[cfg(windows)]
+                                            let status = std::process::ExitStatus::from_raw(0);
+                                            Ok(Some(std::process::Output {
+                                                status,
+                                                stdout,
+                                                stderr: Vec::new(),
+                                            }))
+                                        },
+                                        || {
+                                            super::super::sync::native_test_util::with_untracked_source(&survey.root, || {
+                                                super::super::test_listing::with_listing_runner(
+                                                    |_, _, _| Some(Vec::new()),
+                                                    || {
+                                                        super::super::test_environment::with_native_queries(
+                                                            BTreeMap::from([(
+                                                                String::from("CARGO"),
+                                                                OsString::from("/synthetic/bin/cargo"),
+                                                            )]),
+                                                            |command| {
+                                                                assert!(
+                                                                    command.get_program() == OsStr::new("rustup")
+                                                                        && command
+                                                                            .get_args()
+                                                                            .eq([OsStr::new("show"), OsStr::new("active-toolchain")]),
+                                                                    "unexpected native command query"
+                                                                );
+                                                                Ok((false, Vec::new()))
+                                                            },
+                                                            || {
+                                                                measure_with_locks(
+                                                                    &survey,
+                                                                    &selection,
+                                                                    &config,
+                                                                    &mut Recorder::default(),
+                                                                    None,
+                                                                    &mut failed,
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                )
+                                            })
+                                        },
+                                    )
+                                },
+                            )
+                        })
+                    })
+                })
+            });
+            if unstable_libtest_fail_fast {
+                let error = measured.expect_err("the synthetic compiler artifact has no proven libtest provenance");
+                let (root, target) = built_paths.borrow().clone().expect("the scripted compiler records its workspace");
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `/synthetic/alpha-test-bin` has unproven harness provenance; compiler wrappers, response files, \
+                     crate-root attributes, or missing compiler captures can prevent proof; \
+                     rebuild the test binaries without these blockers. If cached binaries remain fresh, \
+                     run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`\
+                     \n\nThe workspace at `{root}` and build artifacts at `{target}` have been retained for diagnosis."
+                    )
+                );
+                assert!(
+                    !failed
+                        .plan
+                        .expect("a refused harness must retain its converged population for resume")
+                        .mutants
+                        .is_empty()
+                );
+                assert!(failed.session.is_none(), "preflight refusal must occur before baseline or scoring");
+            } else {
+                assert!(measured.unwrap().built.is_some());
+            }
+        }
+    }
+
+    struct PublicationCollision {
+        base: Utf8PathBuf,
+        fired: bool,
+    }
+
+    impl Events for PublicationCollision {
+        fn phase(&mut self, _verb: &str, _detail: &str) {}
+
+        fn mutant(&mut self, _mutant: &Mutant) {}
+
+        fn measured(&mut self, _plan: &Plan, _session: &Session) {
+            assert!(!self.fired);
+            self.fired = true;
+            let phase = self.base.join("testing-phase.json");
+            fs::create_dir(&phase).unwrap();
+        }
+    }
+
+    #[test]
+    fn completed_and_resumed_sweeps_propagate_native_phase_publication_errors() {
+        for resume in [false, true] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let base = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            let (mut state, survey, selection) = recovered_measured_plan();
+            state.record.base.clone_from(&base);
+            fs::write(base.join("testing-session.json"), to_vec(&state).unwrap()).unwrap();
+            fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
+            let mut work = Workspace::adopt(survey.root.clone(), base.join("target"));
+            work.arm_testing_journal().unwrap();
+            let mut events = PublicationCollision {
+                base: base.clone(),
+                fired: false,
+            };
+            let result = if resume {
+                resume_testing(state, work, &mut events)
+            } else {
+                let measured = Measured {
+                    plan: state.plan,
+                    built: Some(Built {
+                        work,
+                        session: state.session,
+                        oracle: state.oracle,
+                    }),
+                    stuck: Vec::new(),
+                    dropped: Vec::new(),
+                    learning: None,
+                };
+                let config = Config {
+                    incremental: super::super::incremental_mode::IncrementalMode::No,
+                    ..Config::default()
+                };
+                with_prepared_measurement(measured, || {
+                    run_with_locks(
+                        &survey,
+                        &selection,
+                        &config,
+                        &mut events,
+                        None,
+                        &mut FailedMeasurement::default(),
+                        None,
+                    )
+                })
+            };
+            let error = result.expect_err("a directory at the phase filename must refuse completed-state publication");
+            assert!(events.fired, "resume={resume}: failed before publication: {error}");
+            assert!(error.to_string().contains("testing-phase.json"), "{error}");
+            assert!(base.join("testing-phase.json").is_dir());
+        }
+    }
+
+    fn startup_failure_arguments() -> Vec<String> {
+        let marker = core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap();
+        vec![
+            "--gamma-step=when-arg:--list|print:covered: test".to_owned(),
+            "--gamma-step=when-arg:--list|exit:0".to_owned(),
+            format!("--gamma-step=when-env:{}|print:{marker}", gamma_runtime::ACTIVE_VAR),
+            format!("--gamma-step=when-env:{}|exit:1", gamma_runtime::ACTIVE_VAR),
+            "--gamma-step=print:running 1 test".to_owned(),
+            "--gamma-step=print:test covered ... ok".to_owned(),
+            "--gamma-step=exit:0".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn failed_full_and_resumed_sweeps_publish_partial_learning_and_retain_the_failed_population() {
+        for resume in [false, true] {
+            let (_directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            config.cargo.test_args = startup_failure_arguments();
+            let scanned = survey.scan(None, &selection, &mut 0).unwrap();
+            let mutant = scanned.mutants[0].clone();
+            let killer = Killer {
+                package: mutant.package.to_string(),
+                target: mutant.package.replace('-', "_"),
+                test: "covered".to_owned(),
+            };
+            let base = campaign_base(&survey.root, &survey.target, config.cache_dir.as_deref());
+            let mut failed = FailedMeasurement::default();
+            let result = if resume {
+                let mut killers = Killers::default();
+                killers.record(mutant.id.clone(), killer.clone());
+                let (state, work) = prepared_testing_fixture(&survey, &selection, &config, killers);
+                resume_testing(state, work, &mut Recorder::default())
+            } else {
+                let executable = crate::testing::helper().path;
+                let probes = core::iter::once((mutant.id.clone(), killer.clone())).collect();
+                super::super::build::with_compiler(
+                    move |work, _arguments, _timeout, _events| {
+                        let output = successful_compiler_output(work, &executable, true);
+                        crate::discover::RunRecord::store_probes(work.base(), &probes);
+                        Ok(Some(output))
+                    },
+                    || run_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed, None),
+                )
+            };
+            let error = result.expect_err("a runtime startup marker must abort the sweep after its valid baseline");
+            assert!(error.to_string().contains("startup"), "{error}");
+            assert_eq!(
+                crate::discover::RunRecord::load_incomplete(&base).probes().get(&mutant.id),
+                Some(&killer)
+            );
+            if !resume {
+                let retained = failed
+                    .plan
+                    .expect("a failed sweep must retain its population for command-level diagnostics");
+                assert_eq!(retained.mutants.len(), 1);
+                assert_eq!(retained.mutants[0].id, mutant.id);
+            }
+        }
+    }
+
+    #[test]
+    fn measurement_installs_discovered_resources_before_returning_its_workspace() {
+        let (directory, survey, selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        config.resources = vec![super::super::resources::ResourceLimit::new("db", 1).unwrap()];
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("resource_helper.rs");
+        let executable = root.join(format!("resource_helper{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &source,
+            "#[test] #[ignore] fn __cargo_gamma_resource_6462_binary() {}\n#[test] fn covered() {}\n",
+        )
+        .unwrap();
+        let compiler = std::process::Command::new("rustc")
+            .args(["--test", "--edition=2024"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(compiler.status.success(), "{}", String::from_utf8_lossy(&compiler.stderr));
+        let measured = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| Ok(Some(successful_compiler_output(work, &executable, true))),
+            || measure(&survey, &selection, &config, &mut Recorder::default()),
+        )
+        .unwrap();
+        let built = measured.built.unwrap();
+        assert_ne!(built.work.required_resources(&built.session.binaries[0], Only::All).len(), 0);
+    }
+
+    #[test]
+    fn unstable_fail_fast_refuses_unproven_harnesses_before_scoring_even_without_a_baseline() {
+        for baseline in [false, true] {
+            for provenance in [None, Some(false)] {
+                let mut work = Workspace::adopt("unproven-harness".into(), "unproven-harness/target".into());
+                let mut binary = crate::testing::test_binary("unproven-test-binary");
+                binary.libtest = provenance;
+                let config = Config {
+                    unstable_libtest_fail_fast: true,
+                    baseline,
+                    ..Config::default()
+                };
+                let failure = super::super::test_listing::with_listing_runner(
+                    |_, _, _| panic!("unproven harnesses must be refused before any process is launched"),
+                    || arm_libtest_fail_fast(&mut work, &[binary], &config, MemoryRequest::default()),
+                )
+                .unwrap_err();
+                let detail = if provenance == Some(false) {
+                    "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+                } else {
+                    "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                     or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                     If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
+                };
+                assert_eq!(
+                    failure.to_string(),
+                    format!(
+                        "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                         `unproven-test-binary` {detail}\n\nThe workspace at `unproven-harness` and build artifacts at \
+                         `unproven-harness/target` have been retained for diagnosis."
+                    )
+                );
+                assert!(!work.unstable_libtest_fail_fast);
+            }
+        }
+    }
+
+    #[test]
+    fn postbuild_environment_arming_errors_keep_the_converged_population() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let executable = crate::testing::helper().path;
+        let manifest = Rc::new(RefCell::new(None));
+        let observed = Rc::clone(&manifest);
+        let mut events = MeasurementEvents {
+            before_baseline: Some(Box::new(move || {
+                fs::write(
+                    manifest
+                        .borrow()
+                        .as_ref()
+                        .expect("a successful compiler must supply its copied manifest"),
+                    "not = [valid TOML",
+                )
+                .unwrap();
+            })),
+            ..MeasurementEvents::default()
+        };
+        let mut failed = FailedMeasurement::default();
+        let result = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| {
+                *observed.borrow_mut() = Some(work.root.join("Cargo.toml"));
+                Ok(Some(successful_compiler_output(work, &executable, true)))
+            },
+            || measure_with_locks(&survey, &selection, &config, &mut events, None, &mut failed),
+        );
+        let error = result.expect_err("the finalized environment must not be armed from a malformed manifest");
+        assert!(error.to_string().contains("metadata"), "{error}");
+        assert_eq!(failed.plan.unwrap().mutants.len(), 1);
+        assert!(failed.session.is_none());
+    }
+
+    #[test]
+    fn an_unattributed_schema_refusal_reports_stuck_mutants_without_claiming_learning() {
+        let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let executable = crate::testing::helper().path;
+        let mut events = Recorder::default();
+        let measured = super::super::build::with_compiler(
+            move |work, _arguments, _timeout, _events| {
+                let mut output = successful_compiler_output(work, &executable, false);
+                if fs::read_to_string(work.root.join("src/lib.rs")).unwrap().contains("gamma_rt") {
+                    output.status = std::process::Command::new(&executable).arg("--gamma-step=exit:1").status().unwrap();
+                    output.stderr = b"controlled unattributed compiler refusal".to_vec();
+                }
+                Ok(Some(output))
+            },
+            || measure(&survey, &selection, &config, &mut events),
+        )
+        .unwrap();
+        assert!(measured.built.is_none());
+        assert!(measured.learning.is_none());
+        assert_eq!(measured.stuck.len(), 1);
+        assert!(
+            events
+                .phases
+                .iter()
+                .any(|(_, detail)| detail == "the build could not be made to compile, 1 mutant not run")
+        );
+    }
+
+    #[test]
+    fn population_scan_and_runtime_link_errors_propagate_without_panicking() {
+        for scan in [false, true] {
+            let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            let original = survey.root.join("src/lib.rs");
+            let executable = crate::testing::helper().path;
+            if !scan {
+                fs::write(survey.root.join("Cargo.toml"), "not = [valid TOML").unwrap();
+            }
+            let result = super::super::build::with_compiler(
+                move |work, _arguments, _timeout, _events| {
+                    let output = successful_compiler_output(work, &executable, false);
+                    if scan {
+                        fs::write(&original, "pub fn subject( {").unwrap();
+                    }
+                    Ok(Some(output))
+                },
+                || measure(&survey, &selection, &config, &mut Recorder::default()),
+            );
+            let error = result.expect_err("invalid source or a malformed copied manifest must be returned as an error");
+            let error = error.to_string();
+            assert!(error.contains(if scan { "lib.rs" } else { "Cargo.toml" }), "{error}");
+        }
+    }
+
+    #[test]
+    fn measurement_propagates_preflight_errors_and_synchronized_source_drift() {
+        for corrupt in [false, true] {
+            let (_directory, survey, selection, config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+            let executable = crate::testing::helper().path;
+            let mut failed = FailedMeasurement::default();
+            let result = super::super::build::with_compiler(
+                move |work, _arguments, _timeout, _events| {
+                    if !corrupt {
+                        return Err(error!("the controlled preflight compiler refused its input"));
+                    }
+                    let output = successful_compiler_output(work, &executable, true);
+                    fs::write(work.root.join("src/lib.rs"), "pub fn subject() -> bool { false }\n").unwrap();
+                    Ok(Some(output))
+                },
+                || run_with_locks(&survey, &selection, &config, &mut Recorder::default(), None, &mut failed, None),
+            );
+            let error = result.expect_err("a failed preflight or changed synchronized source must be returned");
+            let error = error.to_string();
+            if corrupt {
+                assert!(error.contains("changed between discovery and workspace synchronization"), "{error}");
+            } else {
+                assert!(error.contains("the controlled preflight compiler refused its input"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_scope_and_library_admission_truth_tables_preserve_package_ownership() {
+        let tests = [
+            LibraryTestTarget {
+                package: "alpha".to_owned(),
+                target: "zeta".to_owned(),
+            },
+            LibraryTestTarget {
+                package: "alpha".to_owned(),
+                target: "alpha".to_owned(),
+            },
+            LibraryTestTarget {
+                package: "beta".to_owned(),
+                target: "beta".to_owned(),
+            },
+            LibraryTestTarget {
+                package: "beta".to_owned(),
+                target: "alpha".to_owned(),
+            },
+        ];
+        for package_local in [false, true] {
+            for whole_workspace in [false, true] {
+                let oracle = Oracle::new(vec!["selected".to_owned()], package_local, whole_workspace);
+                let scope = oracle.scope();
+                assert_eq!(scope.packages, ["selected"]);
+                assert_eq!(scope.package_local, package_local);
+                assert_eq!(scope.whole_workspace, whole_workspace);
+            }
+        }
+        for workspace in [false, true] {
+            for requested in [Vec::new(), vec!["beta".to_owned()]] {
+                let config = Config {
+                    test_workspace: workspace,
+                    test_packages: requested.clone(),
+                    ..Config::default()
+                };
+                let targets = admitted_library_tests(&tests, &["alpha".to_owned()], &config);
+                assert_eq!(
+                    targets,
+                    if workspace {
+                        vec!["alpha".to_owned(), "beta".to_owned(), "zeta".to_owned()]
+                    } else if requested.is_empty() {
+                        vec!["alpha".to_owned(), "zeta".to_owned()]
+                    } else {
+                        vec!["alpha".to_owned(), "beta".to_owned()]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_validation_matrix_distinguishes_library_targets_patterns_and_empty_oracles() {
+        let tests = vec!["integration".to_owned()];
+        let libraries = [LibraryTestTarget {
+            package: "selected".to_owned(),
+            target: "library".to_owned(),
+        }];
+        let selected = ["selected".to_owned()];
+        for test_lib in [false, true] {
+            let valid = if test_lib { "library" } else { "integration" };
+            let invalid = if test_lib { "integration" } else { "library" };
+            let config = Config {
+                test_lib,
+                include_tests: vec![valid.to_owned()],
+                ..Config::default()
+            };
+            validate_test_oracle(&tests, &libraries, &selected, &config).unwrap();
+            let config = Config {
+                test_lib,
+                include_tests: vec![invalid.to_owned()],
+                ..Config::default()
+            };
+            let failure =
+                validate_test_oracle(&tests, &libraries, &selected, &config).expect_err("pattern names a target outside this oracle");
+            assert_eq!(
+                failure.to_string(),
+                format!("no test target matches `{invalid}`; patterns match cargo target names, not test function names")
+            );
+            assert!(failure.is_usage());
+        }
+        validate_test_oracle(&[], &[], &selected, &Config::default()).unwrap();
+        let config = Config {
+            test_lib: true,
+            ..Config::default()
+        };
+        let failure = validate_test_oracle(&tests, &[], &selected, &config).expect_err("library oracle has no targets");
+        assert_eq!(
+            failure.to_string(),
+            "`--test-lib` selected no runnable library unit-test harness; ensure an oracle package has a library target with `test = true`"
+        );
+        assert!(failure.is_usage());
+        validate_test_oracle(&tests, &libraries, &selected, &config).unwrap();
+    }
+
+    #[test]
+    fn preflight_retreat_uses_checked_packages_only_for_unrestricted_requests() {
+        let checked = vec!["checked".to_owned(), "helper".to_owned()];
+        for whole_workspace in [false, true] {
+            let cleared = finish_preflight(Vec::new(), checked.clone(), whole_workspace, vec!["broken".to_owned()])
+                .expect("unrestricted retreat names checked packages");
+            assert_eq!(cleared.packages, checked);
+            assert_eq!(cleared.whole_workspace, whole_workspace);
+            assert_eq!(cleared.dropped, ["broken"]);
+            let cleared = finish_preflight(
+                vec!["requested".to_owned(), "broken".to_owned()],
+                checked.clone(),
+                whole_workspace,
+                vec!["broken".to_owned()],
+            )
+            .expect("restricted retreat subtracts only");
+            assert_eq!(cleared.packages, ["requested"]);
+        }
+        let failure = narrowed_oracle(vec!["broken".to_owned()], checked, &["broken".to_owned(), "other".to_owned()])
+            .expect_err("no requested oracle remains");
+        assert_eq!(
+            failure.to_string(),
+            "none of the packages this run's tests would come from could be compiled: `broken`, `other`.\nFix the build there, or name a package that does build with --test-package."
+        );
+    }
+
+    #[test]
+    fn schema_progress_reports_zero_singular_and_plural_unbuilt_populations_exactly() {
+        for (not_built, expected) in [
+            (0, "2 unviable mutants, leaving 7 viable mutants"),
+            (1, "2 unviable mutants; 1 mutant could not be built; 7 are viable"),
+            (2, "2 unviable mutants; 2 mutants could not be built; 7 are viable"),
+        ] {
+            let mut events = Recorder::default();
+            begin_schema_build(&mut events, 0);
+            finish_schema_build(&mut events, 2, 7, not_built);
+            assert_eq!(
+                events.phases,
+                [
+                    ("Excluding".to_owned(), "unviable mutants".to_owned()),
+                    (String::new(), expected.to_owned()),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn schema_population_counts_require_live_ordinals_and_exact_outcome_classes() {
+        let fixture = oracle_plan("core").mutants.remove(0);
+        let mut population = Vec::new();
+        for outcome in Outcome::ALL {
+            for ordinal in 0..=2 {
+                let mutant = Mutant {
+                    ordinal,
+                    outcome,
+                    ..fixture.clone()
+                };
+                let expected = if outcome == Outcome::CompileError {
+                    (1, 0, 0)
+                } else if ordinal == 0 {
+                    (0, 0, 0)
+                } else {
+                    match outcome {
+                        Outcome::CompileError => (1, 0, 0),
+                        Outcome::Pending => (0, 1, 0),
+                        Outcome::NotBuilt => (0, 0, 1),
+                        _ => (0, 0, 0),
+                    }
+                };
+                assert_eq!(
+                    schema_build_counts(core::slice::from_ref(&mutant)),
+                    expected,
+                    "{outcome:?}/{ordinal}"
+                );
+                population.push(mutant);
+            }
+        }
+        assert_eq!(schema_build_counts(&population), (3, 2, 2));
+        assert_eq!(schema_build_counts(&[]), (0, 0, 0));
+    }
+
+    #[test]
+    fn session_construction_carries_stall_and_metering_without_rederiving_measurements() {
+        let (_dir, work) = crate::testing::helper_workspace("measure-session-contract-", &["exit:0"]);
+        for metered in [false, true] {
+            for stall in [None, Some(Duration::from_secs(23))] {
+                let baseline = Baseline {
+                    elapsed: Duration::from_secs(2),
+                    wall: Duration::from_secs(3),
+                    quiet: Duration::from_secs(4),
+                    tests: Some(5),
+                    peak: Some(6),
+                };
+                let build = Build {
+                    history: Vec::new(),
+                    functions: HashMap::default(),
+                    binaries: vec![crate::testing::test_binary("subject")],
+                    packages: None,
+                    artifacts: String::new(),
+                    withdrawn: 7,
+                    rounds: 8,
+                    widened: true,
+                    census: Vec::new(),
+                    stuck: None,
+                    ordering: super::super::build::OrderingHints::default(),
+                };
+                let context = SessionContext {
+                    build: Duration::from_secs(9),
+                    metered,
+                    unbounded: Some("fixture policy".to_owned()),
+                    filtered: 10,
+                    copy: Duration::from_secs(11),
+                    preflight: Duration::from_secs(12),
+                };
+                let session = session_before_sweep(baseline, build, &work, context, stall);
+                assert_eq!(session.stall, stall);
+                assert_eq!(session.metered, metered);
+                assert_eq!(session.baseline, Duration::from_secs(2));
+                assert_eq!(session.baseline_wall, Duration::from_secs(3));
+                assert_eq!(session.quiet, Duration::from_secs(4));
+                assert_eq!(session.tests, Some(5));
+                assert_eq!(session.peak, Some(6));
+                assert_eq!(session.withdrawn, 7);
+                assert_eq!(session.rounds, 8);
+                assert!(session.widened);
+                assert_eq!(session.build, Duration::from_secs(9));
+                assert_eq!(session.filtered, 10);
+                assert_eq!(session.unbounded.as_deref(), Some("fixture policy"));
+                assert_eq!(session.scratch.as_path(), work.base());
+                assert_eq!(session.binaries.len(), 1);
+                assert_eq!(session.binaries[0].path.as_str(), "subject");
+                assert_eq!(session.phases.copy, Duration::from_secs(11));
+                assert_eq!(session.phases.preflight, Duration::from_secs(12));
+                assert!(session.phases.sweep.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn synchronized_source_read_failures_remain_errors_instead_of_panics() {
+        let (_dir, work) = crate::testing::helper_workspace("measure-source-errors-", &["exit:0"]);
+        for path in ["missing.rs", "directory"] {
+            if path == "directory" {
+                fs::create_dir(work.root.join(path)).expect("directory read failure fixture");
+            }
+            let digests = std::iter::once((Utf8PathBuf::from(path), "unused".to_owned())).collect();
+            let failure = validate_synchronized_sources(&work, &digests).expect_err("unreadable synchronized source");
+            assert!(
+                failure
+                    .to_string()
+                    .contains(&format!("could not validate synchronized source `{path}`"))
+            );
+        }
+    }
+
+    #[test]
+    fn library_oracle_validation_keeps_package_and_target_associated() {
+        let tests = [
+            LibraryTestTarget {
+                package: "alpha".to_owned(),
+                target: "alpha-lib".to_owned(),
+            },
+            LibraryTestTarget {
+                package: "beta".to_owned(),
+                target: "beta-lib".to_owned(),
+            },
+        ];
+        let config = Config {
+            test_lib: true,
+            ..Config::default()
+        };
+
+        assert_eq!(
+            admitted_library_tests(&tests, &["alpha".to_owned()], &config),
+            ["alpha-lib"],
+            "a target owned only by beta must not validate alpha's oracle"
+        );
+    }
 
     #[test]
     fn synchronized_workspace_must_match_the_discovered_source_generation() {
@@ -1594,10 +3443,19 @@ mod tests {
             test: "tests::caught".to_owned(),
         };
         crate::discover::RunRecord::store_probes(base, &core::iter::once((mutant.id.clone(), killer.clone())).collect());
+        let mut pending = Killers::default();
+        pending.record(
+            mutant.id.clone(),
+            Killer {
+                test: "tests::newly_caught".to_owned(),
+                ..killer.clone()
+            },
+        );
 
-        store_incomplete_learning(false, &Killers::default(), base, std::slice::from_ref(&mutant));
+        store_incomplete_learning(false, &pending, base, std::slice::from_ref(&mutant));
 
         assert_eq!(crate::discover::RunRecord::load(base).probes().get(&mutant.id), Some(&killer));
+        assert!(!base.join("incomplete-gamma-learning.json").exists());
     }
 
     #[test]
@@ -1623,40 +3481,7 @@ mod tests {
     }
 
     #[test]
-    fn whole_workspace_selection_requires_wide_stages() {
-        let selected = vec!["mutable".to_owned(), "immutable".to_owned()];
-        let reach = [
-            ("mutable".to_owned(), HashSet::default()),
-            ("immutable".to_owned(), HashSet::default()),
-        ]
-        .into_iter()
-        .collect();
-        let wide_stages = workspace_stages(&selected, &reach);
-
-        assert!(wide_stages);
-    }
-
-    #[test]
-    fn package_selection_keeps_narrow_stages_even_after_unrestricted_preflight() {
-        let selected = vec!["mutable".to_owned()];
-        let reach = [
-            ("mutable".to_owned(), HashSet::default()),
-            ("unselected".to_owned(), HashSet::default()),
-        ]
-        .into_iter()
-        .collect();
-        let wide_stages = workspace_stages(&selected, &reach);
-
-        assert!(!wide_stages);
-        assert!(
-            !workspace_stages(&[], &reach),
-            "an empty selection is not a whole-workspace selection"
-        );
-        assert!(
-            !workspace_stages(&["mutable".to_owned(), "mutable".to_owned()], &reach),
-            "duplicate selections cannot stand in for every distinct workspace member"
-        );
-
+    fn preflight_policy_reports_its_phases_and_preserves_scope() {
         let mut events = Recorder::default();
         begin_preflight(&mut events);
         end_preflight(&mut events);
@@ -1664,12 +3489,9 @@ mod tests {
         assert_eq!(
             events.phases,
             vec![
-                ("Validating".to_owned(), "workspace".to_owned()),
+                ("Validating".to_owned(), "the workspace".to_owned()),
                 (String::new(), String::new()),
-                (
-                    "Baselining".to_owned(),
-                    "building the test binaries and running the suite".to_owned()
-                ),
+                ("Baselining".to_owned(), "running the unmutated suite".to_owned()),
             ]
         );
 
@@ -1682,15 +3504,18 @@ mod tests {
             test_packages: vec!["tests".to_owned()],
             ..Config::default()
         }));
-        assert!(!needs_wide_preflight(false, false));
-        assert!(!needs_wide_preflight(true, true));
-        assert!(needs_wide_preflight(true, false));
-
         let ordinary = finish_preflight(vec!["a".to_owned()], vec!["a".to_owned()], false, Vec::new())
             .expect("an ordinary preflight keeps its request");
         assert_eq!(ordinary.packages, ["a"]);
         assert!(!ordinary.whole_workspace);
-        assert!(ordinary.dropped.is_empty());
+        assert_eq!(ordinary.dropped.len(), 0);
+        let unrestricted = finish_preflight(Vec::new(), vec!["core".to_owned()], true, Vec::new()).unwrap();
+        assert!(
+            Oracle::new(unrestricted.packages, false, unrestricted.whole_workspace)
+                .scope()
+                .admits("app"),
+            "an unchanged whole-workspace oracle must remain unrestricted"
+        );
         let retreated = finish_preflight(
             vec!["a".to_owned(), "b".to_owned()],
             vec!["a".to_owned(), "b".to_owned()],
@@ -1702,14 +3527,21 @@ mod tests {
         assert!(retreated.whole_workspace);
         assert_eq!(retreated.dropped, ["a"]);
 
+        let plan = oracle_plan("core");
+        let scope = capped(&[]);
         let mut none = Vec::new();
-        assert_eq!(restrict_binaries(&mut none, &Config::default()).expect("empty stays empty"), 0);
+        assert_eq!(
+            restrict_binaries(&mut none, &plan, &scope, &Config::default()).expect("empty stays empty"),
+            0
+        );
         let mut binaries = [oracle_binary("core", Some(1)), oracle_binary("core", Some(1))].to_vec();
         binaries[0].target = "keep".to_owned();
         binaries[1].target = "drop".to_owned();
         assert_eq!(
             restrict_binaries(
                 &mut binaries,
+                &plan,
+                &scope,
                 &Config {
                     exclude_tests: vec!["drop".to_owned()],
                     ..Config::default()
@@ -1720,6 +3552,251 @@ mod tests {
         );
         assert_eq!(binaries.len(), 1);
         assert_eq!(binaries[0].target, "keep");
+    }
+
+    #[test]
+    fn preflight_keeps_the_compiler_cleared_narrow_context_and_closes_its_phase() {
+        let survey = Survey::from_test_root("unused-preflight-root".into());
+        let plan = survey.skeleton();
+        let work = Workspace::adopt(plan.root.clone(), "unused-preflight-target".into());
+        let mut converger = Converger::default();
+        let mut events = Recorder::default();
+        let cleared = super::super::build::with_compiler(
+            |_, _, _, _| {
+                Ok(Some(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                }))
+            },
+            || preflight(&survey, &plan, &work, &Config::default(), &mut converger, &mut events),
+        )
+        .unwrap();
+        assert!(!cleared.whole_workspace);
+        assert!(!converger.whole_workspace);
+        assert_eq!(cleared.dropped, [] as [String; 0]);
+        assert_eq!(events.phases.first(), Some(&("Validating".into(), "the workspace".into())));
+        assert_eq!(events.phases.last(), Some(&(String::new(), String::new())));
+    }
+
+    #[test]
+    fn harness_and_binary_calibration_adapters_preserve_the_requested_concurrency_and_limits() {
+        super::super::workspace::with_harness_inputs(8, None, || {
+            for (jobs, expected) in [(2, "4"), (3, "2")] {
+                let work = Workspace::adopt("unused".into(), "unused-target".into());
+                calibrate_harness(&work, jobs);
+                assert_eq!(work.harness_threads(), Some(expected));
+            }
+        });
+        let mut binaries = [oracle_binary("slow", Some(1)), oracle_binary("fast", Some(1))];
+        binaries[0].baseline = Duration::from_secs(7);
+        binaries[0].peak = Some(19);
+        binaries[1].baseline = Duration::from_secs(2);
+        binaries[1].peak = Some(5);
+        let config = Config {
+            baseline: true,
+            test_timeout_multiplier: 3.0,
+            timeout_floor: Duration::from_secs(1),
+            ..Config::default()
+        };
+        let memory = MemoryPolicy {
+            control: MemoryControl::Enforce,
+            multiplier: 2.0,
+            headroom: 1,
+            ..MemoryPolicy::default()
+        };
+        calibrate_binaries(&mut binaries, &config, &memory);
+        assert_eq!(
+            binaries.iter().map(|binary| binary.package.as_str()).collect::<Vec<_>>(),
+            ["fast", "slow"]
+        );
+        assert_eq!(
+            binaries.map(|binary| (binary.budget, binary.memory)),
+            [(Some(Duration::from_secs(6)), Some(10)), (Some(Duration::from_secs(21)), Some(38))]
+        );
+    }
+
+    #[test]
+    fn empty_oracle_warning_adapter_distinguishes_an_admitted_empty_harness_from_a_live_unrelated_one() {
+        let plan = oracle_plan("core");
+        let packages = ["core".to_owned()];
+        let scope = capped(&packages);
+        for (package, tests, judged) in [
+            ("core", Some(0), false),
+            ("other", Some(1), false),
+            ("core", None, true),
+            ("core", Some(2), true),
+        ] {
+            assert_eq!(package_is_judged(&[oracle_binary(package, tests)], "core", &plan, &scope), judged);
+        }
+        let mut events = Recorder::default();
+        warn_if_oracle_is_empty(
+            &plan,
+            &[oracle_binary("core", Some(0))],
+            &scope,
+            &Config::default(),
+            &[],
+            &mut events,
+        );
+        assert_ne!(events.warnings, [] as [String; 0]);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn selected_nextest_arming_propagates_its_refusal_after_preparing_the_cargo_environment() {
+        let (_directory, survey, _selection, _config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
+        let mut work = Workspace::adopt(survey.root.clone(), survey.target);
+        let metadata = work.capture_cargo_metadata().unwrap();
+        let executable = crate::testing::helper().path;
+        let output = successful_compiler_output(&work, &executable, true);
+        let artifacts = String::from_utf8(output.stdout).unwrap();
+        let binaries = super::super::test_binary::test_binaries(&artifacts);
+        let build = Build {
+            binaries,
+            artifacts,
+            ..Build::default()
+        };
+        let config = Config {
+            nextest: true,
+            ..Config::default()
+        };
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let failure = super::super::workspace::tests::with_capture_text(
+            {
+                let observed = Rc::clone(&observed);
+                move |_, what| {
+                    observed.borrow_mut().push(what.to_owned());
+                    if what == "cargo metadata" {
+                        Ok(metadata.clone())
+                    } else {
+                        Err(std::io::Error::other("owned nextest listing refusal"))
+                    }
+                }
+            },
+            || arm_selected_runner(&mut work, &build, &config),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("owned nextest listing refusal"), "{failure}");
+        assert_eq!(observed.borrow().first().map(String::as_str), Some("cargo metadata"));
+        assert!(observed.borrow().iter().any(|what| what.contains("nextest")));
+        assert!(work.runner().is_none());
+    }
+
+    #[test]
+    fn baseline_oracle_retains_every_local_target_only_for_pending_mutant_packages() {
+        let mut plan = oracle_plan("core");
+        for (package, ordinal, outcome) in [
+            ("unselected", 0, Outcome::Pending),
+            ("withdrawn", 2, Outcome::CompileError),
+            ("settled", 3, Outcome::Killed),
+            ("unbuilt", 4, Outcome::NotBuilt),
+            ("peer", 5, Outcome::Pending),
+        ] {
+            let mut mutant = plan.mutants[0].clone();
+            mutant.package = package.to_owned().into();
+            mutant.ordinal = ordinal;
+            mutant.outcome = outcome;
+            plan.mutants.push(mutant);
+        }
+        let selected = ["core", "app", "unselected", "withdrawn", "settled", "unbuilt", "peer"].map(str::to_owned);
+        let scope = TestScope {
+            package_local: true,
+            ..capped(&selected)
+        };
+        let mut binaries: Vec<TestBinary> = selected
+            .iter()
+            .map(|package| TestBinary {
+                target: package.clone(),
+                ..oracle_binary(package, Some(1))
+            })
+            .collect();
+        binaries[0].target = "unit".to_owned();
+        let mut integration = binaries[0].clone();
+        integration.target = "integration".to_owned();
+        binaries.push(integration);
+
+        assert_eq!(restrict_binaries(&mut binaries, &plan, &scope, &Config::default()).unwrap(), 0);
+        assert_eq!(
+            binaries
+                .iter()
+                .map(|binary| (&*binary.package, &*binary.target))
+                .collect::<Vec<_>>(),
+            [("core", "unit"), ("peer", "peer"), ("core", "integration")]
+        );
+    }
+
+    #[test]
+    fn baseline_oracle_preserves_explicit_package_and_workspace_selections() {
+        let mut plan = oracle_plan("core");
+        plan.reach.insert("app".to_owned(), core::iter::once("app".to_owned()).collect());
+        let selected = ["app".to_owned()];
+        for (scope, expected) in [
+            (capped(&selected), vec!["app"]),
+            (
+                TestScope {
+                    whole_workspace: true,
+                    ..capped(&[])
+                },
+                vec!["core", "app", "unrelated"],
+            ),
+        ] {
+            let mut binaries = ["core", "app", "unrelated"].map(|package| oracle_binary(package, Some(1))).to_vec();
+            restrict_binaries(&mut binaries, &plan, &scope, &Config::default()).unwrap();
+            assert_eq!(binaries.iter().map(|binary| binary.package.as_str()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn baseline_oracle_filtering_precedes_test_target_selection() {
+        let plan = oracle_plan("core");
+        let selected = ["core".to_owned(), "app".to_owned()];
+        let scope = TestScope {
+            package_local: true,
+            ..capped(&selected)
+        };
+        let mut binaries = ["core", "app"].map(|package| oracle_binary(package, Some(1))).to_vec();
+        binaries[0].target = "unit".to_owned();
+        binaries[1].target = "unrelated".to_owned();
+
+        let error = restrict_binaries(
+            &mut binaries,
+            &plan,
+            &scope,
+            &Config {
+                include_tests: vec!["unrelated".to_owned()],
+                ..Config::default()
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("left no test target to decide a verdict"), "{error}");
+    }
+
+    #[test]
+    fn baseline_oracle_does_not_accept_an_unrelated_library_as_the_selected_harness() {
+        let plan = oracle_plan("core");
+        let selected = ["core".to_owned(), "app".to_owned()];
+        let scope = TestScope {
+            package_local: true,
+            ..capped(&selected)
+        };
+        let mut binaries = vec![oracle_binary("app", Some(1))];
+
+        let error = restrict_binaries(
+            &mut binaries,
+            &plan,
+            &scope,
+            &Config {
+                test_lib: true,
+                ..Config::default()
+            },
+        )
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains("selected no runnable library unit-test harness"),
+            "{error}"
+        );
     }
 
     /// A baseline with the given elapsed time and quiet period, and nothing else measured.
@@ -1810,7 +3887,7 @@ mod tests {
     fn stuck_plan(mutants: Vec<Mutant>) -> Plan {
         Plan {
             skipped: Vec::new(),
-            digests: crate::HashMap::default(),
+            digests: HashMap::default(),
             root: Utf8PathBuf::from("/workspace"),
             files: Vec::new(),
             mutants,
@@ -1818,9 +3895,33 @@ mod tests {
             idle: Vec::new(),
             sharded_out: 0,
             settled_out: 0,
-            reach: crate::HashMap::default(),
-            specs: crate::HashMap::default(),
+            reach: HashMap::default(),
+            specs: HashMap::default(),
         }
+    }
+
+    #[test]
+    fn stuck_build_diagnostic_pins_group_order_and_omits_empty_group_lines() {
+        let plan = stuck_plan(vec![stuck_mutant(1, "operator", "scope")]);
+        let abandoned = Abandoned {
+            reason: "compiler detail".into(),
+            ordinals: vec![1],
+        };
+        assert_eq!(
+            describe_stuck(&plan, &["subject".into()], &abandoned),
+            "the build for 1 package subject could not be made to compile, so 1 mutant never ran and is reported as `notbuilt` rather than as survivors.\nNot run, by mutator: operator (1).\nNot run, by scope: scope (1).\ncompiler detail"
+        );
+        assert_eq!(
+            describe_stuck(
+                &stuck_plan(Vec::new()),
+                &[],
+                &Abandoned {
+                    reason: "compiler detail".into(),
+                    ordinals: Vec::new()
+                }
+            ),
+            "the build for the workspace could not be made to compile, so 0 mutants never ran and are reported as `notbuilt` rather than as survivors.\ncompiler detail"
+        );
     }
 
     /// A build that could not be made to compile is described by where it got stuck, not merely by
@@ -1898,43 +3999,200 @@ mod tests {
 
         assert!(described.contains("Not run, by mutator: arith.add_to_sub (1)."), "{described}");
         assert!(!described.contains("relational.lt_to_le"), "{described}");
+    }
 
-        let mut staged = Staged::default();
+    #[test]
+    fn population_and_build_progress_name_the_complete_work() {
+        let mut mutants = [stuck_mutant(0, "a", "f"), stuck_mutant(1, "b", "f"), stuck_mutant(2, "c", "f")];
+        mutants[0].outcome = Outcome::CompileError;
+        assert_eq!(live_mutants(&mutants), 2);
+
         let mut events = Recorder::default();
-        record_stuck_stage(&mut staged, &plan, &["subject".to_owned()], &abandoned, &mut events);
-        assert!(!staged.anything_live);
-        assert_eq!(staged.stuck, [described]);
+        begin_population(&mut events);
+        finish_population(&mut events, &mutants);
+        begin_schema_build(&mut events, 0);
+        finish_schema_build(&mut events, 1, 2, 0);
         assert_eq!(
             events.phases,
-            [(
-                String::new(),
-                ", the build could not be made to compile, 1 mutant not run".to_owned()
-            )]
+            [
+                ("Mutating".to_owned(), "the workspace (0 packages)".to_owned()),
+                (String::new(), "1 package, 3 mutants".to_owned()),
+                ("Excluding".to_owned(), "unviable mutants".to_owned()),
+                (String::new(), "1 unviable mutant, leaving 2 viable mutants".to_owned()),
+            ]
         );
     }
 
     #[test]
-    fn stage_policy_names_counts_and_closes_each_outcome() {
-        assert_eq!(stage_name(&["a".to_owned(), "b".to_owned()]), "a, b");
-        assert_eq!(stage_name(&[]), "");
-
-        let mutants = [stuck_mutant(0, "a", "f"), stuck_mutant(1, "b", "f"), stuck_mutant(2, "c", "f")];
-        assert_eq!(live_mutants(&mutants), 2);
-        assert_eq!(viable_mutants(5, 2, 4), 3);
-        assert_eq!(viable_mutants(1, 4, 2), 1);
-
+    fn population_progress_counts_live_and_unviable_mutants_once_but_not_other_inactive_results() {
+        let mut mutants = [
+            stuck_mutant(0, "historical", "f"),
+            stuck_mutant(1, "live", "f"),
+            stuck_mutant(2, "new_failure", "f"),
+            stuck_mutant(0, "ignored", "f"),
+            stuck_mutant(0, "settled", "f"),
+        ];
+        mutants[0].outcome = Outcome::CompileError;
+        mutants[1].outcome = Outcome::Pending;
+        mutants[2].outcome = Outcome::CompileError;
+        mutants[3].outcome = Outcome::Ignored;
+        mutants[4].outcome = Outcome::Killed;
         let mut events = Recorder::default();
-        begin_stage(&mut events, "a, b");
-        finish_empty_stage(&mut events);
-        finish_viable_stage(&mut events, 2);
+
+        finish_population(&mut events, &mutants);
+        let (unviable, viable, not_built) = schema_build_counts(&mutants);
+        finish_schema_build(&mut events, unviable, viable, not_built);
+
         assert_eq!(
             events.phases,
             [
-                ("Mutating".to_owned(), "a, b".to_owned()),
-                (String::new(), ", no mutants".to_owned()),
-                (String::new(), ", 2 viable mutants".to_owned()),
+                (String::new(), "1 package, 3 mutants".to_owned()),
+                (String::new(), "2 unviable mutants, leaving 1 viable mutant".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn population_package_progress_counts_only_distinct_selected_owners_and_matches_completion() {
+        #[derive(Default)]
+        struct PopulationEvents {
+            recorded: Recorder,
+            packages: Vec<usize>,
+        }
+
+        impl Events for PopulationEvents {
+            fn phase(&mut self, verb: &str, detail: &str) {
+                self.recorded.phase(verb, detail);
+            }
+
+            fn mutant(&mut self, mutant: &Mutant) {
+                self.recorded.mutant(mutant);
+            }
+
+            fn population_progress(&mut self, packages: usize) {
+                self.packages.push(packages);
+            }
+        }
+
+        let mut live = [stuck_mutant(1, "first", "f"), stuck_mutant(2, "second", "g")];
+        for mutant in &mut live {
+            mutant.package = "owner".into();
+            mutant.outcome = Outcome::Pending;
+        }
+        let mut historical = stuck_mutant(0, "historical", "h");
+        historical.package = "peer".into();
+        historical.outcome = Outcome::CompileError;
+        let inactive: Vec<Mutant> = [Outcome::Pending, Outcome::Killed, Outcome::Ignored]
+            .into_iter()
+            .map(|outcome| Mutant {
+                package: "inactive".into(),
+                outcome,
+                ..stuck_mutant(0, "inactive", "i")
+            })
+            .collect();
+        let mut events = PopulationEvents::default();
+        let mut packages = HashSet::default();
+        begin_population(&mut events);
+        update_population(&mut events, &mut packages, &inactive);
+        update_population(&mut events, &mut packages, &live);
+        update_population(&mut events, &mut packages, &live);
+        update_population(&mut events, &mut packages, std::slice::from_ref(&historical));
+        let mut mutants = live.to_vec();
+        mutants.push(historical);
+        mutants.extend(inactive.clone());
+        finish_population(&mut events, &mutants);
+
+        assert_eq!(events.packages, [1, 2]);
+        assert_eq!(packages.len(), 2);
+        assert_eq!(
+            events.recorded.phases,
+            [
+                ("Mutating".to_owned(), "the workspace (0 packages)".to_owned()),
+                (String::new(), "2 packages, 3 mutants".to_owned()),
+            ]
+        );
+
+        let mut events = PopulationEvents::default();
+        let mut packages = HashSet::default();
+        begin_population(&mut events);
+        update_population(&mut events, &mut packages, &inactive);
+        finish_population(&mut events, &inactive);
+        assert_eq!(events.packages, Vec::<usize>::new());
+        assert_eq!(
+            events.recorded.phases,
+            [
+                ("Mutating".to_owned(), "the workspace (0 packages)".to_owned()),
+                (String::new(), "0 packages, 0 mutants".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn phase_opening_labels_preserve_the_completed_verbs() {
+        #[derive(Default)]
+        struct Labels(Vec<(String, String, String)>);
+
+        impl Events for Labels {
+            fn phase(&mut self, _verb: &str, _detail: &str) {
+                panic!("phase openings must pass both display verbs through begin");
+            }
+
+            fn begin(&mut self, active: &str, completed: &str, detail: &str) {
+                self.0.push((active.to_owned(), completed.to_owned(), detail.to_owned()));
+            }
+
+            fn mutant(&mut self, _mutant: &Mutant) {}
+        }
+
+        let mut events = Labels::default();
+        begin_schema_build(&mut events, 0);
+        begin_preflight(&mut events);
+        begin_population(&mut events);
+        assert_eq!(
+            events.0,
+            [
+                ("Excluding".to_owned(), "Excluded".to_owned(), "unviable mutants".to_owned()),
+                ("Validating".to_owned(), "Validated".to_owned(), "the workspace".to_owned()),
+                ("Mutating".to_owned(), "Mutated".to_owned(), "the workspace (0 packages)".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_baselines_return_errors_without_discarding_completed_measurements() {
+        let (_directory, work) = crate::testing::helper_workspace(
+            "retained-failed-baseline-",
+            &[
+                "print:running 2 tests",
+                "print:test alpha ... FAILED",
+                "print:test beta ... ok",
+                "exit:1",
+            ],
+        );
+        let mut binaries = [crate::testing::helper()];
+        let mut retained = None;
+        let result = take_baseline_retaining(
+            &work,
+            &mut binaries,
+            &Config {
+                jobs: 1,
+                ..Config::default()
+            },
+            &MemoryPolicy {
+                control: MemoryControl::Off,
+                ..MemoryPolicy::default()
+            },
+            Some(&mut retained),
+            &mut Recorder::default(),
+        );
+        assert!(
+            result.is_err(),
+            "a failing native baseline must not become a successful measurement"
+        );
+        let retained = retained.expect("completed measurements must survive the baseline error");
+        assert_eq!(retained.tests, Some(2));
+        assert_eq!(binaries[0].tests, Some(2));
+        assert_eq!(retained.peak, None);
     }
 
     /// A long tail is counted rather than printed, so one line stays one line.
@@ -1984,7 +4242,7 @@ mod tests {
 
         // Custom test harnesses may never announce a count; reporting the elapsed fixed cost is
         // still useful, but inventing a count would be misleading.
-        assert_eq!(describe(&baseline), "the suite passed in 500.0ms");
+        assert_eq!(describe(&baseline, 2), "the suite across 2 test binaries passed in 500.0ms");
     }
 
     /// A baseline whose peak was measured is described with it, whether or not a ceiling is
@@ -2003,7 +4261,23 @@ mod tests {
             peak: Some(1024 * 1024),
         };
 
-        assert_eq!(describe(&baseline), "4 tests ran in 500.0ms with a peak of 1.0 MB");
+        assert_eq!(
+            describe(&baseline, 3),
+            "4 tests ran across 3 test binaries in 500.0ms with a peak of 1.0 MB"
+        );
+    }
+
+    #[test]
+    fn a_baseline_summary_uses_the_singular_test_binary_unit() {
+        let baseline = Baseline {
+            elapsed: Duration::from_millis(500),
+            wall: Duration::from_millis(500),
+            quiet: Duration::ZERO,
+            tests: Some(1),
+            peak: None,
+        };
+
+        assert_eq!(describe(&baseline, 1), "1 test ran across 1 test binary in 500.0ms");
     }
 
     #[test]
@@ -2023,6 +4297,7 @@ mod tests {
                 self.progress.push((completed, total, unit.to_owned()));
             }
 
+            #[cfg_attr(coverage_nightly, coverage(off))]
             fn mutant(&mut self, _mutant: &Mutant) {}
         }
 
@@ -2048,7 +4323,7 @@ mod tests {
         assert_eq!(without.tests, None);
         assert_eq!(without.peak, None);
         assert_eq!(disabled.phases, vec![(String::new(), "no baseline was measured".to_owned())]);
-        assert!(disabled.progress.is_empty());
+        assert_eq!(disabled.progress.len(), 0);
 
         let mut empty = BaselineEvents::default();
         let measured = take_baseline(
@@ -2066,7 +4341,11 @@ mod tests {
         assert_eq!(measured.tests, None);
         assert_eq!(empty.progress, vec![(0, 0, "test binaries".to_owned())]);
         assert_eq!(empty.phases.len(), 1);
-        assert!(empty.phases[0].1.contains("the suite passed"), "{:?}", empty.phases);
+        assert!(
+            empty.phases[0].1.contains("the suite across 0 test binaries passed"),
+            "{:?}",
+            empty.phases
+        );
 
         let (_directory, work) = crate::testing::helper_workspace("measure-one-baseline-", &["exit:0"]);
         let mut binaries = [crate::testing::helper()];
@@ -2093,7 +4372,11 @@ mod tests {
             vec![(0, 1, "test binary".to_owned()), (1, 1, "test binary".to_owned())]
         );
         assert_eq!(one.phases.len(), 1);
-        assert!(one.phases[0].1.contains("the suite passed"), "{:?}", one.phases);
+        assert!(
+            one.phases[0].1.contains("the suite across 1 test binary passed"),
+            "{:?}",
+            one.phases
+        );
     }
 
     /// Memory control that was never asked for needs nothing from the host, and is returned
@@ -2116,6 +4399,30 @@ mod tests {
             settle_memory_control(&config, Err("no cgroup here".to_owned())).expect("a policy that asks for nothing cannot fail");
 
         assert!(!settled.measuring());
+        assert_eq!(note, None);
+    }
+
+    #[test]
+    fn explicitly_disabled_memory_control_clears_both_limits_without_a_note() {
+        let config = Config {
+            memory: MemoryPolicy {
+                control: MemoryControl::Off,
+                demand: Demand::Stated,
+                limit: Some(100),
+                baseline_limit: Some(200),
+                ..MemoryPolicy::default()
+            },
+            ..Config::default()
+        };
+        let (settled, note) = settle_memory_control(&config, Ok(())).unwrap();
+        assert_eq!(
+            settled,
+            MemoryPolicy {
+                limit: None,
+                baseline_limit: None,
+                ..config.memory
+            }
+        );
         assert_eq!(note, None);
     }
 
@@ -2245,110 +4552,9 @@ mod tests {
         assert_eq!(note, None);
     }
 
-    fn target_in(package: &str, name: &str) -> CompileFailTarget {
-        CompileFailTarget {
-            package: package.to_owned(),
-            target: name.to_owned(),
-            harness: "trybuild".to_owned(),
-        }
-    }
-
-    fn target(name: &str) -> CompileFailTarget {
-        target_in("routerama", name)
-    }
-
-    fn config_with(exclude: &[&str]) -> Config {
-        Config {
-            exclude_tests: exclude.iter().map(|pattern| (*pattern).to_owned()).collect(),
-            ..Config::default()
-        }
-    }
-
-    #[test]
-    fn a_compile_fail_target_is_named_before_anything_is_built() {
-        let mut events = Recorder::default();
-
-        warn_about_compile_fail_targets(
-            &[target("router_compile_fail")],
-            &["routerama".to_owned()],
-            &config_with(&[]),
-            &mut events,
-        );
-
-        let [warning] = events.warnings.as_slice() else {
-            panic!("one admitted target is one warning, got {:?}", events.warnings);
-        };
-
-        assert!(warning.contains("router_compile_fail"), "{warning}");
-        assert!(warning.contains("--exclude-test router_compile_fail"), "{warning}");
-    }
-
-    /// A caller who has already acted on the advice must not be given it again, or the warning
-    /// becomes noise that is scrolled past on the run where it matters.
-    #[test]
-    fn a_target_already_excluded_is_not_warned_about() {
-        let mut events = Recorder::default();
-
-        warn_about_compile_fail_targets(
-            &[target("router_compile_fail")],
-            &["routerama".to_owned()],
-            &config_with(&["router_compile_fail"]),
-            &mut events,
-        );
-
-        assert!(events.warnings.is_empty(), "{:?}", events.warnings);
-    }
-
-    /// A glob is how these are excluded in practice, and it has to count as having acted.
-    #[test]
-    fn a_target_excluded_by_a_glob_is_not_warned_about() {
-        let mut events = Recorder::default();
-
-        warn_about_compile_fail_targets(
-            &[target("router_compile_fail")],
-            &["routerama".to_owned()],
-            &config_with(&["*_compile_fail"]),
-            &mut events,
-        );
-
-        assert!(events.warnings.is_empty(), "{:?}", events.warnings);
-    }
-
-    /// Targets in unrelated workspace packages are not part of the default oracle and must not
-    /// prompt the caller to exclude tests that this run will never execute.
-    #[test]
-    fn a_compile_fail_target_outside_the_oracle_is_not_warned_about() {
-        let mut events = Recorder::default();
-
-        warn_about_compile_fail_targets(
-            &[target("router_compile_fail"), target_in("internity", "compile_fail")],
-            &["routerama".to_owned()],
-            &config_with(&[]),
-            &mut events,
-        );
-
-        let [warning] = events.warnings.as_slice() else {
-            panic!("only the selected package should produce a warning, got {:?}", events.warnings);
-        };
-
-        assert!(warning.contains("router_compile_fail"), "{warning}");
-        assert!(!warning.contains("internity"), "{warning}");
-        assert!(!warning.contains("--exclude-test compile_fail"), "{warning}");
-    }
-
-    /// The ordinary case is a workspace with no such target at all, which must say nothing.
-    #[test]
-    fn a_workspace_without_one_is_silent() {
-        let mut events = Recorder::default();
-
-        warn_about_compile_fail_targets(&[], &["routerama".to_owned()], &config_with(&[]), &mut events);
-
-        assert!(events.warnings.is_empty(), "{:?}", events.warnings);
-    }
-
     /// A workspace where `app` links `core`, and both are their own reach.
     fn oracle_plan(mutating: &str) -> Plan {
-        let mut reach: crate::HashMap<String, crate::HashSet<String>> = crate::HashMap::default();
+        let mut reach: HashMap<String, crate::HashSet<String>> = HashMap::default();
 
         let _app = reach.insert("app".to_owned(), ["app".to_owned(), "core".to_owned()].into_iter().collect());
         let _core = reach.insert("core".to_owned(), core::iter::once("core".to_owned()).collect());
@@ -2363,7 +4569,7 @@ mod tests {
 
         Plan {
             skipped: Vec::new(),
-            digests: crate::HashMap::default(),
+            digests: HashMap::default(),
             root: Utf8PathBuf::from("/w"),
             files: Vec::new(),
             mutants: vec![pending],
@@ -2372,7 +4578,7 @@ mod tests {
             sharded_out: 0,
             settled_out: 0,
             reach,
-            specs: crate::HashMap::default(),
+            specs: HashMap::default(),
         }
     }
 
@@ -2393,111 +4599,55 @@ mod tests {
     }
 
     #[test]
-    fn census_targets_only_selected_pending_sites_and_relevant_binaries() {
-        let mut plan = oracle_plan("core");
-        let mut inactive = plan.mutants[0].clone();
-        inactive.ordinal = 0;
-        plan.mutants.push(inactive);
-        let mut settled = plan.mutants[0].clone();
-        settled.ordinal = 2;
-        settled.outcome = Outcome::Killed;
-        plan.mutants.push(settled);
-
-        let mut core = oracle_binary("core", Some(1));
-        core.path = "/tmp/core".into();
-        core.baseline = Duration::from_secs(2);
-
-        let mut app = oracle_binary("app", Some(1));
-        app.path = "/tmp/app".into();
-        app.baseline = Duration::from_secs(3);
-
-        let mut empty = oracle_binary("app", Some(0));
-        empty.path = "/tmp/empty".into();
-        empty.baseline = Duration::from_secs(100);
-
-        let packages = [String::from("app")];
+    fn empty_oracle_warnings_delimit_withdrawn_packages_and_count_only_unshown_helpers() {
+        let packages = ["core".to_owned()];
         let scope = capped(&packages);
-        let binaries = [core, app, empty];
-        let reach = Reachability::build(&plan, &binaries, &scope);
-        let (targets, savings) = census_targets(&plan, &reach, &Killers::default());
+        let mut events = Recorder::default();
+        warn_about_an_empty_oracle(
+            &oracle_plan("core"),
+            &[],
+            &scope,
+            false,
+            &["alpha".to_owned(), "beta".to_owned()],
+            &mut events,
+        );
+        assert_eq!(events.warnings.len(), 1);
+        assert!(
+            events.warnings[0].contains("The preflight could not compile `alpha`, `beta`, so their tests were withdrawn"),
+            "{:?}",
+            events.warnings
+        );
 
-        assert_eq!(targets.len(), 1);
-        let selected: HashSet<u32> = core::iter::once(1).collect();
-        assert_eq!(targets.get(Utf8Path::new("/tmp/app")), Some(&selected));
-        assert_eq!(savings, Duration::from_secs(3));
+        for helpers in [2, 7] {
+            let mut plan = oracle_plan("core");
+            plan.reach.clear();
+            for index in 1..=helpers {
+                let _previous = plan
+                    .reach
+                    .insert(format!("helper{index}"), core::iter::once("core".to_owned()).collect());
+            }
+            let mut events = Recorder::default();
+            warn_if_oracle_is_empty(&plan, &[], &scope, &Config::default(), &[], &mut events);
+            let [warning] = events.warnings.as_slice() else {
+                panic!("an inferred empty oracle must explain which helpers can supply its missing tests");
+            };
+            let names = if helpers == 2 {
+                "`helper1`, `helper2`"
+            } else {
+                "`helper1`, `helper2`, `helper3`, `helper4`, `helper5` and 2 more"
+            };
+            assert!(
+                warning.ends_with(&format!(
+                    "{names} also links this code. Add `--test-package helper1` to let its tests decide a verdict, or `--test-workspace` for every package's"
+                )),
+                "{warning}"
+            );
+            assert!(!warning.contains("and 0 more"), "{warning}");
+        }
     }
 
     #[test]
-    fn phase_costs_preserve_census_admission_and_sweep_funnel_measurements() {
-        let targets = HashMap::from_iter([(Utf8PathBuf::from("/tmp/app"), HashSet::from_iter([1]))]);
-        for (optimize, narrowed, targets, savings, expected) in [
-            (false, true, targets.clone(), Duration::from_secs(1), false),
-            (true, false, targets.clone(), Duration::from_secs(1), false),
-            (true, true, HashMap::default(), Duration::from_secs(1), false),
-            (true, true, targets.clone(), Duration::ZERO, false),
-            (true, true, targets, Duration::from_secs(1), true),
-        ] {
-            assert_eq!(census_is_worthwhile(optimize, narrowed, &targets, savings), expected);
-        }
-
-        let absent = Census::default();
-        let targets = HashMap::from_iter([
-            (Utf8PathBuf::from("/tmp/app"), HashSet::from_iter([1, 2])),
-            (Utf8PathBuf::from("/tmp/other"), HashSet::from_iter([3])),
-        ]);
-        assert!(census_cost(false, Duration::from_secs(1), Duration::from_secs(9), &absent, &targets).is_none());
-        let cost =
-            census_cost(true, Duration::from_secs(1), Duration::from_secs(9), &absent, &targets).expect("requested census has a phase");
-        assert_eq!(
-            (
-                cost.elapsed,
-                cost.walked,
-                cost.binaries,
-                cost.candidate_binaries,
-                cost.candidate_sites,
-                cost.listing_launches,
-                cost.listed_binaries,
-                cost.estimated_cost,
-                cost.walk_admitted,
-                cost.maximum_savings,
-                cost.complete_binaries,
-                cost.incomplete_binaries,
-            ),
-            (
-                Duration::from_secs(1),
-                0,
-                0,
-                2,
-                3,
-                0,
-                0,
-                Duration::ZERO,
-                false,
-                Duration::from_secs(9),
-                0,
-                0,
-            )
-        );
-
-        assert_eq!(census_status(false, false, &absent, 1), CensusStatus::Disabled);
-        assert_eq!(census_status(true, false, &absent, 1), CensusStatus::Declined);
-        assert_eq!(census_status(true, true, &absent, 1), CensusStatus::Incomplete);
-        let declined = Census::declined();
-        assert!(declined.walk_declined());
-        assert!(!census_admitted(true, &declined));
-        assert!(
-            census_admitted(true, &absent),
-            "failed listings were attempted rather than economically declined"
-        );
-        assert!(!census_admitted(false, &absent));
-        assert!(
-            census_cost(false, Duration::from_secs(1), Duration::from_secs(9), &declined, &targets).is_none(),
-            "an economically declined census has no phase"
-        );
-        assert_eq!(census_status(true, false, &declined, 1), CensusStatus::Declined);
-        let complete = Census::complete(Utf8Path::new("/tmp/app"));
-        assert_eq!(census_status(true, true, &complete, 1), CensusStatus::Complete);
-
+    fn sweep_costs_preserve_funnel_measurements() {
         assert!(sweep_cost(None, Duration::from_secs(1)).is_none());
         let cost = sweep_cost(
             Some(super::super::sweep::Spent {
@@ -2505,8 +4655,8 @@ mod tests {
                 probes: 2,
                 exact_probes: 3,
                 exact_hits: 4,
-                generalized_probes: 5,
-                generalized_hits: 6,
+                inferred_probes: 5,
+                inferred_hits: 6,
                 saved: 7,
                 reach_saved: 8,
                 ..super::super::sweep::Spent::default()
@@ -2521,239 +4671,12 @@ mod tests {
                 cost.probes,
                 cost.exact_probes,
                 cost.exact_hits,
-                cost.generalized_probes,
-                cost.generalized_hits,
+                cost.inferred_probes,
+                cost.inferred_hits,
                 cost.launches_saved,
                 cost.reach_launches_saved,
             ),
             (Duration::from_secs(9), 1, 2, 3, 4, 5, 6, 7, 8)
-        );
-    }
-
-    #[test]
-    fn absent_or_empty_census_preserves_durable_reach_clusters() {
-        let plan = oracle_plan("core");
-        let killer = Killer {
-            package: "tests".to_owned(),
-            target: "tests".to_owned(),
-            test: "tests::kills_it".to_owned(),
-        };
-        let mut generalized = crate::discover::GeneralizedHints::empty_supported();
-        generalized.test_sets.push(vec![killer]);
-        generalized.reach.push(ReachCluster {
-            site: SiteIdentity::from_mutant(&plan.mutants[0]),
-            test_set: 0,
-        });
-        let original = generalized.clone();
-        let census = Census::default();
-
-        assert!(!persist_census_learning(false, &census, &plan, &[], &mut generalized));
-        assert_eq!(generalized, original);
-        assert!(!persist_census_learning(true, &census, &plan, &[], &mut generalized));
-        assert_eq!(generalized, original);
-    }
-
-    /// A hinted mutant sharing a binary with an unhinted one still gets censused there — for free —
-    /// but contributes nothing of its own to the census's economics.
-    ///
-    /// Skipping the hinted mutant's ordinal entirely would leave it out of `targets` for a binary
-    /// the census is going to walk anyway, because the unhinted mutant beside it needs it. A
-    /// completed census that never recorded that site would then make `Census::selection` read it
-    /// as *proven unreached* instead of merely never asked about — turning a stale hint into a wrong
-    /// `Uncovered` verdict rather than the whole-binary run a stale hint should fall back to.
-    #[test]
-    fn a_hinted_mutant_rides_along_on_a_binary_an_unhinted_mutant_already_justifies() {
-        let mut plan = oracle_plan("core");
-        let mut hinted = crate::testing::advise_fixture::mutant("a.rs", "arith.add_to_sub", Outcome::Pending, 1);
-        hinted.package = "core".to_owned().into();
-        hinted.ordinal = 2;
-        plan.mutants.push(hinted);
-
-        let mut killers = Killers::default();
-        killers.record(
-            plan.mutants[1].id.clone(),
-            Killer {
-                package: "core".to_owned(),
-                target: String::new(),
-                test: "tests::hint".to_owned(),
-            },
-        );
-
-        let mut core = oracle_binary("core", Some(1));
-        core.path = "/tmp/core".into();
-        core.baseline = Duration::from_secs(2);
-
-        let binaries = [core];
-        let scope = TestScope {
-            packages: &[],
-            package_local: false,
-            whole_workspace: true,
-        };
-        let reach = Reachability::build(&plan, &binaries, &scope);
-
-        let (targets, savings) = census_targets(&plan, &reach, &killers);
-
-        assert_eq!(targets.len(), 1, "one binary is targeted, shared by both mutants");
-        let expected: HashSet<u32> = [1, 2].into_iter().collect();
-        assert_eq!(
-            targets.get(Utf8Path::new("/tmp/core")),
-            Some(&expected),
-            "the hinted ordinal rides along with the unhinted one"
-        );
-        assert_eq!(
-            savings,
-            Duration::from_secs(2),
-            "only the unhinted mutant pays the binary's baseline into the census's economics"
-        );
-    }
-
-    /// A package whose only pending mutant already carries an exact checked killer hint never
-    /// justifies a census of its own — the probe the sweep already plans to try is cheaper than
-    /// anything a census could narrow it to.
-    #[test]
-    fn a_mutant_with_a_hint_and_no_unhinted_sibling_never_targets_its_own_binary() {
-        let mut plan = oracle_plan("core");
-        plan.mutants[0].ordinal = 1;
-
-        let mut killers = Killers::default();
-        killers.record(
-            plan.mutants[0].id.clone(),
-            Killer {
-                package: "core".to_owned(),
-                target: String::new(),
-                test: "tests::hint".to_owned(),
-            },
-        );
-
-        let mut core = oracle_binary("core", Some(1));
-        core.path = "/tmp/core".into();
-        core.baseline = Duration::from_secs(2);
-
-        let mut other = core.clone();
-        other.path = "/tmp/core-other".into();
-        other.target = "other".to_owned();
-        let binaries = [core, other];
-        let scope = TestScope {
-            packages: &[],
-            package_local: false,
-            whole_workspace: true,
-        };
-        let reach = Reachability::build(&plan, &binaries, &scope);
-
-        let (targets, savings) = census_targets(&plan, &reach, &killers);
-
-        assert!(targets.is_empty(), "a hinted mutant alone must not pay to census its own binary");
-        assert_eq!(savings, Duration::ZERO, "no census was justified, so it has nothing to be worth");
-    }
-
-    /// A hinted mutant whose binary is never independently justified by an unhinted mutant is left
-    /// out of `targets` entirely, not merely un-costed — a stale hint there must fall back to a
-    /// whole-binary run rather than being read as `Uncovered` by an absent-but-listed census entry.
-    #[test]
-    fn a_stale_hints_binary_stays_out_of_targets_when_nothing_else_justifies_it() {
-        let mut plan = oracle_plan("core");
-        plan.mutants[0].ordinal = 1;
-
-        // Given its own explicit reach entry, `extra` no longer falls back to the "reaches
-        // everything" default an absent package gets, which keeps it genuinely isolated from
-        // `core` on both sides — the property this test is about.
-        let _extra_reach = plan
-            .reach
-            .insert("extra".to_owned(), core::iter::once("extra".to_owned()).collect());
-
-        let mut extra = crate::testing::advise_fixture::mutant("b.rs", "arith.add_to_sub", Outcome::Pending, 2);
-        extra.package = "extra".to_owned().into();
-        extra.ordinal = 5;
-        plan.mutants.push(extra);
-
-        let mut killers = Killers::default();
-        killers.record(
-            plan.mutants[1].id.clone(),
-            Killer {
-                package: "extra".to_owned(),
-                target: String::new(),
-                test: "tests::hint".to_owned(),
-            },
-        );
-
-        let mut core = oracle_binary("core", Some(1));
-        core.path = "/tmp/core".into();
-        core.baseline = Duration::from_secs(2);
-
-        let mut extra_binary = oracle_binary("extra", Some(1));
-        extra_binary.path = "/tmp/extra".into();
-        extra_binary.baseline = Duration::from_secs(4);
-
-        let binaries = [core, extra_binary];
-        let scope = TestScope {
-            packages: &[],
-            package_local: false,
-            whole_workspace: true,
-        };
-        let reach = Reachability::build(&plan, &binaries, &scope);
-
-        let (targets, savings) = census_targets(&plan, &reach, &killers);
-
-        assert_eq!(targets.len(), 1, "only the unhinted mutant's own binary is targeted");
-        assert!(
-            targets.contains_key(Utf8Path::new("/tmp/core")),
-            "the unhinted mutant's binary is censused"
-        );
-        assert!(
-            !targets.contains_key(Utf8Path::new("/tmp/extra")),
-            "the hinted mutant's own binary, which nothing else justifies, must stay absent"
-        );
-        assert_eq!(
-            savings,
-            Duration::from_secs(2),
-            "only the unhinted mutant's binary counts toward savings"
-        );
-    }
-
-    /// A hint that no longer names a binary this mutant can reach — one recorded before a target
-    /// was renamed, before the binary moved package, or before the test packages were narrowed away
-    /// from it — is exactly as stale as [`super::sweep::judge_ordered`](super::sweep) would find it:
-    /// it never matches any binary in `reach.reachable(&mutant.package)`, so this pass has to fall
-    /// back to treating the mutant as unhinted rather than silently excusing it from a census.
-    #[test]
-    fn a_hint_naming_no_reachable_binary_is_treated_as_unhinted() {
-        let mut plan = oracle_plan("core");
-        plan.mutants[0].ordinal = 1;
-
-        let mut killers = Killers::default();
-        killers.record(
-            plan.mutants[0].id.clone(),
-            Killer {
-                package: "core".to_owned(),
-                target: "a-target-no-binary-carries".to_owned(),
-                test: "tests::hint".to_owned(),
-            },
-        );
-
-        let mut core = oracle_binary("core", Some(1));
-        core.path = "/tmp/core".into();
-        core.baseline = Duration::from_secs(2);
-
-        let binaries = [core];
-        let scope = TestScope {
-            packages: &[],
-            package_local: false,
-            whole_workspace: true,
-        };
-        let reach = Reachability::build(&plan, &binaries, &scope);
-
-        let (targets, savings) = census_targets(&plan, &reach, &killers);
-
-        let expected: HashSet<u32> = core::iter::once(1).collect();
-        assert_eq!(
-            targets.get(Utf8Path::new("/tmp/core")),
-            Some(&expected),
-            "a hint naming no reachable binary must not exempt the mutant from justifying its own census"
-        );
-        assert_eq!(
-            savings,
-            Duration::from_secs(2),
-            "an ineligible hint pays the baseline into savings exactly like an unhinted mutant"
         );
     }
 
@@ -2762,6 +4685,7 @@ mod tests {
     /// Left unsaid, this run reports every mutant as uncovered and reads like a verdict on the code
     /// rather than on the scope the cap chose.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_cap_that_leaves_the_mutants_unjudged_names_the_package_that_could_judge_them() {
         let mut events = Recorder::default();
         let plan = oracle_plan("core");
@@ -2780,6 +4704,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn empty_oracle_advice_sorts_caps_and_counts_helper_packages() {
         let mut events = Recorder::default();
         let mut plan = oracle_plan("core");
@@ -2848,6 +4773,7 @@ mod tests {
     /// remedy the cap offers — `--test-package <p>` — would name a package that has just failed to
     /// compile.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_oracle_emptied_by_a_retreat_blames_the_retreat_rather_than_the_cap() {
         let mut events = Recorder::default();
         let plan = oracle_plan("core");

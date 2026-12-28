@@ -3,20 +3,21 @@
 
 use core::error::Error as StdError;
 use core::num::NonZeroUsize;
-#[cfg(any(test, feature = "internals"))]
-use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, TryLockError};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(test))]
+use std::{env as replay_env, fs as replay_fs};
 use std::{env, io, thread};
 
 use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
-use cargo_gamma_process::{MemoryRequest, output as contained_output};
+use cargo_gamma_process::{MemoryRequest, output_bounded as contained_output};
 use walkdir::WalkDir;
 
 use super::cargo_options::CargoOptions;
@@ -28,6 +29,9 @@ use super::faults::{self, Fault};
 use super::loader::{Launch, toolchain_libraries};
 use super::manifest::{CAP_LINTS, Manifest, RUNTIME_CRATE, RUNTIME_PACKAGE, WorkspaceRuntimeFeatures, anchor_cargo_config, cap_lints};
 use super::nextest::Harness;
+use super::resources::{ResourcePermit, Resources};
+#[cfg(test)]
+use super::rustc_replay::snapshot_io::{self as replay_fs, environment as replay_env};
 use super::rustc_wrapper::{CAPTURE_DIR_VAR, ORIGINAL_WRAPPER_VAR, reset_capture_directory, wrapper_path};
 use super::sync::sync_or_copy;
 use super::test_binary::{TEST_THREADS_VAR, TestBinary, harness_threads};
@@ -35,6 +39,9 @@ use super::test_environment::TestEnvironment;
 use crate::discover::TargetFile;
 use crate::error::error;
 use crate::{Result, cfg};
+
+type CaptureWrapper = (Utf8PathBuf, Option<OsString>);
+type CaptureWrapperResolution = core::result::Result<CaptureWrapper, ()>;
 
 /// The workspace and optional redirected-cache locks claimed as one handoff unit.
 pub(crate) struct CacheLocks {
@@ -47,6 +54,19 @@ pub(crate) struct CacheLocks {
 #[cfg(any(test, feature = "internals"))]
 static NEXT_CACHE_LOCK_IDENTITY: AtomicUsize = AtomicUsize::new(1);
 
+#[cfg(any(test, feature = "internals"))]
+fn next_cache_lock_identity(next: &AtomicUsize) -> usize {
+    next.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Intercepts the first journal arming immediately before its native open and workspace installation.
+/// The hook is consumed before invocation; callers establish any required state-publication
+/// precondition themselves. This current-thread scope cannot nest and clears the hook on drop.
+#[cfg(all(test, not(miri)))]
+pub(super) fn with_journal_arm_hook<T>(hook: impl FnOnce(&Utf8Path) + 'static, operation: impl FnOnce() -> T) -> T {
+    tests::with_journal_arm_hook(hook, operation)
+}
+
 /// Identifies one claimed lock pair across the adoption-to-preparation handoff.
 #[cfg(any(test, feature = "internals"))]
 pub(crate) const fn cache_lock_identity(locks: &CacheLocks) -> usize {
@@ -58,10 +78,15 @@ const CACHE_OWNER: &str = ".cargo-gamma-owner";
 const CAMPAIGN_LOCATION: &str = "campaign-location";
 
 /// The private cache home propagated only by Cargo Gamma's own test harness.
+#[cfg(any(test, feature = "internals"))]
 const TEST_CACHE_HOME_VAR: &str = "CARGO_GAMMA_TEST_CACHE_HOME";
 
 /// Generous marker bound allowing 32,767 Windows UTF-16 code units at four UTF-8 bytes each.
 const MAX_CACHE_OWNER_LEN: u64 = 32_767 * 4;
+/// Accommodates large metadata/listing JSON while rejecting unbounded repository-controlled output.
+const MAX_HELPER_STDOUT: usize = 64 * 1024 * 1024;
+/// Keeps the actionable end of helper diagnostics without retaining a helper's entire error stream.
+const MAX_HELPER_STDERR: usize = 64 * 1024;
 
 /// A scratch copy of the workspace, instrumented and ready to build.
 #[derive(Debug)]
@@ -95,6 +120,12 @@ pub struct Workspace {
     /// Whether the current build sequence started with an empty capture generation.
     rustc_captures_ready: AtomicBool,
 
+    physical_root: OnceLock<Utf8PathBuf>,
+    /// Only complete path-only decisions are published after initialization returns; an unwind
+    /// leaves the slot unchanged. Reset replaces the entire option, so poison recovery cannot
+    /// expose partially initialized state.
+    capture_wrapper: Mutex<Option<CaptureWrapperResolution>>,
+
     /// Whether the tree survives the run for inspection.
     pub(super) leak: bool,
 
@@ -111,6 +142,8 @@ pub struct Workspace {
     ///
     /// `None` is the default runner, which launches each binary directly.
     nextest: Option<Harness>,
+    /// Enabled only after every selected direct harness passes the capability preflight.
+    pub(super) unstable_libtest_fail_fast: bool,
     test_environment: Option<TestEnvironment>,
     cargo_metadata: Option<String>,
 
@@ -131,6 +164,13 @@ pub struct Workspace {
     /// sweep still cannot disagree about the width of the workload they measure and judge.
     harness_threads: OnceLock<Option<String>>,
 
+    /// Shared resources declared by selected tests and their campaign-wide admission state.
+    resources: Resources,
+
+    testing_journal: Option<super::testing_state::TestingJournal>,
+    #[cfg(test)]
+    live_sweep_publisher: Option<fn(&Utf8Path, &str) -> Result<()>>,
+
     /// The private cache home inherited by nested Cargo Gamma processes in self-tests.
     #[cfg(any(test, feature = "internals"))]
     test_cache_home: Option<Utf8PathBuf>,
@@ -138,7 +178,7 @@ pub struct Workspace {
     /// Held for the life of the run so that another cargo-gamma command targeting the same original
     /// workspace is turned away. Released when the process ends, however it ends, so a crash cannot
     /// leave a lock nobody can clear.
-    _workspace_lock: File,
+    _workspace_lock: Option<File>,
 
     /// Held when reusable state was redirected, so another workspace cannot use the same cache.
     _cache_lock: Option<File>,
@@ -151,9 +191,91 @@ pub struct Workspace {
     torn_down: bool,
 }
 
+/// Persisted launch state, decoded before cache admission or journal recovery.
+#[derive(Debug, serde::Deserialize)]
+struct TestingSnapshot {
+    base: Utf8PathBuf,
+    root: Utf8PathBuf,
+    target: Utf8PathBuf,
+    runtime: Utf8PathBuf,
+    libraries: Vec<Utf8PathBuf>,
+    cargo: CargoOptions,
+    nextest: Option<Harness>,
+    #[serde(default)]
+    unstable_libtest_fail_fast: bool,
+    test_environment: Option<TestEnvironment>,
+    launch: Launch,
+    harness_threads: Option<String>,
+    resources: Resources,
+    #[serde(default)]
+    scheduler_version: Option<u32>,
+}
+
+/// I/O needed to resume a prepared workspace, separate from decoding and hydration.
+pub(crate) struct TestingResumeIo<
+    S = fn(&Utf8Path, Option<&Utf8Path>) -> Utf8PathBuf,
+    C = fn(&Utf8Path, &Utf8Path) -> Result<File>,
+    J = fn(&Utf8Path, Option<u64>) -> Result<super::testing_state::TestingJournal>,
+> {
+    default_scratch: S,
+    claim_cache: C,
+    open_journal: J,
+}
+
+impl TestingResumeIo {
+    pub(crate) const FILESYSTEM: Self = Self {
+        default_scratch: gamma_base,
+        claim_cache: claim_redirected_cache,
+        open_journal: super::testing_state::TestingJournal::open,
+    };
+}
+
+impl TestingSnapshot {
+    fn resume_with<C, J>(
+        snapshot: serde_json::Value,
+        source: &Utf8Path,
+        base: &Utf8Path,
+        default_scratch: impl FnOnce() -> Utf8PathBuf,
+        claim_cache: impl FnOnce(&Utf8Path, &Utf8Path) -> Result<C>,
+        open_journal: impl FnOnce(&Utf8Path) -> Result<J>,
+    ) -> Result<(Self, Option<C>, J)> {
+        let saved: Self = serde_json::from_value(snapshot)
+            .map_err(|cause| error!("prepared testing workspace is invalid; start a new campaign").caused_by(cause))?;
+        if saved.scheduler_version != Some(2) {
+            return Err(error!(
+                "prepared testing workspace uses a different scheduler; start a new campaign without --resume-testing to use exact-first adaptive testing"
+            ));
+        }
+        let scratch = saved
+            .root
+            .parent()
+            .ok_or_else(|| error!("prepared testing workspace has no scratch directory"))?;
+        let default_scratch = default_scratch();
+        if saved.base != base
+            || saved.target != base.join("target")
+            || (scratch != default_scratch && scratch != base)
+            || saved.root != scratch.join("workspace")
+            || saved.runtime != scratch.join("rt")
+        {
+            return Err(error!(
+                "prepared testing workspace does not belong to `{source}` and `{base}`; start a new campaign"
+            ));
+        }
+        let cache_lock = if scratch == base && base != default_scratch {
+            Some(claim_cache(source, base)?)
+        } else {
+            None
+        };
+        let journal = open_journal(base)?;
+        Ok((saved, cache_lock, journal))
+    }
+}
+
 impl Drop for Workspace {
     fn drop(&mut self) {
-        if self.torn_down {
+        if
+        // #[gamma::skip(cond.always_false, reason = "This is Drop's torn_down guard. Removing it only calls self.teardown(); teardown immediately checks the identical self.torn_down and returns Ok(()) before any effect. Already-torn-down drop and all not-torn-down paths are unchanged.", tag = "equivalent")]
+        self.torn_down {
             return;
         }
 
@@ -241,11 +363,44 @@ impl Workspace {
         events: &mut impl Events,
         locks: Option<CacheLocks>,
     ) -> Result<Self> {
+        Self::prepare_with_locks_observed(
+            source,
+            target_directory,
+            config,
+            events,
+            locks,
+            |_| {},
+            CargoOptions::validate_profile,
+        )
+    }
+
+    fn prepare_with_locks_observed(
+        source: &Utf8Path,
+        target_directory: &Utf8Path,
+        config: &Config,
+        events: &mut impl Events,
+        locks: Option<CacheLocks>,
+        observe_locks: impl FnOnce(&CacheLocks),
+        validate_profile: impl FnOnce(&CargoOptions, &Utf8Path) -> Result<()>,
+    ) -> Result<Self> {
         config.cargo.validate()?;
 
         // Absolute from here on, so that the copy's own exclusion — which compares the scratch base
         // against the paths it walks — is comparing two paths of the same kind.
         let source = &absolute(source);
+        // Profile validation must succeed before any side-effectful workspace preparation.
+        validate_profile(&config.cargo, source)?;
+        Self::prepare_validated(source, target_directory, config, events, locks, observe_locks)
+    }
+
+    fn prepare_validated(
+        source: &Utf8Path,
+        target_directory: &Utf8Path,
+        config: &Config,
+        events: &mut impl Events,
+        locks: Option<CacheLocks>,
+        observe_locks: impl FnOnce(&CacheLocks),
+    ) -> Result<Self> {
         let scratch = gamma_base(source, config.cache_dir.as_deref());
         let base = campaign_base(source, target_directory, config.cache_dir.as_deref());
 
@@ -264,15 +419,15 @@ impl Workspace {
 
         events.begin("Copying", "Copied", "the workspace");
 
-        fs::create_dir_all(scratch.as_std_path())
+        create_private_dir_all(&scratch)
             .map_err(|cause| error!("could not create the scratch directory at `{scratch}`").caused_by(cause))?;
-        fs::create_dir_all(base.as_std_path())
-            .map_err(|cause| error!("could not create the campaign cache at `{base}`").caused_by(cause))?;
+        create_private_dir_all(&base).map_err(|cause| error!("could not create the campaign cache at `{base}`").caused_by(cause))?;
 
         let locks = match locks {
             Some(locks) => locks,
             None => claim_cache(source, target_directory, config.cache_dir.as_deref())?,
         };
+        observe_locks(&locks);
         #[cfg(any(test, feature = "internals"))]
         crate::testing::pause_during_workspace_preparation(source, cache_lock_identity(&locks));
         let CacheLocks {
@@ -311,23 +466,47 @@ impl Workspace {
             runtime,
             rustc_captures,
             rustc_captures_ready: AtomicBool::new(false),
+            physical_root: OnceLock::new(),
+            capture_wrapper: Mutex::new(None),
             leak: config.leak_dirs,
             settled: AtomicBool::new(false),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
-            cargo_metadata: None,
+            cargo_metadata:
+            // #[gamma::skip(option.none_to_some, reason = "Producer-domain equivalence of only prepare_with_locks's initial private cargo_metadata field: its type is Option<String>. The sole production read is arm_nextest. The sole production caller of arm_nextest is measure::arm_selected_runner, which first calls work.arm_test_environment(...)?, and that method unconditionally assigns Some(fresh metadata) before returning Ok. If preparation fails, arm_nextest is not called and the workspace is dropped. Other paths do not read or serialize this field; testing snapshots deliberately omit it. Thus None versus Some(empty String) is always overwritten before the only reachable read for this constructor. The distinct adopt/resume constructor fields, including tests that deliberately call arm_nextest before environment preparation, are not mutated and are not included in the proof.", tag = "equivalent")]
+            None,
             launch: OnceLock::new(),
             harness_threads: OnceLock::new(),
+            resources: Resources::default(),
+            testing_journal: None,
+            #[cfg(test)]
+            live_sweep_publisher: None,
             #[cfg(any(test, feature = "internals"))]
             test_cache_home: crate::testing::cache_home(source),
-            _workspace_lock: workspace_lock,
-            _cache_lock: cache_lock,
+            _workspace_lock: None,
+            _cache_lock: None,
             torn_down: false,
         };
+        let workspace = Self::retain_prepared_locks(workspace, workspace_lock, cache_lock);
 
         events.end("");
 
         Ok(workspace)
+    }
+
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "these ownership-only handles are retained until workspace destruction"
+    )]
+    fn retain_cache_locks(&mut self, workspace_lock: File, cache_lock: Option<File>) {
+        self._workspace_lock = Some(workspace_lock);
+        self._cache_lock = cache_lock;
+    }
+
+    fn retain_prepared_locks(mut workspace: Self, workspace_lock: File, cache_lock: Option<File>) -> Self {
+        workspace.retain_cache_locks(workspace_lock, cache_lock);
+        workspace
     }
 
     /// Adds the guard runtime as a dependency of one package.
@@ -383,7 +562,16 @@ impl Workspace {
     /// for the last component alone, so it cannot see a link among the *intermediate* ones; the copy
     /// recreates links verbatim, including absolute targets, so such a prefix is reachable. The
     /// physical path is therefore checked as well.
-    pub(super) fn overwrite(root: &Utf8Path, path: &Utf8Path, contents: &str) -> Result<bool> {
+    #[cfg(test)]
+    fn overwrite(root: &Utf8Path, path: &Utf8Path, contents: &str) -> Result<bool> {
+        Self::overwrite_with_root(&physical(root), path, contents)
+    }
+
+    pub(super) fn overwrite_source(&self, path: &Utf8Path, contents: &str) -> Result<bool> {
+        Self::overwrite_with_root(self.physical_root.get_or_init(|| physical(&self.root)), path, contents)
+    }
+
+    fn overwrite_with_root(real_root: &Utf8Path, path: &Utf8Path, contents: &str) -> Result<bool> {
         let metadata = fs::symlink_metadata(path.as_std_path())
             .map_err(|cause| error!("could not write `{path}`, which the copy did not create").caused_by(cause))?;
 
@@ -393,9 +581,9 @@ impl Workspace {
             ));
         }
 
-        let (real_path, real_root) = (physical(path), physical(root));
+        let real_path = physical(path);
 
-        if !real_path.starts_with(&real_root) {
+        if !real_path.starts_with(real_root) {
             return Err(error!(
                 "refusing to write `{path}`, which is `{real_path}` — outside the scratch tree at `{real_root}`, \
                  so the write would land in the real source tree"
@@ -418,13 +606,13 @@ impl Workspace {
         Ok(true)
     }
 
-    /// Runs a cargo command in the copied tree.
-    /// Wraps an existing directory as a workspace, without copying or locking anything.
+    /// Wraps a root as a workspace, without copying, querying storage, or locking anything.
     ///
-    /// Only for tests that need a real tree to run cargo in. The tree is left in place on drop,
-    /// because it belongs to whatever created it rather than to this handle.
+    /// The root may be synthetic for command/policy tests, or an owned real tree for native
+    /// acceptance. It is left in place on drop because this handle never owns its storage.
     #[cfg(any(test, feature = "internals"))]
-    pub(crate) fn adopt(root: Utf8PathBuf, target: Utf8PathBuf) -> Self {
+    #[must_use]
+    pub fn adopt(root: Utf8PathBuf, target: Utf8PathBuf) -> Self {
         let test_cache_home = crate::testing::cache_home(&root);
         let base = target.parent().unwrap_or(&target).to_owned();
 
@@ -435,18 +623,25 @@ impl Workspace {
             target,
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
+            physical_root: OnceLock::new(),
+            capture_wrapper: Mutex::new(None),
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(true),
             leak: true,
             launch: OnceLock::new(),
             harness_threads: OnceLock::new(),
+            resources: Resources::default(),
+            testing_journal: None,
+            #[cfg(test)]
+            live_sweep_publisher: None,
             #[cfg(any(test, feature = "internals"))]
             test_cache_home,
-            _workspace_lock: tempfile::tempfile().expect("a temporary file should be creatable"),
+            _workspace_lock: None,
             _cache_lock: None,
             torn_down: false,
         }
@@ -461,6 +656,268 @@ impl Workspace {
         self.cargo.test_args = args;
     }
 
+    pub(super) fn set_resources(&mut self, resources: Resources) {
+        self.resources = resources;
+    }
+
+    pub(crate) fn reporting_profile(&self) -> Option<&str> {
+        self.cargo.effective_profile()
+    }
+
+    pub(super) fn testing_snapshot(&self) -> serde_json::Value {
+        #[derive(serde::Serialize)]
+        struct Snapshot<'a> {
+            base: &'a Utf8Path,
+            root: &'a Utf8Path,
+            target: &'a Utf8Path,
+            runtime: &'a Utf8Path,
+            libraries: &'a [Utf8PathBuf],
+            cargo: &'a CargoOptions,
+            nextest: &'a Option<Harness>,
+            unstable_libtest_fail_fast: bool,
+            test_environment: &'a Option<TestEnvironment>,
+            launch: &'a Launch,
+            harness_threads: Option<&'a str>,
+            resources: &'a Resources,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scheduler_version: Option<u32>,
+        }
+        serde_json::to_value(Snapshot {
+            base: &self.base,
+            root: &self.root,
+            target: &self.target,
+            runtime: &self.runtime,
+            libraries: &self.libraries,
+            cargo: &self.cargo,
+            nextest: &self.nextest,
+            unstable_libtest_fail_fast: self.unstable_libtest_fail_fast,
+            test_environment: &self.test_environment,
+            launch: self.launch(),
+            harness_threads: self.harness_threads(),
+            resources: &self.resources,
+            scheduler_version: Some(2),
+        })
+        .expect("the derived workspace snapshot contains only JSON-compatible fields")
+    }
+
+    pub(super) fn testing_roots(&self) -> Result<Vec<Utf8PathBuf>> {
+        let mut paths =
+        // #[gamma::skip(collection.reverse_vec, reason = "Workspace::testing_roots unconditionally sorts and deduplicates paths after seeding root/runtime; reversing only their initial insertion order produces the same roots.", tag = "equivalent")]
+        vec![self.root.clone(), self.runtime.clone()];
+        if let Some(nextest) = &self.nextest {
+            paths.extend(nextest.testing_paths().into_iter().map(Utf8Path::to_owned));
+        }
+        if let Some(environment) = &self.test_environment {
+            paths.extend(environment.testing_paths()?);
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub(crate) fn resume_testing<C, J>(
+        source: &Utf8Path,
+        base: &Utf8Path,
+        snapshot: serde_json::Value,
+        workspace_lock: impl Into<Option<File>>,
+        valid_bytes: u64,
+        io: TestingResumeIo<
+            impl FnOnce(&Utf8Path, Option<&Utf8Path>) -> Utf8PathBuf,
+            impl FnOnce(&Utf8Path, &Utf8Path) -> Result<C>,
+            impl FnOnce(&Utf8Path, Option<u64>) -> Result<J>,
+        >,
+    ) -> Result<Self>
+    where
+        C: Into<Option<File>>,
+        J: Into<Option<super::testing_state::TestingJournal>>,
+    {
+        let (saved, cache_lock, journal) = TestingSnapshot::resume_with(
+            snapshot,
+            source,
+            base,
+            || (io.default_scratch)(source, None),
+            io.claim_cache,
+            |base| (io.open_journal)(base, Some(valid_bytes)),
+        )?;
+        Ok(Self {
+            base: saved.base,
+            root: saved.root,
+            target: saved.target,
+            runtime: saved.runtime,
+            libraries: saved.libraries,
+            cargo: saved.cargo,
+            nextest: saved.nextest,
+            unstable_libtest_fail_fast: saved.unstable_libtest_fail_fast,
+            test_environment: saved.test_environment,
+            resources: saved.resources,
+            testing_journal: journal.into(),
+            #[cfg(test)]
+            live_sweep_publisher: None,
+            launch: OnceLock::from(saved.launch),
+            harness_threads: OnceLock::from(saved.harness_threads),
+            rustc_captures: None,
+            rustc_captures_ready: AtomicBool::new(false),
+            physical_root: OnceLock::new(),
+            capture_wrapper: Mutex::new(None),
+            cargo_metadata: None,
+            settled: AtomicBool::new(true),
+            leak: false,
+            #[cfg(any(test, feature = "internals"))]
+            test_cache_home: crate::testing::cache_home(source),
+            _workspace_lock: workspace_lock.into(),
+            _cache_lock: cache_lock.and_then(Into::into),
+            torn_down: false,
+        })
+    }
+
+    pub(super) fn arm_testing_journal(&mut self) -> Result<()> {
+        #[cfg(all(test, not(miri)))]
+        tests::before_journal_arm(&self.base);
+        self.testing_journal = Some(super::testing_state::TestingJournal::open(&self.base, None)?);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_journal_for_test(&mut self, journal: super::testing_state::TestingJournal) {
+        self.testing_journal = Some(journal);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_live_sweep_publisher_for_test(&mut self, publish: fn(&Utf8Path, &str) -> Result<()>) {
+        self.live_sweep_publisher = Some(publish);
+    }
+
+    pub(super) fn retain_sweep_cost(&mut self, mut cost: Option<super::session::SweepCost>) {
+        if let Some(journal) = &mut self.testing_journal {
+            journal.prior_confirmations = cost.as_mut().map_or_else(std::collections::BTreeSet::new, |cost| {
+                core::mem::take(&mut cost.confirmed_initial_killers)
+            });
+            journal.previous_sweep = cost;
+        }
+    }
+
+    pub(super) fn retain_initial_hints(&mut self, hints: Option<super::session::InitialHints>) {
+        if let Some(journal) = &mut self.testing_journal {
+            journal.initial_hints = hints;
+        }
+    }
+
+    pub(super) const fn has_testing_journal(&self) -> bool {
+        self.testing_journal.is_some()
+    }
+
+    pub(super) fn initial_hints(&self) -> Option<&super::session::InitialHints> {
+        self.testing_journal.as_ref().and_then(|journal| journal.initial_hints.as_ref())
+    }
+
+    pub(super) fn prior_initial_confirmations(&self) -> std::collections::BTreeSet<crate::model::MutantId> {
+        self.testing_journal
+            .as_ref()
+            .map_or_else(std::collections::BTreeSet::new, |journal| journal.prior_confirmations.clone())
+    }
+
+    pub(super) fn with_sweep_diagnostics(&self, cost: Option<super::session::SweepCost>) -> Option<super::session::SweepCost> {
+        let failures = self
+            .testing_journal
+            .as_ref()
+            .map_or(0, |journal| journal.live_refresh_failures.load(Ordering::Relaxed));
+        Self::sweep_diagnostics(cost, failures)
+    }
+
+    fn sweep_diagnostics(mut cost: Option<super::session::SweepCost>, failures: usize) -> Option<super::session::SweepCost> {
+        if let Some(accounting) = cost.as_mut().and_then(|cost| cost.accounting.as_mut()) {
+            accounting.live_refresh_failures = accounting.live_refresh_failures.saturating_add(failures);
+        }
+        cost
+    }
+
+    pub(super) fn checkpoint_sweep(&self, cost: &super::session::SweepCost) -> Result<()> {
+        if let Some(journal) = &self.testing_journal {
+            let cumulative = self
+                .with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
+                    journal.previous_sweep.clone(),
+                    Some(cost.clone()),
+                ))
+                .expect("a supplied sweep cost always produces a combined cost");
+            journal.publish_cost(cumulative.clone())?;
+            self.refresh_live_sweep(journal, cumulative)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_live_sweep(&self, journal: &super::testing_state::TestingJournal, cumulative: super::session::SweepCost) -> Result<()> {
+        let refreshed = self.write_live_sweep(&cumulative);
+        Self::record_live_refresh(&journal.live_refresh_failures, cumulative, refreshed, |cost, detail| {
+            journal.publish_diagnostic(cost, detail)
+        })
+    }
+
+    /// Live diagnostics are derived output; a failed refresh is recoverable only after the durable
+    /// journal records that failure. Losing the journal write must still stop execution.
+    fn record_live_refresh(
+        failures: &AtomicUsize,
+        mut cost: super::session::SweepCost,
+        refreshed: Result<()>,
+        publish: impl FnOnce(super::session::SweepCost, String) -> Result<()>,
+    ) -> Result<()> {
+        if let Err(failure) = refreshed {
+            let _updated = failures.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| Some(count.saturating_add(1)));
+            let accounting = cost.accounting.get_or_insert_default();
+            accounting.live_refresh_failures = accounting.live_refresh_failures.saturating_add(1);
+            publish(cost, format!("live sweep diagnostics refresh failed: {failure}"))?;
+        }
+        Ok(())
+    }
+
+    fn write_live_sweep(&self, cost: &super::session::SweepCost) -> Result<()> {
+        let path = self.base.join("gamma-sweep-live.json");
+        let contents = cost
+            .live_json()
+            .expect("the derived live-sweep DTO contains only JSON-compatible fields");
+        #[cfg(test)]
+        if let Some(publish) = self.live_sweep_publisher {
+            return publish(&path, &contents);
+        }
+        crate::elements::write(&path, &contents)
+    }
+    pub(super) fn checkpoint_mutant(
+        &self,
+        mutant: &crate::model::Mutant,
+        killers: &super::killers::Killers,
+        cost: &super::session::SweepCost,
+    ) -> Result<()> {
+        if let Some(journal) = &self.testing_journal {
+            let cumulative = self
+                .with_sweep_diagnostics(super::session::SweepCost::combine_checkpoint(
+                    journal.previous_sweep.clone(),
+                    Some(cost.clone()),
+                ))
+                .expect("a supplied mutant sweep cost always produces a combined cost");
+            journal.publish_with_cost(mutant, killers, Some(cumulative.clone()))?;
+            self.refresh_live_sweep(journal, cumulative)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn complete_testing(&self) -> Result<()> {
+        if self.testing_journal.is_some() {
+            super::testing_state::TestingJournal::complete(&self.base)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn acquire_resources<'work>(&'work self, binary: &TestBinary, only: super::verdict::Only<'_>) -> ResourcePermit<'work> {
+        self.resources.acquire(binary, only)
+    }
+
+    pub(super) fn required_resources(&self, binary: &TestBinary, only: super::verdict::Only<'_>) -> Vec<Arc<str>> {
+        self.resources.required(binary, only)
+    }
+
+    pub(super) fn resource_capacities(&self) -> crate::HashMap<Arc<str>, usize> {
+        self.resources.capacities()
+    }
+
     pub(super) fn cargo(&self) -> Command {
         let mut command = Command::new(cargo_binary());
 
@@ -469,6 +926,7 @@ impl Workspace {
         let _ = command.env("CARGO_TERM_COLOR", if self.cargo.color { "always" } else { "never" });
         self.inherit_test_cache_home(&mut command);
 
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "cap_ambient_rustflags returns unit; default_after preserves every command environment update")]
         cap_ambient_rustflags(&mut command);
 
         // A guard is inert unless this names its mutant. Proc macros run inside the compiler, so a
@@ -476,14 +934,23 @@ impl Workspace {
         // there hangs the one build the whole run depends on, with no test to time it out. The
         // variable is scrubbed rather than trusted to be absent, since test processes set it and a
         // user debugging a mutant by hand may export it.
-        let _ = command.env_remove(gamma_rt::ACTIVE_VAR);
+        let _ = command.env_remove(gamma_runtime::ACTIVE_VAR);
+        let _ = command
+            .env_remove(super::rustc_replay::REPLAY_VAR)
+            .env_remove(super::rustc_replay::ROOT_VAR)
+            .env_remove(super::rustc_replay::TARGET_VAR)
+            .env_remove(super::rustc_replay::RUNTIME_VAR)
+            .env_remove(super::rustc_replay::COMMAND_VAR);
 
-        if self.rustc_captures_ready.load(Ordering::Acquire)
-            && let Some(captures) = &self.rustc_captures
-            && let Some(wrapper) = wrapper_path()
-            && let cfg::RustcWrapperChain::Interpose(original) = cfg::rustc_wrapper_chain(&self.root)
-        {
-            let _ = command.env(CAPTURE_DIR_VAR, captures.as_std_path());
+        if let Some((wrapper, original)) = self.capture_wrapper() {
+            if self.rustc_captures_ready.load(Ordering::Acquire)
+                && let Some(captures) = &self.rustc_captures
+            {
+                let _ = command.env(CAPTURE_DIR_VAR, captures.as_std_path());
+            } else {
+                // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "equivalent", reason = "The compiler wrapper tests presence of the lint-cap marker, not its value.")]
+                _ = command.env_remove(CAPTURE_DIR_VAR).env(super::rustc_wrapper::CAP_LINTS_VAR, "1");
+            }
 
             if let Some(original) = original.filter(|candidate| !wrapper_is_self(candidate, &wrapper, &self.root)) {
                 let _ = command.env(ORIGINAL_WRAPPER_VAR, original);
@@ -494,7 +961,50 @@ impl Workspace {
             let _ = command.env("RUSTC_WRAPPER", wrapper.as_std_path());
         }
 
+        #[cfg(target_os = "linux")]
+        super::relaunch::for_child(&mut command);
+
         command
+    }
+
+    /// Enables conservative compiler reuse only for this process's owned capture generation.
+    pub(super) fn configure_compiler_replay(&self, command: &mut Command) {
+        self.configure_compiler_capture(command, true);
+    }
+
+    pub(super) fn configure_compiler_capture(&self, command: &mut Command, selective: bool) {
+        if self.rustc_captures().is_none() {
+            return;
+        }
+        let Some(identity) = super::rustc_replay::command_fingerprint(command, replay_env::vars_os()) else {
+            return;
+        };
+        let identity = blake3::Hash::from(identity).to_hex();
+        let _command = command
+            .env(super::rustc_replay::COMMAND_VAR, identity.as_str())
+            .env(super::rustc_replay::ROOT_VAR, &self.root)
+            .env(super::rustc_replay::RUNTIME_VAR, &self.runtime)
+            .env(super::rustc_replay::TARGET_VAR, &self.target);
+        if selective
+            && let Some(captures) = self.rustc_captures()
+            && replay_fs::create_dir_all(captures.join("replay").join(identity.as_str())).is_ok()
+        {
+            let _command = command.env(super::rustc_replay::REPLAY_VAR, identity.as_str());
+        }
+    }
+
+    pub(super) fn compiler_runtime(&self) -> &Utf8Path {
+        &self.runtime
+    }
+
+    /// Fingerprints a complete, static source-only metadata proof context without unit outputs.
+    ///
+    /// Dynamic dependencies, build scripts, procedural macros, uncaptured units, changed control
+    /// files, and unknown filesystem expansion deliberately make this identity unavailable.
+    /// The caller must separately key the frozen sources and schema for `plan.files`: those
+    /// explicitly mutable files are checked for static closure but not hashed into this identity.
+    pub(crate) fn proof_context_identity(&self, plan: &crate::discover::Plan) -> Option<[u8; 32]> {
+        super::proof_context::identity(self, plan)
     }
 
     /// The persistent compiler-capture directory, only when this process can populate it.
@@ -505,13 +1015,37 @@ impl Workspace {
             .flatten()
     }
 
-    /// Starts one build sequence without captures left by an earlier run.
+    /// Starts fresh captures and a fresh wrapper decision; Cargo invocations within the sequence
+    /// share that decision, and the next sequence resolves it again.
     pub(super) fn begin_build_sequence(&self) {
+        *self.capture_wrapper.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let ready = self.rustc_captures.as_deref().is_some_and(reset_capture_directory);
         self.rustc_captures_ready.store(ready, Ordering::Release);
     }
 
+    /// Caches the selected wrapper chain or a refusal to interpose for the current build sequence.
+    fn capture_wrapper(&self) -> Option<CaptureWrapper> {
+        self.capture_wrapper
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert_with(|| match capture_wrapper(&self.root) {
+                Some((wrapper, cfg::RustcWrapperChain::Interpose(original))) => Ok((wrapper, original)),
+                _ => Err(()),
+            })
+            .as_ref()
+            .ok()
+            .cloned()
+    }
+
     /// Propagates the self-test cache boundary to Cargo, test binaries, and nested Gamma commands.
+    #[cfg_attr(
+        not(any(test, feature = "internals")),
+        expect(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            reason = "normal builds intentionally retain the same no-op adapter signature as self-test builds"
+        )
+    )]
     pub(super) fn inherit_test_cache_home(&self, command: &mut Command) {
         #[cfg(any(test, feature = "internals"))]
         crate::testing::inherit_cache_home(command, self.test_cache_home.as_deref());
@@ -539,14 +1073,17 @@ impl Workspace {
     }
 
     pub(crate) fn snapshot_report_sources(&self, plan: &crate::discover::Plan) -> Result<()> {
+        self.snapshot_report_sources_with(plan, |path| fs::remove_dir_all(path.as_std_path()))
+    }
+
+    fn snapshot_report_sources_with(&self, plan: &crate::discover::Plan, clear: impl FnOnce(&Utf8Path) -> io::Result<()>) -> Result<()> {
         let root = self.report_source_root();
         match fs::symlink_metadata(root.as_std_path()) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(error!("report source directory `{root}` is a link"));
             }
             Ok(metadata) if metadata.is_dir() => {
-                fs::remove_dir_all(root.as_std_path())
-                    .map_err(|cause| error!("could not clear report source directory `{root}`").caused_by(cause))?;
+                clear(&root).map_err(|cause| error!("could not clear report source directory `{root}`").caused_by(cause))?;
             }
             Ok(_) => return Err(error!("report source path `{root}` is not a directory")),
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
@@ -559,10 +1096,11 @@ impl Workspace {
         for file in &plan.files {
             let Some(source) = file.source.as_ref() else { continue };
             let destination = root.join(&file.path);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent.as_std_path())
-                    .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
-            }
+            let parent = destination
+                .parent()
+                .expect("discovered source paths name files, not filesystem roots");
+            fs::create_dir_all(parent.as_std_path())
+                .map_err(|cause| error!("could not create report source directory `{parent}`").caused_by(cause))?;
             fs::write(destination.as_std_path(), source)
                 .map_err(|cause| error!("could not retain report source `{destination}`").caused_by(cause))?;
         }
@@ -589,13 +1127,31 @@ impl Workspace {
         self.launch.get_or_init(|| Launch::derive(&self.libraries))
     }
 
+    #[cfg(test)]
+    pub(super) fn set_launch(&mut self, launch: Launch) {
+        self.launch = OnceLock::from(launch);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_harness_threads(&mut self, threads: &str) {
+        self.harness_threads = OnceLock::from(Some(threads.to_owned()));
+    }
+
     /// Settles how wide each spawned test harness runs, from the run's own job count.
     ///
     /// Called once, before anything is spawned, so that the baseline and every mutant after it are
     /// measured under the same contention. See [`Workspace::harness_threads`].
     pub(super) fn calibrate_harness(&self, jobs: usize) {
-        let cores = thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let inherited = env::var(TEST_THREADS_VAR).ok();
+        self.calibrate_harness_with(jobs, harness_parallelism());
+    }
+
+    fn calibrate_harness_with(&self, jobs: usize, available: io::Result<NonZeroUsize>) {
+        let cores =
+        // #[gamma::skip(fallback.map_or_to_default, reason = "Only failed available_parallelism changes cores1->0. harness_threads returns None for explicit inherited threads, otherwise Some((cores/jobs.max(1)).max(1)); for every usize jobs, cores0 and cores1 both produce exactlySome1. Neither core fallback escapes elsewhere.", tag = "equivalent")]
+        available.map_or(
+        // #[gamma::skip(literal.int_decrement, reason = "Only failed available_parallelism changes cores1->0. harness_threads returns None for explicit inherited threads, otherwise Some((cores/jobs.max(1)).max(1)); for every usize jobs, cores0 and cores1 both produce exactlySome1. Neither core fallback escapes elsewhere.", tag = "equivalent")]
+        1, NonZeroUsize::get);
+        let inherited = inherited_harness_threads();
 
         let _settled = self
             .harness_threads
@@ -626,24 +1182,73 @@ impl Workspace {
 
     /// Adds the profile and dependency directories Cargo prepends when it runs a test binary.
     fn prepend_test_search_paths(&mut self, binaries: &[TestBinary]) {
+        let build = self.cargo.cfg_build(&self.root);
+        self.prepend_test_search_paths_with(binaries, &build, physical);
+    }
+
+    fn prepend_test_search_paths_with(
+        &mut self,
+        binaries: &[TestBinary],
+        build: &cfg::Build,
+        mut resolve: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+    ) {
         debug_assert!(
             self.launch.get().is_none(),
             "test search paths must be settled before deriving the launch environment"
         );
         let mut paths = Vec::new();
+        let target = match cfg::Build::requested_target_directory(&self.cargo.extra) {
+            Some(directory) => absolute(&resolve(&self.root.join(directory))),
+            None => normalize(&resolve(&self.target)),
+        };
+        let target_boundary = build.target.as_deref().and_then(|name| {
+            let path = Utf8Path::new(name);
+            // #[gamma::skip(cond.always_true, reason = "For non-JSON targets, differing dotted names cannot collide with the structural build/deps profile names. Those two names have identical stems, so treating other targets as stems changes no inferred loader directory.", tag = "equivalent")]
+            let component = if path.extension() == Some("json") {
+                path.file_stem()
+            } else {
+                Some(name)
+            };
+            component.map(|component| target.join(component))
+        });
+        let output_profile = self.cargo.effective_profile().map_or("debug", |profile| match profile {
+            "dev" | "test" => "debug",
+            "bench" => "release",
+            _ => profile,
+        });
 
         for binary in binaries {
             let Some(directory) = binary.path.parent() else {
                 continue;
             };
-            if directory.file_name() == Some("deps")
-                && let Some(profile) = directory.parent()
-                && !paths.contains(&profile.to_owned())
+            let directory = normalize(&resolve(directory));
+            let profile_boundary = directory
+                .ancestors()
+                // #[gamma::skip(logical.and_remove_right, reason = "Inside target, ancestors remain prefixed until the equality boundary. Outside target, the following structural-directory walk independently rejects the first directory before this profile boundary can affect loader paths.", tag = "equivalent")]
+                .take_while(|ancestor| *ancestor != target && ancestor.starts_with(&target))
+                .filter(|ancestor| {
+                    ancestor.file_name() == Some(output_profile)
+                        && Some(*ancestor) != target_boundary.as_deref()
+                        && (!build.several_targets || ancestor.parent() != Some(target.as_path()))
+                })
+                .last();
+            if let Some(profile) = directory
+                .ancestors()
+                .take_while(|ancestor| Some(*ancestor) != profile_boundary && *ancestor != target && ancestor.starts_with(&target))
+                .filter(|ancestor| {
+                    ancestor.file_name() == Some("build") || (*ancestor == directory && ancestor.file_name() == Some("deps"))
+                })
+                .last()
+                .and_then(Utf8Path::parent)
             {
-                paths.push(profile.to_owned());
+                for path in [profile.to_owned(), profile.join("deps")] {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
             }
-            if !paths.contains(&directory.to_owned()) {
-                paths.push(directory.to_owned());
+            if !paths.contains(&directory) {
+                paths.push(directory);
             }
         }
 
@@ -666,10 +1271,19 @@ impl Workspace {
         if let Some(environment) = &self.test_environment {
             environment.configure(command, binary);
         }
+        #[cfg(any(test, feature = "internals"))]
+        if binary.path.starts_with(&self.target)
+            && let Some(home) = &self.test_cache_home
+        {
+            // Mutation fixtures can be terminated mid-write; they are not workspace coverage.
+            let _ = command.env("LLVM_PROFILE_FILE", home.join("fixture-coverage-%p-%m.profraw").as_std_path());
+        }
+        #[cfg(target_os = "linux")]
+        super::relaunch::for_child(command);
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_environment(&mut self, package: &str, name: &str, value: &str) {
+    pub(super) fn set_test_environment(&mut self, package: &str, name: &str, value: impl Into<OsString>) {
         self.test_environment = Some(TestEnvironment::fake(package, name, value));
     }
 
@@ -681,12 +1295,12 @@ impl Workspace {
     /// # Errors
     ///
     /// Returns an error if nextest is not installed or does not recognise the built tree.
-    pub(super) fn arm_nextest(&mut self, binaries: &[TestBinary]) -> Result<()> {
+    pub(super) fn arm_nextest(&mut self, binaries: &[TestBinary], packages: Option<&[String]>, test_lib: bool) -> Result<()> {
         let metadata = self
             .cargo_metadata
             .as_deref()
             .ok_or_else(|| error!("the Cargo test environment was not prepared before nextest"))?;
-        self.nextest = Some(Harness::prepare(self, binaries, metadata)?);
+        self.nextest = Some(Harness::prepare(self, binaries, packages, test_lib, metadata)?);
 
         Ok(())
     }
@@ -713,28 +1327,36 @@ impl Workspace {
     pub(super) fn write_scratch(&self, name: &str, contents: &str) -> Result<Utf8PathBuf> {
         let path = self.target.join(name);
 
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
-        }
+        let parent = path
+            .parent()
+            .expect("scratch callers supply filenames beneath the target directory");
+        replay_fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
 
-        fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write `{path}`").caused_by(cause))?;
+        replay_fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write `{path}`").caused_by(cause))?;
 
         Ok(path)
     }
 
     /// Asks nextest to enumerate the test binaries this tree has already built.
     ///
+    /// `packages` and `test_lib` are the build's own target selection: its `--package` specs or
+    /// `--workspace`, and whether it selected only library targets.
+    ///
     /// # Errors
     ///
     /// Returns an error if nextest is not installed or cannot read the tree.
-    pub(super) fn capture_nextest_list(&self, binaries: &[TestBinary]) -> Result<String> {
-        let command = self.nextest_list_command(binaries);
+    pub(super) fn capture_nextest_list(&self, packages: Option<&[String]>, test_lib: bool) -> Result<String> {
+        let command = self.nextest_list_command(packages, test_lib);
 
         self.capture(command, "cargo nextest list")
     }
 
     /// Builds the command that inventories the binaries nextest may run.
-    fn nextest_list_command(&self, binaries: &[TestBinary]) -> Command {
+    ///
+    /// Selects exactly the packages and targets the test build did, not just those owning the
+    /// binaries gamma kept: under `--all-features` a narrower selection unifies features
+    /// differently, so nextest would compile and list binaries whose hashes the build never produced.
+    fn nextest_list_command(&self, packages: Option<&[String]>, test_lib: bool) -> Command {
         let mut command = self.cargo();
         let mut args = vec![
             "nextest".to_owned(),
@@ -745,22 +1367,18 @@ impl Workspace {
             "json".to_owned(),
         ];
 
-        let mut packages: Vec<&str> = binaries
-            .iter()
-            .map(|binary| {
-                if binary.package_id.is_empty() {
-                    binary.package.as_str()
-                } else {
-                    binary.package_id.as_str()
+        match packages {
+            Some(packages) => {
+                for package in packages {
+                    args.push("--package".to_owned());
+                    args.push(package.clone());
                 }
-            })
-            .collect();
-        packages.sort_unstable();
-        packages.dedup();
+            }
+            None => args.push("--workspace".to_owned()),
+        }
 
-        for package in packages {
-            args.push("--package".to_owned());
-            args.push(package.to_owned());
+        if test_lib {
+            args.push("--lib".to_owned());
         }
 
         self.cargo.extend_nextest_args(&mut args);
@@ -788,8 +1406,13 @@ impl Workspace {
     /// helpers. Their stdout and stderr are drained concurrently, and every descendant is swept
     /// before inherited pipe handles are allowed to keep this capture open.
     fn capture(&self, command: Command, what: &str) -> Result<String> {
+        #[cfg(all(test, not(miri)))]
+        if let Some(output) = tests::scripted_capture(&command, what) {
+            return interpret(output, what, &self.root);
+        }
+
         interpret(
-            contained_output(command, MemoryRequest::default()).map(Captured::from),
+            contained_output(command, MemoryRequest::default(), MAX_HELPER_STDOUT, MAX_HELPER_STDERR).map(Captured::from),
             what,
             &self.root,
         )
@@ -801,6 +1424,41 @@ impl Workspace {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Fixture-owned current-thread parallelism and inherited-thread inputs; absent means native.
+    static HARNESS_INPUTS: core::cell::Cell<Option<(usize, Option<&'static str>)>> = const { core::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_harness_inputs<T>(cores: usize, inherited: Option<&'static str>, body: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, Option<&'static str>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HARNESS_INPUTS.set(self.0);
+        }
+    }
+    let _restore = Restore(HARNESS_INPUTS.replace(Some((cores, inherited))));
+    body()
+}
+
+fn harness_parallelism() -> io::Result<NonZeroUsize> {
+    #[cfg(test)]
+    if let Some((cores, _)) = HARNESS_INPUTS.get() {
+        return NonZeroUsize::new(cores).ok_or_else(|| io::Error::other("the injected host has no parallelism estimate"));
+    }
+    thread::available_parallelism()
+}
+
+fn inherited_harness_threads() -> Option<String> {
+    #[cfg(test)]
+    if let Some((_, inherited)) = HARNESS_INPUTS.get() {
+        return inherited.map(str::to_owned);
+    }
+    env::var(TEST_THREADS_VAR).ok()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn rustc_capture_directory(root: &Utf8Path, target: &Utf8Path) -> Option<Utf8PathBuf> {
     wrapper_path()?;
     let cfg::RustcWrapperChain::Interpose(_) = cfg::rustc_wrapper_chain(root) else {
@@ -810,36 +1468,42 @@ fn rustc_capture_directory(root: &Utf8Path, target: &Utf8Path) -> Option<Utf8Pat
     Some(target.join(".cargo-gamma-rustc"))
 }
 
-fn wrapper_is_self(candidate: &OsStr, wrapper: &Utf8Path, root: &Utf8Path) -> bool {
-    let candidate = std::path::Path::new(candidate);
-
-    if candidate.components().count() == 1
-        && candidate
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .zip(wrapper.file_stem())
-            .is_some_and(|(candidate, wrapper)| executable_names_equal(candidate, wrapper))
-    {
-        return true;
-    }
-
-    let candidate = if candidate.is_absolute() {
-        candidate.to_owned()
-    } else {
-        root.as_std_path().join(candidate)
-    };
-    fs::canonicalize(candidate)
-        .ok()
-        .zip(fs::canonicalize(wrapper.as_std_path()).ok())
-        .is_some_and(|(candidate, wrapper)| candidate == wrapper)
+#[cfg(test)]
+thread_local! {
+    static TEST_WRAPPER_CANONICALIZE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
-fn executable_names_equal(left: &str, right: &str) -> bool {
-    if cfg!(windows) {
-        left.eq_ignore_ascii_case(right)
-    } else {
-        left == right
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_lexical_wrapper_canonicalize<T>(body: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WRAPPER_CANONICALIZE.set(self.0);
+        }
     }
+
+    let _reset = Reset(TEST_WRAPPER_CANONICALIZE.replace(true));
+    body()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn canonicalize_wrapper_path(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(test)]
+    if TEST_WRAPPER_CANONICALIZE.get() {
+        return Ok(path.to_path_buf());
+    }
+
+    fs::canonicalize(path)
+}
+
+fn wrapper_is_self(candidate: &OsStr, wrapper: &Utf8Path, root: &Utf8Path) -> bool {
+    Path::new(candidate).components().count() > 1
+        && canonicalize_wrapper_path(&root.as_std_path().join(candidate))
+            .ok()
+            .zip(canonicalize_wrapper_path(wrapper.as_std_path()).ok())
+            .is_some_and(|(candidate, wrapper)| candidate == wrapper)
 }
 
 /// What running a command produced, reduced to the three things [`interpret`] judges it on.
@@ -888,9 +1552,16 @@ where
     let captured = captured.map_err(|cause| error!("could not run `{what}` in {root}").caused_by(cause))?;
 
     if !captured.succeeded {
-        let stderr = String::from_utf8_lossy(&captured.stderr);
+        let tail = &captured.stderr[captured.stderr.len().saturating_sub(
+            // #[gamma::skip(expr.increment, tag = "equivalent", reason = "Successful contained capture already limits stderr to this bound, so either subtraction starts at zero.")]
+            MAX_HELPER_STDERR,
+        )..];
+        let stderr = String::from_utf8_lossy(tail);
 
-        return Err(error!("`{what}` failed in {root}:\n{}", stderr.trim()));
+        return Err(error!(
+            "`{what}` failed in {root}:\n{}",
+            crate::report::encode_controls(stderr.trim())
+        ));
     }
 
     String::from_utf8(captured.stdout).map_err(|cause| error!("`{what}` did not print valid UTF-8").caused_by(cause))
@@ -977,6 +1648,14 @@ pub(crate) fn campaign_base_from_state(root: &Utf8Path, cache: Option<&Utf8Path>
 
 /// Resolves the workspace root and persisted campaign base for a state-consuming command.
 pub(crate) fn campaign_state_from(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+    campaign_state_from_with_metadata(selected, cache, |base| fs::symlink_metadata(base.as_std_path()))
+}
+
+fn campaign_state_from_with_metadata(
+    selected: &Utf8Path,
+    cache: Option<&Utf8Path>,
+    inspect: impl FnOnce(&Utf8Path) -> io::Result<fs::Metadata>,
+) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
     let selected = physical(selected);
 
     if let Some(cache) = cache {
@@ -1009,14 +1688,23 @@ pub(crate) fn campaign_state_from(selected: &Utf8Path, cache: Option<&Utf8Path>)
     let (root, target) = metadata;
 
     let base = campaign_base(&root, &target, None);
-    match fs::symlink_metadata(base.as_std_path()) {
-        Ok(_) => validate_campaign_state_owner(&root, &base)?,
+    validate_campaign_presence(&base, inspect, || validate_campaign_state_owner(&root, &base))?;
+    Ok((root, base))
+}
+
+fn validate_campaign_presence(
+    base: &Utf8Path,
+    inspect: impl FnOnce(&Utf8Path) -> io::Result<fs::Metadata>,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    match inspect(base) {
+        Ok(_) => validate()?,
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
         Err(cause) => {
             return Err(error!("could not inspect the campaign state at `{base}` before validating its owner").caused_by(cause));
         }
     }
-    Ok((root, base))
+    Ok(())
 }
 
 fn validate_campaign_state_owner(root: &Utf8Path, base: &Utf8Path) -> Result<()> {
@@ -1036,9 +1724,17 @@ fn validate_campaign_state_owner(root: &Utf8Path, base: &Utf8Path) -> Result<()>
 /// campaign's locator or the same state as the first resolution, never the stale locator that led
 /// this command to the lock.
 pub(crate) fn claim_campaign_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
-    let (root, _base) = campaign_state_from(selected, cache)?;
+    claim_campaign_state_with(selected, cache, campaign_state_from)
+}
+
+fn claim_campaign_state_with(
+    selected: &Utf8Path,
+    cache: Option<&Utf8Path>,
+    mut resolve: impl FnMut(&Utf8Path, Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)>,
+) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
+    let (root, _base) = resolve(selected, cache)?;
     let lock = claim_workspace(&root)?;
-    let (locked_root, base) = campaign_state_from(selected, cache)?;
+    let (locked_root, base) = resolve(selected, cache)?;
 
     if !same_existing_path(&root, &locked_root) {
         return Err(error!(
@@ -1049,15 +1745,76 @@ pub(crate) fn claim_campaign_state(selected: &Utf8Path, cache: Option<&Utf8Path>
     Ok((root, base, lock))
 }
 
+pub(crate) fn claim_testing_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
+    claim_testing_state_with(selected, cache, locate_testing_state)
+}
+
+fn claim_testing_state_with(
+    selected: &Utf8Path,
+    cache: Option<&Utf8Path>,
+    mut locate: impl FnMut(&Utf8Path, Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)>,
+) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
+    let (root, _) = locate(selected, cache)?;
+    let lock = claim_workspace(&root)?;
+    let (locked_root, base) = locate(selected, cache)?;
+    if !same_existing_path(&root, &locked_root) {
+        return Err(error!(
+            "the testing campaign changed while acquiring its lock; retry `--resume-testing`"
+        ));
+    }
+    Ok((root, base, lock))
+}
+
+fn locate_testing_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+    let selected = physical(selected);
+    if let Some(cache) = cache {
+        let base = absolute(cache);
+        let root = cache_owner_root(&base)
+            .ok_or_else(|| error!("cannot resume testing: `{base}` has no valid campaign owner; start a new campaign"))?;
+        if !selected_within_workspace(&selected, &root, same_existing_path) {
+            return Err(error!(
+                "cannot resume testing: `{base}` belongs to `{root}`, not the selected directory `{selected}`"
+            ));
+        }
+        return Ok((root, base));
+    }
+    for ancestor in selected.ancestors() {
+        let locator = gamma_base(ancestor, None).join(CAMPAIGN_LOCATION);
+        let text = match fs::read_to_string(&locator) {
+            Ok(text) => text,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => continue,
+            Err(cause) => return Err(error!("could not read testing campaign location `{locator}`").caused_by(cause)),
+        };
+        let base = Utf8PathBuf::from(text.trim());
+        if !base.is_absolute() || !cache_owner_root(&base).is_some_and(|owner| same_existing_path(&owner, ancestor)) {
+            return Err(error!(
+                "testing campaign location `{locator}` has an invalid owner; start a new campaign"
+            ));
+        }
+        return Ok((ancestor.to_owned(), base));
+    }
+    Err(error!(
+        "cannot resume testing: no previous campaign under `{selected}` was interrupted during testing; start a new campaign"
+    ))
+}
+
+fn selected_within_workspace(selected: &Utf8Path, root: &Utf8Path, mut same: impl FnMut(&Utf8Path, &Utf8Path) -> bool) -> bool {
+    selected.ancestors().any(|ancestor| same(ancestor, root))
+}
+
 fn cache_owner_root(base: &Utf8Path) -> Option<Utf8PathBuf> {
-    let base_metadata = fs::symlink_metadata(base.as_std_path()).ok()?;
-    if !base_metadata.is_dir() || base_metadata.file_type().is_symlink() {
+    cache_owner_root_with_metadata(base, |path| fs::symlink_metadata(path.as_std_path()))
+}
+
+fn cache_owner_root_with_metadata(base: &Utf8Path, mut inspect: impl FnMut(&Utf8Path) -> io::Result<fs::Metadata>) -> Option<Utf8PathBuf> {
+    let base_metadata = inspect(base).ok()?;
+    if !base_metadata.is_dir() {
         return None;
     }
 
     let owner = base.join(CACHE_OWNER);
-    let owner_metadata = fs::symlink_metadata(owner.as_std_path()).ok()?;
-    if !owner_metadata.is_file() || owner_metadata.file_type().is_symlink() || owner_metadata.len() > MAX_CACHE_OWNER_LEN {
+    let owner_metadata = inspect(&owner).ok()?;
+    if !owner_metadata.is_file() || owner_metadata.len() > MAX_CACHE_OWNER_LEN {
         return None;
     }
     let text = fs::read_to_string(owner.as_std_path()).ok()?;
@@ -1070,16 +1827,16 @@ fn cache_owner_root(base: &Utf8Path) -> Option<Utf8PathBuf> {
     Some(root)
 }
 
-fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
-    #[cfg(windows)]
-    {
-        let left = left.as_str().strip_prefix(r"\\?\").unwrap_or(left.as_str());
-        let right = right.as_str().strip_prefix(r"\\?\").unwrap_or(right.as_str());
+#[cfg(windows)]
+pub(crate) fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
+    let left = left.as_str().strip_prefix(r"\\?\").unwrap_or(left.as_str());
+    let right = right.as_str().strip_prefix(r"\\?\").unwrap_or(right.as_str());
 
-        left.eq_ignore_ascii_case(right)
-    }
+    left.eq_ignore_ascii_case(right)
+}
 
-    #[cfg(not(windows))]
+#[cfg(not(windows))]
+pub(crate) fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
     match (
         fs::canonicalize(left.as_std_path()).ok(),
         fs::canonicalize(right.as_std_path()).ok(),
@@ -1087,12 +1844,6 @@ fn same_existing_path(left: &Utf8Path, right: &Utf8Path) -> bool {
         (Some(left), Some(right)) => left == right,
         _unresolved => false,
     }
-}
-
-#[cfg(test)]
-pub(crate) fn mark_cache_owned_for_test(root: &Utf8Path, base: &Utf8Path) {
-    fs::write(base.join(CACHE_OWNER), physical(root).as_str()).expect("test cache owner");
-    assert!(cache_owner_root(base).is_some(), "test cache owner must resolve");
 }
 
 fn metadata_workspace(selected: &Utf8Path) -> Option<(Utf8PathBuf, Utf8PathBuf)> {
@@ -1132,6 +1883,7 @@ fn default_campaign_base(root: &Utf8Path, target: &Utf8Path) -> Utf8PathBuf {
         return gamma_base(root, None);
     }
 
+    #[cfg(any(test, feature = "internals"))]
     if env::var_os(TEST_CACHE_HOME_VAR).and_then(absolute_cache_home).is_some() {
         return gamma_base(root, None);
     }
@@ -1146,6 +1898,7 @@ fn default_cache_home(root: &Utf8Path) -> Utf8PathBuf {
         return home.join("cargo-gamma");
     }
 
+    #[cfg(any(test, feature = "internals"))]
     if let Some(home) = env::var_os(TEST_CACHE_HOME_VAR).and_then(absolute_cache_home) {
         return home.join("cargo-gamma");
     }
@@ -1198,7 +1951,6 @@ fn absolute_cache_home(path: OsString) -> Option<Utf8PathBuf> {
 /// Shortened because this is a directory name a user reads and occasionally types. A collision is
 /// caught rather than trusted: the owner marker records the root that owns the directory, and a
 /// second root landing on the same name is refused instead of quietly sharing the tree.
-// #[gamma::skip(all, reason = "the value comes from host identity or topology and cannot be replaced safely or deterministically in parallel tests")]
 fn workspace_identity(root: &Utf8Path) -> String {
     let root = physical(root);
     digest_workspace_path(&root)
@@ -1229,36 +1981,81 @@ fn digest_workspace_path(root: &Utf8Path) -> String {
 /// Only the workspace's own cache is cleaned. A cache redirected elsewhere with `--cache-dir` is
 /// not reachable from the workspace root alone and is the caller's to remove.
 pub fn clean_cache(root: &Utf8Path, target: &Utf8Path) -> Result<bool> {
+    clean_cache_with_guard(root, target, validate_default_cache_base)
+}
+
+fn clean_cache_with_guard(
+    root: &Utf8Path,
+    target: &Utf8Path,
+    validate_scratch: impl FnOnce(&Utf8Path, &Utf8Path) -> Result<()>,
+) -> Result<bool> {
+    clean_cache_with_guards(root, target, validate_scratch, validate_default_campaign_base)
+}
+
+fn clean_cache_with_guards(
+    root: &Utf8Path,
+    target: &Utf8Path,
+    validate_scratch: impl FnOnce(&Utf8Path, &Utf8Path) -> Result<()>,
+    validate_campaign: impl FnOnce(&Utf8Path, &Utf8Path, &Utf8Path) -> Result<()>,
+) -> Result<bool> {
     let scratch = gamma_base(root, None);
     let campaign = campaign_base(root, target, None);
+
+    validate_scratch(root, &scratch)?;
+    validate_campaign(root, target, &campaign)?;
+
+    clean_cache_paths(root, &scratch, &campaign, || claim_workspace(root))
+}
+
+fn clean_cache_paths(root: &Utf8Path, scratch: &Utf8Path, campaign: &Utf8Path, claim: impl FnOnce() -> Result<File>) -> Result<bool> {
     let mut removed = false;
-
-    validate_default_cache_base(root, &scratch)?;
-    validate_default_campaign_base(root, target, &campaign)?;
-
     if !scratch.exists() && !campaign.exists() {
         return Ok(false);
     }
 
-    let _lock = claim_workspace(root)?;
+    let _lock = claim()?;
 
     if scratch.exists() {
-        removed |= clean_owned_cache(root, &scratch, true)?;
+        removed |= clean_owned_cache(root, scratch, true)?;
     }
 
-    if campaign.exists() && physical(&campaign) != physical(&scratch) {
-        removed |= clean_owned_cache(root, &campaign, false)?;
+    if campaign.exists() && physical(campaign) != physical(scratch) {
+        removed |= clean_owned_cache(root, campaign, false)?;
     }
 
     Ok(removed)
 }
 
 fn clean_owned_cache(root: &Utf8Path, base: &Utf8Path, preserve_lock: bool) -> Result<bool> {
+    clean_owned_cache_with_entries(root, base, preserve_lock, |base| fs::read_dir(base.as_std_path()))
+}
+
+fn clean_owned_cache_with_entries<I>(
+    root: &Utf8Path,
+    base: &Utf8Path,
+    preserve_lock: bool,
+    list: impl FnOnce(&Utf8Path) -> io::Result<I>,
+) -> Result<bool>
+where
+    I: IntoIterator<Item = io::Result<fs::DirEntry>>,
+{
+    clean_owned_cache_using(root, base, preserve_lock, list, remove_cached)
+}
+
+fn clean_owned_cache_using<I>(
+    root: &Utf8Path,
+    base: &Utf8Path,
+    preserve_lock: bool,
+    list: impl FnOnce(&Utf8Path) -> io::Result<I>,
+    mut remove: impl FnMut(&fs::DirEntry) -> Result<()>,
+) -> Result<bool>
+where
+    I: IntoIterator<Item = io::Result<fs::DirEntry>>,
+{
     reject_linked_cache(base)?;
     validate_cache_owner(root, base, CacheKind::Default)?;
 
-    let entries =
-        fs::read_dir(base.as_std_path()).map_err(|cause| error!("could not read cargo-gamma's cache at `{base}`").caused_by(cause))?;
+    let entries = list(base).map_err(|cause| error!("could not read cargo-gamma's cache at `{base}`").caused_by(cause))?;
     let mut removed = false;
 
     for entry in entries {
@@ -1268,7 +2065,7 @@ fn clean_owned_cache(root: &Utf8Path, base: &Utf8Path, preserve_lock: bool) -> R
             continue;
         }
 
-        remove_cached(&entry)?;
+        remove(&entry)?;
         removed = true;
     }
 
@@ -1281,13 +2078,17 @@ fn clean_owned_cache(root: &Utf8Path, base: &Utf8Path, preserve_lock: bool) -> R
 /// clean into a recursive delete of whatever it points at.
 fn remove_cached(entry: &fs::DirEntry) -> Result<()> {
     let path = entry.path();
-    let file_type = entry
-        .file_type()
-        .map_err(|cause| error!("could not inspect cached data at `{}`", path.display()).caused_by(cause))?;
-    let result = if file_type.is_dir() && !file_type.is_symlink() {
-        fs::remove_dir_all(&path)
+    remove_cached_with_type(&path, || entry.file_type())
+}
+
+fn remove_cached_with_type(path: &std::path::Path, inspect: impl FnOnce() -> io::Result<fs::FileType>) -> Result<()> {
+    let file_type = inspect().map_err(|cause| error!("could not inspect cached data at `{}`", path.display()).caused_by(cause))?;
+    let result = if
+    // #[gamma::skip(logical.and_remove_right, reason = "std::fs::FileType categories are exclusive: is_dir()/is_file() return false for symbolic links, including symlink_metadata results. The explicit is_symlink rejection beside an existing !is_dir/!is_file (or !is_symlink beside is_dir) is therefore logically redundant; removing only that operand preserves the predicate and effects.", tag = "equivalent")]
+    file_type.is_dir() && !file_type.is_symlink() {
+        fs::remove_dir_all(path)
     } else {
-        fs::remove_file(&path)
+        fs::remove_file(path)
     };
 
     result.map_err(|cause| error!("could not remove cached data at `{}`", path.display()).caused_by(cause))
@@ -1298,21 +2099,29 @@ fn remove_cached(entry: &fs::DirEntry) -> Result<()> {
 /// Purely textual, so it never touches the filesystem and never fails: the paths it is given are
 /// scratch directories that do not exist yet, which is exactly when canonicalising cannot answer.
 pub(crate) fn absolute(path: &Utf8Path) -> Utf8PathBuf {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    absolute_with_current_directory(path, env::current_dir)
+}
+
+fn absolute_with_current_directory(path: &Utf8Path, current_directory: impl FnOnce() -> io::Result<PathBuf>) -> Utf8PathBuf {
+    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "The fallback joins an absolute path or retains it unchanged, producing the same rooted path.")]
     let rooted = if path.is_absolute() {
         path.to_owned()
     } else {
         // A current directory that is not UTF-8, or that has been removed out from under the
         // process, leaves the path as written rather than failing a run over it.
-        env::current_dir()
+        current_directory()
             .ok()
             .and_then(|cwd| Utf8PathBuf::from_path_buf(cwd).ok())
             .map_or_else(|| path.to_owned(), |cwd| cwd.join(path))
     };
 
+    normalize(&rooted)
+}
+
+fn normalize(path: &Utf8Path) -> Utf8PathBuf {
     let mut normalised = Utf8PathBuf::new();
 
-    for component in rooted.components() {
+    for component in path.components() {
         match component {
             Utf8Component::CurDir => {}
 
@@ -1340,11 +2149,19 @@ pub(crate) fn absolute(path: &Utf8Path) -> Utf8PathBuf {
 /// cannot be resolved at all is returned as written, because being unable to answer must not fail
 /// a run that would otherwise have been fine.
 fn physical(path: &Utf8Path) -> Utf8PathBuf {
+    #[cfg(any(test, feature = "internals"))]
+    if let Some(resolved) = WORKSPACE_RESOLVER.with_borrow_mut(|provider| provider.as_mut().map(|resolve| resolve(path))) {
+        return resolved;
+    }
+    physical_with(path, |path| fs::canonicalize(path.as_std_path()))
+}
+
+fn physical_with(path: &Utf8Path, mut canonicalize: impl FnMut(&Utf8Path) -> io::Result<PathBuf>) -> Utf8PathBuf {
     let mut existing = path.to_owned();
     let mut tail: Vec<String> = Vec::new();
 
     loop {
-        if let Ok(resolved) = fs::canonicalize(existing.as_std_path()) {
+        if let Ok(resolved) = canonicalize(&existing) {
             let Ok(mut resolved) = Utf8PathBuf::from_path_buf(resolved) else {
                 return path.to_owned();
             };
@@ -1362,9 +2179,7 @@ fn physical(path: &Utf8Path) -> Utf8PathBuf {
 
         tail.push(name);
 
-        if !existing.pop() {
-            return path.to_owned();
-        }
+        let _popped = existing.pop();
     }
 }
 
@@ -1397,7 +2212,8 @@ fn ensure_copy_terminates(source: &Utf8Path, base: &Utf8Path) -> Result<()> {
         return Err(error!(
             "the scratch directory `{base}` is `{real_base}`, inside the workspace at `{source}`, but is \
              not named as a path inside it — so the copy cannot skip it and would copy the copy.\n\
-             Point --cache-dir at a directory that is really outside the workspace."
+             Point --cache-dir at a directory that is really outside the workspace. To move only \
+             compiler artifacts, set CARGO_TARGET_DIR or Cargo's build.target-dir instead."
         )
         .usage());
     }
@@ -1405,7 +2221,8 @@ fn ensure_copy_terminates(source: &Utf8Path, base: &Utf8Path) -> Result<()> {
     Err(error!(
         "the scratch directory `{base}` is the workspace at `{source}` itself, so copying the \
          workspace would copy the copy.\n\
-         Point --cache-dir at a directory outside the workspace."
+         Point --cache-dir at a directory outside the workspace. To move only compiler artifacts, \
+         set CARGO_TARGET_DIR or Cargo's build.target-dir instead."
     )
     .usage())
 }
@@ -1442,7 +2259,9 @@ fn ensure_copy_layout_terminates(source: &Utf8Path, scratch: &Utf8Path, excluded
 fn ensure_vcs_visibility(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
     let source_metadata = visible_vcs_metadata(source);
 
-    if source_metadata.is_empty() {
+    if
+    // #[gamma::skip(cond.always_false, reason = "ensure_vcs_visibility's empty-source-metadata fast return may be removed: the following hidden vector iterates that same empty immutable vector and is necessarily empty regardless of scratch_metadata. The following hidden.is_empty return still returns Ok; visible_vcs_metadata only performs read-only discovery and returns a vector, not Result.", tag = "equivalent")]
+    source_metadata.is_empty() {
         return Ok(());
     }
 
@@ -1455,7 +2274,9 @@ fn ensure_vcs_visibility(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
 
     Err(error!(
         "`--cache-dir` would relocate the cached workspace to `{scratch}`, where build scripts cannot see VCS metadata available from `{source}`: {}. \
-         Use a cache directory beneath the same repository, or remove the build-time VCS dependency.",
+         Use a cache directory beneath the same repository, or leave `--cache-dir` unset and set \
+         `CARGO_TARGET_DIR` (or Cargo's `build.target-dir`) to move only compiler artifacts while \
+         preserving the synchronized workspace's version-control context.",
         hidden.iter().map(|marker| marker.as_str()).collect::<Vec<_>>().join(", ")
     )
     .usage())
@@ -1463,6 +2284,25 @@ fn ensure_vcs_visibility(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
 
 /// Makes source-control metadata visible from an isolated default scratch tree.
 fn expose_vcs_metadata(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
+    expose_vcs_metadata_with(source, scratch, |marker, destination, directory| {
+        super::copy::create_symlink(marker.as_std_path(), destination.as_std_path(), directory)
+    })
+}
+
+fn expose_vcs_metadata_with(
+    source: &Utf8Path,
+    scratch: &Utf8Path,
+    link: impl FnMut(&Utf8Path, &Utf8Path, bool) -> io::Result<()>,
+) -> Result<()> {
+    expose_vcs_metadata_using(source, scratch, link, |path| fs::read_to_string(path.as_std_path()))
+}
+
+fn expose_vcs_metadata_using(
+    source: &Utf8Path,
+    scratch: &Utf8Path,
+    mut link: impl FnMut(&Utf8Path, &Utf8Path, bool) -> io::Result<()>,
+    mut read: impl FnMut(&Utf8Path) -> io::Result<String>,
+) -> Result<()> {
     let markers = visible_vcs_metadata(source);
 
     for name in VCS_DIRS {
@@ -1480,15 +2320,19 @@ fn expose_vcs_metadata(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
             let git_dir = if marker.as_std_path().is_dir() {
                 marker.clone()
             } else {
-                let text = fs::read_to_string(marker.as_std_path())
-                    .map_err(|cause| error!("could not read Git metadata pointer `{marker}`").caused_by(cause))?;
+                let text = read(marker).map_err(|cause| error!("could not read Git metadata pointer `{marker}`").caused_by(cause))?;
                 let relative = text
                     .trim()
                     .strip_prefix("gitdir:")
                     .map(str::trim)
                     .ok_or_else(|| error!("Git metadata pointer `{marker}` has no `gitdir:` target"))?;
 
-                absolute(&marker.parent().unwrap_or_else(|| Utf8Path::new("")).join(relative))
+                absolute(
+                    &marker
+                        .parent()
+                        .expect("visible Git markers are constructed by appending .git to an ancestor")
+                        .join(relative),
+                )
             };
 
             fs::write(destination.as_std_path(), format!("gitdir: {git_dir}\n"))
@@ -1497,20 +2341,8 @@ fn expose_vcs_metadata(source: &Utf8Path, scratch: &Utf8Path) -> Result<()> {
             continue;
         }
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(marker.as_std_path(), destination.as_std_path())
-            .map_err(|cause| error!("could not expose VCS metadata at `{destination}`").caused_by(cause))?;
-
-        #[cfg(windows)]
-        {
-            let linked = if marker.as_std_path().is_dir() {
-                std::os::windows::fs::symlink_dir(marker.as_std_path(), destination.as_std_path())
-            } else {
-                std::os::windows::fs::symlink_file(marker.as_std_path(), destination.as_std_path())
-            };
-
-            linked.map_err(|cause| error!("could not expose VCS metadata at `{destination}`").caused_by(cause))?;
-        }
+        let linked = link(marker, &destination, marker.as_std_path().is_dir());
+        linked.map_err(|cause| error!("could not expose VCS metadata at `{destination}`").caused_by(cause))?;
     }
 
     Ok(())
@@ -1554,13 +2386,40 @@ pub fn scratch_tree(root: &Utf8Path, scratch: Option<&Utf8Path>) -> Utf8PathBuf 
 /// collision: different workspaces naming the same redirected cache. Ownership is established only
 /// for an empty directory; existing unmarked contents are never adopted as cargo-gamma state.
 fn claim_redirected_cache(source: &Utf8Path, base: &Utf8Path) -> Result<File> {
+    claim_redirected_cache_with(source, base, |owner| fs::symlink_metadata(owner.as_std_path()), has_any_entries)
+}
+
+fn claim_redirected_cache_with(
+    source: &Utf8Path,
+    base: &Utf8Path,
+    inspect_owner: impl FnOnce(&Utf8Path) -> io::Result<fs::Metadata>,
+    inventory: impl FnOnce(&Utf8Path) -> Result<bool>,
+) -> Result<File> {
+    claim_redirected_cache_using(
+        base,
+        inspect_owner,
+        inventory,
+        || prepare_redirected_cache(base),
+        || claim(base),
+        || validate_cache_owner(source, base, CacheKind::Redirected),
+    )
+}
+
+fn claim_redirected_cache_using<L>(
+    base: &Utf8Path,
+    inspect_owner: impl FnOnce(&Utf8Path) -> io::Result<fs::Metadata>,
+    inventory: impl FnOnce(&Utf8Path) -> Result<bool>,
+    prepare: impl FnOnce() -> Result<()>,
+    acquire: impl FnOnce() -> Result<L>,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<L> {
     if base.exists() {
         reject_linked_cache(base)?;
 
-        match fs::symlink_metadata(base.join(CACHE_OWNER).as_std_path()) {
+        match inspect_owner(&base.join(CACHE_OWNER)) {
             Ok(_metadata) => {}
             Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
-                if has_any_entries(base)? {
+                if inventory(base)? {
                     return Err(unowned_cache(base));
                 }
             }
@@ -1574,16 +2433,20 @@ fn claim_redirected_cache(source: &Utf8Path, base: &Utf8Path) -> Result<File> {
         }
     }
 
+    prepare()?;
+    let lock = acquire()?;
+    validate()?;
+    Ok(lock)
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn prepare_redirected_cache(base: &Utf8Path) -> Result<()> {
     create_private_dir_all(base)
         .map_err(|cause| error!("could not create the redirected cargo-gamma cache at `{base}`").caused_by(cause))?;
 
     reject_linked_cache(base)?;
-    reject_foreign_writers(base)?;
 
-    let lock = claim(base)?;
-    validate_cache_owner(source, base, CacheKind::Redirected)?;
-
-    Ok(lock)
+    reject_foreign_writers(base)
 }
 
 /// Creates a cache directory without granting access beyond the invoking user.
@@ -1614,8 +2477,8 @@ fn create_private_dir_all(path: &Utf8Path) -> io::Result<()> {
 /// checked here; the ancestry above an explicit cache is covered by [`reject_foreign_writers`] on
 /// the platforms where ownership can be established at all.
 fn reject_linked_cache(base: &Utf8Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(base.as_std_path())
-        .map_err(|cause| error!("could not inspect the cargo-gamma cache at `{base}`").caused_by(cause))?;
+    let metadata =
+        inspect_cache_path(base).map_err(|cause| error!("could not inspect the cargo-gamma cache at `{base}`").caused_by(cause))?;
 
     if metadata.file_type().is_symlink() {
         return Err(error!(
@@ -1637,6 +2500,27 @@ fn reject_linked_cache(base: &Utf8Path) -> Result<()> {
     Ok(())
 }
 
+/// Replaces workspace-root resolution for a fixture on its installing thread.
+#[cfg(any(test, feature = "internals"))]
+type WorkspaceResolver = Box<dyn FnMut(&Utf8Path) -> Utf8PathBuf>;
+/// Replaces non-following cache metadata queries, including scripted failures.
+#[cfg(any(test, feature = "internals"))]
+type CacheMetadataProvider = Box<dyn FnMut(&Utf8Path) -> io::Result<fs::Metadata>>;
+
+#[cfg(any(test, feature = "internals"))]
+thread_local! {
+    static WORKSPACE_RESOLVER: std::cell::RefCell<Option<WorkspaceResolver>> = const { std::cell::RefCell::new(None) };
+    static CACHE_METADATA: std::cell::RefCell<Option<CacheMetadataProvider>> = const { std::cell::RefCell::new(None) };
+}
+
+fn inspect_cache_path(path: &Utf8Path) -> io::Result<fs::Metadata> {
+    #[cfg(any(test, feature = "internals"))]
+    if let Some(metadata) = CACHE_METADATA.with_borrow_mut(|provider| provider.as_mut().map(|inspect| inspect(path))) {
+        return metadata;
+    }
+    fs::symlink_metadata(path.as_std_path())
+}
+
 /// Refuses a cache whose directory, or any directory above it, another local user can write to.
 ///
 /// Everything the run builds is placed here and later executed, so write access to any directory on
@@ -1652,18 +2536,8 @@ fn reject_linked_cache(base: &Utf8Path) -> Result<()> {
 /// can write to their own cache can still change it under a run they started themselves, and no
 /// check here would be about a trust boundary.
 #[cfg(unix)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
-    /// The bits that let a group member or anyone else write to a directory.
-    const SHARED_WRITE: u32 = 0o022;
-
-    /// The bit that stops one user removing or renaming another's entries in a shared directory.
-    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
-    const STICKY: u32 = 0o1000;
-
-    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
-    /// gain anything by substituting a file this run will execute.
-    const ROOT: u32 = 0;
-
     let user = cargo_gamma_unsafe::identity::effective_user();
     let physical = physical(base);
 
@@ -1677,25 +2551,41 @@ fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
         let metadata = fs::symlink_metadata(directory.as_std_path())
             .map_err(|cause| error!("could not inspect `{directory}` on the way to the redirected cache").caused_by(cause))?;
 
-        if metadata.uid() != user && metadata.uid() != ROOT {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
+        check_cache_directory_access(base, directory, user, metadata.uid(), metadata.mode(), index == 0)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
+fn check_cache_directory_access(base: &Utf8Path, directory: &Utf8Path, user: u32, owner: u32, mode: u32, is_base: bool) -> Result<()> {
+    /// The bits that let a group member or anyone else write to a directory.
+    const SHARED_WRITE: u32 = 0o022;
+
+    /// The bit that stops one user removing or renaming another's entries in a shared directory.
+    /// It is what makes a world-writable `/tmp` an acceptable place to keep a private subdirectory.
+    const STICKY: u32 = 0o1000;
+
+    /// The user id the kernel treats as unrestricted, and so the only foreign owner that could not
+    /// gain anything by substituting a file this run will execute.
+    const ROOT: u32 = 0;
+
+    if owner != user && owner != ROOT {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, belongs to another user.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
+    }
 
-        let mode = metadata.mode();
-
-        if mode & SHARED_WRITE != 0 && (index == 0 || mode & STICKY == 0) {
-            return Err(error!(
-                "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
+    if mode & SHARED_WRITE != 0 && (is_base || mode & STICKY == 0) {
+        return Err(error!(
+            "`{directory}`, on the way to the redirected cache at `{base}`, is writable by other users.\n\
                  Choose a directory only you can write to for --cache-dir: this run builds test executables \
                  there and then runs them as you."
-            )
-            .usage());
-        }
+        )
+        .usage());
     }
 
     Ok(())
@@ -1746,13 +2636,54 @@ impl CacheKind {
 /// type is checked is the file whose contents decide the answer. Reopening it by name between the
 /// two would leave an interval in which the checked file could be replaced by another.
 fn validate_cache_owner(source: &Utf8Path, base: &Utf8Path, kind: CacheKind) -> Result<()> {
+    validate_cache_owner_with_metadata(source, base, kind, File::metadata)
+}
+
+fn validate_cache_owner_with_metadata(
+    source: &Utf8Path,
+    base: &Utf8Path,
+    kind: CacheKind,
+    inspect: impl FnOnce(&File) -> io::Result<fs::Metadata>,
+) -> Result<()> {
+    validate_cache_owner_with_inventory(source, base, kind, inspect, has_unowned_entries)
+}
+
+fn validate_cache_owner_with_inventory(
+    source: &Utf8Path,
+    base: &Utf8Path,
+    kind: CacheKind,
+    inspect: impl FnOnce(&File) -> io::Result<fs::Metadata>,
+    inventory: impl FnOnce(&Utf8Path) -> Result<bool>,
+) -> Result<()> {
+    validate_cache_owner_with_writer(source, base, kind, inspect, inventory, write_cache_owner)
+}
+
+fn validate_cache_owner_with_writer(
+    source: &Utf8Path,
+    base: &Utf8Path,
+    kind: CacheKind,
+    inspect: impl FnOnce(&File) -> io::Result<fs::Metadata>,
+    inventory: impl FnOnce(&Utf8Path) -> Result<bool>,
+    write_owner: impl FnOnce(&mut File, &Utf8Path, &Utf8Path) -> Result<()>,
+) -> Result<()> {
+    validate_cache_owner_using(source, base, kind, inspect, inventory, write_owner, open_cache_owner)
+}
+
+fn validate_cache_owner_using(
+    source: &Utf8Path,
+    base: &Utf8Path,
+    kind: CacheKind,
+    inspect: impl FnOnce(&File) -> io::Result<fs::Metadata>,
+    inventory: impl FnOnce(&Utf8Path) -> Result<bool>,
+    write_owner: impl FnOnce(&mut File, &Utf8Path, &Utf8Path) -> Result<()>,
+    open: impl FnOnce(&Utf8Path) -> io::Result<File>,
+) -> Result<()> {
     let owner = base.join(CACHE_OWNER);
     let source = physical(source);
 
-    match open_cache_owner(&owner) {
+    match open(&owner) {
         Ok(mut marker) => {
-            let metadata = marker
-                .metadata()
+            let metadata = inspect(&marker)
                 .map_err(|cause| error!("could not inspect the cargo-gamma cache owner marker at `{owner}`").caused_by(cause))?;
 
             if !metadata.is_file() {
@@ -1780,7 +2711,11 @@ fn validate_cache_owner(source: &Utf8Path, base: &Utf8Path, kind: CacheKind) -> 
                 .read_to_string(&mut recorded)
                 .map_err(|cause| error!("could not read the cargo-gamma cache owner marker at `{owner}`").caused_by(cause))?;
 
-            if u64::try_from(recorded.len()).unwrap_or(u64::MAX) != metadata.len() {
+            if u64::try_from(recorded.len()).unwrap_or(
+                // #[gamma::skip(expr.decrement, reason = "recorded.len() is usize on supported 32/64-bit targets and always fits u64. The u64::MAX fallback is therefore unreachable.", tag = "equivalent")]
+                u64::MAX,
+            ) != metadata.len()
+            {
                 return Err(error!(
                     "the cargo-gamma cache owner marker at `{owner}` has an invalid length.\n\
                      {}",
@@ -1800,7 +2735,7 @@ fn validate_cache_owner(source: &Utf8Path, base: &Utf8Path, kind: CacheKind) -> 
             }
         }
         Err(cause) if cause.kind() == io::ErrorKind::NotFound => {
-            if has_unowned_entries(base)? {
+            if inventory(base)? {
                 return Err(unowned_cache(base));
             }
 
@@ -1813,15 +2748,20 @@ fn validate_cache_owner(source: &Utf8Path, base: &Utf8Path, kind: CacheKind) -> 
                 .open(owner.as_std_path())
                 .map_err(|cause| error!("could not write the cargo-gamma cache owner marker at `{owner}`").caused_by(cause))?;
 
-            marker
-                .write_all(source.as_str().as_bytes())
-                .map_err(|cause| error!("could not write the cargo-gamma cache owner marker at `{owner}`").caused_by(cause))?;
+            write_owner(&mut marker, &source, &owner)?;
         }
         Err(cause) => {
             return Err(error!("could not inspect the cargo-gamma cache owner marker at `{owner}`").caused_by(cause));
         }
     }
 
+    Ok(())
+}
+
+fn write_cache_owner(marker: &mut impl Write, source: &Utf8Path, owner: &Utf8Path) -> Result<()> {
+    marker
+        .write_all(source.as_str().as_bytes())
+        .map_err(|cause| error!("could not write the cargo-gamma cache owner marker at `{owner}`").caused_by(cause))?;
     Ok(())
 }
 
@@ -1850,6 +2790,7 @@ fn open_cache_owner(owner: &Utf8Path) -> io::Result<File> {
 }
 
 /// Says whether a directory already contains anything at all.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn has_any_entries(base: &Utf8Path) -> Result<bool> {
     let mut entries =
         fs::read_dir(base.as_std_path()).map_err(|cause| error!("could not inspect the redirected cache at `{base}`").caused_by(cause))?;
@@ -1865,6 +2806,10 @@ fn has_any_entries(base: &Utf8Path) -> Result<bool> {
 fn has_unowned_entries(base: &Utf8Path) -> Result<bool> {
     let entries = fs::read_dir(base.as_std_path()).map_err(|cause| error!("could not inspect the cache at `{base}`").caused_by(cause))?;
 
+    has_unowned_entries_from(base, entries)
+}
+
+fn has_unowned_entries_from(base: &Utf8Path, entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>) -> Result<bool> {
     for entry in entries {
         let entry = entry.map_err(|cause| error!("could not inspect an entry in the cache at `{base}`").caused_by(cause))?;
         if entry.file_name() != "lock" {
@@ -1942,8 +2887,11 @@ pub(crate) fn claim_workspace(root: &Utf8Path) -> Result<File> {
 fn claim_workspace_at(root: &Utf8Path, base: &Utf8Path) -> Result<File> {
     validate_default_cache_base(root, base)?;
 
-    fs::create_dir_all(base.as_std_path())
-        .map_err(|cause| error!("could not create cargo-gamma's workspace cache at `{base}`").caused_by(cause))?;
+    create_private_dir_all(base).map_err(|cause| error!("could not create cargo-gamma's workspace cache at `{base}`").caused_by(cause))?;
+
+    reject_linked_cache(base)?;
+    #[cfg(unix)]
+    reject_foreign_writers(base)?;
 
     let lock = claim(base)?;
 
@@ -2000,6 +2948,7 @@ fn validate_default_campaign_base(root: &Utf8Path, target: &Utf8Path, base: &Utf
         };
     }
 
+    #[cfg(any(test, feature = "internals"))]
     if env::var_os(TEST_CACHE_HOME_VAR).and_then(absolute_cache_home).is_some() {
         let expected = gamma_base(&root, None);
 
@@ -2012,7 +2961,11 @@ fn validate_default_campaign_base(root: &Utf8Path, target: &Utf8Path, base: &Utf
         };
     }
 
-    let expected_identity = workspace_identity(&root);
+    validate_production_campaign_base(&root, target, base)
+}
+
+fn validate_production_campaign_base(root: &Utf8Path, target: &Utf8Path, base: &Utf8Path) -> Result<()> {
+    let expected_identity = workspace_identity(root);
     let shaped = base.file_name() == Some(expected_identity.as_str())
         && base.parent().is_some_and(|cache| cache.file_name() == Some("cache"))
         && base
@@ -2027,7 +2980,7 @@ fn validate_default_campaign_base(root: &Utf8Path, target: &Utf8Path, base: &Utf
         ));
     }
 
-    let expected = production_campaign_base(&root, target);
+    let expected = production_campaign_base(root, target);
 
     if base != expected {
         return Err(error!(
@@ -2040,22 +2993,39 @@ fn validate_default_campaign_base(root: &Utf8Path, target: &Utf8Path, base: &Utf
 }
 
 fn claim_default_campaign_cache(root: &Utf8Path, target: &Utf8Path, base: &Utf8Path) -> Result<()> {
+    claim_default_campaign_cache_with(root, target, base, reject_linked_cache)
+}
+
+fn claim_default_campaign_cache_with(
+    root: &Utf8Path,
+    target: &Utf8Path,
+    base: &Utf8Path,
+    inspect: impl FnOnce(&Utf8Path) -> Result<()>,
+) -> Result<()> {
     validate_default_campaign_base(root, target, base)?;
-    fs::create_dir_all(base.as_std_path())
-        .map_err(|cause| error!("could not create cargo-gamma's campaign cache at `{base}`").caused_by(cause))?;
-    reject_linked_cache(base)?;
+    create_private_dir_all(base).map_err(|cause| error!("could not create cargo-gamma's campaign cache at `{base}`").caused_by(cause))?;
+    inspect(base)?;
     validate_cache_owner(root, base, CacheKind::Default)
 }
 
 /// Takes every lock needed to use one workspace's reusable state.
 pub(crate) fn claim_cache(root: &Utf8Path, target: &Utf8Path, cache: Option<&Utf8Path>) -> Result<CacheLocks> {
+    claim_cache_with_resolver(root, target, cache, physical)
+}
+
+fn claim_cache_with_resolver(
+    root: &Utf8Path,
+    target: &Utf8Path,
+    cache: Option<&Utf8Path>,
+    mut resolve: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+) -> Result<CacheLocks> {
     let workspace = claim_workspace(root)?;
     let base = campaign_base(root, target, cache);
     let scratch = gamma_base(root, None);
     let default = campaign_base(root, target, None);
-    let redirected = if cache.is_some() && physical(&base) == physical(&scratch) {
+    let redirected = if cache.is_some() && resolve(&base) == resolve(&scratch) {
         None
-    } else if cache.is_some() && physical(&base) != physical(&default) {
+    } else if cache.is_some() && resolve(&base) != resolve(&default) {
         Some(claim_redirected_cache(root, &base)?)
     } else {
         claim_default_campaign_cache(root, target, &base)?;
@@ -2066,7 +3036,7 @@ pub(crate) fn claim_cache(root: &Utf8Path, target: &Utf8Path, cache: Option<&Utf
         workspace,
         redirected,
         #[cfg(any(test, feature = "internals"))]
-        identity: NEXT_CACHE_LOCK_IDENTITY.fetch_add(1, Ordering::Relaxed),
+        identity: next_cache_lock_identity(&NEXT_CACHE_LOCK_IDENTITY),
     })
 }
 
@@ -2095,6 +3065,30 @@ fn try_lock(file: &File) -> core::result::Result<(), TryLockError> {
 /// Every manifest is visited, not just the ones belonging to mutated packages: a package nobody
 /// mutates is still built, and a path dependency it cannot resolve fails the build just as surely.
 fn anchor_manifests(source: &Utf8Path, root: &Utf8Path, runtime: &Utf8Path) -> Result<()> {
+    let paths = WalkDir::new(root.as_std_path())
+        .into_iter()
+        .filter_map(core::result::Result::ok)
+        .filter(|entry| entry.file_name() == "Cargo.toml")
+        .map(walkdir::DirEntry::into_path);
+    anchor_manifest_paths(source, root, runtime, paths)
+}
+
+fn anchor_manifest_paths(
+    source: &Utf8Path,
+    root: &Utf8Path,
+    runtime: &Utf8Path,
+    paths: impl IntoIterator<Item = std::path::PathBuf>,
+) -> Result<()> {
+    anchor_manifest_paths_with(source, root, runtime, paths, Manifest::save)
+}
+
+fn anchor_manifest_paths_with(
+    source: &Utf8Path,
+    root: &Utf8Path,
+    runtime: &Utf8Path,
+    paths: impl IntoIterator<Item = std::path::PathBuf>,
+    mut save: impl FnMut(&Manifest) -> Result<()>,
+) -> Result<()> {
     // Read before any manifest in the tree is edited: `root` is the copy of the whole workspace
     // `source` names, so its own `Cargo.toml` carries whatever `[workspace.dependencies]`
     // declares for the runtime crate — settings a member manifest that only says
@@ -2104,12 +3098,8 @@ fn anchor_manifests(source: &Utf8Path, root: &Utf8Path, runtime: &Utf8Path) -> R
     // reported from there instead of masked here.
     let workspace_features = WorkspaceRuntimeFeatures::from_workspace(&root.join("Cargo.toml")).unwrap_or_default();
 
-    for entry in WalkDir::new(root.as_std_path()).into_iter().filter_map(core::result::Result::ok) {
-        if entry.file_name() != "Cargo.toml" {
-            continue;
-        }
-
-        let Some(path) = Utf8Path::from_path(entry.path()) else {
+    for path in paths {
+        let Some(path) = Utf8Path::from_path(&path) else {
             continue;
         };
 
@@ -2122,7 +3112,7 @@ fn anchor_manifests(source: &Utf8Path, root: &Utf8Path, runtime: &Utf8Path) -> R
 
         manifest.anchor_paths(&source.join(original), original);
         manifest.redirect_runtime(runtime, &workspace_features)?;
-        manifest.save()?;
+        save(&manifest)?;
     }
 
     anchor_cargo_config(root, source)?;
@@ -2136,7 +3126,8 @@ fn anchor_manifests(source: &Utf8Path, root: &Utf8Path, runtime: &Utf8Path) -> R
 ///
 /// The instrumented tree is not the user's code, and lint levels configured for their code have no
 /// authority over ours; denying warnings here would fail on any guarded expression a lint happens to
-/// dislike. The flag is normally merged into the copied tree's `.cargo/config.toml` by `cap_lints`,
+/// dislike. The compiler wrapper appends the final cap after Cargo resolves configuration.
+/// The copied tree and ambient flags also retain it for Cargo invocations without interposition,
 /// because setting a rustflags variable *replaces* the configured flags rather than adding to them.
 /// An ambient setting outranks the configuration it stands for, though, so when the caller has one
 /// the flag has to reach rustc through the variable instead.
@@ -2154,27 +3145,39 @@ fn anchor_manifests(source: &Utf8Path, root: &Utf8Path, runtime: &Utf8Path) -> R
 /// under deny-by-default, guard-induced warnings become errors, and the mutants that produced them
 /// are withdrawn as unviable — a score computed over a silently smaller denominator.
 fn cap_ambient_rustflags(command: &mut Command) {
+    // #[gamma::skip(call_result.default, tag = "equivalent", reason = "cap_ambient_rustflags_from returns unit and default_after preserves its environment updates")]
+    cap_ambient_rustflags_from(command, |name| replay_env::var_os(name), replay_env::vars_os);
+}
+
+fn cap_ambient_rustflags_from<I>(command: &mut Command, lookup: impl Fn(&str) -> Option<OsString>, variables: impl FnOnce() -> I)
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
     // The encoded spelling separates flags with a unit separator rather than a space, which is the
     // whole reason it exists: a flag may contain spaces.
-    if let Some(inherited) = env::var_os("CARGO_ENCODED_RUSTFLAGS") {
+    if let Some(inherited) = lookup("CARGO_ENCODED_RUSTFLAGS") {
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "extend returns unit; the encoded flag update and early return are preserved")]
         return extend(command, "CARGO_ENCODED_RUSTFLAGS", inherited, "\u{1f}");
     }
 
-    if let Some(inherited) = env::var_os("RUSTFLAGS") {
+    if let Some(inherited) = lookup("RUSTFLAGS") {
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "extend returns unit; the flag update and early return are preserved")]
         return extend(command, "RUSTFLAGS", inherited, " ");
     }
 
-    for (name, inherited) in env::vars_os() {
+    for (name, inherited) in variables() {
         let Some(name) = name.to_str() else {
             continue;
         };
 
         if name.starts_with("CARGO_TARGET_") && name.ends_with("_RUSTFLAGS") {
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "extend returns unit; default_after preserves this target's environment update")]
             extend(command, name, inherited, " ");
         }
     }
 
-    if let Some(inherited) = env::var_os("CARGO_BUILD_RUSTFLAGS") {
+    if let Some(inherited) = lookup("CARGO_BUILD_RUSTFLAGS") {
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "extend returns unit; default_after preserves the build flag update")]
         extend(command, "CARGO_BUILD_RUSTFLAGS", inherited, " ");
     }
 }
@@ -2191,7 +3194,15 @@ fn extend(command: &mut Command, name: &str, inherited: OsString, separator: &st
 
 /// Returns the cargo executable to use, honouring the one that invoked us.
 fn cargo_binary() -> String {
-    env::var("CARGO").unwrap_or_else(|_missing| "cargo".to_owned())
+    replay_env::var("CARGO").unwrap_or_else(|_missing| "cargo".to_owned())
+}
+
+fn capture_wrapper(root: &Utf8Path) -> Option<(Utf8PathBuf, cfg::RustcWrapperChain)> {
+    #[cfg(test)]
+    if replay_fs::active() {
+        return Some((root.join("cargo-gamma.exe"), cfg::RustcWrapperChain::Interpose(None)));
+    }
+    wrapper_path().map(|wrapper| (wrapper, cfg::rustc_wrapper_chain(root)))
 }
 
 /// Writes the guard runtime as a standalone crate outside the copied workspace.
@@ -2208,14 +3219,14 @@ fn vendor_runtime(at: &Utf8Path) -> Result<()> {
         "[package]\nname = \"{RUNTIME_PACKAGE}\"\nversion = \"0.0.0\"\nedition = \"{}\"\nrust-version = \"{}\"\npublish = false\n\n\
          [features]\nembedding = []\nloom = []\n\n[lints.rust]\nunexpected_cfgs = {{ level = \"warn\", check-cfg = ['cfg(coverage_nightly)', 'cfg(loom)'] }}\n\n\
          [lib]\nname = \"{RUNTIME_CRATE}\"\npath = \"src/lib.rs\"\n\n[workspace]\n",
-        gamma_rt::embedded::EDITION,
-        gamma_rt::embedded::RUST_VERSION
+        gamma_runtime::embedded::EDITION,
+        gamma_runtime::embedded::RUST_VERSION
     );
 
     fs::write(at.join("Cargo.toml").as_std_path(), manifest)
         .map_err(|cause| error!("could not write the runtime manifest in `{at}`").caused_by(cause))?;
 
-    for (name, contents) in gamma_rt::embedded::SOURCES {
+    for (name, contents) in gamma_runtime::embedded::SOURCES {
         let path = source.join(name);
 
         fs::write(path.as_std_path(), contents).map_err(|cause| error!("could not write the runtime source `{path}`").caused_by(cause))?;
@@ -2225,16 +3236,2565 @@ fn vendor_runtime(at: &Utf8Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod path_identity_tests {
+    #[cfg(windows)]
+    use super::same_existing_path;
+    use super::{Utf8Path, selected_within_workspace};
+
+    #[test]
+    fn selection_uses_ancestor_identity_and_keeps_directory_boundaries() {
+        let root = Utf8Path::new("workspace");
+        for insensitive in [false, true] {
+            for (directory, belongs) in [
+                ("workspace", true),
+                ("workspace/member", true),
+                ("WORKSPACE/member", insensitive),
+                ("workspace-other/member", false),
+                ("elsewhere/member", false),
+            ] {
+                let actual = selected_within_workspace(Utf8Path::new(directory), root, |left, right| {
+                    if insensitive {
+                        left.as_str().eq_ignore_ascii_case(right.as_str())
+                    } else {
+                        left == right
+                    }
+                });
+                assert_eq!(actual, belongs, "directory={directory}, insensitive={insensitive}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_selection_accepts_casing_and_extended_prefix_changes() {
+        let root = Utf8Path::new(r"C:\workspace");
+        for directory in [r"c:\WORKSPACE", r"c:\WORKSPACE\member", r"\\?\C:\WORKSPACE\member"] {
+            assert!(selected_within_workspace(Utf8Path::new(directory), root, same_existing_path));
+        }
+        assert!(!selected_within_workspace(
+            Utf8Path::new(r"C:\workspace-other\member"),
+            root,
+            same_existing_path
+        ));
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod testing_resume_tests {
+    use std::cell::RefCell;
+
+    use super::super::testing_state::TestingJournal;
+    use super::*;
+    use crate::exec::verdict::Only;
+
+    #[test]
+    fn recovered_checkpoint_propagates_diagnostic_append_failures_after_successful_authoritative_records() {
+        for mutant_checkpoint in [false, true] {
+            let mut work = with_cache_home(|| Workspace::adopt("in-memory-checkpoint".into(), "never-written-checkpoint/target".into()));
+            work.set_live_sweep_publisher_for_test(|_, _| Err(error!("named live-diagnostic refusal")));
+            let (journal, entries) = TestingJournal::memory_failing_after_for_test(Some(1));
+            work.set_journal_for_test(journal);
+            let cost = super::super::session::SweepCost::default();
+            let result = if mutant_checkpoint {
+                work.checkpoint_mutant(&crate::fixtures::mutant(), &super::super::killers::Killers::default(), &cost)
+            } else {
+                work.checkpoint_sweep(&cost)
+            };
+            assert!(result.unwrap_err().to_string().contains("injected durable append error"));
+            let entries = entries
+                .lock()
+                .expect("journal capture only appends or copies owned bytes under this lock")
+                .clone();
+            assert_eq!(entries.len(), 2);
+            let diagnostic: serde_json::Value = serde_json::from_slice(&entries[1]).unwrap();
+            assert!(
+                diagnostic["diagnostic"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("live sweep diagnostics refresh failed:")
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_adopted_workspace_keeps_runtime_capture_readiness_and_sorted_testing_roots() {
+        let mut work = with_cache_home(|| Workspace::adopt("cache/workspace".into(), "cache/target".into()));
+        assert_eq!(work.runtime, Utf8Path::new("cache/workspace/gamma-rt"));
+        assert!(!work.rustc_captures_ready.load(Ordering::Relaxed));
+        work.runtime = "cache/gamma-rt".into();
+        assert_eq!(
+            work.testing_roots().unwrap(),
+            [Utf8PathBuf::from("cache/gamma-rt"), Utf8PathBuf::from("cache/workspace")]
+        );
+    }
+
+    #[test]
+    fn recovered_campaign_shape_rejections_name_the_exact_missing_namespace_component() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
+        let target = root.join("uncreated-target");
+        let identity = workspace_identity(root);
+        for (namespace, cache, owner) in [
+            ("cargo-gamma", "cache", "wrong-identity"),
+            ("cargo-gamma", "wrong-cache", identity.as_str()),
+            ("wrong-namespace", "cache", identity.as_str()),
+        ] {
+            let base = root.join(namespace).join(cache).join(owner);
+            let failure = validate_production_campaign_base(root, &target, &base).unwrap_err().to_string();
+            assert!(
+                failure.contains("a default campaign cache must be an identity directory beneath `cargo-gamma/cache`"),
+                "{failure}"
+            );
+            assert!(!failure.contains("the resolved Cargo target requires"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn recovered_initial_hints_round_trip_every_identity_and_can_be_cleared_without_io() {
+        let mut work = with_cache_home(|| Workspace::adopt("uncreated-workspace".into(), "uncreated-target".into()));
+        work.testing_journal = Some(TestingJournal::memory_for_test(false).0);
+        let hints = super::super::session::InitialHints {
+            population: 7,
+            killers: crate::HashMap::from_iter([(
+                "mutant-id".into(),
+                crate::discover::Killer {
+                    package: "package".into(),
+                    target: "test:target".into(),
+                    test: "module::case".into(),
+                },
+            )]),
+        };
+        work.retain_initial_hints(Some(hints.clone()));
+        let retained = work.initial_hints().unwrap();
+        assert_eq!(retained.population, 7);
+        assert_eq!(retained.killers, hints.killers);
+        assert_eq!(work.testing_journal.as_ref().unwrap().initial_hints.as_ref().unwrap().population, 7);
+        work.retain_initial_hints(None);
+        assert!(work.initial_hints().is_none());
+        assert!(work.testing_journal.as_ref().unwrap().initial_hints.is_none());
+    }
+
+    #[test]
+    fn recovered_absent_journal_does_not_invent_a_live_refresh_failure() {
+        let work = with_cache_home(|| Workspace::adopt("uncreated-workspace".into(), "uncreated-target".into()));
+        let cost = super::super::session::SweepCost {
+            accounting: Some(super::super::session::SweepAccounting::default()),
+            ..super::super::session::SweepCost::default()
+        };
+        assert_eq!(
+            work.with_sweep_diagnostics(Some(cost))
+                .unwrap()
+                .accounting
+                .unwrap()
+                .live_refresh_failures,
+            0
+        );
+    }
+
+    #[test]
+    fn retaining_sweep_cost_without_a_journal_does_not_create_resume_state() {
+        let mut work = with_cache_home(|| Workspace::adopt("uncreated-workspace".into(), "uncreated-target".into()));
+        work.retain_sweep_cost(Some(super::super::session::SweepCost::default()));
+        assert!(!work.has_testing_journal());
+        assert!(work.prior_initial_confirmations().is_empty());
+        work.retain_sweep_cost(None);
+        assert!(!work.has_testing_journal());
+    }
+
+    #[test]
+    fn compiler_capture_declines_an_unfingerprintable_command_without_changing_its_environment() {
+        use super::super::rustc_replay::snapshot_io::{self, Script};
+
+        let mut work = with_cache_home(|| Workspace::adopt("owned-workspace".into(), "owned-target".into()));
+        work.set_rustc_captures(Some("owned-captures".into()));
+        let mut command = Command::new("compiler-free-cargo");
+        let _command = command.env("OWNED_INPUT", "unchanged");
+        snapshot_io::with(Script::default(), || work.configure_compiler_capture(&mut command, true));
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(OsStr::new("OWNED_INPUT"), Some(OsStr::new("unchanged")))]
+        );
+        assert!(command.get_current_dir().is_none());
+    }
+
+    #[test]
+    fn recovered_checkpoint_returns_a_journal_write_error_before_refreshing_diagnostics() {
+        let mut work = with_cache_home(|| Workspace::adopt("in-memory-workspace".into(), "in-memory-target".into()));
+        work.testing_journal = Some(TestingJournal::memory_for_test(true).0);
+        work.set_live_sweep_publisher_for_test(|_, _| panic!("the authoritative journal failure must precede diagnostics"));
+        let failure = work.checkpoint_sweep(&super::super::session::SweepCost::default()).unwrap_err();
+        assert_eq!(failure.message(), "injected durable append error");
+        assert_eq!(
+            work.testing_journal.as_ref().unwrap().live_refresh_failures.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn recovered_live_refresh_preserves_the_sidecar_name_and_reports_failed_diagnostic_publication() {
+        let mut work = with_cache_home(|| Workspace::adopt("in-memory-workspace".into(), "in-memory-target".into()));
+        work.base = "in-memory-campaign".into();
+        work.set_live_sweep_publisher_for_test(|path, _| {
+            assert_eq!(path, Utf8Path::new("in-memory-campaign").join("gamma-sweep-live.json"));
+            Err(error!("named diagnostic publication refusal"))
+        });
+        let cost = super::super::session::SweepCost::default();
+        let failure = work.write_live_sweep(&cost).unwrap_err();
+        assert_eq!(failure.message(), "named diagnostic publication refusal");
+        let journal = TestingJournal::memory_for_test(true).0;
+        let failure = work.refresh_live_sweep(&journal, cost).unwrap_err();
+        assert_eq!(failure.message(), "injected durable append error");
+        assert_eq!(journal.live_refresh_failures.load(Ordering::Relaxed), 1);
+    }
+
+    fn with_cache_home<T>(operation: impl FnOnce() -> T) -> T {
+        crate::testing::with_cache_home_at("controlled-cache-home".into(), operation)
+    }
+
+    fn workspace(base: &Utf8Path, scratch: &Utf8Path) -> Workspace {
+        let mut original = with_cache_home(|| Workspace::adopt(scratch.join("workspace"), base.join("target")));
+        original.runtime = scratch.join("rt");
+        original.libraries = vec![scratch.join("libraries")];
+        original.cargo.profile = Some("gamma".to_owned());
+        original.cargo.test_args = vec!["--skip".into(), "slow".into()];
+        original.test_environment = Some(TestEnvironment::fake("subject", "BUILD_SCRIPT_VALUE", "captured"));
+        original.harness_threads = OnceLock::from(Some("3".into()));
+        original.launch = OnceLock::from(Launch {
+            loader: Some("captured-library-path".into()),
+            stack: "7654321".into(),
+        });
+        original
+    }
+
+    fn snapshot(base: &Utf8Path, scratch: &Utf8Path) -> serde_json::Value {
+        workspace(base, scratch).testing_snapshot()
+    }
+
+    #[test]
+    fn testing_resume_restores_launch_environment_arguments_and_idle_resource_admission() {
+        let source = Utf8Path::new("source");
+        let base = Utf8Path::new("cache");
+        let default_scratch = Utf8Path::new("default-scratch");
+        let mut original = workspace(base, base);
+        let binary = TestBinary {
+            package_id: "subject".into(),
+            ..crate::testing::test_binary("a-test")
+        };
+        original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
+        original.unstable_libtest_fail_fast = true;
+        let _held = original.acquire_resources(&binary, Only::One("one"));
+        let encoded = original.testing_snapshot();
+        let mut legacy = encoded.clone();
+        let _ = legacy.as_object_mut().unwrap().remove("unstable_libtest_fail_fast");
+        let legacy: TestingSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.unstable_libtest_fail_fast);
+        assert!(encoded["resources"].get("active").is_none());
+        let calls = RefCell::new(Vec::new());
+        let restored = with_cache_home(|| {
+            Workspace::resume_testing(
+                source,
+                base,
+                encoded.clone(),
+                None,
+                73,
+                TestingResumeIo {
+                    default_scratch: |actual_source: &Utf8Path, cache: Option<&Utf8Path>| {
+                        assert_eq!(actual_source, source);
+                        assert_eq!(cache, None);
+                        calls.borrow_mut().push("scratch");
+                        default_scratch.to_owned()
+                    },
+                    claim_cache: |actual_source: &Utf8Path, actual_base: &Utf8Path| {
+                        assert_eq!((actual_source, actual_base), (source, base));
+                        calls.borrow_mut().push("cache");
+                        Ok(None)
+                    },
+                    open_journal: |actual_base: &Utf8Path, valid_bytes| {
+                        assert_eq!(actual_base, base);
+                        assert_eq!(valid_bytes, Some(73));
+                        calls.borrow_mut().push("journal");
+                        Ok(None)
+                    },
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(calls.into_inner(), ["scratch", "cache", "journal"]);
+        assert!(restored.testing_journal.is_none());
+        assert!(restored.unstable_libtest_fail_fast);
+        assert_eq!(restored.testing_snapshot(), encoded);
+        assert_eq!(restored.reporting_profile(), Some("gamma"));
+        assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
+        assert_eq!(restored.harness_threads(), Some("3"));
+        assert_eq!(restored.launch().stack, "7654321");
+        assert_eq!(restored.launch().loader.as_deref(), Some(OsStr::new("captured-library-path")));
+        let required = restored.required_resources(&binary, Only::One("one"));
+        assert_eq!(required.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), ["database"]);
+        let mut command = Command::new("unused");
+        restored.configure_test_environment(&mut command, &binary);
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [
+                (OsStr::new("BUILD_SCRIPT_VALUE"), Some(OsStr::new("captured"))),
+                #[cfg(target_os = "linux")]
+                (OsStr::new("CARGO_GAMMA_SCOPE_STARTED"), None),
+            ]
+        );
+        let _fresh = restored.acquire_resources(&binary, Only::One("one"));
+    }
+
+    #[test]
+    fn testing_resume_retains_the_exact_owned_profile_configuration() {
+        let source = Utf8Path::new("source");
+        let base = Utf8Path::new("cache");
+        let mut original = workspace(base, base);
+        original.cargo = CargoOptions::default().with_default_profile();
+        original.cargo.profile_config = original
+            .cargo
+            .profile_config
+            .as_ref()
+            .map(|config| config.replace("opt-level = 2", "opt-level = 1"));
+        let encoded = original.testing_snapshot();
+        let restored = with_cache_home(|| {
+            Workspace::resume_testing(
+                source,
+                base,
+                encoded.clone(),
+                None,
+                0,
+                TestingResumeIo {
+                    default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| base.to_owned(),
+                    claim_cache: |_: &Utf8Path, _: &Utf8Path| Ok(None::<File>),
+                    open_journal: |_: &Utf8Path, _: Option<u64>| Ok(None::<TestingJournal>),
+                },
+            )
+        })
+        .unwrap();
+        assert_eq!(restored.testing_snapshot(), encoded);
+        assert_eq!(restored.reporting_profile(), original.reporting_profile());
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        original.cargo.extend_build_args(&mut expected);
+        restored.cargo.extend_build_args(&mut actual);
+        assert_eq!(actual, expected);
+        assert!(actual.iter().any(|arg| arg.ends_with("opt-level = 1")));
+    }
+
+    #[test]
+    fn testing_resume_rejects_other_scheduler_versions_before_io() {
+        for version in [None, Some(0), Some(1), Some(3)] {
+            let mut encoded = snapshot(Utf8Path::new("cache"), Utf8Path::new("cache"));
+            if let Some(version) = version {
+                encoded["scheduler_version"] = version.into();
+            } else {
+                encoded.as_object_mut().unwrap().remove("scheduler_version");
+            }
+            let failure = TestingSnapshot::resume_with::<(), ()>(
+                encoded,
+                Utf8Path::new("source"),
+                Utf8Path::new("cache"),
+                || panic!("scheduler validation must precede scratch resolution"),
+                |_, _| panic!("scheduler validation must precede cache admission"),
+                |_| panic!("scheduler validation must precede journal recovery"),
+            )
+            .unwrap_err();
+            assert!(failure.to_string().contains("start a new campaign without --resume-testing"));
+        }
+    }
+
+    #[test]
+    fn testing_resume_default_scratch_does_not_claim_a_redirected_cache() {
+        let default_scratch = Utf8Path::new("default-scratch");
+        for base in [Utf8Path::new("cache"), default_scratch] {
+            let encoded = snapshot(base, default_scratch);
+            let calls = RefCell::new(Vec::new());
+            let restored = with_cache_home(|| {
+                Workspace::resume_testing(
+                    Utf8Path::new("source"),
+                    base,
+                    encoded.clone(),
+                    None,
+                    0,
+                    TestingResumeIo {
+                        default_scratch: |actual_source: &Utf8Path, cache: Option<&Utf8Path>| {
+                            assert_eq!(actual_source, Utf8Path::new("source"));
+                            assert_eq!(cache, None);
+                            calls.borrow_mut().push("scratch");
+                            default_scratch.to_owned()
+                        },
+                        claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> {
+                            panic!("default scratch must not claim a redirected cache")
+                        },
+                        open_journal: |actual_base: &Utf8Path, valid_bytes| {
+                            assert_eq!(actual_base, base);
+                            assert_eq!(valid_bytes, Some(0));
+                            calls.borrow_mut().push("journal");
+                            Ok(None)
+                        },
+                    },
+                )
+            })
+            .unwrap();
+            assert_eq!(calls.into_inner(), ["scratch", "journal"]);
+            assert_eq!(restored.testing_snapshot(), encoded);
+        }
+    }
+
+    #[test]
+    fn testing_resume_rejects_cross_workspace_paths_before_io() {
+        let base = Utf8Path::new("cache");
+        for (field, value) in [
+            ("base", "other-cache"),
+            ("target", "other-cache/target"),
+            ("root", "other-scratch/workspace"),
+            ("root", "cache/not-workspace"),
+            ("runtime", "other-scratch/rt"),
+        ] {
+            let mut encoded = snapshot(base, base);
+            encoded[field] = value.into();
+            let failure = Workspace::resume_testing(
+                Utf8Path::new("source"),
+                base,
+                encoded,
+                None,
+                19,
+                TestingResumeIo {
+                    default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
+                    claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("invalid paths must not claim a cache") },
+                    open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
+                        panic!("invalid paths must not open a journal")
+                    },
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                failure.to_string(),
+                "prepared testing workspace does not belong to `source` and `cache`; start a new campaign"
+            );
+            assert!(failure.source().is_none());
+        }
+    }
+
+    #[test]
+    fn recovered_testing_resume_rejects_a_consistent_foreign_scratch_pair_before_claiming_or_opening_anything() {
+        let base = Utf8Path::new("cache");
+        let foreign = Utf8Path::new("foreign-scratch");
+        let encoded = snapshot(base, foreign);
+        let failure = Workspace::resume_testing(
+            Utf8Path::new("source"),
+            base,
+            encoded,
+            None,
+            19,
+            TestingResumeIo {
+                default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
+                claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> {
+                    panic!("a foreign scratch pair must not claim a cache");
+                },
+                open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
+                    panic!("a foreign scratch pair must not open a journal");
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "prepared testing workspace does not belong to `source` and `cache`; start a new campaign"
+        );
+        assert!(failure.source().is_none());
+    }
+
+    #[test]
+    fn testing_resume_rejects_malformed_state_before_io() {
+        let failure = Workspace::resume_testing(
+            Utf8Path::new("source"),
+            Utf8Path::new("cache"),
+            serde_json::json!({}),
+            None,
+            19,
+            TestingResumeIo {
+                default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| panic!("malformed state must not resolve default scratch"),
+                claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("malformed state must not claim a cache") },
+                open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
+                    panic!("malformed state must not open a journal")
+                },
+            },
+        )
+        .unwrap_err();
+        let cause = failure.source().unwrap().downcast_ref::<serde_json::Error>().unwrap();
+        assert_eq!(cause.classify(), serde_json::error::Category::Data);
+        assert_eq!(cause.to_string(), "missing field `base`");
+    }
+
+    #[test]
+    fn testing_resume_rejects_missing_scratch_before_io() {
+        let base = Utf8Path::new("cache");
+        let mut encoded = snapshot(base, base);
+        encoded["root"] = "/".into();
+        let failure = Workspace::resume_testing(
+            Utf8Path::new("source"),
+            base,
+            encoded,
+            None,
+            19,
+            TestingResumeIo {
+                default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| panic!("missing scratch must not resolve default scratch"),
+                claim_cache: |_: &Utf8Path, _: &Utf8Path| -> Result<Option<File>> { panic!("missing scratch must not claim a cache") },
+                open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
+                    panic!("missing scratch must not open a journal")
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.to_string(), "prepared testing workspace has no scratch directory");
+        assert!(failure.source().is_none());
+    }
+
+    #[test]
+    fn testing_resume_cache_rejection_prevents_journal_recovery() {
+        let base = Utf8Path::new("cache");
+        let failure = Workspace::resume_testing(
+            Utf8Path::new("source"),
+            base,
+            snapshot(base, base),
+            None,
+            19,
+            TestingResumeIo {
+                default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
+                claim_cache: |source: &Utf8Path, actual_base: &Utf8Path| -> Result<Option<File>> {
+                    assert_eq!((source, actual_base), (Utf8Path::new("source"), base));
+                    Err(error!("cache admission failed").caused_by(io::Error::new(io::ErrorKind::PermissionDenied, "foreign writer")))
+                },
+                open_journal: |_: &Utf8Path, _: Option<u64>| -> Result<Option<TestingJournal>> {
+                    panic!("rejected cache must not open a journal")
+                },
+            },
+        )
+        .unwrap_err();
+        let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "foreign writer");
+        assert_eq!(failure.to_string(), "cache admission failed: foreign writer");
+    }
+
+    #[test]
+    fn testing_resume_propagates_journal_failure_after_cache_admission() {
+        #[derive(Debug)]
+        struct Lock<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
+
+        impl Drop for Lock<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(self.1);
+            }
+        }
+
+        impl From<Lock<'_>> for Option<File> {
+            fn from(lock: Lock<'_>) -> Self {
+                lock.0.borrow_mut().push("lock-transfer");
+                None
+            }
+        }
+
+        let base = Utf8Path::new("cache");
+        let calls = RefCell::new(Vec::new());
+        let failure = Workspace::resume_testing(
+            Utf8Path::new("source"),
+            base,
+            snapshot(base, base),
+            Lock(&calls, "workspace-drop"),
+            19,
+            TestingResumeIo {
+                default_scratch: |_: &Utf8Path, _: Option<&Utf8Path>| "default-scratch".into(),
+                claim_cache: |source: &Utf8Path, actual_base: &Utf8Path| {
+                    assert_eq!((source, actual_base), (Utf8Path::new("source"), base));
+                    calls.borrow_mut().push("cache");
+                    Ok(Lock(&calls, "cache-drop"))
+                },
+                open_journal: |actual_base: &Utf8Path, valid_bytes| -> Result<Option<TestingJournal>> {
+                    assert_eq!(actual_base, base);
+                    assert_eq!(valid_bytes, Some(19));
+                    calls.borrow_mut().push("journal");
+                    Err(error!("journal recovery failed").caused_by(io::Error::new(io::ErrorKind::InvalidData, "truncated verdict")))
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls.into_inner(), ["cache", "journal", "cache-drop", "workspace-drop"]);
+        let cause = failure.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(cause.to_string(), "truncated verdict");
+        assert_eq!(failure.to_string(), "journal recovery failed: truncated verdict");
+    }
+}
+
+#[cfg(test)]
 #[cfg(not(miri))]
-mod tests {
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) mod tests {
+    #[test]
+    fn report_source_cleanup_refusal_preserves_the_previous_snapshot() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let base = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        let report = work.report_source_root();
+        fs::create_dir_all(&report).unwrap();
+        fs::write(report.join("retained.rs"), "old source").unwrap();
+        let failure = work
+            .snapshot_report_sources_with(&source_snapshot_plan(work.root(), &["new.rs"]), |path| {
+                assert_eq!(path, report);
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            })
+            .unwrap_err();
+        assert!(failure.message().contains("could not clear report source directory"));
+        assert_eq!(fs::read_to_string(report.join("retained.rs")).unwrap(), "old source");
+        assert!(!report.join("new.rs").exists());
+    }
+
+    #[test]
+    fn campaign_presence_distinguishes_missing_storage_from_inspection_and_owner_failures() {
+        let base = Utf8Path::new("campaign");
+        validate_campaign_presence(
+            base,
+            |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+            || panic!("absent campaign storage has no owner to read"),
+        )
+        .unwrap();
+        let failure = validate_campaign_presence(
+            base,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || panic!("a failed inspection cannot authorize an owner read"),
+        )
+        .unwrap_err();
+        assert!(failure.message().contains("could not inspect the campaign state"));
+        let failure = validate_campaign_presence(base, |_| fs::metadata("."), || Err(error!("owner validation refused"))).unwrap_err();
+        assert_eq!(failure.message(), "owner validation refused");
+    }
+
+    #[test]
+    fn campaign_cleaning_validation_failure_stops_before_claiming_or_removing_storage() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let target = root.join("target");
+        let scratch_validated = std::cell::Cell::new(false);
+        let failure = clean_cache_with_guards(
+            &root,
+            &target,
+            |source, _| {
+                assert_eq!(source, root);
+                scratch_validated.set(true);
+                Ok(())
+            },
+            |source, actual_target, _| {
+                assert!(scratch_validated.get());
+                assert_eq!(source, root);
+                assert_eq!(actual_target, target);
+                Err(error!("campaign validation refused"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "campaign validation refused");
+    }
+
+    #[test]
+    fn owned_cache_entry_removal_failure_is_reported_without_claiming_success() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join(CACHE_OWNER), physical(&root).as_str()).unwrap();
+        fs::write(base.join("retained"), "cached data").unwrap();
+        let failure = clean_owned_cache_using(
+            &root,
+            &base,
+            true,
+            |path| fs::read_dir(path.as_std_path()),
+            |entry| {
+                assert_eq!(entry.file_name(), "retained", "the owner marker must not be removed");
+                Err(error!("cache entry removal refused"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "cache entry removal refused");
+        assert_eq!(fs::read_to_string(base.join("retained")).unwrap(), "cached data");
+        assert!(base.join(CACHE_OWNER).is_file());
+    }
+
+    #[test]
+    fn redirected_claiming_propagates_each_inspection_inventory_preparation_lock_and_owner_refusal() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let base = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        for stage in 0..=5 {
+            let observed = std::cell::Cell::new(0);
+            let operation = |current| {
+                observed.set(observed.get() + 1);
+                if stage == current {
+                    Err(error!("claim stage {current} refused"))
+                } else {
+                    Ok(())
+                }
+            };
+            let result = claim_redirected_cache_using(
+                &base,
+                |_| {
+                    observed.set(observed.get() + 1);
+                    Err(io::Error::from(if stage == 0 {
+                        io::ErrorKind::PermissionDenied
+                    } else {
+                        io::ErrorKind::NotFound
+                    }))
+                },
+                |_| {
+                    operation(1)?;
+                    Ok(false)
+                },
+                || operation(2),
+                || operation(3),
+                || operation(4),
+            );
+            assert_eq!(observed.get(), (stage + 1).min(5));
+            if stage == 0 {
+                assert!(result.unwrap_err().message().contains("owner marker"));
+            } else if stage < 5 {
+                assert_eq!(result.unwrap_err().message(), format!("claim stage {stage} refused"));
+            } else {
+                result.unwrap();
+            }
+            assert!(!base.join(CACHE_OWNER).exists(), "no failed stage may publish an owner");
+        }
+    }
+
+    #[test]
+    fn default_campaign_link_inspection_failure_happens_before_owner_publication() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::with_cache_home_at(root.join("private"), || {
+            let target = root.join("target");
+            let base = campaign_base(&root, &target, None);
+            let failure = claim_default_campaign_cache_with(&root, &target, &base, |path| {
+                assert_eq!(path, base);
+                assert!(path.is_dir(), "native directory preparation precedes the final inspection");
+                Err(error!("cache link inspection refused"))
+            })
+            .unwrap_err();
+            assert_eq!(failure.message(), "cache link inspection refused");
+            assert!(!base.join(CACHE_OWNER).exists());
+        });
+    }
+
+    #[test]
+    fn vcs_pointer_read_refusal_prevents_metadata_publication() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let source = root.join("source");
+        let scratch = root.join("copy");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&scratch).unwrap();
+        fs::write(source.join(".git"), "gitdir: ../git-data").unwrap();
+        let failure = expose_vcs_metadata_using(
+            &source,
+            &scratch,
+            |_, _, _| panic!("unreadable Git metadata cannot be linked"),
+            |path| {
+                assert_eq!(path, source.join(".git"));
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.message().contains("could not read Git metadata pointer"));
+        assert!(!scratch.join(".git").exists());
+    }
+
+    #[test]
+    fn anchored_manifest_save_refusal_is_propagated_without_touching_the_file() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let manifest = root.join("Cargo.toml");
+        let text = "[package]\nname='subject'\nversion='0.1.0'\n[dependencies]\ndep={path='../dep'}\n";
+        fs::write(&manifest, text).unwrap();
+        let saved = std::cell::Cell::new(false);
+        let failure = anchor_manifest_paths_with(
+            &root.join("original"),
+            &root,
+            &root.join("runtime"),
+            [manifest.clone().into_std_path_buf()],
+            |_| {
+                saved.set(true);
+                Err(error!("manifest publication refused"))
+            },
+        )
+        .unwrap_err();
+        assert!(saved.get());
+        assert_eq!(failure.message(), "manifest publication refused");
+        assert_eq!(fs::read_to_string(manifest).unwrap(), text);
+    }
+
+    #[test]
+    fn compiler_capture_directory_failures_do_not_enable_replay_or_change_the_generation() {
+        use super::super::rustc_replay::snapshot_io::{self, Script};
+        use super::super::rustc_replay::{COMMAND_VAR, REPLAY_VAR, ROOT_VAR, TARGET_VAR};
+        use super::*;
+
+        let root = Utf8PathBuf::from(if cfg!(windows) { r"C:\capture-command" } else { "/capture-command" });
+        let target = root.join("target");
+        let captures = target.join("captures");
+        let mut work = Workspace::adopt(root.clone(), target.clone());
+        work.set_rustc_captures(Some(captures.clone()));
+        let command = || {
+            let mut command = Command::new("compiler-free-cargo");
+            let _command = command.current_dir(&root).args(["check", "--all-targets"]);
+            command
+        };
+        let generation = snapshot_io::with(Script::default(), || {
+            let mut command = command();
+            work.configure_compiler_capture(&mut command, false);
+            command
+                .get_envs()
+                .find_map(|(name, value)| (name == COMMAND_VAR).then_some(value).flatten())
+                .unwrap()
+                .to_owned()
+        });
+        for failure in [false, true] {
+            let directory = captures.join("replay").join(generation.to_str().unwrap());
+            let mut script = Script::default();
+            if failure {
+                let _previous = script
+                    .directory_errors
+                    .insert(directory.clone().into_std_path_buf(), io::ErrorKind::PermissionDenied);
+            }
+            snapshot_io::with(script, || {
+                let mut command = command();
+                work.configure_compiler_replay(&mut command);
+                let environment = command.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(environment[OsStr::new(COMMAND_VAR)], Some(generation.as_os_str()));
+                assert_eq!(environment[OsStr::new(ROOT_VAR)], Some(root.as_os_str()));
+                assert_eq!(environment[OsStr::new(TARGET_VAR)], Some(target.as_os_str()));
+                assert_eq!(
+                    environment.get(OsStr::new(REPLAY_VAR)).copied().flatten(),
+                    (!failure).then_some(generation.as_os_str())
+                );
+                assert_eq!(snapshot_io::read_dir(&directory).is_ok(), !failure);
+            });
+        }
+    }
+
+    #[test]
+    fn failed_test_enumeration_retains_retry_artifacts_but_success_does_not_settle_the_workspace() {
+        use cargo_gamma_process::MemoryRequest;
+
+        use super::*;
+
+        for fail in [false, true] {
+            for resources in [false, true] {
+                let mut work = Workspace::adopt("never-created-listing-root".into(), "never-created-listing-target".into());
+                work.settled.store(false, Ordering::Relaxed);
+                let binary = crate::testing::test_binary("never-launched-listing-binary");
+                let result = crate::exec::test_listing::with_listing_runner(
+                    move |_, _, _| (!fail).then(Vec::new),
+                    || {
+                        if resources {
+                            crate::exec::test_listing::list_resource_markers(&work, &binary, MemoryRequest::default())
+                        } else {
+                            crate::exec::test_listing::list_selected_allow_empty(&work, &binary, MemoryRequest::default())
+                        }
+                    },
+                );
+                assert_eq!(result.is_err(), fail);
+                assert_eq!(work.settled.load(Ordering::Relaxed), fail);
+                if let Err(failure) = result {
+                    let message = failure.to_string();
+                    assert!(message.contains("have been retained for diagnosis"), "{message}");
+                    assert!(message.contains("never-created-listing-root"), "{message}");
+                    assert!(message.contains("never-created-listing-target"), "{message}");
+                    assert!(message.contains("Retry command:"), "{message}");
+                }
+                work.teardown().unwrap();
+                assert_eq!(work.settled.load(Ordering::Relaxed), fail);
+            }
+        }
+    }
+
+    #[test]
+    fn fail_fast_provenance_refusal_retains_workspace_without_launching_an_unproven_binary() {
+        for libtest in [Some(false), None] {
+            let work = Workspace::adopt("never-created-proof-root".into(), "never-created-proof-target".into());
+            work.settled.store(false, Ordering::Relaxed);
+            let mut binary = crate::testing::test_binary("never-launched-proof-binary");
+            binary.libtest = libtest;
+            let failure = crate::exec::test_listing::with_listing_runner(
+                |_, _, _| panic!("compiler proof must precede any probe"),
+                || crate::exec::test_listing::validate_libtest_fail_fast(&work, &[binary], cargo_gamma_process::MemoryRequest::default()),
+            )
+            .unwrap_err();
+            let detail = if libtest == Some(false) {
+                "has a custom harness; select libtest targets with `--test-lib` or `--exclude-test`"
+            } else {
+                "has unproven harness provenance; compiler wrappers, response files, crate-root attributes, \
+                 or missing compiler captures can prevent proof; rebuild the test binaries without these blockers. \
+                 If cached binaries remain fresh, run `cargo gamma clean` or remove the retained build artifacts when using `--cache-dir`"
+            };
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "`--unstable-libtest-fail-fast` requires compiler-proven libtest harnesses; \
+                     `never-launched-proof-binary` {detail}\n\nThe workspace at `never-created-proof-root` and build artifacts at \
+                     `never-created-proof-target` have been retained for diagnosis."
+                )
+            );
+            assert!(work.settled.load(Ordering::Relaxed));
+            assert!(!work.unstable_libtest_fail_fast);
+        }
+    }
+
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
     #[cfg(unix)]
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
     use std::os::windows::fs::symlink_dir;
 
+    use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_value};
+
     use super::*;
+    use crate::HashMap;
     use crate::testing::private_system_tempdir;
+
+    #[test]
+    fn cache_directory_access_preserves_ownership_and_sticky_ancestor_rules() {
+        let base = Utf8Path::new("cache");
+        let directory = Utf8Path::new("parent");
+        for (owner, mode, is_base) in [(1000, 0o700, true), (0, 0o755, false), (1000, 0o1700, true), (1000, 0o1777, false)] {
+            check_cache_directory_access(base, directory, 1000, owner, mode, is_base).unwrap();
+        }
+
+        let failure = check_cache_directory_access(base, directory, 1000, 1001, 0o700, false).unwrap_err();
+        assert!(failure.is_usage());
+        assert_eq!(
+            failure.message(),
+            "`parent`, on the way to the redirected cache at `cache`, belongs to another user.\n\
+             Choose a directory only you can write to for --cache-dir: this run builds test executables \
+             there and then runs them as you."
+        );
+
+        for (mode, is_base) in [(0o770, true), (0o770, false), (0o702, false), (0o1777, true)] {
+            let failure = check_cache_directory_access(base, directory, 1000, 1000, mode, is_base).unwrap_err();
+            assert!(failure.is_usage());
+            assert_eq!(
+                failure.message(),
+                "`parent`, on the way to the redirected cache at `cache`, is writable by other users.\n\
+                 Choose a directory only you can write to for --cache-dir: this run builds test executables \
+                 there and then runs them as you."
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_cache_owner_writer_keeps_the_exact_source_bytes_and_returns_writer_errors() {
+        struct RefusingWriter;
+        impl Write for RefusingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "named cache-owner write refusal"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                panic!("a failed owner write must not flush");
+            }
+        }
+        let source = Utf8Path::new("never-written-source-identity");
+        let owner = Utf8Path::new("never-created-owner-marker");
+        let mut bytes = Vec::new();
+        write_cache_owner(&mut bytes, source, owner).unwrap();
+        assert_eq!(bytes, source.as_str().as_bytes());
+        let failure = write_cache_owner(&mut RefusingWriter, source, owner).unwrap_err();
+        assert_eq!(
+            failure.message(),
+            "could not write the cargo-gamma cache owner marker at `never-created-owner-marker`"
+        );
+        assert_eq!(
+            failure.source().unwrap().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn recovered_ambient_target_flags_after_a_non_unicode_variable_are_still_forwarded() {
+        #[cfg(windows)]
+        let invalid = OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = OsString::from_vec(vec![0xff]);
+        let mut command = Command::new("never-launched-rustflags-observer");
+        cap_ambient_rustflags_from(
+            &mut command,
+            |_| None,
+            || {
+                [
+                    (invalid, OsString::from("ignored")),
+                    ("CARGO_TARGET_DISTINCT_RUSTFLAGS".into(), "-D warnings".into()),
+                ]
+            },
+        );
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(
+                OsStr::new("CARGO_TARGET_DISTINCT_RUSTFLAGS"),
+                Some(OsStr::new(&format!("-D warnings {CAP_LINTS}")))
+            )]
+        );
+    }
+
+    #[test]
+    fn recovered_native_harness_calibration_uses_the_exact_job_count_and_settles_its_cache_only_once() {
+        struct Restore(Option<(usize, Option<&'static str>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HARNESS_INPUTS.set(self.0);
+            }
+        }
+        let _restore = Restore(HARNESS_INPUTS.replace(Some((8, None))));
+        for (jobs, expected) in [(2, "4"), (3, "2"), (8, "1"), (16, "1")] {
+            for native in [false, true] {
+                let work = Workspace::adopt("never-read-harness-root".into(), "never-written-harness-target".into());
+                assert!(work.harness_threads.get().is_none());
+                if native {
+                    work.calibrate_harness(jobs);
+                } else {
+                    work.calibrate_harness_with(jobs, Ok(NonZeroUsize::new(8).unwrap()));
+                }
+                assert_eq!(work.harness_threads.get(), Some(&Some(expected.to_owned())));
+                assert_eq!(work.harness_threads(), Some(expected));
+                work.calibrate_harness(1);
+                assert_eq!(work.harness_threads(), Some(expected));
+            }
+        }
+        HARNESS_INPUTS.set(Some((8, Some("3"))));
+        let work = Workspace::adopt("never-read-inherited-root".into(), "never-written-inherited-target".into());
+        work.calibrate_harness(2);
+        assert_eq!(work.harness_threads.get(), Some(&None));
+        assert_eq!(work.harness_threads(), None);
+    }
+
+    // Direct relaxed flag accesses below inspect or configure workspaces on the owning thread.
+    // They publish no state to other threads and are not concurrent readiness checks.
+
+    #[test]
+    fn telemetry_live_refresh_failures_publish_evidence_and_propagate_failed_evidence() {
+        use crate::exec::{SweepAccounting, SweepCost};
+
+        let failures = AtomicUsize::new(0);
+        let cost = SweepCost {
+            accounting: Some(SweepAccounting::default()),
+            ..SweepCost::default()
+        };
+        let mut evidence = None;
+        Workspace::record_live_refresh(
+            &failures,
+            cost,
+            Err(error!("could not refresh diagnostics").caused_by(io::Error::from(io::ErrorKind::PermissionDenied))),
+            |cost, detail| {
+                evidence = Some((cost, detail));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let (cost, detail) = evidence.unwrap();
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        assert_eq!(cost.accounting.as_ref().unwrap().live_refresh_failures, 1);
+        assert!(detail.contains("live sweep diagnostics refresh failed"));
+        assert!(detail.contains("could not refresh diagnostics"));
+        assert!(detail.contains(&io::Error::from(io::ErrorKind::PermissionDenied).to_string()));
+        Workspace::record_live_refresh(&failures, cost.clone(), Ok(()), |_, _| {
+            panic!("successful refreshes produce no failure evidence")
+        })
+        .unwrap();
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
+        let failure = Workspace::record_live_refresh(&failures, cost, Err(error!("second refresh failed")), |updated, detail| {
+            assert_eq!(updated.accounting.unwrap().live_refresh_failures, 2);
+            assert!(detail.contains("second refresh failed"));
+            Err(error!("durable evidence unavailable"))
+        })
+        .unwrap_err();
+        assert_eq!(
+            failure.to_string(),
+            "durable evidence unavailable",
+            "an unavailable journal is fatal, never silently ignored"
+        );
+        assert_eq!(failures.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn telemetry_live_refresh_failure_overlay_is_segment_local_across_snapshots_and_resume() {
+        use crate::exec::{SweepAccounting, SweepCost};
+
+        let prior = SweepCost {
+            accounting: Some(SweepAccounting {
+                live_refresh_failures: 2,
+                complete: true,
+                ..SweepAccounting::default()
+            }),
+            ..SweepCost::default()
+        };
+        let segment = SweepCost {
+            accounting: Some(SweepAccounting {
+                complete: true,
+                ..SweepAccounting::default()
+            }),
+            ..SweepCost::default()
+        };
+        let snapshots: Vec<_> = [3, 3]
+            .into_iter()
+            .map(|failures| Workspace::sweep_diagnostics(SweepCost::combine(Some(prior.clone()), Some(segment.clone())), failures).unwrap())
+            .collect();
+        assert_eq!(snapshots[0].accounting.as_ref().unwrap().live_refresh_failures, 5);
+        assert_eq!(snapshots[0].accounting, snapshots[1].accounting);
+        let resumed: SweepCost = from_value(to_value(&snapshots[1]).unwrap()).unwrap();
+        let completed = Workspace::sweep_diagnostics(SweepCost::combine(Some(resumed), Some(segment)), 1).unwrap();
+        assert_eq!(
+            completed.accounting.unwrap().live_refresh_failures,
+            6,
+            "resume adds only its own refresh failures"
+        );
+    }
+
+    type CaptureScript = Box<dyn FnMut(&Command, &str) -> io::Result<Captured>>;
+    type JournalArmHook = Box<dyn FnOnce(&Utf8Path)>;
+
+    std::thread_local! {
+        static CAPTURE_SCRIPT: std::cell::RefCell<Option<CaptureScript>> = const { std::cell::RefCell::new(None) };
+        static JOURNAL_ARM_HOOK: std::cell::RefCell<Option<JournalArmHook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_journal_arm(base: &Utf8Path) {
+        let hook = JOURNAL_ARM_HOOK.with_borrow_mut(Option::take);
+        if let Some(hook) = hook {
+            hook(base);
+        }
+    }
+
+    pub(super) fn with_journal_arm_hook<T>(hook: impl FnOnce(&Utf8Path) + 'static, operation: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                JOURNAL_ARM_HOOK.with_borrow_mut(|slot| {
+                    let _unused = slot.take();
+                });
+            }
+        }
+        JOURNAL_ARM_HOOK.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "journal arming hooks cannot nest on one thread");
+            *slot = Some(Box::new(hook));
+        });
+        let _reset = Reset;
+        operation()
+    }
+
+    pub(super) fn scripted_capture(command: &Command, what: &str) -> Option<io::Result<Captured>> {
+        CAPTURE_SCRIPT.with_borrow_mut(|slot| slot.as_mut().map(|script| script(command, what)))
+    }
+
+    pub(super) fn with_capture_script<T>(
+        script: impl FnMut(&Command, &str) -> io::Result<Captured> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                CAPTURE_SCRIPT.with_borrow_mut(|slot| {
+                    let _ = slot.take();
+                });
+            }
+        }
+        CAPTURE_SCRIPT.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "capture scripts cannot nest on one thread");
+            *slot = Some(Box::new(script));
+        });
+        let _reset = Reset;
+        body()
+    }
+
+    pub(in crate::exec) fn with_capture_text<T>(
+        mut script: impl FnMut(&Command, &str) -> io::Result<String> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        with_capture_script(move |command, what| script(command, what).map(|text| capture_success(&text)), body)
+    }
+
+    fn capture_success(text: &str) -> Captured {
+        Captured {
+            succeeded: true,
+            stdout: text.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn create_native_junction(link: &Utf8Path, target: &Utf8Path) {
+        let output = Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
+    fn default_claims_do_not_resolve_paths_for_redirected_cache_comparisons() {
+        let directory = private_system_tempdir("workspace-parent-default-claim-short-circuit-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let mut resolutions = 0;
+        let locks = claim_cache_with_resolver(&root, &root.join("target"), None, |path| {
+            resolutions += 1;
+            physical(path)
+        })
+        .unwrap();
+        assert!(locks.redirected.is_none());
+        assert_eq!(
+            resolutions, 0,
+            "an implicit default cache needs no redirected-path canonicalization"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_current_directory_still_removes_leading_current_components_from_relative_paths() {
+        let normalized = absolute_with_current_directory(Utf8Path::new("./member"), || Err(io::Error::from(io::ErrorKind::NotFound)));
+        assert_eq!(normalized.as_str(), "member");
+    }
+
+    #[test]
+    fn anchoring_returns_reserved_workspace_runtime_errors_before_saving_the_manifest() {
+        let directory = private_system_tempdir("workspace-parent-workspace-runtime-errors-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let source = root.join("source");
+        let copy = root.join("copy");
+        fs::create_dir(&copy).unwrap();
+        let manifest = copy.join("Cargo.toml");
+        let text =
+            "[package]\nname='subject'\nversion='0.0.0'\n[workspace.dependencies]\ngamma_rt={package='different-package',version='1'}\n";
+        fs::write(&manifest, text).unwrap();
+        let failure = anchor_manifests(&source, &copy, &copy.join("runtime"))
+            .expect_err("an unrelated workspace dependency cannot occupy the reserved runtime name");
+        assert!(failure.message().contains("gamma_rt"), "{failure}");
+        assert_eq!(fs::read_to_string(manifest).unwrap(), text);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_linked_default_campaign_is_refused_before_its_target_is_claimed() {
+        let directory = private_system_tempdir("workspace-parent-linked-default-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let base = gamma_base(&root, None);
+        let real = root.join("real");
+        fs::create_dir(&real).unwrap();
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        create_native_junction(&base, &real);
+        let failure = claim_default_campaign_cache(&root, &root.join("target"), &base)
+            .expect_err("a linked default campaign must return a refusal rather than panic");
+        assert!(failure.message().contains("is a link"), "{failure}");
+        assert!(!real.join(CACHE_OWNER).exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn cleaning_rechecks_campaign_identity_after_a_native_workspace_relocation() {
+        let directory = private_system_tempdir("workspace-parent-relocated-clean-");
+        let outer = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let first = outer.join("first");
+        let second = outer.join("second");
+        let source = outer.join("source");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        create_native_junction(&source, &first);
+        crate::testing::with_cache_home_at(outer.join("private"), || {
+            let scratch = gamma_base(&source, None);
+            fs::create_dir_all(&scratch).unwrap();
+            let retained = scratch.join("retained");
+            fs::write(&retained, "keep this cache").unwrap();
+            let failure = clean_cache_with_guard(&source, &outer.join("target"), |root, base| {
+                validate_default_cache_base(root, base)?;
+                fs::remove_dir(&source).unwrap();
+                create_native_junction(&source, &second);
+                Ok(())
+            })
+            .expect_err("a root relocated after scratch validation must fail the independent campaign guard");
+            assert!(failure.message().contains("escaped its private cache base"), "{failure}");
+            assert_eq!(fs::read_to_string(retained).unwrap(), "keep this cache");
+        });
+    }
+
+    #[test]
+    fn relative_owned_campaign_locators_are_not_accepted_as_absolute_campaign_state() {
+        let directory = tempfile::Builder::new()
+            .prefix("workspace-parent-relative-campaign-")
+            .tempdir_in(".")
+            .unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[package]\nname='located'\nversion='0.0.0'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+        crate::testing::with_cache_home_at(root.join("private"), || {
+            let located = root.join("located");
+            fs::create_dir(&located).unwrap();
+            mark_cache_owned_for_test(&root, &located);
+            let default = gamma_base(&root, None);
+            fs::create_dir_all(&default).unwrap();
+            mark_cache_owned_for_test(&root, &default);
+            let relative = located.strip_prefix(physical(Utf8Path::new("."))).unwrap();
+            assert!(!relative.is_absolute());
+            fs::write(default.join(CAMPAIGN_LOCATION), relative.as_str()).unwrap();
+            let (resolved, base) = campaign_state_from(&root, None).unwrap();
+            assert!(same_existing_path(&resolved, &root));
+            assert_eq!(base, default);
+        });
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn campaign_and_redirected_inspection_failures_are_not_missing_owners_or_empty_inventories() {
+        let directory = private_system_tempdir("workspace-parent-inspection-errors-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[package]\nname='inspection'\nversion='0.0.0'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+        let denied = root.join("denied");
+        fs::write(&denied, "keep").unwrap();
+        let held = File::options().read(true).share_mode(0).open(&denied).unwrap();
+        let inspect = |_: &Utf8Path| {
+            let result = File::open(&denied).and_then(|file| file.metadata());
+            assert_ne!(result.as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
+            result
+        };
+        crate::testing::with_cache_home_at(root.join("private"), || {
+            let base = campaign_base(&root, &root.join("target"), None);
+            let failure = campaign_state_from_with_metadata(&root, None, inspect)
+                .expect_err("a native non-NotFound inspection refusal cannot authorize absent campaign state");
+            assert_eq!(
+                failure.message(),
+                format!("could not inspect the campaign state at `{base}` before validating its owner")
+            );
+        });
+        let base = root.join("redirected");
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join(CACHE_OWNER), root.as_str()).unwrap();
+        let failure = claim_redirected_cache_with(&root, &base, inspect, has_any_entries).unwrap_err();
+        assert_eq!(
+            failure.message(),
+            format!(
+                "could not inspect the cargo-gamma cache owner marker at `{}`",
+                base.join(CACHE_OWNER)
+            )
+        );
+        drop(held);
+        fs::remove_file(base.join(CACHE_OWNER)).unwrap();
+        let failure = claim_redirected_cache_with(
+            &root,
+            &base,
+            |owner| fs::symlink_metadata(owner.as_std_path()),
+            |_| has_any_entries(&denied),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), format!("could not inspect the redirected cache at `{denied}`"));
+        assert_eq!(fs::read_to_string(denied).unwrap(), "keep");
+    }
+
+    #[test]
+    fn campaign_claims_return_postlock_resolution_errors_and_reject_a_changed_workspace() {
+        for changed in [false, true] {
+            let directory = crate::testing::workdir("workspace-parent-rechecking-");
+            let root = Utf8Path::from_path(directory.path()).unwrap();
+            let first = root.join("first");
+            let second = root.join("second");
+            fs::create_dir(&first).unwrap();
+            fs::create_dir(&second).unwrap();
+            let mut calls = 0;
+            let failure = claim_campaign_state_with(&first, None, |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Ok((first.clone(), first.join("campaign")))
+                } else if changed {
+                    Ok((second.clone(), second.join("campaign")))
+                } else {
+                    Err(error!("the campaign disappeared after acquiring its lock"))
+                }
+            })
+            .expect_err("a postlock failure or root change cannot return a successfully claimed campaign");
+            assert_eq!(calls, 2);
+            if changed {
+                assert!(
+                    failure.message().contains("while cargo-gamma was acquiring its state lock"),
+                    "{failure}"
+                );
+            } else {
+                assert_eq!(failure.message(), "the campaign disappeared after acquiring its lock");
+            }
+            drop(claim_workspace(&first).expect("an unsuccessful campaign claim releases its workspace lock"));
+        }
+    }
+
+    #[test]
+    fn late_cache_inventory_errors_are_returned_after_a_real_lock_entry() {
+        let directory = crate::testing::workdir("workspace-parent-late-inventory-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        fs::write(root.join("lock"), "preserved").unwrap();
+        let entry = fs::read_dir(root)
+            .unwrap()
+            .map(core::result::Result::unwrap)
+            .find(|entry| entry.file_name() == "lock")
+            .unwrap();
+        let native_error = File::open(root.join("absent")).unwrap_err();
+        let failure = has_unowned_entries_from(root, [Ok(entry), Err(native_error)])
+            .expect_err("a late native entry failure cannot be treated as an empty owned directory");
+        assert_eq!(failure.message(), format!("could not inspect an entry in the cache at `{root}`"));
+        assert_eq!(fs::read_to_string(root.join("lock")).unwrap(), "preserved");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn owner_open_failures_and_redirected_creation_refusals_keep_their_native_boundaries() {
+        let directory = crate::testing::workdir("workspace-parent-owner-open-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let cache = root.join("cache");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(cache.join(CACHE_OWNER)).unwrap();
+        let failure = validate_cache_owner(root, &cache, CacheKind::Default)
+            .expect_err("a directory cannot serve as the regular-file cache owner marker");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "could not inspect the cargo-gamma cache owner marker at `{}`",
+                cache.join(CACHE_OWNER)
+            )
+        );
+        let file = root.join("file");
+        fs::write(&file, "retained").unwrap();
+        let redirected = file.join("redirected");
+        let failure = claim_redirected_cache(root, &redirected).expect_err("a redirected cache cannot be created beneath a file");
+        assert_eq!(
+            failure.message(),
+            format!("could not create the redirected cargo-gamma cache at `{redirected}`")
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "retained");
+    }
+
+    #[test]
+    fn vcs_exposure_preserves_git_pointers_and_returns_each_native_refusal_stage() {
+        for boundary in ["git", "malformed", "write", "hg"] {
+            let directory = private_system_tempdir("workspace-parent-vcs-exposure-");
+            let root = Utf8Path::from_path(directory.path()).unwrap();
+            let source = root.join("source");
+            let scratch = root.join("scratch");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&scratch).unwrap();
+            if boundary == "hg" {
+                fs::create_dir(source.join(".hg")).unwrap();
+                fs::create_dir(scratch.join(".hg")).unwrap();
+                let failure = expose_vcs_metadata(&source, &scratch).unwrap_err();
+                assert!(failure.message().starts_with("could not expose VCS metadata at"), "{failure}");
+                continue;
+            }
+            let git = source.join(".git");
+            if boundary == "malformed" {
+                fs::write(&git, "a pointer without its required prefix").unwrap();
+            } else {
+                fs::create_dir(&git).unwrap();
+            }
+            if boundary == "write" {
+                fs::create_dir(scratch.join(".git")).unwrap();
+            }
+            let result = expose_vcs_metadata(&source, &scratch);
+            match boundary {
+                "git" => {
+                    result.unwrap();
+                    assert_eq!(fs::read_to_string(scratch.join(".git")).unwrap(), format!("gitdir: {git}\n"));
+                }
+                "malformed" => assert_eq!(
+                    result.unwrap_err().message(),
+                    format!("Git metadata pointer `{git}` has no `gitdir:` target")
+                ),
+                "write" => assert_eq!(
+                    result.unwrap_err().message(),
+                    format!("could not expose Git metadata at `{}`", scratch.join(".git"))
+                ),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn vcs_exposure_visits_later_kinds_and_selects_native_link_shapes_before_reporting_link_errors() {
+        for fail in [false, true] {
+            let directory = private_system_tempdir("workspace-parent-vcs-link-kinds-");
+            let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+            let source = root.join("source");
+            let scratch = root.join("scratch");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&scratch).unwrap();
+            fs::create_dir(source.join(".git")).unwrap();
+            fs::create_dir(source.join(".hg")).unwrap();
+            fs::write(source.join(".bzr"), "file-shaped metadata").unwrap();
+            let mut observations = Vec::new();
+            let result = expose_vcs_metadata_with(&source, &scratch, |marker, destination, directory| {
+                observations.push((marker.file_name().unwrap().to_owned(), directory));
+                assert_eq!(destination.parent(), Some(scratch.as_path()));
+                if fail {
+                    Err(File::open(root.join("absent")).unwrap_err())
+                } else {
+                    fs::write(destination, format!("directory={directory}"))
+                }
+            });
+            assert_eq!(
+                fs::read_to_string(scratch.join(".git")).unwrap(),
+                format!("gitdir: {}\n", source.join(".git"))
+            );
+            if fail {
+                assert_eq!(observations, [(".hg".to_owned(), true)]);
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    format!("could not expose VCS metadata at `{}`", scratch.join(".hg"))
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(observations, [(".hg".to_owned(), true), (".bzr".to_owned(), false)]);
+                assert_eq!(fs::read_to_string(scratch.join(".hg")).unwrap(), "directory=true");
+                assert_eq!(fs::read_to_string(scratch.join(".bzr")).unwrap(), "directory=false");
+            }
+        }
+    }
+
+    #[test]
+    fn preparation_exposes_metadata_only_for_the_default_cache_and_returns_invalid_git_pointers() {
+        for boundary in ["default", "explicit", "malformed"] {
+            let directory = private_system_tempdir("workspace-parent-vcs-preparation-");
+            let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
+            crate::testing::write_project(
+                source.as_std_path(),
+                &[
+                    ("Cargo.toml", "[package]\nname='vcs'\nversion='0.0.0'\n[workspace]\n"),
+                    ("src/lib.rs", ""),
+                ],
+            );
+            let git = source.join(".git");
+            if boundary == "malformed" {
+                fs::write(&git, "invalid git pointer").unwrap();
+            } else {
+                fs::create_dir(&git).unwrap();
+            }
+            let config = Config {
+                cache_dir: (boundary == "explicit").then(|| source.join("explicit-cache")),
+                ..Config::default()
+            };
+            let result = Workspace::prepare(&source, &source.join("target"), &config, &mut crate::testing::Recorder::default());
+            if boundary == "malformed" {
+                assert_eq!(
+                    result.unwrap_err().message(),
+                    format!("Git metadata pointer `{git}` has no `gitdir:` target")
+                );
+            } else {
+                let mut work = result.unwrap();
+                assert_eq!(work.root.join(".git").exists(), boundary == "default");
+                work.teardown().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_competing_owner_marker_is_never_overwritten_after_the_empty_inventory_check() {
+        let directory = private_system_tempdir("workspace-parent-owner-race-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let owner = base.join(CACHE_OWNER);
+        let failure = validate_cache_owner_with_inventory(&root, &base, CacheKind::Default, File::metadata, |base| {
+            assert!(!has_unowned_entries(base).unwrap());
+            fs::write(&owner, "competing owner").unwrap();
+            Ok(false)
+        })
+        .expect_err("create_new must return a concurrent ownership refusal rather than truncate or panic");
+        assert_eq!(
+            failure.message(),
+            format!("could not write the cargo-gamma cache owner marker at `{owner}`")
+        );
+        assert_eq!(fs::read_to_string(owner).unwrap(), "competing owner");
+    }
+
+    #[test]
+    fn claiming_an_owner_in_a_missing_cache_returns_the_native_inventory_error() {
+        let directory = private_system_tempdir("workspace-parent-missing-inventory-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("absent");
+        let failure = validate_cache_owner(&root, &base, CacheKind::Default)
+            .expect_err("a missing cache cannot be enumerated while establishing ownership");
+        assert_eq!(failure.message(), format!("could not inspect the cache at `{base}`"));
+        assert!(!base.exists());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_read_denials_keep_git_pointer_and_cache_owner_failure_stages_distinct() {
+        let directory = private_system_tempdir("workspace-parent-native-read-denial-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let source = root.join("source");
+        let scratch = root.join("scratch");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&scratch).unwrap();
+        let git = source.join(".git");
+        fs::write(&git, "gitdir: elsewhere").unwrap();
+        let held = File::options().read(true).share_mode(0).open(&git).unwrap();
+        let failure = expose_vcs_metadata(&source, &scratch).unwrap_err();
+        assert_eq!(failure.message(), format!("could not read Git metadata pointer `{git}`"));
+        drop(held);
+        let owner = scratch.join(CACHE_OWNER);
+        fs::write(&owner, source.as_str()).unwrap();
+        let held = File::options().read(true).share_mode(0).open(&owner).unwrap();
+        let failure = validate_cache_owner(&source, &scratch, CacheKind::Default).unwrap_err();
+        assert_eq!(
+            failure.message(),
+            format!("could not inspect the cargo-gamma cache owner marker at `{owner}`")
+        );
+        drop(held);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_junction_aliases_cannot_turn_copy_refusals_into_prunable_layouts() {
+        let directory = private_system_tempdir("workspace-parent-junction-pruning-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let inside = source.join("inside");
+        fs::create_dir(&inside).unwrap();
+        for (index, (link, target)) in [
+            (root.join("outside-alias"), inside.clone()),
+            (source.join("inside-alias"), inside),
+            (root.join("root-alias"), source.clone()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            create_native_junction(&link, &target);
+            let failure = ensure_copy_terminates(&source, &link)
+                .expect_err("a junction that aliases the source cannot be pruned by its lexical spelling");
+            assert!(
+                failure.message().contains(if index == 2 {
+                    "workspace at"
+                } else {
+                    "not named as a path inside it"
+                }),
+                "{failure}"
+            );
+            if index == 2 {
+                assert!(failure.message().contains("itself, so copying"), "{failure}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn manifest_lookup_rejects_external_junctions_and_stops_before_an_in_root_physical_ancestor() {
+        let directory = private_system_tempdir("workspace-parent-manifest-junctions-");
+        let outer = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let source = outer.join("source");
+        let external = outer.join("external");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::create_dir_all(external.join("src")).unwrap();
+        fs::write(external.join("Cargo.toml"), "[package]\nname='external'\nversion='0.0.0'\n").unwrap();
+        let nested = outer.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("Cargo.toml"), "[workspace]\n").unwrap();
+        let alias = source.join("alias");
+        let scratch = nested.join("scratch");
+        for (link, target) in [(&alias, &external), (&scratch, &outer)] {
+            create_native_junction(link, target);
+        }
+        for (root, path) in [(&source, "alias/src/lib.rs"), (&scratch, "source/src/lib.rs")] {
+            let work = Workspace::adopt(root.clone(), outer.join("artifacts"));
+            let files = [TargetFile {
+                path: path.into(),
+                absolute: root.join(path),
+                package: "subject".into(),
+                source: None,
+            }];
+            assert_eq!(work.manifest_of("subject", &files), None);
+        }
+    }
+
+    #[test]
+    fn nextest_lists_the_packages_the_build_selected_and_preserves_library_only_selection() {
+        let mut work = unsettled_default();
+        work.cargo.features = vec!["--all-features".to_owned()];
+        let selected = [
+            "path+file:///tmp/app#app@0.1.0".to_owned(),
+            "path+file:///tmp/lib#lib@0.1.0".to_owned(),
+        ];
+        let selection_of = |command: Command| {
+            let arguments = command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let packages = arguments
+                .windows(2)
+                .filter(|pair| pair[0] == "--package")
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>();
+            (
+                packages,
+                arguments.iter().any(|argument| argument == "--workspace"),
+                arguments.iter().any(|argument| argument == "--lib"),
+            )
+        };
+
+        assert_eq!(
+            selection_of(work.nextest_list_command(Some(&selected), true)),
+            (selected.to_vec(), false, true)
+        );
+        assert_eq!(selection_of(work.nextest_list_command(None, false)), (Vec::new(), true, false));
+    }
+
+    #[test]
+    fn selected_nextest_runner_preserves_built_package_and_library_selection() {
+        use std::cell::RefCell;
+        use std::ffi::OsString;
+        use std::rc::Rc;
+
+        use super::super::measure::arm_selected_runner_for_test;
+        use super::super::rustc_replay::snapshot_io::{self, Script};
+        use super::super::test_environment::with_native_queries;
+
+        let root = Utf8PathBuf::from(if cfg!(windows) {
+            r"C:\nextest-measurement"
+        } else {
+            "/nextest-measurement"
+        });
+        let target = root.join("target");
+        let executable = target.join("debug").join("deps").join("selected-test");
+        let mut work = Workspace::adopt(root, target.clone());
+        work.cargo.features = vec!["--all-features".to_owned()];
+        let package_id = "selected-package";
+        let mut binary = crate::testing::test_binary(executable.as_str());
+        binary.package = package_id.to_owned();
+        binary.package_id = package_id.to_owned();
+        let metadata =
+            r#"{"packages":[{"id":"selected-package","name":"selected-package","version":"0.1.0","manifest_path":"fixture/Cargo.toml"}]}"#;
+        let artifacts = json!({
+            "reason": "compiler-artifact",
+            "package_id": package_id,
+            "target": {"kind": ["lib"]},
+            "executable": executable,
+        })
+        .to_string();
+        let listing = json!({
+            "rust-binaries": {
+                "selected-package": {"binary-path": executable, "binary-id": "selected-package"}
+            }
+        })
+        .to_string();
+        let build = super::super::build::Build {
+            binaries: vec![binary],
+            packages: Some(vec![package_id.to_owned()]),
+            artifacts,
+            ..Default::default()
+        };
+        let config = Config {
+            nextest: true,
+            test_lib: true,
+            ..Config::default()
+        };
+        let script = Script {
+            environment: BTreeMap::from([("CARGO".into(), "fixture-cargo".into())]),
+            ..Script::default()
+        };
+        let observed = Rc::new(RefCell::new(Vec::<Vec<String>>::new()));
+        let capture_observed = Rc::clone(&observed);
+        let captured_listing = listing.clone();
+
+        snapshot_io::with(script, || {
+            with_native_queries(
+                BTreeMap::from([(String::from("CARGO"), OsString::from("fixture-cargo"))]),
+                |command| {
+                    assert_eq!(command.get_program(), OsStr::new("rustup"));
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        [OsStr::new("show"), OsStr::new("active-toolchain")]
+                    );
+                    Ok((false, Vec::new()))
+                },
+                || {
+                    with_capture_script(
+                        move |command, label| {
+                            assert_eq!(command.get_program(), OsStr::new("fixture-cargo"));
+                            capture_observed
+                                .borrow_mut()
+                                .push(command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect());
+                            let output = match label {
+                                "cargo metadata" => metadata,
+                                "cargo nextest list" => &captured_listing,
+                                _ => panic!("unexpected capture: {label}"),
+                            };
+                            Ok(capture_success(output))
+                        },
+                        || arm_selected_runner_for_test(&mut work, &build, &config),
+                    )
+                },
+            )
+            .expect("the scripted nextest listing contains the built test binary");
+
+            assert!(work.runner().is_some());
+            assert_eq!(snapshot_io::read(target.join("nextest-binaries.json")).unwrap(), listing.as_bytes());
+            assert_eq!(
+                snapshot_io::read(target.join("nextest-metadata.json")).unwrap(),
+                metadata.as_bytes()
+            );
+        });
+
+        let commands = observed.borrow();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], ["metadata", "--format-version", "1"]);
+        assert_eq!(
+            commands[1],
+            "nextest list --list-type binaries-only --message-format json --package selected-package --lib --all-features"
+                .split_whitespace()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn native_cache_readers_and_workspace_claims_return_nondirectory_errors() {
+        let directory = crate::testing::workdir("workspace-parent-native-errors-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let file = root.join("plain-file");
+        fs::write(&file, "retained").unwrap();
+        for unowned in [false, true] {
+            let result = if unowned {
+                has_unowned_entries(&file)
+            } else {
+                has_any_entries(&file)
+            };
+            let failure = result.expect_err("a file cannot be enumerated as a cache directory");
+            assert!(failure.message().contains(file.as_str()), "{failure}");
+            assert!(failure.message().starts_with("could not inspect"), "{failure}");
+        }
+        let base = gamma_base(root, None);
+        let namespace = base.parent().unwrap();
+        fs::create_dir_all(namespace.parent().unwrap()).unwrap();
+        fs::write(namespace, "not a namespace directory").unwrap();
+        let failure = claim_workspace_at(root, &base).expect_err("a structurally valid cache cannot be created beneath a file");
+        assert_eq!(
+            failure.message(),
+            format!("could not create cargo-gamma's workspace cache at `{base}`")
+        );
+        assert_eq!(fs::read_to_string(file).unwrap(), "retained");
+    }
+
+    #[test]
+    fn default_cache_guards_check_the_namespace_private_home_and_campaign_identity_independently() {
+        let directory = crate::testing::workdir("workspace-parent-shape-guards-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let correct = gamma_base(root, None);
+        validate_default_cache_base(root, &correct).unwrap();
+        let misplaced = root.join("wrong-namespace").join(workspace_identity(root));
+        let failure = validate_default_cache_base(root, &misplaced).unwrap_err();
+        assert!(failure.message().contains("malformed default cache path"), "{failure}");
+        let outside = root.join("outside-home").join("cargo-gamma").join(workspace_identity(root));
+        let failure = validate_default_cache_base(root, &outside).unwrap_err();
+        assert!(failure.message().contains("escaped its private cache home"), "{failure}");
+        validate_default_campaign_base(root, &root.join("target"), &correct).unwrap();
+        let failure = validate_default_campaign_base(root, &root.join("target"), &outside).unwrap_err();
+        assert!(failure.message().contains("escaped its private cache base"), "{failure}");
+        let failure = claim_default_campaign_cache(root, &root.join("target"), &outside).unwrap_err();
+        assert!(failure.message().contains("escaped its private cache base"), "{failure}");
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn preparing_a_workspace_propagates_an_existing_claim_instead_of_panicking() {
+        let directory = crate::testing::workdir("workspace-parent-held-claim-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[package]\nname='claimed'\nversion='0.0.0'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+        let _held = claim_workspace(root).unwrap();
+        let failure = Workspace::prepare(
+            root,
+            &root.join("target"),
+            &Config::default(),
+            &mut crate::testing::Recorder::default(),
+        )
+        .expect_err("an active workspace lock is a returned usage error, not a panic");
+        assert!(failure.is_usage());
+        assert!(failure.message().contains("another `cargo gamma` run"), "{failure}");
+    }
+
+    #[test]
+    fn preparation_observes_the_exact_adopted_lock_identity_before_copying() {
+        let directory = crate::testing::workdir("workspace-parent-lock-handoff-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[package]\nname='handoff'\nversion='0.0.0'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+        let target = root.join("target");
+        let locks = claim_cache(&root, &target, None).unwrap();
+        let expected = cache_lock_identity(&locks);
+        let observed = std::cell::Cell::new(None);
+        let mut work = Workspace::prepare_with_locks_observed(
+            &root,
+            &target,
+            &Config::default(),
+            &mut crate::testing::Recorder::default(),
+            Some(locks),
+            |locks| observed.set(Some(cache_lock_identity(locks))),
+            CargoOptions::validate_profile,
+        )
+        .unwrap();
+        assert_eq!(observed.get(), Some(expected));
+        work.teardown().unwrap();
+    }
+
+    #[test]
+    fn a_wrapping_lock_identity_sequence_does_not_skip_into_the_next_retained_identity() {
+        let retained = next_cache_lock_identity(&AtomicUsize::new(1));
+        let next = AtomicUsize::new(usize::MAX);
+        let last = next_cache_lock_identity(&next);
+        let wrapped = next_cache_lock_identity(&next);
+        assert_ne!(last, retained);
+        assert_ne!(wrapped, last);
+        assert_ne!(wrapped, retained);
+    }
+
+    #[test]
+    fn preparation_and_cleaning_return_private_home_guard_refusals_without_writing() {
+        let directory = crate::testing::workdir("workspace-parent-home-refusal-");
+        let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let home = root.join("missing").join("..").join("private");
+        crate::testing::with_cache_home_at(home, || {
+            let failure = Workspace::prepare(
+                &root,
+                &root.join("target"),
+                &Config::default(),
+                &mut crate::testing::Recorder::default(),
+            )
+            .expect_err("a path outside the exact private-home spelling must be rejected before copying");
+            assert!(failure.message().contains("escaped its private cache home"), "{failure}");
+            let failure = clean_cache(&root, &root.join("target"))
+                .expect_err("cleaning must return the same private-home guard refusal rather than panic");
+            assert!(failure.message().contains("escaped its private cache home"), "{failure}");
+        });
+        assert!(!root.join("private").exists());
+        assert!(!root.join("target").exists());
+    }
+
+    #[test]
+    fn runtime_linking_returns_malformed_manifest_and_dependency_shape_errors() {
+        for malformed in [false, true] {
+            let directory = crate::testing::workdir("workspace-parent-runtime-errors-");
+            let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            fs::create_dir(root.join("src")).unwrap();
+            fs::write(root.join("src/lib.rs"), "pub fn subject() {}\n").unwrap();
+            let manifest = root.join("Cargo.toml");
+            let text = if malformed {
+                "[package\n"
+            } else {
+                "[package]\nname='subject'\nversion='0.0.0'\n[target.'cfg(windows)'.dependencies]\ngamma_rt={package='different-package',version='1'}\n"
+            };
+            fs::write(&manifest, text).unwrap();
+            let work = Workspace::adopt(root.clone(), root.join("target"));
+            let files = [TargetFile {
+                path: "src/lib.rs".into(),
+                absolute: root.join("src/lib.rs"),
+                package: "subject".into(),
+                source: None,
+            }];
+            let failure = work
+                .link_runtime("subject", &files)
+                .expect_err("invalid manifests cannot be linked to a runtime");
+            assert!(
+                failure.message().contains(if malformed { "could not parse" } else { "gamma_rt" }),
+                "{failure}"
+            );
+            assert_eq!(fs::read_to_string(manifest).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn checkpoint_publication_refusal_is_returned_after_the_journal_was_armed() {
+        let directory = crate::testing::workdir("workspace-parent-journal-refusal-");
+        let base = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let mut work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        fs::write(base.join("testing-session.json"), "{}").unwrap();
+        fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
+        work.arm_testing_journal().unwrap();
+        let mut mutant = crate::fixtures::mutant();
+        mutant.outcome = crate::model::Outcome::Survived;
+        work.testing_journal
+            .as_mut()
+            .unwrap()
+            .replace_writer_for_test(File::open(base.join("testing-verdicts.jsonl")).unwrap());
+        let failure = work
+            .checkpoint_mutant(
+                &mutant,
+                &super::super::killers::Killers::default(),
+                &super::super::session::SweepCost::default(),
+            )
+            .expect_err("the native read-only journal handle must refuse appending a checkpoint");
+        assert!(failure.message().starts_with("could not persist testing progress"), "{failure}");
+    }
+
+    #[test]
+    fn metadata_owner_diagnostics_and_explicit_base_resolution_keep_the_requested_cache() {
+        let directory = crate::testing::workdir("workspace-parent-state-owner-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[package]\nname='subject'\nversion='0.0.0'\n[workspace]\n"),
+                ("src/lib.rs", ""),
+            ],
+        );
+        let base = root.join("explicit-cache");
+        fs::create_dir(&base).unwrap();
+        let failure = validate_campaign_state_owner(root, &base).unwrap_err();
+        assert!(failure.message().ends_with("(owner marker resolves to `<unowned>`)"), "{failure}");
+        mark_cache_owned_for_test(root, &base);
+        assert!(same_existing_path(
+            &campaign_base_from_state(root, Some(&base)).unwrap(),
+            &physical(&base)
+        ));
+        let held = claim_workspace(root).unwrap();
+        let failure = claim_campaign_state(root, Some(&base)).expect_err("a campaign claim must respect the active workspace lock");
+        assert!(failure.is_usage());
+        drop(held);
+        let missing = root.join("no-workspace");
+        fs::create_dir(&missing).unwrap();
+        fs::write(missing.join("Cargo.toml"), "[broken").unwrap();
+        claim_campaign_state(&missing, None).expect_err("a malformed workspace cannot resolve campaign state");
+        claim_testing_state(&missing, Some(&root.join("unowned"))).expect_err("an ownerless cache cannot resolve testing state");
+    }
+
+    #[test]
+    fn refused_campaign_locators_report_the_failure_without_claiming_publication() {
+        let directory = crate::testing::workdir("workspace-parent-locator-refusal-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let base = root.join("campaign");
+        fs::create_dir(&base).unwrap();
+        assert!(!remember_campaign_base(root, &base));
+        mark_cache_owned_for_test(root, &base);
+        let locator = gamma_base(root, None).join(CAMPAIGN_LOCATION);
+        fs::create_dir_all(&locator).unwrap();
+        let run = crate::notes::Run::new();
+        let _scope = crate::notes::enter(Some(&run));
+        assert!(!remember_campaign_base(root, &base));
+        let notes = crate::notes::drain();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("could not save campaign-state location:"), "{notes:?}");
+    }
+
+    #[test]
+    fn absent_binary_parents_do_not_hide_later_test_search_paths() {
+        let mut work = unsettled_default();
+        work.target = "target".into();
+        work.libraries.clear();
+        let binaries = [
+            crate::testing::test_binary(""),
+            crate::testing::test_binary("target/profile/deps/actual"),
+        ];
+        work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+        assert_eq!(work.libraries, ["target/profile", "target/profile/deps"].map(Utf8PathBuf::from));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn anchored_manifests_keep_external_paths_and_return_parse_and_write_refusals() {
+        for boundary in ["paths", "parse", "write"] {
+            let directory = crate::testing::workdir("workspace-parent-anchor-contract-");
+            let source = Utf8Path::from_path(directory.path()).unwrap().join("source");
+            let copy = source.parent().unwrap().join("copy");
+            fs::create_dir_all(&source).unwrap();
+            fs::create_dir(&copy).unwrap();
+            let external = source.parent().unwrap().join("external");
+            fs::create_dir(&external).unwrap();
+            fs::write(external.join("Cargo.toml"), "[package]\nname='external'\nversion='0.0.0'\n").unwrap();
+            let manifest = copy.join("Cargo.toml");
+            let text = if boundary == "parse" {
+                "[package\n"
+            } else {
+                "[package]\nname='subject'\nversion='0.0.0'\n[dependencies]\nexternal={path='../external'}\n[workspace]\n"
+            };
+            fs::write(&manifest, text).unwrap();
+            let _denied = (boundary == "write").then(|| fs::OpenOptions::new().read(true).share_mode(1).open(&manifest).unwrap());
+            let result = anchor_manifests(&source, &copy, &copy.join("runtime"));
+            match boundary {
+                "paths" => {
+                    result.unwrap();
+                    let saved = fs::read_to_string(&manifest).unwrap();
+                    let saved = saved.parse::<toml_edit::DocumentMut>().unwrap();
+                    let dependency = Utf8Path::new(saved["dependencies"]["external"]["path"].as_str().unwrap());
+                    assert!(dependency.is_absolute(), "{dependency}");
+                    assert_eq!(absolute(dependency), absolute(&external));
+                }
+                "parse" => assert!(result.unwrap_err().message().contains("could not parse")),
+                "write" => {
+                    let failure = result.unwrap_err();
+                    assert_eq!(failure.message(), format!("could not update `{manifest}`"));
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_capture_callers_preserve_command_identity_labels_output_and_each_independent_failure() {
+        let work = unsettled_default();
+        let root = work.root.clone();
+        let selected = ["app".to_owned(), "lib".to_owned()];
+        for metadata in [true, false] {
+            for mode in 0..4 {
+                let expected_root = root.clone();
+                let expected_packages = selected.clone();
+                let observed = std::rc::Rc::new(std::cell::Cell::new(0));
+                let calls = std::rc::Rc::clone(&observed);
+                let label = if metadata { "cargo metadata" } else { "cargo nextest list" };
+                let result = with_capture_script(
+                    move |command, what| {
+                        calls.set(calls.get() + 1);
+                        assert_eq!(command.get_current_dir(), Some(expected_root.as_std_path()));
+                        assert_eq!(what, label);
+                        let args = command
+                            .get_args()
+                            .map(|argument| argument.to_string_lossy().into_owned())
+                            .collect::<Vec<_>>();
+                        if metadata {
+                            assert_eq!(args, ["metadata", "--format-version", "1"]);
+                        } else {
+                            assert_eq!(
+                                args,
+                                vec![
+                                    "nextest".to_owned(),
+                                    "list".to_owned(),
+                                    "--list-type".to_owned(),
+                                    "binaries-only".to_owned(),
+                                    "--message-format".to_owned(),
+                                    "json".to_owned(),
+                                    "--package".to_owned(),
+                                    expected_packages[0].clone(),
+                                    "--package".to_owned(),
+                                    expected_packages[1].clone(),
+                                    "--lib".to_owned(),
+                                ]
+                            );
+                        }
+                        match mode {
+                            0 => Ok(capture_success("distinctive payload\n")),
+                            1 => Err(io::Error::other("scripted transport refusal")),
+                            2 => Ok(Captured {
+                                succeeded: false,
+                                stdout: b"not successful output".to_vec(),
+                                stderr: b"  scripted status refusal \n".to_vec(),
+                            }),
+                            _ => Ok(Captured {
+                                succeeded: true,
+                                stdout: vec![0xff],
+                                stderr: Vec::new(),
+                            }),
+                        }
+                    },
+                    || {
+                        if metadata {
+                            work.capture_cargo_metadata()
+                        } else {
+                            work.capture_nextest_list(Some(&selected), true)
+                        }
+                    },
+                );
+                assert_eq!(observed.get(), 1);
+                match mode {
+                    0 => assert_eq!(result.unwrap(), "distinctive payload\n"),
+                    1 => assert_eq!(result.unwrap_err().message(), format!("could not run `{label}` in {root}")),
+                    2 => assert_eq!(
+                        result.unwrap_err().message(),
+                        format!("`{label}` failed in {root}:\nscripted status refusal")
+                    ),
+                    _ => assert_eq!(result.unwrap_err().message(), format!("`{label}` did not print valid UTF-8")),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arming_the_real_cargo_environment_publishes_metadata_paths_and_package_variables_together() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let mut work = unsettled_at(root.clone(), root.join("runtime"));
+        work.target = "target".into();
+        let mut binary = crate::testing::test_binary("target/release/deps/prepared");
+        binary.package_id = "proof-package".into();
+        let metadata = json!({
+            "packages": [{
+                "id": "proof-package", "name": "prepared", "version": "2.3.4",
+                "manifest_path": root.join("Cargo.toml"),
+            }],
+        })
+        .to_string();
+        let artifacts = json!({
+            "reason": "build-script-executed", "package_id": "proof-package", "out_dir": "generated-output",
+        })
+        .to_string();
+        let output = metadata.clone();
+        with_capture_script(
+            move |_, what| {
+                assert_eq!(what, "cargo metadata");
+                Ok(capture_success(&output))
+            },
+            || work.arm_test_environment(std::slice::from_ref(&binary), &artifacts),
+        )
+        .unwrap();
+        assert_eq!(work.cargo_metadata.as_deref(), Some(metadata.as_str()));
+        assert_eq!(work.libraries, ["target/release", "target/release/deps"].map(Utf8PathBuf::from));
+        assert_eq!(
+            work.testing_roots().unwrap(),
+            [root.clone(), root.join("runtime"), "generated-output".into()]
+        );
+        let mut command = Command::new("not-executed");
+        work.configure_test_environment(&mut command, &binary);
+        assert_eq!(command_env(&command, "CARGO_PKG_NAME"), "prepared");
+        assert_eq!(command_env(&command, "CARGO_PKG_VERSION"), "2.3.4");
+        assert_eq!(command_env(&command, "OUT_DIR"), "generated-output");
+    }
+
+    #[test]
+    fn fixture_profiles_are_isolated_without_retargeting_external_harnesses() {
+        let root = Utf8PathBuf::from("fixture-root");
+        let mut work = unsettled_at(root.clone(), root.join("runtime"));
+        let home = root.join("private-cache");
+        for owned in [false, true] {
+            work.test_cache_home = owned.then(|| home.clone());
+            for generated in [false, true] {
+                let path = if generated {
+                    work.target.join("debug/subject")
+                } else {
+                    root.join("outer-harness")
+                };
+                let binary = crate::testing::test_binary(path.as_str());
+                let mut command = Command::new("not-executed");
+                let _ = command.env("LLVM_PROFILE_FILE", "outer-%p-%m.profraw");
+                work.configure_test_environment(&mut command, &binary);
+                let expected = if owned && generated {
+                    home.join("fixture-coverage-%p-%m.profraw")
+                } else {
+                    "outer-%p-%m.profraw".into()
+                };
+                assert_eq!(command_env(&command, "LLVM_PROFILE_FILE"), expected.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn arming_failures_retain_the_previous_environment_and_metadata_after_settling_search_paths() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        for transport in [false, true] {
+            let mut work = unsettled_at(root.clone(), root.join("runtime"));
+            work.target = "target".into();
+            let binary = crate::testing::test_binary("target/release/deps/prepared");
+            work.cargo_metadata = Some("previous metadata".into());
+            work.set_test_environment(&binary.package_id, "PREVIOUS", "retained");
+            let result = with_capture_script(
+                move |_, _| {
+                    if transport {
+                        Err(io::Error::other("metadata transport refused"))
+                    } else {
+                        Ok(capture_success("malformed metadata"))
+                    }
+                },
+                || work.arm_test_environment(std::slice::from_ref(&binary), ""),
+            );
+            let failure = result.expect_err("both transport refusal and malformed metadata must abort environment preparation");
+            if transport {
+                assert_eq!(failure.message(), format!("could not run `cargo metadata` in {root}"));
+            } else {
+                assert_eq!(failure.message(), "could not decode Cargo metadata for the test environment");
+            }
+            assert_eq!(work.cargo_metadata.as_deref(), Some("previous metadata"));
+            assert_eq!(work.libraries, ["target/release", "target/release/deps"].map(Utf8PathBuf::from));
+            let mut command = Command::new("not-executed");
+            work.configure_test_environment(&mut command, &binary);
+            assert_eq!(command_env(&command, "PREVIOUS"), "retained");
+        }
+    }
+
+    #[test]
+    fn arming_nextest_retains_both_real_scratch_documents_and_propagates_late_listing_failure() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let mut work = unsettled_at(root.clone(), root.join("runtime"));
+        work.target = root.join("target");
+        work.cargo_metadata = Some("chosen metadata".into());
+        with_capture_script(
+            |_, label| {
+                assert_eq!(label, "cargo nextest list");
+                Ok(capture_success("{\"rust-suites\":{}}"))
+            },
+            || work.arm_nextest(&[], None, false),
+        )
+        .unwrap();
+        assert!(work.runner().is_some());
+        let paths = [work.target.join("nextest-binaries.json"), work.target.join("nextest-metadata.json")];
+        assert_eq!(fs::read_to_string(&paths[0]).unwrap(), "{\"rust-suites\":{}}");
+        assert_eq!(fs::read_to_string(&paths[1]).unwrap(), "chosen metadata");
+        assert_eq!(
+            work.testing_roots().unwrap(),
+            [root.clone(), root.join("runtime"), paths[0].clone(), paths[1].clone()]
+        );
+        let failure = with_capture_script(
+            |_, _| Err(io::Error::other("late nextest listing refusal")),
+            || work.arm_nextest(&[], None, false),
+        )
+        .expect_err("an armed runner does not authorize suppressing a later failed listing");
+        assert_eq!(failure.message(), format!("could not run `cargo nextest list` in {root}"));
+        assert!(work.runner().is_some(), "the previous runner survives failed replacement");
+    }
+
+    #[test]
+    fn nextest_preparation_propagates_each_scratch_write_failure_and_rejects_a_missing_binary_after_both_writes() {
+        for failure_at in 0..3 {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            let mut work = Workspace::adopt(root.clone(), root.join("target"));
+            work.cargo_metadata = Some("selected metadata".into());
+            fs::create_dir_all(&work.target).unwrap();
+            let binaries_path = work.target.join("nextest-binaries.json");
+            let metadata_path = work.target.join("nextest-metadata.json");
+            if failure_at < 2 {
+                fs::create_dir(if failure_at == 0 { &binaries_path } else { &metadata_path }).unwrap();
+            }
+            let binaries = if failure_at == 2 {
+                vec![crate::testing::test_binary("missing-binary")]
+            } else {
+                vec![]
+            };
+            let failure = with_capture_script(
+                |_, label| {
+                    assert_eq!(label, "cargo nextest list");
+                    Ok(capture_success("{\"rust-binaries\":{}}"))
+                },
+                || work.arm_nextest(&binaries, None, false),
+            )
+            .expect_err("the exact scratch/identity failure must escape nextest preparation");
+            if failure_at < 2 {
+                let blocked = if failure_at == 0 { &binaries_path } else { &metadata_path };
+                assert_eq!(failure.message(), format!("could not write `{blocked}`"));
+                assert!(blocked.is_dir());
+            } else {
+                assert_eq!(
+                    failure.message(),
+                    "`cargo nextest` does not know the test binary `missing-binary` that this run built.\nRun without `--nextest` to run the binaries directly instead."
+                );
+                assert_eq!(fs::read_to_string(&metadata_path).unwrap(), "selected metadata");
+            }
+            if failure_at > 0 {
+                assert_eq!(fs::read_to_string(&binaries_path).unwrap(), "{\"rust-binaries\":{}}");
+            }
+            assert!(work.runner().is_none());
+        }
+    }
+
+    #[test]
+    fn an_adopted_workspace_has_no_cargo_metadata_and_refuses_nextest_before_any_capture() {
+        let mut work = unsettled_default();
+        let failure = with_capture_script(
+            |_, _| panic!("an adopted but unarmed workspace must not ask Cargo or nextest anything"),
+            || work.arm_nextest(&[], None, false),
+        )
+        .expect_err("adoption does not imply a prepared Cargo test environment");
+        assert_eq!(failure.message(), "the Cargo test environment was not prepared before nextest");
+        assert!(work.runner().is_none());
+    }
+
+    #[test]
+    fn capture_generation_switches_from_ready_to_unavailable_and_back_without_reusing_stale_records() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let mut work = Workspace::adopt(root.clone(), root.join("target"));
+        let captures = root.join("captures");
+        fs::create_dir(&captures).unwrap();
+        fs::write(captures.join("previous.json"), "old generation").unwrap();
+        work.set_rustc_captures(Some(captures.clone()));
+        assert_eq!(work.rustc_captures(), Some(captures.clone()));
+        work.begin_build_sequence();
+        assert_eq!(work.rustc_captures(), Some(captures.clone()));
+        assert!(fs::read_dir(&captures).unwrap().next().is_none());
+        fs::remove_dir(&captures).unwrap();
+        fs::write(&captures, "not a directory").unwrap();
+        work.begin_build_sequence();
+        assert_eq!(work.rustc_captures(), None);
+        assert_eq!(fs::read_to_string(&captures).unwrap(), "not a directory");
+        fs::remove_file(&captures).unwrap();
+        work.begin_build_sequence();
+        assert_eq!(work.rustc_captures(), Some(captures));
+    }
+
+    #[test]
+    fn workspace_resource_capacity_snapshot_exposes_the_actual_named_admission_limit() {
+        let mut work = unsettled_default();
+        let binary = crate::testing::test_binary("resource-subject");
+        work.resources = Resources::fake_tests(&binary, &[("one", "database"), ("two", "database")]);
+        assert_eq!(
+            work.resource_capacities(),
+            std::iter::once((Arc::<str>::from("database"), 1)).collect()
+        );
+    }
+
+    #[test]
+    fn postopen_owner_validation_rejects_a_native_directory_metadata_snapshot_before_reading_marker_bytes() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let owner = base.join(CACHE_OWNER);
+        fs::write(&owner, b"\xff").unwrap();
+        let inspected = std::cell::Cell::new(false);
+        let failure = validate_cache_owner_with_metadata(&root, &base, CacheKind::Default, |file| {
+            assert!(file.metadata().unwrap().is_file(), "the real marker must already have been opened");
+            inspected.set(true);
+            fs::metadata(&base)
+        })
+        .expect_err("the metadata adapter's nonregular snapshot is refused before marker parsing");
+        assert!(inspected.get());
+        assert_eq!(
+            failure.message(),
+            format!(
+                "the cargo-gamma cache owner marker at `{owner}` is not a regular file.\n{}",
+                CacheKind::Default.collision_advice()
+            )
+        );
+        assert!(failure.is_usage());
+        assert_eq!(fs::read(&owner).unwrap(), b"\xff");
+    }
+
+    #[test]
+    fn owned_cache_cleaning_propagates_independent_directory_open_and_late_entry_failures_after_validating_the_owner() {
+        for entry_failure in [false, true] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            let base = root.join("cache");
+            fs::create_dir(&base).unwrap();
+            let owner = base.join(CACHE_OWNER);
+            fs::write(&owner, physical(&root).as_str()).unwrap();
+            let inspected = std::cell::Cell::new(false);
+            let failure = clean_owned_cache_with_entries(&root, &base, true, |path| {
+                assert_eq!(path, base);
+                let entries = fs::read_dir(path)?.collect::<Vec<_>>();
+                assert_eq!(entries.len(), 1, "only the validated owner marker is present");
+                inspected.set(true);
+                if entry_failure {
+                    Ok(entries
+                        .into_iter()
+                        .chain(std::iter::once(Err(io::Error::other("late cache entry refusal"))))
+                        .collect::<Vec<_>>())
+                } else {
+                    Err(io::Error::other("cache directory refused after native open"))
+                }
+            })
+            .expect_err("neither failed directory enumeration nor a failed later entry may report a clean cache");
+            assert!(inspected.get());
+            assert_eq!(
+                failure.message(),
+                if entry_failure {
+                    format!("could not read an entry in cargo-gamma's cache at `{base}`")
+                } else {
+                    format!("could not read cargo-gamma's cache at `{base}`")
+                }
+            );
+            assert_eq!(fs::read_to_string(&owner).unwrap(), physical(&root).as_str());
+        }
+    }
+
+    #[test]
+    fn cleaning_refuses_native_nondirectory_and_foreign_owner_shapes_before_removing_any_bytes() {
+        for foreign_owner in [false, true] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+            let base = root.join("cache");
+            if foreign_owner {
+                fs::create_dir(&base).unwrap();
+                fs::write(base.join(CACHE_OWNER), physical(&root.join("foreign")).as_str()).unwrap();
+                fs::write(base.join("payload"), "foreign bytes").unwrap();
+            } else {
+                fs::write(&base, "not a cache directory").unwrap();
+            }
+            let failure = clean_owned_cache(&root, &base, true).expect_err("neither native shape authorizes destructive cleaning");
+            assert!(
+                failure.message().contains(if foreign_owner {
+                    "belongs to the workspace"
+                } else {
+                    "is not a directory"
+                }),
+                "{failure}"
+            );
+            assert_eq!(
+                if foreign_owner {
+                    fs::read_to_string(base.join("payload"))
+                } else {
+                    fs::read_to_string(&base)
+                }
+                .unwrap(),
+                if foreign_owner { "foreign bytes" } else { "not a cache directory" }
+            );
+        }
+    }
+
+    #[test]
+    fn cached_entry_type_inspection_failure_keeps_the_real_entry_and_reports_its_exact_path() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let path = root.join("preserved");
+        fs::write(&path, "owned bytes").unwrap();
+        let entry = fs::read_dir(root).unwrap().next().unwrap().unwrap();
+        let failure = remove_cached_with_type(&entry.path(), || {
+            assert!(entry.file_type().unwrap().is_file());
+            Err(io::Error::other("late cached entry type refusal"))
+        })
+        .expect_err("a failed late type inspection must not silently unlink or unwrap");
+        assert_eq!(failure.message(), format!("could not inspect cached data at `{path}`"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "owned bytes");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn owned_cache_cleaning_propagates_native_entry_removal_denial_and_keeps_the_owner_marker() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let owner = base.join(CACHE_OWNER);
+        fs::write(&owner, physical(&root).as_str()).unwrap();
+        let path = base.join("locked-payload");
+        fs::write(&path, "owned locked bytes").unwrap();
+        let locked = fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let failure = clean_owned_cache(&root, &base, true).expect_err("a locked real entry cannot count as removed");
+        assert_eq!(failure.message(), format!("could not remove cached data at `{path}`"));
+        drop(locked);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "owned locked bytes");
+        assert_eq!(fs::read_to_string(&owner).unwrap(), physical(&root).as_str());
+    }
 
     /// A capture that succeeded hands back exactly what the command printed.
     #[test]
@@ -2308,7 +5868,7 @@ mod tests {
     }
 
     #[test]
-    fn scratch_files_create_parents_and_nextest_deduplicates_packages() {
+    fn scratch_files_create_parents() {
         let directory = crate::testing::workdir("workspace-scratch-write-");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("tree")).expect("UTF-8 root");
         let target = Utf8PathBuf::from_path_buf(directory.path().join("target")).expect("UTF-8 target");
@@ -2318,29 +5878,230 @@ mod tests {
         let written = work.write_scratch("nested/data.json", "{}").expect("scratch file");
         assert_eq!(written, target.join("nested/data.json"));
         assert_eq!(fs::read_to_string(&written).expect("scratch contents"), "{}");
+    }
 
-        let binaries = [
-            TestBinary {
-                package: "fallback".to_owned(),
-                package_id: String::new(),
-                ..crate::testing::test_binary("/first")
-            },
-            TestBinary {
-                package: "fallback".to_owned(),
-                package_id: String::new(),
-                ..crate::testing::test_binary("/second")
-            },
-            TestBinary {
-                package: "ignored".to_owned(),
-                package_id: "precise-id".to_owned(),
-                ..crate::testing::test_binary("/third")
-            },
-        ];
-        let command = work.nextest_list_command(&binaries);
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    #[test]
+    fn testing_resume_restores_launch_environment_arguments_and_idle_resource_admission() {
+        let directory = crate::testing::private_system_tempdir("workspace-testing-restore-");
+        let source = Utf8PathBuf::from_path_buf(directory.path().join("source")).unwrap();
+        let base = Utf8PathBuf::from_path_buf(directory.path().join("cache")).unwrap();
+        let root = base.join("workspace");
+        create_private_dir_all(&source).unwrap();
+        create_private_dir_all(&root).unwrap();
+        fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
+        mark_cache_owned_for_test(&source, &base);
+        let mut original = Workspace::adopt(root, base.join("target"));
+        original.runtime = base.join("rt");
+        original.cargo.profile = Some("gamma".to_owned());
+        original.cargo.test_args = vec!["--skip".into(), "slow".into()];
+        original.test_environment = Some(TestEnvironment::fake("subject", "BUILD_SCRIPT_VALUE", "captured"));
+        original.harness_threads = OnceLock::from(Some("3".into()));
+        original.launch = OnceLock::from(Launch {
+            loader: Some("captured-library-path".into()),
+            stack: "7654321".into(),
+        });
+        let binary = TestBinary {
+            package_id: "subject".into(),
+            ..crate::testing::test_binary("a-test")
+        };
+        original.resources = Resources::fake_tests(&binary, &[("one", "database")]);
+        let _held = original.acquire_resources(&binary, super::super::verdict::Only::One("one"));
+        let snapshot = original.testing_snapshot();
+        assert!(snapshot["resources"].get("active").is_none());
+        let restored = Workspace::resume_testing(
+            &source,
+            &base,
+            snapshot.clone(),
+            tempfile::tempfile().unwrap(),
+            0,
+            TestingResumeIo::FILESYSTEM,
+        )
+        .unwrap();
+        assert_eq!(restored.testing_snapshot(), snapshot);
+        assert_eq!(restored.reporting_profile(), Some("gamma"));
+        assert_eq!(restored.test_arguments(), ["--skip", "slow"]);
+        assert_eq!(restored.harness_threads(), Some("3"));
+        assert_eq!(restored.launch().stack, "7654321");
+        let required = restored.required_resources(&binary, super::super::verdict::Only::One("one"));
+        assert_eq!(required.iter().map(AsRef::as_ref).collect::<Vec<&str>>(), ["database"]);
+        let mut command = Command::new("unused");
+        restored.configure_test_environment(&mut command, &binary);
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "BUILD_SCRIPT_VALUE" && value == Some(OsStr::new("captured")))
+        );
+        let _fresh = restored.acquire_resources(&binary, super::super::verdict::Only::One("one"));
+    }
 
-        assert_eq!(args.iter().filter(|arg| *arg == "fallback").count(), 1);
-        assert_eq!(args.iter().filter(|arg| *arg == "precise-id").count(), 1);
+    #[test]
+    fn resume_validates_each_independent_workspace_shape_before_repairing_the_exact_journal_prefix() {
+        let directory = crate::testing::private_system_tempdir("workspace-resume-shapes-");
+        let directory = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let source = directory.join("source");
+        let base = directory.join("cache");
+        create_private_dir_all(&source).unwrap();
+        create_private_dir_all(&base.join("workspace")).unwrap();
+        mark_cache_owned_for_test(&source, &base);
+        let journal = base.join("testing-verdicts.jsonl");
+        fs::write(&journal, "prefix\nunfinished").unwrap();
+        let mut original = Workspace::adopt(base.join("workspace"), base.join("target"));
+        original.runtime = base.join("rt");
+        original.launch = OnceLock::from(Launch {
+            loader: Some("saved-loader".into()),
+            stack: "7340032".into(),
+        });
+        let snapshot = original.testing_snapshot();
+        let foreign = directory.join("foreign");
+        let resume = |source: &Utf8Path, snapshot, valid_bytes| {
+            Workspace::resume_testing(
+                source,
+                &base,
+                snapshot,
+                tempfile::tempfile_in(&directory).unwrap(),
+                valid_bytes,
+                TestingResumeIo::FILESYSTEM,
+            )
+        };
+        for (field, replacement) in [
+            ("base", foreign.clone()),
+            ("target", base.join("wrong-target")),
+            ("root", base.join("wrong-root")),
+            ("runtime", base.join("wrong-runtime")),
+            ("root", foreign.join("workspace")),
+        ] {
+            let mut invalid = snapshot.clone();
+            invalid[field] = to_value(replacement).unwrap();
+            let failure = resume(&source, invalid, 7).unwrap_err();
+            assert!(failure.message().starts_with("prepared testing workspace does not belong to"));
+            assert_eq!(fs::read(&journal).unwrap(), b"prefix\nunfinished");
+        }
+        let failure = resume(&source, json!({}), 7).expect_err("an empty object is not a prepared workspace snapshot");
+        assert_eq!(failure.message(), "prepared testing workspace is invalid; start a new campaign");
+        let mut no_parent = snapshot.clone();
+        no_parent["root"] = json!("");
+        let failure = resume(&source, no_parent, 7).expect_err("a snapshot with no scratch parent is a returned validation error");
+        assert_eq!(failure.message(), "prepared testing workspace has no scratch directory");
+        for default_scratch in [false, true] {
+            fs::write(&journal, "prefix\nunfinished").unwrap();
+            let mut saved = snapshot.clone();
+            if default_scratch {
+                let scratch = gamma_base(&source, None);
+                saved["root"] = to_value(scratch.join("workspace")).unwrap();
+                saved["runtime"] = to_value(scratch.join("rt")).unwrap();
+            }
+            let mut restored = resume(&source, saved.clone(), 7).unwrap();
+            assert_eq!(restored.testing_snapshot(), saved);
+            assert_eq!(fs::read(&journal).unwrap(), b"prefix\n");
+            assert!(restored.testing_journal.is_some());
+            #[expect(
+                clippy::used_underscore_binding,
+                reason = "the test verifies ownership of the retention-only cache lock"
+            )]
+            let holds_lock = restored._cache_lock.is_some();
+            assert_eq!(holds_lock, !default_scratch);
+            assert!(restored.settled.load(Ordering::Relaxed));
+            assert!(!restored.leak);
+            assert!(!restored.torn_down);
+            assert!(!restored.rustc_captures_ready.load(Ordering::Relaxed));
+            assert!(restored.rustc_captures.is_none());
+            assert!(restored.cargo_metadata.is_none());
+            restored.leak = true;
+        }
+        fs::remove_file(&journal).unwrap();
+        let failure = resume(&source, snapshot.clone(), 7).expect_err("resuming requires the committed verdict journal");
+        assert!(failure.message().contains("testing-verdicts.jsonl"), "{failure}");
+        fs::write(&journal, "foreign-prefix\n").unwrap();
+        let foreign_source = directory.join("foreign-source");
+        fs::create_dir(&foreign_source).unwrap();
+        let failure = resume(&foreign_source, snapshot, 0).expect_err("a foreign source cannot claim an owned cache");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "the cargo-gamma cache at `{base}` belongs to the workspace at `{}`, not `{}`.\n{}",
+                crate::report::encode_controls(physical(&source).as_str()),
+                physical(&foreign_source),
+                CacheKind::Redirected.collision_advice(),
+            ),
+            "{failure}"
+        );
+        assert_eq!(fs::read(&journal).unwrap(), b"foreign-prefix\n", "{failure}");
+        assert_eq!(
+            fs::read_to_string(base.join(CACHE_OWNER)).unwrap(),
+            physical(&source).as_str(),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn resuming_the_default_all_in_one_cache_retains_only_its_existing_workspace_lock() {
+        let directory = crate::testing::workdir("workspace-parent-default-resume-");
+        let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let base = gamma_base(&source, None);
+        let lock = claim_workspace(&source).unwrap();
+        fs::create_dir_all(base.join("workspace")).unwrap();
+        fs::write(base.join("testing-verdicts.jsonl"), "").unwrap();
+        let mut original = Workspace::adopt(base.join("workspace"), base.join("target"));
+        original.runtime = base.join("rt");
+        let snapshot = original.testing_snapshot();
+        let mut restored = Workspace::resume_testing(&source, &base, snapshot.clone(), lock, 0, TestingResumeIo::FILESYSTEM).unwrap();
+        assert_eq!(restored.testing_snapshot(), snapshot);
+        #[expect(
+            clippy::used_underscore_binding,
+            reason = "verifying that resumption does not acquire its own lock twice"
+        )]
+        let has_extra_lock = restored._cache_lock.is_some();
+        assert!(!has_extra_lock);
+        restored.leak = true;
+    }
+
+    #[test]
+    fn arming_checkpoints_and_completion_change_only_the_armed_campaign() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        fs::create_dir(base.join("workspace")).unwrap();
+        let mut work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        let failure = work
+            .arm_testing_journal()
+            .expect_err("a workspace cannot arm a missing verdict journal");
+        assert!(failure.message().contains("testing-verdicts.jsonl"));
+        fs::write(base.join("testing-session.json"), "{}").unwrap();
+        let journal = base.join("testing-verdicts.jsonl");
+        fs::write(&journal, "").unwrap();
+        work.arm_testing_journal().unwrap();
+        assert!(work.testing_journal.is_some());
+        let mut mutant = crate::fixtures::mutant();
+        mutant.outcome = crate::model::Outcome::Survived;
+        let cost = super::super::session::SweepCost::default();
+        work.checkpoint_mutant(&mutant, &super::super::killers::Killers::default(), &cost)
+            .unwrap();
+        let committed = fs::read_to_string(&journal).unwrap();
+        assert_eq!(committed.lines().count(), 1);
+        assert!(committed.ends_with('\n'));
+        work.complete_testing().unwrap();
+        let phase = base.join("testing-phase.json");
+        let status: Value = from_slice(&fs::read(&phase).unwrap()).unwrap();
+        assert_eq!(status["phase"], "FinishedTesting");
+        work.testing_journal = None;
+        fs::remove_file(&phase).unwrap();
+        work.complete_testing().unwrap();
+        assert!(!phase.exists());
+        assert_eq!(fs::read_to_string(&journal).unwrap(), committed);
+        let committed: Value = from_str(&committed).unwrap();
+        let payload = format!(
+            "{{\"mutant\":{},\"probe\":null,\"sweep\":{}}}",
+            to_string(&mutant).unwrap(),
+            to_string(&cost).unwrap()
+        );
+        assert_eq!(
+            committed,
+            json!({
+                "mutant": mutant,
+                "probe": null,
+                "sweep": cost,
+                "checksum": blake3::hash(payload.as_bytes()).to_hex().to_string(),
+            })
+        );
     }
 
     #[test]
@@ -2365,8 +6126,8 @@ mod tests {
             .collect();
         assert_eq!(env["CARGO_TARGET_DIR"].as_deref(), Some(target.as_str()));
         assert_eq!(env["CARGO_TERM_COLOR"].as_deref(), Some("always"));
-        assert!(env.contains_key(gamma_rt::ACTIVE_VAR));
-        assert_eq!(env[gamma_rt::ACTIVE_VAR], None);
+        assert!(env.contains_key(gamma_runtime::ACTIVE_VAR));
+        assert_eq!(env[gamma_runtime::ACTIVE_VAR], None);
 
         work.cargo.color = false;
         let command = work.cargo();
@@ -2414,7 +6175,6 @@ mod tests {
         fs::write(&wrapper, b"wrapper").expect("wrapper");
         fs::write(&other, b"other wrapper").expect("other wrapper");
 
-        assert!(wrapper_is_self(OsStr::new("cargo-gamma"), &wrapper, &root));
         assert!(wrapper_is_self(wrapper.as_os_str(), &wrapper, &root));
         assert!(!wrapper_is_self(other.as_os_str(), &wrapper, &root));
     }
@@ -2422,8 +6182,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_alias_to_this_rustc_wrapper_is_not_chained() {
-        use std::os::unix::ffi::OsStringExt as _;
-
         let directory = crate::testing::workdir("workspace-wrapper-non-utf8-");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("root")).expect("UTF-8 root");
         let wrapper = root.join("cargo-gamma");
@@ -2433,7 +6191,7 @@ mod tests {
         let alias = OsString::from_vec(b"wrapper-\xff".to_vec());
         std::os::unix::fs::symlink(wrapper.as_std_path(), root.as_std_path().join(&alias)).expect("non-UTF-8 wrapper alias");
 
-        assert!(wrapper_is_self(&alias, &wrapper, &root));
+        assert!(wrapper_is_self(root.as_std_path().join(alias).as_os_str(), &wrapper, &root));
     }
 
     #[test]
@@ -2480,17 +6238,20 @@ mod tests {
     fn cargo_metadata_capture_is_nonempty_json_from_the_adopted_root() {
         let directory = crate::testing::workdir("workspace-metadata-");
         let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 root");
-        fs::create_dir_all(root.join("src")).expect("src");
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"metadata-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
-        )
-        .expect("manifest");
-        fs::write(root.join("src/lib.rs"), "").expect("lib");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"metadata-fixture\"\nversion = \"0.0.0\"\nedition = \"2024\"\n[workspace]\n",
+                ),
+                ("src/lib.rs", ""),
+            ],
+        );
         let work = Workspace::adopt(root.clone(), root.join("target"));
 
         let metadata = work.capture_cargo_metadata().expect("cargo metadata");
-        let parsed: serde_json::Value = serde_json::from_str(&metadata).expect("metadata JSON");
+        let parsed: Value = from_str(&metadata).expect("metadata JSON");
         assert_eq!(parsed["packages"][0]["name"], "metadata-fixture");
         let metadata_root = parsed["workspace_root"]
             .as_str()
@@ -2542,6 +6303,235 @@ mod tests {
         assert_eq!(work.manifest_of("inside", &files), None);
     }
 
+    fn source_snapshot_plan(root: &Utf8Path, paths: &[&str]) -> crate::discover::Plan {
+        crate::discover::Plan {
+            root: root.to_owned(),
+            files: paths
+                .iter()
+                .map(|path| TargetFile {
+                    path: (*path).into(),
+                    absolute: root.join(path),
+                    package: "subject".into(),
+                    source: Some(format!("source of {path}")),
+                })
+                .collect(),
+            mutants: Vec::new(),
+            suppressed: 0,
+            idle: Vec::new(),
+            sharded_out: 0,
+            settled_out: 0,
+            skipped: Vec::new(),
+            digests: HashMap::default(),
+            reach: HashMap::default(),
+            specs: HashMap::default(),
+        }
+    }
+
+    #[test]
+    fn report_snapshot_failures_identify_the_exact_filesystem_operation() {
+        for (paths, operation) in [
+            (vec!["blocked", "blocked/child.rs"], "could not create report source directory"),
+            (vec!["directory/child.rs", "directory"], "could not retain report source"),
+        ] {
+            let temporary = tempfile::tempdir_in(".").unwrap();
+            let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+            let work = Workspace::adopt(base.join("workspace"), base.join("target"));
+            let failure = work
+                .snapshot_report_sources(&source_snapshot_plan(work.root(), &paths))
+                .expect_err("the earlier retained path collides with the later path");
+            assert!(failure.message().starts_with(operation), "{failure}");
+            let first = work.report_source_root().join(paths[0]);
+            assert_eq!(fs::read_to_string(first).unwrap(), format!("source of {}", paths[0]));
+        }
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let mut work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        work.base = base.join("missing-parent");
+        let failure = work
+            .snapshot_report_sources(&source_snapshot_plan(work.root(), &[]))
+            .expect_err("the sidecar's parent does not exist");
+        assert_eq!(
+            failure.message(),
+            format!("could not create report source directory `{}`", work.report_source_root())
+        );
+        work.base = base.join("\0invalid-parent");
+        let failure = work
+            .snapshot_report_sources(&source_snapshot_plan(work.root(), &[]))
+            .expect_err("NUL is invalid in a filesystem path");
+        assert_eq!(
+            failure.message(),
+            format!("could not inspect report source directory `{}`", work.report_source_root())
+        );
+    }
+
+    #[test]
+    fn scratch_collisions_and_outside_source_writes_return_context_without_mutating_files() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("workspace");
+        let target = base.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        let work = Workspace::adopt(root.clone(), target.clone());
+        fs::write(target.join("blocked"), "parent file").unwrap();
+        let failure = work
+            .write_scratch("blocked/child", "new")
+            .expect_err("a regular file cannot become the scratch parent");
+        assert_eq!(failure.message(), format!("could not create `{}`", target.join("blocked")));
+        fs::create_dir(target.join("directory")).unwrap();
+        let failure = work
+            .write_scratch("directory", "new")
+            .expect_err("a scratch write cannot replace a directory");
+        assert_eq!(failure.message(), format!("could not write `{}`", target.join("directory")));
+        let outside = base.join("user.rs");
+        fs::write(&outside, "untouched user source").unwrap();
+        let failure = Workspace::overwrite(&root, &outside, "mutated source").expect_err("the regular file is outside the copied root");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "refusing to write `{outside}`, which is `{}` — outside the scratch tree at `{}`, so the write would land in the real source tree",
+                physical(&outside),
+                physical(&root)
+            )
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched user source");
+        assert_eq!(fs::read_to_string(target.join("blocked")).unwrap(), "parent file");
+        assert!(target.join("directory").is_dir());
+    }
+
+    #[test]
+    fn a_linked_report_sidecar_is_refused_without_clearing_its_target() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), "user bytes").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, work.report_source_root()).unwrap();
+        #[cfg(windows)]
+        {
+            let output = Command::new("cmd.exe")
+                .args(["/c", "mklink", "/J"])
+                .arg(work.report_source_root().as_str().replace('/', "\\"))
+                .arg(outside.as_str().replace('/', "\\"))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "junction creation failed: {output:?}");
+        }
+        let failure = work
+            .snapshot_report_sources(&source_snapshot_plan(work.root(), &[]))
+            .expect_err("a sidecar link is not owned report storage");
+        assert_eq!(
+            failure.message(),
+            format!("report source directory `{}` is a link", work.report_source_root())
+        );
+        assert_eq!(fs::read_to_string(outside.join("sentinel")).unwrap(), "user bytes");
+        assert!(fs::symlink_metadata(work.report_source_root()).unwrap().file_type().is_symlink());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_report_snapshot_returns_the_clear_error_without_discarding_the_old_source() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let work = Workspace::adopt(base.join("workspace"), base.join("target"));
+        fs::create_dir(work.report_source_root()).unwrap();
+        let source = work.report_source_root().join("locked.rs");
+        fs::write(&source, "old source").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&source).unwrap();
+        let failure = work
+            .snapshot_report_sources(&source_snapshot_plan(work.root(), &[]))
+            .expect_err("the exclusive handle denies clearing the prior sidecar");
+        assert_eq!(
+            failure.message(),
+            format!("could not clear report source directory `{}`", work.report_source_root())
+        );
+        drop(lock);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "old source");
+    }
+
+    #[test]
+    fn teardown_is_idempotent_and_respects_both_preservation_flags_independently() {
+        for settled in [false, true] {
+            for leak in [false, true] {
+                let temporary = tempfile::tempdir_in(".").unwrap();
+                let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+                let root = base.join("workspace");
+                let target = base.join("target");
+                fs::create_dir(&root).unwrap();
+                fs::create_dir(&target).unwrap();
+                fs::write(root.join("source.rs"), "source").unwrap();
+                fs::write(target.join("artifact"), "artifact").unwrap();
+                let mut work = unsettled(&base, &root, &target);
+                work.settled.store(settled, Ordering::Relaxed);
+                work.leak = leak;
+                work.teardown().unwrap();
+                assert!(work.torn_down);
+                assert_eq!(root.exists(), settled || leak);
+                assert_eq!(target.exists(), settled || leak);
+                fs::create_dir_all(&root).unwrap();
+                fs::create_dir_all(&target).unwrap();
+                fs::write(root.join("new-source.rs"), "later source").unwrap();
+                fs::write(target.join("new-artifact"), "later artifact").unwrap();
+                work.settled.store(false, Ordering::Relaxed);
+                work.leak = false;
+                work.teardown().unwrap();
+                drop(work);
+                assert_eq!(fs::read_to_string(root.join("new-source.rs")).unwrap(), "later source");
+                assert_eq!(fs::read_to_string(target.join("new-artifact")).unwrap(), "later artifact");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_writes_preserve_copied_sources_and_scratch_files() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("workspace");
+        let target = base.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        let work = Workspace::adopt(root.clone(), target.clone());
+        for scratch in [false, true] {
+            let path = if scratch { target.join("locked") } else { root.join("locked") };
+            fs::write(&path, "original bytes").unwrap();
+            let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            let failure = if scratch {
+                work.write_scratch("locked", "replacement")
+                    .expect_err("the exclusive handle denies reopening the scratch file")
+            } else {
+                Workspace::overwrite(&root, &path, "replacement").expect_err("the exclusive handle denies reopening the copied file")
+            };
+            assert_eq!(failure.message(), format!("could not write `{path}`"));
+            drop(lock);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "original bytes");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_tree_removal_still_cleans_the_other_tree_and_is_not_retried_on_drop() {
+        let temporary = tempfile::tempdir_in(".").unwrap();
+        let base = Utf8PathBuf::from_path_buf(temporary.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("workspace");
+        let target = base.join("target");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&target).unwrap();
+        let path = root.join("locked");
+        fs::write(&path, "source").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let mut work = unsettled(&base, &root, &target);
+        let failure = work.teardown().expect_err("the exclusive handle prevents removing the copied tree");
+        assert!(failure.message().contains(&root.to_string()), "{failure}");
+        assert!(work.torn_down);
+        assert!(!target.exists());
+        drop(lock);
+        drop(work);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "source");
+    }
+
     #[test]
     fn report_sources_use_a_fresh_sidecar_outside_the_copied_workspace() {
         let temporary = tempfile::tempdir().expect("temporary cache");
@@ -2556,21 +6546,29 @@ mod tests {
         let work = unsettled(&base, &root, &target);
         let plan = crate::discover::Plan {
             root: root.clone(),
-            files: vec![TargetFile {
-                path: Utf8PathBuf::from("src/lib.rs"),
-                absolute: root.join("src/lib.rs"),
-                package: "subject".to_owned(),
-                source: Some("pub fn answer() -> i32 { 42 }\n".to_owned()),
-            }],
+            files: vec![
+                TargetFile {
+                    path: "src/not-retained.rs".into(),
+                    absolute: root.join("src/not-retained.rs"),
+                    package: "subject".into(),
+                    source: None,
+                },
+                TargetFile {
+                    path: Utf8PathBuf::from("src/lib.rs"),
+                    absolute: root.join("src/lib.rs"),
+                    package: "subject".to_owned(),
+                    source: Some("pub fn answer() -> i32 { 42 }\n".to_owned()),
+                },
+            ],
             mutants: Vec::new(),
             suppressed: 0,
             idle: Vec::new(),
             sharded_out: 0,
             settled_out: 0,
             skipped: Vec::new(),
-            digests: crate::HashMap::default(),
-            reach: crate::HashMap::default(),
-            specs: crate::HashMap::default(),
+            digests: HashMap::default(),
+            reach: HashMap::default(),
+            specs: HashMap::default(),
         };
 
         work.snapshot_report_sources(&plan).expect("source snapshot");
@@ -2580,9 +6578,21 @@ mod tests {
             "pub fn answer() -> i32 { 42 }\n"
         );
         assert!(!base.join(".cargo-gamma-report-source/stale").exists());
+        assert!(!base.join(".cargo-gamma-report-source/src/not-retained.rs").exists());
         assert_eq!(
             fs::read_to_string(root.join(".cargo-gamma-report-source/sentinel")).expect("copied collision remains untouched"),
             "workspace"
+        );
+        fs::remove_dir_all(work.report_source_root()).unwrap();
+        fs::write(work.report_source_root(), "do not overwrite this regular file").unwrap();
+        let failure = work.snapshot_report_sources(&plan).unwrap_err();
+        assert_eq!(
+            failure.message(),
+            format!("report source path `{}` is not a directory", work.report_source_root())
+        );
+        assert_eq!(
+            fs::read_to_string(work.report_source_root()).unwrap(),
+            "do not overwrite this regular file"
         );
     }
 
@@ -2665,6 +6675,98 @@ mod tests {
         );
     }
 
+    fn initialize_git_build_fixture(source: &Utf8Path, target: &Utf8Path) -> String {
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"g\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n[workspace]\n",
+                ),
+                (".cargo/config.toml", &format!("[build]\ntarget-dir = '{}'\n", target.as_str())),
+                ("src/lib.rs", "pub fn present() {}\n"),
+                (
+                    "build.rs",
+                    r#"fn main() {
+    let output = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .expect("git runs");
+    assert!(output.status.success(), "git rev-parse failed");
+    std::fs::write("observed-head", output.stdout).expect("head is recorded");
+}
+"#,
+                ),
+            ],
+        );
+
+        crate::fixtures::commit_git_fixture(source, ".")
+    }
+
+    fn assert_external_target_preserves_git_context(source: &Utf8Path, target: &Utf8Path, expected_head: &str) {
+        let survey = crate::discover::Survey::for_build_using(
+            &crate::commands::SelectArgs {
+                dir: source.to_owned(),
+                ..crate::commands::SelectArgs::default()
+            },
+            None,
+            &crate::exec::CargoOptions::default(),
+            |command| {
+                let mut command = command.clone();
+                command.env_remove("CARGO_TARGET_DIR").exec()
+            },
+        )
+        .expect("Cargo metadata resolves the configured external target");
+        assert_eq!(survey.target, target);
+
+        let mut events = crate::testing::Recorder::default();
+        let work = Workspace::prepare(&survey.root, &survey.target, &Config::default(), &mut events)
+            .expect("the production preparation path supports an external Cargo target");
+
+        let output = work.cargo().arg("build").arg("--quiet").output().expect("cargo runs");
+
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            fs::read_to_string(work.root.join("observed-head"))
+                .expect("the build script recorded the selected commit")
+                .trim(),
+            expected_head
+        );
+        assert!(
+            fs::read_dir(work.target.as_std_path())
+                .expect("campaign target directory")
+                .next()
+                .is_some(),
+            "Cargo artifacts must be created beneath the campaign cache rooted at the external target"
+        );
+        assert!(
+            !work.root.join("target").exists(),
+            "the synchronized workspace must not gain a local target"
+        );
+    }
+
+    #[test]
+    fn an_external_target_preserves_git_context_for_a_checkout_and_linked_worktree() {
+        // Nested self-hosting checkouts can exceed the native linker's output-path limit.
+        let directory = private_system_tempdir("git-");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 root");
+        let repository = root.join("r");
+        let target = root.join("t");
+        let expected_head = initialize_git_build_fixture(&repository, &target);
+
+        assert_external_target_preserves_git_context(&repository, &target, &expected_head);
+
+        let worktree = root.join("w");
+        let output = crate::fixtures::git_fixture_command(&repository)
+            .args(["worktree", "add", "--quiet", "--detach"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .output()
+            .expect("git worktree runs");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_external_target_preserves_git_context(&worktree, &target, &expected_head);
+    }
+
     #[test]
     fn empty_and_non_utf8_owner_markers_are_rejected() {
         let directory = crate::testing::workdir("workspace-owner-invalid-");
@@ -2697,13 +6799,16 @@ mod tests {
         let directory = crate::testing::workdir("prepare-happy-");
         let source = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("the scratch path is UTF-8");
 
-        fs::write(
-            source.join("Cargo.toml").as_std_path(),
-            "[package]\nname = \"trivial\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
-        )
-        .expect("a manifest");
-        fs::create_dir_all(source.join("src").as_std_path()).expect("src");
-        fs::write(source.join("src/lib.rs").as_std_path(), "pub const A: i32 = 1;\n").expect("lib");
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"trivial\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                ),
+                ("src/lib.rs", "pub const A: i32 = 1;\n"),
+            ],
+        );
 
         let config = Config::default();
         let mut events = crate::testing::Recorder::default();
@@ -2832,12 +6937,39 @@ mod tests {
         let mode = fs::metadata(base.as_std_path()).expect("the cache metadata").permissions().mode();
 
         assert_eq!(mode & 0o077, 0, "the cache mode {mode:o} grants group or other access");
+
+        crate::testing::with_cache_home_at(base.with_file_name("home"), || {
+            let target = source.join("target");
+            let _claims = claim_cache(&source, &target, None).expect("preclaimed default caches are private under any umask");
+            let mode = fs::metadata(gamma_base(&source, None))
+                .expect("the preclaimed cache metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0, "the preclaimed cache mode {mode:o} grants group or other access");
+        });
+
+        crate::testing::with_cache_home_at(base.with_file_name("campaign-home"), || {
+            let target = source.join("target");
+            let campaign = campaign_base(&source, &target, None);
+            assert!(!campaign.exists(), "campaign creation must not inherit a workspace preclaim");
+            claim_default_campaign_cache(&source, &target, &campaign).expect("a new campaign cache is private under any umask");
+            let mode = fs::metadata(&campaign).expect("the campaign cache metadata").permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the campaign cache mode {mode:o} grants group or other access");
+        });
+
+        #[cfg(feature = "system-tests")]
+        {
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o750)).expect("the existing cache permissions");
+            create_private_dir_all(&base).expect("an existing directory is retained");
+            assert_eq!(fs::metadata(&base).unwrap().permissions().mode() & 0o777, 0o750);
+        }
     }
 
     /// A cache reached through a link is a cache whose identity can be changed after it has been
     /// approved, so the name that was checked is not the directory that gets built into and run
     /// from.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_linked_redirected_cache_is_refused() {
         let directory = private_system_tempdir("linked-cache-");
         let source = Utf8PathBuf::from_path_buf(directory.path().join("source")).expect("the source path is UTF-8");
@@ -3091,7 +7223,7 @@ mod tests {
     fn the_vendored_runtime_is_the_real_one() {
         // If these ever diverge, guards would be compiled against a runtime that is not the one
         // this build was tested with.
-        let runtime = gamma_rt::embedded::SOURCES
+        let runtime = gamma_runtime::embedded::SOURCES
             .iter()
             .find_map(|(name, source)| (*name == "runtime.rs").then_some(*source))
             .expect("runtime.rs is one of the embedded runtime sources");
@@ -3112,12 +7244,12 @@ mod tests {
         assert!(manifest.contains("name = \"cargo-gamma-rt\""));
         assert!(manifest.contains("[lib]\nname = \"gamma_rt\""));
         assert!(manifest.contains("edition = \"2024\""));
-        assert!(manifest.contains("rust-version = \"1.95\""));
+        assert!(manifest.contains(&format!("rust-version = \"{}\"", gamma_runtime::embedded::RUST_VERSION)));
         assert!(manifest.contains("check-cfg = ['cfg(coverage_nightly)', 'cfg(loom)']"));
 
         // The `[workspace]` table keeps it from being adopted by whatever workspace it lands near.
         assert!(manifest.contains("[workspace]"));
-        for (name, _contents) in gamma_rt::embedded::SOURCES {
+        for (name, _contents) in gamma_runtime::embedded::SOURCES {
             assert!(at.join("src").join(name).as_std_path().is_file(), "{name} was not vendored");
         }
 
@@ -3386,17 +7518,24 @@ mod tests {
             target: target.to_owned(),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
+            physical_root: OnceLock::new(),
+            capture_wrapper: Mutex::new(None),
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(false),
             leak: false,
             launch: OnceLock::new(),
             harness_threads: OnceLock::new(),
+            resources: Resources::default(),
+            testing_journal: None,
+            #[cfg(test)]
+            live_sweep_publisher: None,
             test_cache_home: crate::testing::cache_home(root),
-            _workspace_lock: File::create(base.join("lock").as_std_path()).unwrap(),
+            _workspace_lock: Some(File::create(base.join("lock").as_std_path()).unwrap()),
             _cache_lock: None,
             torn_down: false,
         }
@@ -3412,6 +7551,7 @@ mod tests {
     /// unset rather than by clearing it on this shared, multithreaded process, so the read races
     /// nothing and there is nothing to restore afterwards.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_harness_width_is_settled_on_the_workspace_rather_than_on_this_process() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3429,6 +7569,7 @@ mod tests {
 
     /// A width the caller chose is left alone, and so nothing is set on the launched command.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_caller_who_chose_a_harness_width_gets_no_setting_from_the_run() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3450,9 +7591,9 @@ mod tests {
         let command = work.cargo();
         let scrubbed = command
             .get_envs()
-            .any(|(key, value)| key == gamma_rt::ACTIVE_VAR && value.is_none());
+            .any(|(key, value)| key == gamma_runtime::ACTIVE_VAR && value.is_none());
 
-        assert!(scrubbed, "the build environment must not carry {}", gamma_rt::ACTIVE_VAR);
+        assert!(scrubbed, "the build environment must not carry {}", gamma_runtime::ACTIVE_VAR);
     }
 
     /// Selects which scenario an [`env_child_helper`] subprocess should run.
@@ -3498,6 +7639,8 @@ mod tests {
     ///
     /// In an ordinary suite run the scenario variable is unset and this returns at once.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[expect(clippy::too_many_lines, reason = "isolated environment scenarios share one subprocess entry point")]
     fn env_child_helper() {
         let Ok(scenario) = env::var(CHILD_SCENARIO_VAR) else {
             return;
@@ -3507,6 +7650,89 @@ mod tests {
 
         match scenario.as_str() {
             "cargo_binary" => payload.push(("cargo", cargo_binary())),
+            "cache_claims" => crate::testing::with_ambient_cache_home(|| {
+                let directory = private_system_tempdir("workspace-parent-claim-child-");
+                let root = absolute(Utf8Path::from_path(directory.path()).unwrap());
+                let target = root.join("artifacts");
+                let scratch = gamma_base(&root, None);
+                let campaign = campaign_base(&root, &target, None);
+                let redirected = root.join("redirected");
+                let mut identities = Vec::new();
+                for cache in [None, Some(&scratch), Some(&campaign), Some(&redirected)] {
+                    let locks = claim_cache(&root, &target, cache.map(Utf8PathBuf::as_path)).unwrap();
+                    assert_eq!(locks.redirected.is_some(), cache == Some(&redirected));
+                    assert!(
+                        !identities.contains(&locks.identity),
+                        "every claimed handoff has a distinct identity"
+                    );
+                    identities.push(locks.identity);
+                }
+                for cache in [None, Some(redirected.as_path())] {
+                    let base = campaign_base(&root, &target, cache);
+                    fs::write(base.join(CACHE_OWNER), "a foreign workspace").unwrap();
+                    let failure = claim_cache(&root, &target, cache)
+                        .err()
+                        .expect("a foreign campaign owner must be returned as an error, not unwrapped");
+                    assert!(failure.message().contains("belongs to the workspace"), "{failure}");
+                    fs::write(base.join(CACHE_OWNER), physical(&root).as_str()).unwrap();
+                }
+                payload.push(("claims", identities.len().to_string()));
+            }),
+            "cache_paths" | "campaign_creation_refusal" => crate::testing::with_ambient_cache_home(|| {
+                let directory = private_system_tempdir("workspace-parent-child-cache-");
+                let root = Utf8Path::from_path(directory.path()).unwrap();
+                let target = root.join("artifacts");
+                let scratch = gamma_base(root, None);
+                let campaign = absolute(&default_campaign_base(root, &target));
+                payload.push(("root", root.to_string()));
+                payload.push(("target", target.to_string()));
+                payload.push(("identity", workspace_identity(root)));
+                payload.push(("home", default_cache_home(root).to_string()));
+                payload.push(("scratch", scratch.to_string()));
+                payload.push(("campaign", campaign.to_string()));
+                validate_default_cache_base(root, &scratch).unwrap();
+                validate_default_campaign_base(root, &target, &campaign).unwrap();
+                assert!(validate_default_campaign_base(root, &target, &root.join("foreign")).is_err());
+                if scenario == "campaign_creation_refusal" {
+                    crate::testing::write_project(
+                        root.as_std_path(),
+                        &[
+                            ("Cargo.toml", "[package]\nname='child'\nversion='0.0.0'\n[workspace]\n"),
+                            ("src/lib.rs", ""),
+                        ],
+                    );
+                    fs::write(&target, "not a target directory").unwrap();
+                    let failure = Workspace::prepare(root, &target, &Config::default(), &mut crate::testing::Recorder::default())
+                        .expect_err("the campaign directory cannot be created beneath a file");
+                    payload.push(("error", failure.message().to_owned()));
+                    assert_eq!(failure.message(), format!("could not create the campaign cache at `{campaign}`"));
+                    assert_eq!(fs::read_to_string(&target).unwrap(), "not a target directory");
+                    let failure = claim_default_campaign_cache(root, &target, &campaign).unwrap_err();
+                    assert_eq!(
+                        failure.message(),
+                        format!("could not create cargo-gamma's campaign cache at `{campaign}`")
+                    );
+                }
+            }),
+            "calibrate_exact" => {
+                let cores = NonZeroUsize::new(8).unwrap();
+                let work = unsettled_default();
+                assert!(work.harness_threads().is_none());
+                work.calibrate_harness_with(cores.get(), Ok(cores));
+                assert_eq!(work.harness_threads(), Some("1"));
+                payload.push(("cores", cores.to_string()));
+                payload.push(("threads", option_payload(work.harness_threads())));
+                work.calibrate_harness_with(1, Ok(cores));
+                assert_eq!(work.harness_threads(), Some("1"));
+            }
+            "calibrate_unavailable" => {
+                let directory = private_system_tempdir("workspace-parent-unavailable-cores-");
+                let unavailable = File::open(directory.path().join("absent")).map(|_| NonZeroUsize::MIN);
+                assert!(unavailable.is_err());
+                let work = unsettled_default();
+                work.calibrate_harness_with(1, unavailable);
+                payload.push(("threads", option_payload(work.harness_threads())));
+            }
             "cargo_flags" => {
                 let command = unsettled_default().cargo();
 
@@ -3550,6 +7776,7 @@ mod tests {
     /// The point is isolation: the variables are set on the child's `Command`, so the code under
     /// test reads exactly the values this process chose without any thread ever writing the running
     /// environment — the data race that made a safe `set_var` wrapper unsound in the first place.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn run_child(scenario: &str, vars: &[(&str, Option<&str>)]) -> BTreeMap<String, String> {
         let executable = env::current_exe().expect("the test binary knows its own path");
         let mut command = Command::new(executable);
@@ -3590,8 +7817,10 @@ mod tests {
 
     /// Lifts the `key=value` block [`env_child_helper`] prints out of the harness's surrounding
     /// output, or `None` if the child never emitted a complete block.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn parse_payload(stdout: &str) -> Option<BTreeMap<String, String>> {
-        let mut lines = stdout.lines().skip_while(|line| *line != PAYLOAD_OPEN);
+        // Single-threaded libtest can print the test name before the opening marker.
+        let mut lines = stdout.lines().skip_while(|line| !line.ends_with(PAYLOAD_OPEN));
 
         // Consume the PAYLOAD_OPEN marker itself; bail if the child never emitted one.
         let _ = lines.next()?;
@@ -3609,6 +7838,35 @@ mod tests {
         }
 
         None
+    }
+
+    #[test]
+    fn child_payload_parser_accepts_standalone_and_libtest_prefixed_markers() {
+        let expected = BTreeMap::from([
+            ("cargo".to_owned(), "distinct-invoking-cargo".to_owned()),
+            ("flags".to_owned(), "--cfg=value".to_owned()),
+            ("empty".to_owned(), String::new()),
+        ]);
+        for stdout in [
+            "\nrunning 1 test\n<<<GAMMA-ENV-PAYLOAD\ncargo=distinct-invoking-cargo\nflags=--cfg=value\nempty=\nGAMMA-ENV-PAYLOAD>>>\nok\n",
+            "\r\nrunning 1 test\r\ntest exec::workspace::tests::env_child_helper ... <<<GAMMA-ENV-PAYLOAD\r\ncargo=distinct-invoking-cargo\r\nflags=--cfg=value\r\nempty=\r\nGAMMA-ENV-PAYLOAD>>>\r\nok\r\n",
+        ] {
+            assert_eq!(parse_payload(stdout), Some(expected.clone()), "{stdout:?}");
+        }
+    }
+
+    #[test]
+    fn child_payload_parser_rejects_missing_or_incomplete_markers() {
+        for stdout in [
+            "",
+            "running 0 tests\n",
+            "cargo=distinct-invoking-cargo\nGAMMA-ENV-PAYLOAD>>>\n",
+            "<<<GAMMA-ENV-PAYLOAD\ncargo=distinct-invoking-cargo\n",
+            "<<<GAMMA-ENV-PAYLOAD-extra\ncargo=distinct-invoking-cargo\nGAMMA-ENV-PAYLOAD>>>\n",
+            "<<<GAMMA-ENV-PAYLOAD\ncargo=distinct-invoking-cargo\nGAMMA-ENV-PAYLOAD>>>-extra\n",
+        ] {
+            assert_eq!(parse_payload(stdout), None, "{stdout:?}");
+        }
     }
 
     /// The value a built `Command` carries for `key`: the string it sets, [`PAYLOAD_REMOVED`] if it
@@ -3632,6 +7890,7 @@ mod tests {
     /// halves: a distinctive value is injected into the child, the child reads it back through the
     /// code under test, and the parent's own environment is shown to be exactly what it was before.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_child_helper_isolates_the_environment_from_the_parent() {
         // A value the parent does not carry: a process-wide write of it would be visible here both
         // before and after, and racing to spawn a real cargo elsewhere with it would break.
@@ -3657,6 +7916,7 @@ mod tests {
     /// this process, so it cannot reach the other tests spawning real cargo processes beside this
     /// one.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn cargo_binary_prefers_the_invoking_cargo_but_falls_back_when_it_is_unset() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3670,6 +7930,107 @@ mod tests {
 
         let fallback = run_child("cargo_binary", &[("CARGO", None)]);
         assert_eq!(fallback["cargo"], "cargo", "an unset CARGO falls back to the bare name");
+    }
+
+    #[test]
+    fn isolated_cargo_callers_keep_the_exact_executable_flags_and_settled_harness_width_during_mutation() {
+        let injected = run_child("cargo_binary", &[("CARGO", Some("distinct-invoking-cargo"))]);
+        assert_eq!(injected["cargo"], "distinct-invoking-cargo");
+        let missing = run_child("cargo_binary", &[("CARGO", None)]);
+        assert_eq!(missing["cargo"], "cargo");
+        let flags = run_child(
+            "cargo_flags",
+            &[("CARGO_ENCODED_RUSTFLAGS", Some("--cfg\u{1f}distinct")), ("RUSTFLAGS", None)],
+        );
+        assert_eq!(flags["encoded"], format!("--cfg\u{1f}distinct\u{1f}{CAP_LINTS}"));
+        let calibration = run_child("calibrate_exact", &[(TEST_THREADS_VAR, None)]);
+        assert_eq!(calibration["threads"], "1", "{calibration:?}");
+        let unavailable = run_child("calibrate_unavailable", &[(TEST_THREADS_VAR, None)]);
+        assert_eq!(unavailable["threads"], "1");
+    }
+
+    #[test]
+    fn isolated_default_campaign_paths_keep_target_identity_and_cache_override_boundaries() {
+        let directory = private_system_tempdir("workspace-parent-cache-environment-");
+        let home = directory.path().to_str().unwrap();
+        let no_override = [(TEST_CACHE_HOME_VAR, None), ("XDG_CACHE_HOME", Some(home))];
+        let ordinary = run_child("cache_paths", &no_override);
+        let target = Utf8Path::new(&ordinary["target"]);
+        assert_eq!(
+            Utf8Path::new(&ordinary["campaign"]),
+            target.join("cargo-gamma").join("cache").join(&ordinary["identity"])
+        );
+        assert_eq!(Utf8Path::new(&ordinary["home"]), Utf8Path::new(home).join("cargo-gamma"));
+        assert_eq!(
+            Utf8Path::new(&ordinary["scratch"]),
+            Utf8Path::new(home).join("cargo-gamma").join(&ordinary["identity"])
+        );
+        let overridden = run_child(
+            "cache_paths",
+            &[(TEST_CACHE_HOME_VAR, Some(home)), ("XDG_CACHE_HOME", Some("not-absolute"))],
+        );
+        assert_eq!(overridden["campaign"], overridden["scratch"]);
+        assert_eq!(Utf8Path::new(&overridden["home"]), Utf8Path::new(home).join("cargo-gamma"));
+        let refusal = run_child("campaign_creation_refusal", &no_override);
+        assert_eq!(
+            refusal["error"],
+            format!("could not create the campaign cache at `{}`", refusal["campaign"])
+        );
+        let claims = run_child("cache_claims", &no_override);
+        assert_eq!(claims["claims"], "4");
+    }
+
+    #[test]
+    fn the_real_gamma_executable_derives_captures_and_interposes_each_outer_wrapper_shape() {
+        let fixture = crate::discover::Survey::from_checked_fixture();
+        let executable = if cfg!(windows) {
+            Utf8PathBuf::from(format!(r"C:\synthetic\bin\cargo-gamma{}", env::consts::EXE_SUFFIX))
+        } else {
+            Utf8PathBuf::from(format!("/synthetic/bin/cargo-gamma{}", env::consts::EXE_SUFFIX))
+        };
+        let distinct = if cfg!(windows) {
+            Utf8PathBuf::from(r"C:\synthetic\bin\distinct-outer-wrapper")
+        } else {
+            Utf8PathBuf::from("/synthetic/bin/distinct-outer-wrapper")
+        };
+
+        for (outer, expected_outer) in [
+            (None, None),
+            (Some("distinct-outer-wrapper"), Some("distinct-outer-wrapper")),
+            (Some(distinct.as_str()), Some(distinct.as_str())),
+            (Some(executable.as_str()), None),
+        ] {
+            let chain = cfg::RustcWrapperChain::Interpose(outer.map(Into::into));
+            super::super::rustc_wrapper::with_current_exe(executable.as_std_path().to_path_buf(), || {
+                cfg::with_rustc_wrapper_chain(chain, || {
+                    with_lexical_wrapper_canonicalize(|| {
+                        let output_dir = private_system_tempdir("workspace-capture-output-");
+                        let target = Utf8PathBuf::from_path_buf(output_dir.path().join("target")).unwrap();
+                        let mut work = unsettled_at(fixture.root.clone(), fixture.root.join("runtime"));
+                        work.target = target;
+                        work.rustc_captures = rustc_capture_directory(&work.root, &work.target);
+                        let captures = work.target.join(".cargo-gamma-rustc");
+                        assert_eq!(work.rustc_captures.as_ref(), Some(&captures));
+                        assert!(work.rustc_captures().is_none());
+                        fs::create_dir_all(&captures).unwrap();
+                        fs::write(captures.join("stale.json"), "previous generation").unwrap();
+                        work.begin_build_sequence();
+                        assert_eq!(work.rustc_captures(), Some(captures.clone()));
+                        assert!(!captures.join("stale.json").exists());
+                        let private_home = Utf8PathBuf::from_path_buf(output_dir.path().join("explicit-private-home")).unwrap();
+                        work.test_cache_home = Some(private_home.clone());
+                        let command = work.cargo();
+                        assert_eq!(command_env(&command, TEST_CACHE_HOME_VAR), private_home.as_str());
+                        assert_eq!(command_env(&command, "RUSTC_WRAPPER"), executable.as_str());
+                        assert_eq!(command_env(&command, CAPTURE_DIR_VAR), captures.as_str());
+                        assert_eq!(
+                            command_env(&command, ORIGINAL_WRAPPER_VAR),
+                            expected_outer.unwrap_or(PAYLOAD_REMOVED)
+                        );
+                    });
+                });
+            });
+        }
     }
 
     /// [`unsettled_default`] over a real directory, for the tests that touch the tree.
@@ -3686,47 +8047,968 @@ mod tests {
             target: Utf8PathBuf::from("/scratch/build"),
             rustc_captures: None,
             rustc_captures_ready: AtomicBool::new(false),
+            physical_root: OnceLock::new(),
+            capture_wrapper: Mutex::new(None),
             libraries: Vec::new(),
             cargo: CargoOptions::default(),
             nextest: None,
+            unstable_libtest_fail_fast: false,
             test_environment: None,
             cargo_metadata: None,
             settled: AtomicBool::new(true),
             leak: true,
             launch: OnceLock::new(),
             harness_threads: OnceLock::new(),
+            resources: Resources::default(),
+            testing_journal: None,
+            #[cfg(test)]
+            live_sweep_publisher: None,
             test_cache_home,
-            _workspace_lock: tempfile::tempfile().unwrap(),
+            _workspace_lock: Some(tempfile::tempfile().unwrap()),
             _cache_lock: None,
             torn_down: false,
         }
+    }
+
+    #[test]
+    fn test_search_paths_do_not_infer_profiles_above_the_target() {
+        for parent in ["build", "deps"] {
+            let mut work = unsettled_default();
+            work.target = Utf8PathBuf::from(format!("{parent}/workspace/target"));
+            work.libraries.clear();
+            let directory = work.target.join("gamma-default/examples");
+            let binaries = [crate::testing::test_binary(directory.join("example").as_str())];
+            work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+            assert_eq!(work.libraries, [directory], "{parent}");
+        }
+    }
+
+    #[test]
+    fn test_search_paths_do_not_escape_unrecognized_or_external_target_layouts() {
+        for (target, directory) in [
+            ("build", "build/examples"),
+            ("deps", "deps/examples"),
+            ("target", "external/build/nested"),
+            ("target", "external/deps"),
+            ("target", "target/gamma-default/deps/nested"),
+        ] {
+            let mut work = unsettled_default();
+            work.target = target.into();
+            work.libraries.clear();
+            let directory = Utf8PathBuf::from(directory);
+            let binaries = [crate::testing::test_binary(directory.join("subject").as_str())];
+            work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+            assert_eq!(work.libraries, [directory], "target={target}");
+        }
+    }
+
+    #[test]
+    fn target_directory_arguments_bound_test_loader_profile_inference() {
+        for relation in ["absolute", "relative", "parent"] {
+            for joined in [false, true] {
+                for layout in ["deps", "build/deps/hash/out", "examples"] {
+                    for emitted in [false, true] {
+                        let mut work = unsettled_default();
+                        work.libraries.clear();
+                        let target = if relation == "parent" {
+                            work.root.parent().unwrap().join("artifacts")
+                        } else {
+                            work.root.join("build/external-target")
+                        };
+                        let argument = match relation {
+                            "parent" => "../artifacts",
+                            "relative" => "build/external-target",
+                            _ => target.as_str(),
+                        };
+                        work.cargo.extra = if joined {
+                            vec![format!("--target-dir={argument}")]
+                        } else {
+                            vec!["--target-dir".to_owned(), argument.to_owned()]
+                        };
+                        let profile = target.join("gamma-default");
+                        let directory = profile.join(layout);
+                        let executable_target = if emitted { work.root.join(argument) } else { target.clone() };
+                        let binaries = [crate::testing::test_binary(
+                            executable_target.join("gamma-default").join(layout).join("subject").as_str(),
+                        )];
+                        work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+                        let expected = match layout {
+                            "examples" => vec![directory],
+                            "deps" => vec![profile, directory],
+                            _ => vec![profile.clone(), profile.join("deps"), directory],
+                        };
+                        assert_eq!(
+                            work.libraries, expected,
+                            "relation={relation}, joined={joined}, layout={layout}, emitted={emitted}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nested_package_names_do_not_replace_the_cargo_output_boundary() {
+        for profile in ["target/gamma-default", "target/triple/gamma-default", "target/build/gamma-default"] {
+            for package in ["build", "deps"] {
+                let mut work = unsettled_default();
+                work.target = "target".into();
+                work.libraries.clear();
+                work.cargo.profile = Some("gamma-default".to_owned());
+                let profile = Utf8PathBuf::from(profile);
+                let directory = profile.join("build").join(package).join("hash/out");
+                let binaries = [crate::testing::test_binary(directory.join("environment").as_str())];
+                work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+                assert_eq!(
+                    work.libraries,
+                    [profile.clone(), profile.join("deps"), directory],
+                    "profile={profile}, package={package}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_names_do_not_replace_cargo_structural_directories() {
+        for (name, output) in [
+            ("deps", "deps"),
+            ("build", "build"),
+            ("test", "debug"),
+            ("dev", "debug"),
+            ("bench", "release"),
+            ("gamma-default", "gamma-default"),
+        ] {
+            for (target, selected_target, several_targets) in [
+                ("target", None, false),
+                ("target/triple", Some("triple"), false),
+                ("target/triple", None, false),
+                ("target/deps", Some("deps"), false),
+                ("target/build", Some("build"), false),
+                ("target/build", Some("specs/build.json"), false),
+                ("target/build", None, true),
+                ("deps", None, false),
+                ("build", None, false),
+            ] {
+                let build = cfg::Build {
+                    target: selected_target.map(str::to_owned),
+                    several_targets,
+                    ..cfg::Build::default()
+                };
+                for layout in ["deps", "build/deps/hash/out", "build/build/hash/out", "examples"] {
+                    for passthrough in [false, true] {
+                        let mut work = unsettled_default();
+                        work.target = if matches!(target, "deps" | "build") { target } else { "target" }.into();
+                        work.libraries.clear();
+                        if passthrough {
+                            work.cargo.extra = vec![format!("--profile={name}")];
+                        } else {
+                            work.cargo.profile = Some(name.to_owned());
+                        }
+                        let profile = Utf8Path::new(target).join(output);
+                        let directory = profile.join(layout);
+                        let binaries = [crate::testing::test_binary(directory.join("subject").as_str())];
+                        work.prepend_test_search_paths_with(&binaries, &build, Utf8Path::to_owned);
+                        let expected = match layout {
+                            "examples" => vec![directory],
+                            "deps" => vec![profile, directory],
+                            _ => vec![profile.clone(), profile.join("deps"), directory],
+                        };
+                        assert_eq!(
+                            work.libraries, expected,
+                            "profile={name}, target={target}, layout={layout}, passthrough={passthrough}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn implicit_test_profile_does_not_treat_a_deps_target_as_a_structural_directory() {
+        for target in ["build", "deps"] {
+            for layout in ["deps", "examples", "build/package/hash/out"] {
+                let mut work = unsettled_default();
+                work.target = "target".into();
+                work.cargo.profile = None;
+                work.cargo.extra.clear();
+                work.libraries.clear();
+                let profile = Utf8PathBuf::from(format!("target/{target}/debug"));
+                let directory = profile.join(layout);
+                let binaries = [crate::testing::test_binary(directory.join("subject").as_str())];
+                let build = cfg::Build {
+                    target: Some(format!("specs/{target}.json")),
+                    ..cfg::Build::default()
+                };
+                work.prepend_test_search_paths_with(&binaries, &build, Utf8Path::to_owned);
+                let expected = match layout {
+                    "examples" => vec![directory],
+                    "deps" => vec![profile, directory],
+                    _ => vec![profile.clone(), profile.join("deps"), directory],
+                };
+                assert_eq!(work.libraries, expected, "{target}: {layout}");
+            }
+        }
+    }
+
+    #[test]
+    fn loader_paths_resolve_symlinks_before_removing_parent_components() {
+        for joined in [None, Some(false), Some(true)] {
+            let mut work = unsettled_default();
+            let target = work.root.join("link/../artifacts");
+            let resolved = work.root.join("physical/artifacts");
+            let profile = resolved.join("gamma-default");
+            let directory = target.join("gamma-default/build/pkg/hash/out");
+            work.target = target.clone();
+            work.libraries.clear();
+            work.cargo.profile = Some("gamma-default".to_owned());
+            if let Some(joined) = joined {
+                work.target = work.root.join("unused-target");
+                work.cargo.extra = if joined {
+                    vec!["--target-dir=link/../artifacts".into()]
+                } else {
+                    vec!["--target-dir".into(), "link/../artifacts".into()]
+                };
+            }
+            let binaries = [crate::testing::test_binary(directory.join("subject").as_str())];
+            work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), move |path| {
+                path.strip_prefix(&target)
+                    .map_or_else(|_| path.to_owned(), |tail| resolved.join(tail))
+            });
+            assert_eq!(
+                work.libraries,
+                [profile.clone(), profile.join("deps"), profile.join("build/pkg/hash/out")],
+                "target argument={joined:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_path_preparation_preserves_order_and_deduplicates_both_sources() {
+        let mut work = unsettled_default();
+        work.target = "target".into();
+        let root = work.root.clone();
+        work.runtime = root.join("runtime");
+        work.libraries = vec!["toolchain/deps".into(), "toolchain/deps".into(), "other".into()];
+        let binaries = [
+            "target/profile/deps/one",
+            "target/profile/deps/two",
+            "target/gamma-default/build/subject/hash/out/environment",
+            "elsewhere/three",
+        ]
+        .map(crate::testing::test_binary);
+        work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+        assert_eq!(
+            work.libraries,
+            [
+                "target/profile",
+                "target/profile/deps",
+                "target/gamma-default",
+                "target/gamma-default/deps",
+                "target/gamma-default/build/subject/hash/out",
+                "elsewhere",
+                "toolchain",
+                "toolchain/deps",
+                "other",
+            ]
+            .map(Utf8PathBuf::from)
+        );
+        let once = work.libraries.clone();
+        work.prepend_test_search_paths_with(&binaries, &cfg::Build::default(), Utf8Path::to_owned);
+        assert_eq!(work.libraries, once);
+        assert_eq!(work.testing_roots().unwrap(), [root.clone(), root.join("runtime")]);
+        work.runtime = root.clone();
+        assert_eq!(work.testing_roots().unwrap(), [root]);
+        assert!(
+            work.arm_nextest(&[], None, false)
+                .unwrap_err()
+                .message()
+                .contains("was not prepared")
+        );
+    }
+
+    #[test]
+    fn owner_lookup_rejects_nonregular_invalid_and_missing_markers_without_panicking() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let base = root.join("cache");
+        assert_eq!(cache_owner_root(&base), None);
+        fs::create_dir(&base).unwrap();
+        assert_eq!(cache_owner_root(&base), None);
+        let marker = base.join(CACHE_OWNER);
+        fs::create_dir(&marker).unwrap();
+        assert_eq!(cache_owner_root(&base), None);
+        fs::remove_dir(&marker).unwrap();
+        for contents in [b"relative".as_slice(), b"\xff", b""] {
+            fs::write(&marker, contents).unwrap();
+            assert_eq!(cache_owner_root(&base), None);
+        }
+        fs::write(&marker, root.as_str()).unwrap();
+        assert_eq!(cache_owner_root(&base), Some(root));
+        File::create(&marker).unwrap().set_len(MAX_CACHE_OWNER_LEN + 1).unwrap();
+        assert_eq!(cache_owner_root(&base), None);
+        fs::remove_file(&marker).unwrap();
+        fs::remove_dir(&base).unwrap();
+        fs::write(&base, "not a directory").unwrap();
+        assert_eq!(cache_owner_root(&base), None);
+    }
+
+    #[test]
+    fn owner_snapshot_gates_reject_replaced_nondirectories_and_nonregular_markers_before_reading_later_names() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        for replace_base in [false, true] {
+            let base = root.join(if replace_base { "replaced-base" } else { "replaced-marker" });
+            let marker = base.join(CACHE_OWNER);
+            if replace_base {
+                fs::write(&base, "a file at inspection time").unwrap();
+            } else {
+                fs::create_dir_all(&marker).unwrap();
+            }
+            let mut calls = 0;
+            let owner = cache_owner_root_with_metadata(&base, |path| {
+                calls += 1;
+                let metadata = fs::symlink_metadata(path)?;
+                if replace_base && path == base {
+                    fs::remove_file(&base)?;
+                    fs::create_dir(&base)?;
+                    fs::write(&marker, root.as_str())?;
+                } else if !replace_base && path == marker {
+                    fs::remove_dir(&marker)?;
+                    fs::write(&marker, root.as_str())?;
+                }
+                Ok(metadata)
+            });
+            assert_eq!(owner, None, "the inspected identity must be checked before trusting a replacement");
+            assert_eq!(calls, if replace_base { 1 } else { 2 });
+            assert_eq!(fs::read_to_string(&marker).unwrap(), root.as_str());
+        }
+    }
+
+    #[test]
+    fn owner_marker_size_limit_accepts_the_last_two_lengths_and_rejects_the_first_excess_byte() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(CACHE_OWNER);
+        for length in [MAX_CACHE_OWNER_LEN - 1, MAX_CACHE_OWNER_LEN, MAX_CACHE_OWNER_LEN + 1] {
+            let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
+            let remaining = usize::try_from(length).unwrap() - prefix.len();
+            let recorded = Utf8PathBuf::from(format!("{prefix}{}", "x".repeat(remaining)));
+            assert_eq!(recorded.as_str().len(), usize::try_from(length).unwrap());
+            fs::write(&marker, recorded.as_str()).unwrap();
+            if length <= MAX_CACHE_OWNER_LEN {
+                assert_eq!(cache_owner_root(&base), Some(recorded.clone()));
+                validate_cache_owner(&recorded, &base, CacheKind::Redirected).unwrap();
+            } else {
+                assert_eq!(cache_owner_root(&base), None);
+                let failure = validate_cache_owner(&recorded, &base, CacheKind::Redirected)
+                    .expect_err("the first byte beyond the bounded owner protocol is invalid");
+                assert_eq!(
+                    failure.message(),
+                    format!(
+                        "the cargo-gamma cache owner marker at `{marker}` has an invalid length.\nChoose a different directory for --cache-dir."
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn owner_validation_rejects_postinspection_growth_and_truncation_and_reports_metadata_transport_failure() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("cache");
+        fs::create_dir(&base).unwrap();
+        let marker = base.join(CACHE_OWNER);
+        let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
+        let recorded = Utf8PathBuf::from(format!(
+            "{prefix}{}",
+            "x".repeat(usize::try_from(MAX_CACHE_OWNER_LEN).unwrap() - prefix.len())
+        ));
+        for extra in [None, Some(b"x".as_slice()), Some(b"x\xff".as_slice())] {
+            fs::write(&marker, recorded.as_str()).unwrap();
+            let failure = validate_cache_owner_with_metadata(&recorded, &base, CacheKind::Redirected, |opened| {
+                let metadata = opened.metadata()?;
+                let mut writer = File::options().write(true).open(&marker)?;
+                if let Some(extra) = extra {
+                    let _ = std::io::Seek::seek(&mut writer, std::io::SeekFrom::End(0))?;
+                    writer.write_all(extra)?;
+                } else {
+                    writer.set_len(MAX_CACHE_OWNER_LEN - 1)?;
+                }
+                Ok(metadata)
+            })
+            .expect_err("reading through the opened handle must reject a length different from its inspected snapshot");
+            assert_eq!(
+                failure.message(),
+                format!(
+                    "the cargo-gamma cache owner marker at `{marker}` has an invalid length.\nChoose a different directory for --cache-dir."
+                )
+            );
+        }
+        fs::write(&marker, root.as_str()).unwrap();
+        let failure = validate_cache_owner_with_metadata(&root, &base, CacheKind::Default, |opened| {
+            assert_eq!(opened.metadata()?.len(), u64::try_from(root.as_str().len()).unwrap());
+            Err(io::Error::other("metadata transport refused after successful open"))
+        })
+        .expect_err("metadata failure after a successful marker open cannot become a successful claim");
+        assert_eq!(
+            failure.message(),
+            format!("could not inspect the cargo-gamma cache owner marker at `{marker}`")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn opened_owner_directories_fail_the_native_handle_type_check_before_any_read() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        let base = root.join("cache");
+        let marker = base.join(CACHE_OWNER);
+        fs::create_dir_all(&marker).unwrap();
+        let failure = validate_cache_owner(&root, &base, CacheKind::Default)
+            .expect_err("O_NONBLOCK allows a directory handle to open but cannot authorize it as a marker");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "the cargo-gamma cache owner marker at `{marker}` is not a regular file.\nPass --cache-dir to give one of the two workspaces a cache of its own."
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn opening_an_owner_directory_retains_the_native_invalid_input_diagnostic() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let marker = root.join(CACHE_OWNER);
+        fs::create_dir(&marker).unwrap();
+        let failure = open_cache_owner(&marker).expect_err("the pre-open Windows type check must reject directories");
+        assert_eq!(failure.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(failure.to_string(), "cache owner marker is not a regular file");
+        fs::remove_dir(&marker).unwrap();
+        fs::write(&marker, "regular marker").unwrap();
+        let mut contents = String::new();
+        open_cache_owner(&marker).unwrap().read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "regular marker");
+    }
+
+    #[test]
+    fn testing_state_resolution_prefers_explicit_owners_then_searches_past_missing_child_locators() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::with_cache_home_at(root.join("cache-home"), || {
+            let child = root.join("member/src");
+            fs::create_dir_all(&child).unwrap();
+            let explicit = root.join("explicit");
+            let located = root.join("located");
+            for base in [&explicit, &located] {
+                fs::create_dir(base).unwrap();
+                mark_cache_owned_for_test(&root, base);
+            }
+            let locator = gamma_base(&root, None).join(CAMPAIGN_LOCATION);
+            fs::create_dir_all(locator.parent().unwrap()).unwrap();
+            mark_cache_owned_for_test(&root, locator.parent().unwrap());
+            fs::write(&locator, format!("\n{located}\n")).unwrap();
+            assert_eq!(
+                locate_testing_state(&child, Some(&explicit)).unwrap(),
+                (root.clone(), explicit.clone())
+            );
+            assert_eq!(locate_testing_state(&child, None).unwrap(), (root.clone(), located));
+            let (claimed_root, claimed_base, lock) = claim_testing_state(&child, Some(&explicit)).unwrap();
+            assert_eq!((claimed_root, claimed_base), (root.clone(), explicit.clone()));
+            drop(lock);
+            let failure = locate_testing_state(&child, Some(&root.join("missing")))
+                .expect_err("an explicit ownerless cache cannot silently use the locator");
+            assert_eq!(
+                failure.message(),
+                format!(
+                    "cannot resume testing: `{}` has no valid campaign owner; start a new campaign",
+                    root.join("missing")
+                )
+            );
+            let outside = root.parent().unwrap();
+            let failure = locate_testing_state(outside, Some(&explicit)).expect_err("a valid owner cannot authorize its parent directory");
+            assert!(
+                failure
+                    .message()
+                    .contains(&format!("belongs to `{root}`, not the selected directory")),
+                "{failure}"
+            );
+        });
+    }
+
+    #[derive(Default)]
+    struct PreparationEvents {
+        calls: Vec<String>,
+        refuse_log: bool,
+    }
+
+    impl Events for PreparationEvents {
+        fn phase(&mut self, verb: &str, detail: &str) {
+            self.calls.push(format!("phase:{verb}:{detail}"));
+        }
+
+        fn mutant(&mut self, _mutant: &crate::model::Mutant) {}
+
+        fn begin(&mut self, active: &str, completed: &str, detail: &str) {
+            self.calls.push(format!("begin:{active}:{completed}:{detail}"));
+        }
+
+        fn end(&mut self, detail: &str) {
+            self.calls.push(format!("end:{detail}"));
+        }
+
+        fn testing_log(&mut self, base: &Utf8Path) -> Result<()> {
+            self.calls.push(format!("log:{base}"));
+            if self.refuse_log {
+                Err(error!("testing log was refused"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn preparation_reports_exact_phase_boundaries_and_starts_with_unarmed_state_for_both_leak_policies() {
+        for leak in [false, true] {
+            let directory = crate::testing::workdir("exec-preparation-state-");
+            let source = Utf8Path::from_path(directory.path()).unwrap();
+            crate::testing::write_project(
+                source.as_std_path(),
+                &[
+                    ("Cargo.toml", "[package]\nname='prepared'\nversion='0.0.0'\n[workspace]\n"),
+                    ("src/lib.rs", "pub fn subject() {}\n"),
+                ],
+            );
+            let config = Config {
+                leak_dirs: leak,
+                cargo: CargoOptions {
+                    features: vec!["--features=nondefault".into()],
+                    profile: Some("release".into()),
+                    test_args: vec!["--exact".into(), "selected".into()],
+                    ..CargoOptions::default()
+                },
+                ..Config::default()
+            };
+            let mut events = PreparationEvents::default();
+            let mut work = Workspace::prepare(source, &source.join("target"), &config, &mut events).unwrap();
+            assert_eq!(
+                events.calls,
+                [
+                    "begin:Copying:Copied:the workspace".to_owned(),
+                    format!("log:{}", work.base),
+                    "end:".to_owned()
+                ]
+            );
+            assert_eq!(work.cargo.features, config.cargo.features);
+            assert_eq!(work.cargo.profile, config.cargo.profile);
+            assert_eq!(work.cargo.test_args, config.cargo.test_args);
+            assert_eq!(work.leak, leak);
+            assert!(!work.settled.load(Ordering::Relaxed));
+            assert!(!work.rustc_captures_ready.load(Ordering::Relaxed));
+            assert!(!work.torn_down);
+            assert!(work.nextest.is_none());
+            assert!(work.test_environment.is_none());
+            assert!(work.testing_journal.is_none());
+            assert!(work.launch.get().is_none());
+            assert!(work.harness_threads.get().is_none());
+            assert_eq!(fs::read_to_string(work.root.join("src/lib.rs")).unwrap(), "pub fn subject() {}\n");
+            let prepared_root = work.root.clone();
+            work.teardown().unwrap();
+            assert_eq!(prepared_root.exists(), leak);
+        }
+    }
+
+    #[test]
+    fn preparation_returns_profile_collisions_before_copying_source_files() {
+        use std::cell::RefCell;
+
+        let directory = crate::testing::workdir("profile-collision-order-");
+        let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
+        let config = Config {
+            cargo: CargoOptions::default().with_default_profile(),
+            ..Config::default()
+        };
+        let calls = RefCell::new(Vec::new());
+        let mut events = PreparationEvents {
+            refuse_log: true,
+            ..PreparationEvents::default()
+        };
+        let failure = Workspace::prepare_with_locks_observed(
+            &source,
+            &source.join("target"),
+            &config,
+            &mut events,
+            None,
+            |_| panic!("profile refusal must precede cache locking"),
+            |actual, root| {
+                assert_eq!(actual.profile.as_deref(), Some("gamma-default"));
+                assert!(actual.profile_configuration().is_some());
+                assert_eq!(actual.profile_configuration(), config.cargo.profile_configuration());
+                assert_eq!(root, source);
+                calls.borrow_mut().push("validate");
+                Err(error!("scripted profile collision").usage())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted profile collision");
+        assert_eq!(calls.into_inner(), ["validate"]);
+        assert_eq!(events.calls, Vec::<String>::new());
+        assert!(!scratch_tree(&source, None).exists());
+    }
+
+    #[test]
+    fn preparation_refuses_invalid_options_and_log_publication_before_copying_source_files() {
+        let directory = crate::testing::workdir("exec-preparation-refusal-");
+        let source = Utf8Path::from_path(directory.path()).unwrap();
+        let mut config = Config::default();
+        config.cargo.extra.push("--config=build.target='unmodeled'".into());
+        let mut events = PreparationEvents::default();
+        let failure = Workspace::prepare(source, &source.join("target"), &config, &mut events)
+            .expect_err("unsupported Cargo configuration is refused before any preparation");
+        assert!(failure.message().contains("is not supported"), "{failure}");
+        assert_eq!(events.calls.len(), 0);
+        config.cargo.extra.clear();
+        events.refuse_log = true;
+        let failure = Workspace::prepare(source, &source.join("target"), &config, &mut events)
+            .expect_err("log publication failure must stop preparation without copying inputs");
+        assert_eq!(failure.message(), "testing log was refused");
+        assert_eq!(events.calls.len(), 2);
+        assert_eq!(events.calls[0], "begin:Copying:Copied:the workspace");
+        assert!(!scratch_tree(source, None).exists());
+    }
+
+    #[test]
+    fn preparation_propagates_scratch_copy_runtime_and_manifest_failures_at_their_native_boundaries() {
+        for boundary in ["scratch", "copy", "runtime", "manifest"] {
+            let directory = crate::testing::workdir("exec-preparation-errors-");
+            let source = Utf8Path::from_path(directory.path()).unwrap();
+            crate::testing::write_project(
+                source.as_std_path(),
+                &[
+                    ("Cargo.toml", "[package]\nname='prepared'\nversion='0.0.0'\n[workspace]\n"),
+                    ("src/lib.rs", "pub fn subject() {}\n"),
+                ],
+            );
+            let scratch = gamma_base(source, None);
+            let mut locks = None;
+            let expected = match boundary {
+                "scratch" => {
+                    fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+                    fs::write(&scratch, "not a directory").unwrap();
+                    format!("could not create the scratch directory at `{scratch}`")
+                }
+                "copy" => {
+                    fs::write(source.join(".ignore"), "ignored by searches only\n").unwrap();
+                    #[cfg(windows)]
+                    let name = { OsString::from_wide(&[0xd800]) };
+                    #[cfg(unix)]
+                    let name = { OsString::from_vec(vec![0xff]) };
+                    fs::write(source.as_std_path().join(name), "invalid source name").unwrap();
+                    "is not valid UTF-8".to_owned()
+                }
+                "runtime" => {
+                    locks = Some(claim_cache(source, &source.join("target"), None).unwrap());
+                    fs::write(scratch.join("rt"), "not a runtime directory").unwrap();
+                    format!("could not create `{}`", scratch.join("rt").join("src"))
+                }
+                "manifest" => {
+                    fs::write(source.join("Cargo.toml"), "[package\n").unwrap();
+                    "could not parse".to_owned()
+                }
+                _ => unreachable!(),
+            };
+            let mut events = PreparationEvents::default();
+            let failure = Workspace::prepare_with_locks(source, &source.join("target"), &Config::default(), &mut events, locks)
+                .expect_err("each native boundary must retain its recoverable preparation failure");
+            assert!(failure.message().contains(&expected), "{boundary}: {failure}");
+            assert!(events.calls.iter().all(|call| !call.starts_with("end:")));
+        }
+    }
+
+    #[test]
+    fn testing_locators_reject_relative_foreign_and_unreadable_state_instead_of_searching_past_it() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::with_cache_home_at(root.join("cache-home"), || {
+            let base = root.join("state");
+            fs::create_dir(&base).unwrap();
+            mark_cache_owned_for_test(&root, &base);
+            let locator = gamma_base(&root, None).join(CAMPAIGN_LOCATION);
+            fs::create_dir_all(locator.parent().unwrap()).unwrap();
+            let relative = base.strip_prefix(physical(Utf8Path::new("."))).unwrap();
+            assert!(!relative.is_absolute());
+            assert_eq!(cache_owner_root(relative), Some(root.clone()));
+            fs::write(&locator, relative.as_str()).unwrap();
+            let failure = locate_testing_state(&root, None).expect_err("even a valid owner does not authorize a relative locator");
+            assert_eq!(
+                failure.message(),
+                format!("testing campaign location `{locator}` has an invalid owner; start a new campaign")
+            );
+            let foreign = root.join("foreign");
+            fs::create_dir(&foreign).unwrap();
+            mark_cache_owned_for_test(&foreign, &base);
+            fs::write(&locator, base.as_str()).unwrap();
+            let failure = locate_testing_state(&root, None).expect_err("an absolute locator must retain this workspace's ownership");
+            assert_eq!(
+                failure.message(),
+                format!("testing campaign location `{locator}` has an invalid owner; start a new campaign")
+            );
+            fs::remove_file(&locator).unwrap();
+            fs::create_dir(&locator).unwrap();
+            let failure = locate_testing_state(&root, None).expect_err("a directory in place of the locator is not NotFound");
+            assert_eq!(failure.message(), format!("could not read testing campaign location `{locator}`"));
+        });
+    }
+
+    #[test]
+    fn claiming_testing_state_rechecks_ownership_after_locking_and_releases_failed_claims() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        crate::testing::with_cache_home_at(root.join("cache-home"), || {
+            let mut resolutions = 0;
+            let failure = claim_testing_state_with(&root, None, |_, _| {
+                resolutions += 1;
+                let owner = if resolutions == 1 { root.clone() } else { root.join("changed") };
+                Ok((owner, root.join("state")))
+            })
+            .expect_err("a changed root cannot be authorized by a lock on the first root");
+            assert_eq!(resolutions, 2);
+            assert_eq!(
+                failure.message(),
+                "the testing campaign changed while acquiring its lock; retry `--resume-testing`"
+            );
+            let lock = claim_workspace(&root).expect("the rejected recheck must release its workspace lock");
+            drop(lock);
+            let failure = claim_testing_state_with(&root, None, |_, _| Err(error!("initial resolution failed")))
+                .expect_err("initial location errors are not panics");
+            assert_eq!(failure.message(), "initial resolution failed");
+            let mut resolutions = 0;
+            let failure = claim_testing_state_with(&root, None, |_, _| {
+                resolutions += 1;
+                if resolutions == 1 {
+                    Ok((root.clone(), root.join("state")))
+                } else {
+                    Err(error!("locked resolution failed"))
+                }
+            })
+            .expect_err("the post-lock location error must be returned");
+            assert_eq!(failure.message(), "locked resolution failed");
+            assert_eq!(resolutions, 2);
+        });
+    }
+
+    #[test]
+    fn owned_cache_cleanup_preserves_only_the_requested_lock_and_owner() {
+        for preserve_lock in [false, true] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+            let base = root.join("cache");
+            fs::create_dir(&base).unwrap();
+            mark_cache_owned_for_test(&root, &base);
+            fs::write(base.join("lock"), "lock bytes").unwrap();
+            fs::create_dir_all(base.join("data/deep")).unwrap();
+            fs::write(base.join("data/deep/file"), "stale").unwrap();
+            fs::write(base.join("artifact"), "stale").unwrap();
+            assert!(clean_owned_cache(&root, &base, preserve_lock).unwrap());
+            assert_eq!(fs::read_to_string(base.join(CACHE_OWNER)).unwrap(), root.as_str());
+            assert_eq!(base.join("lock").exists(), preserve_lock);
+            assert!(!base.join("artifact").exists());
+            assert!(!base.join("data").exists());
+            assert!(!clean_owned_cache(&root, &base, preserve_lock).unwrap());
+            if preserve_lock {
+                assert_eq!(fs::read(base.join("lock")).unwrap(), b"lock bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_cleanup_handles_each_independent_tree_and_preserves_only_the_workspace_lock() {
+        for (has_scratch, has_campaign) in [(false, false), (true, false), (false, true), (true, true)] {
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+            let scratch = root.join("scratch");
+            let campaign = root.join("campaign");
+            for (present, base) in [(has_scratch, &scratch), (has_campaign, &campaign)] {
+                if present {
+                    fs::create_dir(base).unwrap();
+                    mark_cache_owned_for_test(&root, base);
+                    fs::write(base.join("data"), "stale").unwrap();
+                    fs::write(base.join("lock"), "lock").unwrap();
+                }
+            }
+            let mut claims = 0;
+            let removed = clean_cache_paths(&root, &scratch, &campaign, || {
+                claims += 1;
+                File::create(root.join("held-workspace-lock")).map_err(crate::error::Error::from)
+            })
+            .unwrap();
+            assert_eq!(removed, has_scratch || has_campaign);
+            assert_eq!(claims, usize::from(has_scratch || has_campaign));
+            assert_eq!(scratch.exists(), has_scratch);
+            assert_eq!(campaign.exists(), has_campaign);
+            if has_scratch {
+                assert_eq!(fs::read(scratch.join("lock")).unwrap(), b"lock");
+                assert!(!scratch.join("data").exists());
+                assert_eq!(cache_owner_root(&scratch), Some(root.clone()));
+            }
+            if has_campaign {
+                assert!(!campaign.join("lock").exists());
+                assert!(!campaign.join("data").exists());
+                assert_eq!(cache_owner_root(&campaign), Some(root.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn cache_cleanup_does_not_clean_an_alias_twice_or_hide_either_tree_ownership_error() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = physical(Utf8Path::from_path(directory.path()).unwrap());
+        let scratch = root.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        mark_cache_owned_for_test(&root, &scratch);
+        fs::write(scratch.join("lock"), "keep").unwrap();
+        fs::write(scratch.join("data"), "remove").unwrap();
+        let claim = || File::create(root.join("held-workspace-lock")).map_err(crate::error::Error::from);
+        assert!(clean_cache_paths(&root, &scratch, &scratch.join("."), claim).unwrap());
+        assert_eq!(fs::read(scratch.join("lock")).unwrap(), b"keep");
+        let campaign = root.join("campaign");
+        fs::create_dir(&campaign).unwrap();
+        fs::write(campaign.join("unowned"), "must remain").unwrap();
+        let failure =
+            clean_cache_paths(&root, &scratch, &campaign, claim).expect_err("campaign cleanup must not silently adopt foreign data");
+        assert!(failure.message().contains("not marked as cargo-gamma state"), "{failure}");
+        assert_eq!(fs::read(campaign.join("unowned")).unwrap(), b"must remain");
+        fs::remove_file(scratch.join(CACHE_OWNER)).unwrap();
+        fs::write(scratch.join("unowned"), "must remain").unwrap();
+        let failure = clean_cache_paths(&root, &scratch, &root.join("missing"), claim)
+            .expect_err("scratch ownership failure must propagate before cleanup");
+        assert!(failure.message().contains("not marked as cargo-gamma state"), "{failure}");
+        assert_eq!(fs::read(scratch.join("lock")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn wrapper_identity_requires_the_same_existing_file() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let wrapper = root.join("wrapper.exe");
+        fs::write(&wrapper, "wrapper").unwrap();
+        assert!(wrapper_is_self(wrapper.as_os_str(), &wrapper, &root));
+        assert!(wrapper_is_self(OsStr::new("./wrapper.exe"), &wrapper, &root));
+        assert!(!wrapper_is_self(OsStr::new("wrapper.exe"), &wrapper, &root));
+        assert!(!wrapper_is_self(OsStr::new("different.exe"), &wrapper, &root));
+        assert!(!wrapper_is_self(OsStr::new("missing/wrapper.exe"), &wrapper, &root));
+    }
+
+    #[test]
+    fn bare_wrappers_are_forwarded_without_disabling_the_final_lint_cap() {
+        for selected in ["cargo-gamma", "Cargo-Gamma.exe", "sccache"] {
+            let work = Workspace::adopt("unused-wrapper-workspace".into(), "unused-wrapper-target".into());
+            *work.capture_wrapper.lock().unwrap() = Some(Ok(("installed/cargo-gamma.exe".into(), Some(selected.into()))));
+            let command = work.cargo();
+            assert_eq!(command_env(&command, "RUSTC_WRAPPER"), "installed/cargo-gamma.exe");
+            assert_eq!(command_env(&command, ORIGINAL_WRAPPER_VAR), selected);
+            assert_eq!(command_env(&command, super::super::rustc_wrapper::CAP_LINTS_VAR), "1");
+        }
+    }
+
+    #[test]
+    fn extending_flags_pins_empty_and_encoded_separators_without_ambient_environment() {
+        for (inherited, separator, expected) in [
+            ("", " ", " --cap-lints=allow"),
+            ("-Dwarnings", " ", "-Dwarnings --cap-lints=allow"),
+            ("--cfg=with space", "\u{1f}", "--cfg=with space\u{1f}--cap-lints=allow"),
+        ] {
+            let mut command = Command::new("not-executed");
+            extend(&mut command, "FLAGS", inherited.into(), separator);
+            assert_eq!(
+                command.get_envs().find(|(key, _)| *key == "FLAGS").unwrap().1,
+                Some(OsStr::new(expected))
+            );
+        }
+    }
+
+    #[test]
+    fn ambient_flag_precedence_and_target_name_filters_use_exact_environment_spellings() {
+        for encoded in [None, Some(""), Some("-D\u{1f}warnings")] {
+            for plain in [None, Some(""), Some("-D warnings")] {
+                let mut environment = std::collections::BTreeMap::<OsString, OsString>::from_iter([
+                    ("CARGO_TARGET_ALPHA_RUSTFLAGS".into(), "--cfg alpha".into()),
+                    ("CARGO_TARGET_BETA_RUSTFLAGS".into(), "".into()),
+                    ("CARGO_TARGET_ALPHA_RUNNER".into(), "runner".into()),
+                    ("NOT_CARGO_TARGET_ALPHA_RUSTFLAGS".into(), "other".into()),
+                    ("_RUSTFLAGS_CARGO_TARGET_".into(), "reverse".into()),
+                    ("CARGO_BUILD_RUSTFLAGS".into(), "-C opt-level=2".into()),
+                ]);
+                if let Some(value) = encoded {
+                    let _ = environment.insert("CARGO_ENCODED_RUSTFLAGS".into(), value.into());
+                }
+                if let Some(value) = plain {
+                    let _ = environment.insert("RUSTFLAGS".into(), value.into());
+                }
+                let mut command = Command::new("unused");
+                cap_ambient_rustflags_from(
+                    &mut command,
+                    |name| environment.get(OsStr::new(name)).cloned(),
+                    || environment.clone(),
+                );
+                let actual = command
+                    .get_envs()
+                    .map(|(key, value)| (key.to_str().unwrap().to_owned(), value.unwrap().to_str().unwrap().to_owned()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                let expected = if let Some(value) = encoded {
+                    std::collections::BTreeMap::from([("CARGO_ENCODED_RUSTFLAGS".into(), format!("{value}\u{1f}--cap-lints=allow"))])
+                } else if let Some(value) = plain {
+                    std::collections::BTreeMap::from([("RUSTFLAGS".into(), format!("{value} --cap-lints=allow"))])
+                } else {
+                    std::collections::BTreeMap::from([
+                        ("CARGO_TARGET_ALPHA_RUSTFLAGS".into(), "--cfg alpha --cap-lints=allow".into()),
+                        ("CARGO_TARGET_BETA_RUSTFLAGS".into(), " --cap-lints=allow".into()),
+                        ("CARGO_BUILD_RUSTFLAGS".into(), "-C opt-level=2 --cap-lints=allow".into()),
+                    ])
+                };
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn production_campaign_validation_requires_every_component_and_the_resolved_target() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let target = root.join("artifacts");
+        let identity = workspace_identity(&root);
+        let valid = target.join("cargo-gamma/cache").join(&identity);
+        validate_production_campaign_base(&root, &target, &valid).expect("the cache namespace and identity match the resolved target");
+        for invalid in [
+            target.join("cargo-gamma/cache/wrong-identity"),
+            target.join("cargo-gamma/wrong-cache").join(&identity),
+            target.join("wrong-namespace/cache").join(&identity),
+            root.join("other-target/cargo-gamma/cache").join(&identity),
+            Utf8PathBuf::new(),
+            Utf8PathBuf::from(&identity),
+        ] {
+            let error = validate_production_campaign_base(&root, &target, &invalid).unwrap_err();
+            assert!(error.message().starts_with("cargo-gamma refused the malformed campaign cache path"));
+            assert!(!invalid.exists());
+        }
+        let failure = validate_production_campaign_base(&root, &root.join("different-target"), &valid)
+            .expect_err("a campaign base must belong to the resolved target");
+        assert!(failure.message().contains(valid.as_str()));
     }
 
     /// A workspace over no real directory, for tests that only inspect the `Command` it builds.
     ///
     /// Leaked rather than torn down: nothing was ever created, so nothing should be removed.
     fn unsettled_default() -> Workspace {
-        Workspace {
-            base: Utf8PathBuf::from("/tmp"),
-            root: Utf8PathBuf::from("/tmp/gamma-root"),
-            runtime: Utf8PathBuf::from("/tmp/gamma-rt"),
-            target: Utf8PathBuf::from("/tmp/gamma-target"),
-            rustc_captures: None,
-            rustc_captures_ready: AtomicBool::new(false),
-            libraries: Vec::new(),
-            cargo: CargoOptions::default(),
-            nextest: None,
-            test_environment: None,
-            cargo_metadata: None,
-            settled: AtomicBool::new(true),
-            leak: true,
-            launch: OnceLock::new(),
-            harness_threads: OnceLock::new(),
-            test_cache_home: None,
-            _workspace_lock: tempfile::tempfile().unwrap(),
-            _cache_lock: None,
-            torn_down: false,
-        }
+        let root = Utf8PathBuf::from(if cfg!(windows) {
+            "C:/workspace-policy"
+        } else {
+            "/workspace-policy"
+        });
+        Workspace::adopt(root.clone(), root.join("target"))
     }
 
     /// `CARGO_ENCODED_RUSTFLAGS` uses a unit separator rather than a space, and cargo prefers it
@@ -3734,6 +9016,7 @@ mod tests {
     /// user's own environment configured instead of silently dropping them from the instrumented
     /// build.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_ambient_encoded_rustflags_is_extended_rather_than_replaced() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3753,6 +9036,7 @@ mod tests {
     /// extended the same way: replacing it would silently drop whatever the caller's environment
     /// configured, changing what the instrumented tree compiles to.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_ambient_rustflags_is_extended_rather_than_replaced() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3776,6 +9060,7 @@ mod tests {
     /// that produced them are withdrawn as unviable, and the score is computed over a silently
     /// smaller denominator.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_ambient_build_rustflags_carries_the_cap() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3797,6 +9082,7 @@ mod tests {
 
     /// The same for the target-table spelling, which outranks the build one.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_ambient_target_rustflags_carries_the_cap() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3822,6 +9108,7 @@ mod tests {
     /// once a global one is set — but it would put the tool's flag into variables the child process
     /// passes on to anything it in turn runs.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_global_rustflags_leaves_the_lower_spellings_alone() {
         if env::var_os(crate::exec::UNDER_GAMMA_VAR).is_some() {
             return;
@@ -3848,13 +9135,8 @@ mod tests {
         let mut work = unsettled_default();
         work.cargo.features = vec!["--all-features".to_owned()];
         work.cargo.profile = Some("mutants".to_owned());
-        let binaries = [TestBinary {
-            package: "subject".to_owned(),
-            package_id: "path+file:///tmp/subject#subject@0.1.0".to_owned(),
-            ..crate::testing::test_binary("/tmp/subject")
-        }];
 
-        let command = work.nextest_list_command(&binaries);
+        let command = work.nextest_list_command(Some(&["path+file:///tmp/subject#subject@0.1.0".to_owned()]), true);
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
         assert_eq!(
@@ -3868,6 +9150,7 @@ mod tests {
                 "json",
                 "--package",
                 "path+file:///tmp/subject#subject@0.1.0",
+                "--lib",
                 "--all-features",
                 "--cargo-profile",
                 "mutants",
@@ -3885,6 +9168,7 @@ mod tests {
     /// against a literal, and any change to the algorithm has to be a deliberate one made with
     /// that consequence in view.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_default_cache_directory_name_is_pinned_to_this_crate() {
         assert_eq!(digest_workspace_path(Utf8Path::new("/workspace")), "155d8208f4c61a79");
         assert_eq!(digest_workspace_path(Utf8Path::new("/workspace/one")), "85dacdefd093e7c1");
@@ -4010,13 +9294,16 @@ mod tests {
         let directory = crate::testing::workdir("workspace-campaign-explicit-foreign-");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("workspace path is UTF-8");
         let foreign = Utf8PathBuf::from_path_buf(directory.path().join("foreign")).expect("foreign path is UTF-8");
-        fs::create_dir_all(root.join("src")).expect("workspace source");
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
-        )
-        .expect("workspace manifest");
-        fs::write(root.join("src/lib.rs"), "").expect("workspace library");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                ),
+                ("src/lib.rs", ""),
+            ],
+        );
         fs::create_dir_all(&foreign).expect("foreign cache");
         fs::write(foreign.join(CACHE_OWNER), physical(&foreign).as_str()).expect("foreign owner");
 
@@ -4031,13 +9318,16 @@ mod tests {
         let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("workspace path is UTF-8");
         let target = root.join("target");
         let foreign = Utf8PathBuf::from_path_buf(directory.path().join("foreign")).expect("foreign path is UTF-8");
-        fs::create_dir_all(root.join("src")).expect("workspace source");
-        fs::write(
-            root.join("Cargo.toml"),
-            "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
-        )
-        .expect("workspace manifest");
-        fs::write(root.join("src/lib.rs"), "").expect("workspace library");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[workspace]\n",
+                ),
+                ("src/lib.rs", ""),
+            ],
+        );
         let base = campaign_base(&root, &target, None);
         fs::create_dir_all(&base).expect("campaign base");
         fs::write(base.join(CACHE_OWNER), physical(&foreign).as_str()).expect("foreign owner");
@@ -4051,15 +9341,17 @@ mod tests {
     fn metadata_fallback_uses_cargos_resolved_target_directory() {
         let directory = crate::testing::workdir("workspace-campaign-target-");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("workspace path is UTF-8");
-        fs::create_dir_all(root.join("src")).expect("source directory");
-        fs::create_dir_all(root.join(".cargo")).expect("cargo configuration directory");
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\n\n[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-        )
-        .expect("manifest");
-        fs::write(root.join("src/lib.rs"), "").expect("source");
-        fs::write(root.join(".cargo/config.toml"), "[build]\ntarget-dir = \"configured-target\"\n").expect("cargo configuration");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\n\n[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
+                ),
+                ("src/lib.rs", ""),
+                (".cargo/config.toml", "[build]\ntarget-dir = \"configured-target\"\n"),
+            ],
+        );
         let mut command = cargo_metadata::MetadataCommand::new();
         let metadata = command.current_dir(&root).no_deps().exec().expect("cargo metadata");
         let expected_target = physical(Utf8Path::new(metadata.target_directory.as_str()));
@@ -4125,6 +9417,191 @@ mod tests {
     }
 
     #[test]
+    fn physical_resolution_preserves_missing_tails_and_declines_unavailable_ancestors() {
+        let root = absolute(Utf8Path::new("."));
+        let requested = root.join("missing").join("file.rs");
+        let resolved = root.join("resolved");
+        let mut visited = Vec::new();
+        let actual = physical_with(&requested, |path| {
+            visited.push(path.to_owned());
+            if path == root {
+                Ok(resolved.clone().into_std_path_buf())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(actual, resolved.join("missing").join("file.rs"));
+        assert_eq!(visited, [requested.clone(), root.join("missing"), root.clone()]);
+        assert_eq!(
+            physical_with(&requested, |_| Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+            requested
+        );
+    }
+
+    #[test]
+    fn physical_resolution_preserves_the_request_when_a_resolved_ancestor_is_not_unicode() {
+        #[cfg(windows)]
+        let invalid = OsString::from_wide(&[0xd800]);
+        #[cfg(unix)]
+        let invalid = OsString::from_vec(vec![0xff]);
+        let requested = Utf8Path::new("workspace/missing/file.rs");
+        let mut visited = Vec::new();
+        let actual = physical_with(requested, |path| {
+            visited.push(path.to_owned());
+            if path == Utf8Path::new("workspace") {
+                Ok(invalid.clone().into())
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        });
+        assert_eq!(actual, requested);
+        assert_eq!(
+            visited,
+            [
+                requested.to_owned(),
+                Utf8PathBuf::from("workspace/missing"),
+                Utf8PathBuf::from("workspace"),
+            ]
+        );
+    }
+
+    #[test]
+    fn owner_open_failures_are_not_mistaken_for_an_unclaimed_cache() {
+        let source = Utf8Path::new("source");
+        let base = Utf8Path::new("cache");
+        let failure = validate_cache_owner_using(
+            source,
+            base,
+            CacheKind::Default,
+            |_| panic!("no marker was opened"),
+            |_| panic!("permission refusal is not an absent owner"),
+            |_, _, _| panic!("permission refusal must not claim storage"),
+            |path| {
+                assert_eq!(path, base.join(CACHE_OWNER));
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            },
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("owner marker"));
+        let failure = validate_cache_owner_using(
+            source,
+            base,
+            CacheKind::Default,
+            |_| panic!(),
+            |_| Err(error!("inventory refused")),
+            |_, _, _| panic!("a failed inventory must not claim storage"),
+            |_| Err(io::Error::from(io::ErrorKind::NotFound)),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "inventory refused");
+    }
+
+    #[test]
+    fn helper_failure_diagnostics_are_a_bounded_control_encoded_tail() {
+        let mut stderr = vec![b'x'; MAX_HELPER_STDERR + 32];
+        stderr[..9].copy_from_slice(b"discarded");
+        stderr.extend_from_slice(b"\nlast error \x1b[31m\r");
+        let failure = interpret::<io::Error>(
+            Ok(Captured {
+                succeeded: false,
+                stdout: Vec::new(),
+                stderr,
+            }),
+            "helper",
+            Utf8Path::new("scratch"),
+        )
+        .unwrap_err();
+        assert!(!failure.message().contains("discarded"));
+        assert!(failure.message().contains("last error"));
+        assert!(!failure.message().contains('\x1b'));
+        assert!(!failure.message().contains('\r'));
+        assert!(failure.message().len() < MAX_HELPER_STDERR + 100);
+    }
+
+    #[cfg(feature = "system-tests")]
+    #[test]
+    fn capture_boundary_child() {
+        use std::io::Write as _;
+
+        let Ok(bytes) = env::var("GAMMA_CAPTURE_BOUNDARY_BYTES") else {
+            return;
+        };
+        let bytes: usize = bytes.parse().unwrap();
+        let stderr = env::var_os("GAMMA_CAPTURE_BOUNDARY_STDERR").is_some();
+        let mut stream: Box<dyn io::Write> = if stderr {
+            Box::new(io::stderr().lock())
+        } else {
+            Box::new(io::stdout().lock())
+        };
+        if bytes > 0 {
+            stream.write_all(b"A").unwrap();
+            let block = [b'x'; 8192];
+            let mut remaining = bytes - 1;
+            while remaining > 0 {
+                let count = remaining.min(block.len());
+                stream.write_all(&block[..count]).unwrap();
+                remaining -= count;
+            }
+        }
+        stream.flush().unwrap();
+        std::process::exit(i32::from(stderr));
+    }
+
+    #[cfg(feature = "system-tests")]
+    #[test]
+    fn native_capture_accepts_the_exact_output_bound_and_rejects_the_next_byte() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let command = |bytes: usize, stderr: bool| {
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "exec::workspace::tests::capture_boundary_child",
+                    "--nocapture",
+                    "--quiet",
+                ])
+                .env("GAMMA_CAPTURE_BOUNDARY_BYTES", bytes.to_string());
+            if stderr {
+                command.env("GAMMA_CAPTURE_BOUNDARY_STDERR", "1");
+            } else {
+                command.env_remove("GAMMA_CAPTURE_BOUNDARY_STDERR");
+            }
+            command
+        };
+        let prefix = work.capture(command(0, false), "boundary").unwrap();
+        assert!(prefix.len() < 1024, "the libtest prefix must leave room for the helper payload");
+        let exact = work.capture(command(64 * 1024 * 1024 - prefix.len(), false), "boundary").unwrap();
+        assert_eq!(exact.len(), 64 * 1024 * 1024);
+        assert!(exact.starts_with(&format!("{prefix}A")));
+        let excess = work
+            .capture(command(64 * 1024 * 1024 + 1 - prefix.len(), false), "boundary")
+            .unwrap_err();
+        assert!(excess.message().starts_with("could not run `boundary`"), "{excess}");
+
+        let exact = work.capture(command(64 * 1024, true), "boundary").unwrap_err();
+        assert_eq!(
+            exact.message(),
+            format!("`boundary` failed in {root}:\nA{}", "x".repeat(64 * 1024 - 1))
+        );
+        let excess = work.capture(command(64 * 1024 + 1, true), "boundary").unwrap_err();
+        assert!(excess.message().starts_with("could not run `boundary`"), "{excess}");
+    }
+
+    #[test]
+    fn a_new_build_sequence_invalidates_the_cached_wrapper_decision() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_owned()).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let original = work.capture_wrapper();
+        assert!(work.capture_wrapper.lock().unwrap().is_some());
+        work.begin_build_sequence();
+        assert!(work.capture_wrapper.lock().unwrap().is_none());
+        assert_eq!(work.capture_wrapper(), original);
+    }
+
+    #[test]
     fn the_xdg_cache_variable_and_tool_directory_define_the_default_home() {
         let root = absolute(Utf8Path::new("."));
         let cache = root.join("xdg");
@@ -4158,6 +9635,61 @@ mod tests {
             assert!(!malformed.join("lock").exists(), "a lock escaped to `{malformed}`");
             assert!(!malformed.join(CACHE_OWNER).exists(), "an owner marker escaped to `{malformed}`");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_cache_refuses_links_and_shared_writers_before_claiming_storage() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        for linked in [false, true] {
+            let directory = crate::testing::workdir("default-cache-admission-");
+            let root = Utf8Path::from_path(directory.path()).unwrap();
+            let source = root.join("source");
+            fs::create_dir_all(&source).unwrap();
+            let base = gamma_base(&source, None);
+            fs::create_dir_all(base.parent().unwrap()).unwrap();
+            let backing = root.join("backing");
+            if linked {
+                fs::create_dir(&backing).unwrap();
+                symlink(&backing, &base).unwrap();
+            } else {
+                fs::create_dir(&base).unwrap();
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o770)).unwrap();
+            }
+
+            let failure = claim_workspace_at(&source, &base).expect_err("unsafe default storage must not be claimed");
+            assert!(
+                failure
+                    .to_string()
+                    .contains(if linked { "is a link" } else { "writable by other users" })
+            );
+            assert_eq!(
+                fs::read_dir(&base).unwrap().count(),
+                0,
+                "no lock, marker, copy, or runtime may be written"
+            );
+            if !linked {
+                fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_cache_refuses_a_directory_junction_before_claiming_storage() {
+        let directory = crate::testing::workdir("default-cache-junction-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let source = root.join("source");
+        fs::create_dir(&source).unwrap();
+        let base = gamma_base(&source, None);
+        fs::create_dir_all(base.parent().unwrap()).unwrap();
+        let backing = root.join("backing");
+        fs::create_dir(&backing).unwrap();
+        super::super::sync::junction_for_test(&base, &backing);
+        let failure = claim_workspace_at(&source, &base).expect_err("linked default storage must not be claimed");
+        assert!(failure.to_string().contains("is a link"), "{failure}");
+        assert_eq!(fs::read_dir(&backing).unwrap().count(), 0, "no lock or owner marker may be written");
     }
 
     #[test]
@@ -4269,24 +9801,21 @@ mod tests {
         let cache = Utf8PathBuf::from_path_buf(cache_directory.path().to_path_buf()).expect("utf8");
         let capture = source.join("captured-flags");
 
-        fs::create_dir_all(source.join(".cargo").as_std_path()).expect(".cargo");
-        fs::create_dir_all(source.join("src").as_std_path()).expect("src");
-        fs::write(
-            source.join("Cargo.toml").as_std_path(),
-            "[package]\nname = \"scratch-config-once\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n[workspace]\n",
-        )
-        .expect("manifest");
-        fs::write(source.join("src/lib.rs").as_std_path(), "").expect("lib");
-        fs::write(
-            source.join("build.rs").as_std_path(),
-            "fn main() { std::fs::write(std::env::var(\"GAMMA_CAPTURE\").unwrap(), std::env::var(\"CARGO_ENCODED_RUSTFLAGS\").unwrap()).unwrap(); }\n",
-        )
-        .expect("build script");
-        fs::write(
-            source.join(".cargo/config.toml").as_std_path(),
-            "[build]\nrustflags = [\"--cfg\", \"gamma_once\"]\n",
-        )
-        .expect("config");
+        crate::testing::write_project(
+            source.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"scratch-config-once\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n\n[workspace]\n",
+                ),
+                ("src/lib.rs", ""),
+                (
+                    "build.rs",
+                    "fn main() { std::fs::write(std::env::var(\"GAMMA_CAPTURE\").unwrap(), std::env::var(\"CARGO_ENCODED_RUSTFLAGS\").unwrap()).unwrap(); }\n",
+                ),
+                (".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"gamma_once\"]\n"),
+            ],
+        );
         let mut events = crate::testing::Recorder::default();
         let work = crate::testing::with_cache_home_at(cache, || {
             Workspace::prepare(&source, &source.join("target"), &Config::default(), &mut events)
@@ -4387,6 +9916,8 @@ mod tests {
 
         assert!(failure.is_usage(), "{failure}");
         assert!(failure.to_string().contains("--cache-dir"), "{failure}");
+        assert!(failure.to_string().contains("CARGO_TARGET_DIR"), "{failure}");
+        assert!(failure.to_string().contains("build.target-dir"), "{failure}");
     }
 
     /// The mirror image: a base named *inside* the workspace, so it looks pruned, but reached
@@ -4400,7 +9931,7 @@ mod tests {
 
         fs::create_dir_all(root.join("workspace").join("inside").as_std_path()).expect("the workspace is creatable");
 
-        // `workdir` hands back a path holding `..` components while `gamma_base` normalises what it
+        // `workdir` hands back a path holding `..` components while `gamma_base` normalizes what it
         // is given, so the two are resolved to the same spelling before they are compared.
         let source = physical(&root.join("workspace"));
 
@@ -4483,6 +10014,8 @@ mod tests {
 
         assert!(failure.is_usage(), "{failure}");
         assert!(failure.to_string().contains("--cache-dir"), "{failure}");
+        assert!(failure.to_string().contains("CARGO_TARGET_DIR"), "{failure}");
+        assert!(failure.to_string().contains("build.target-dir"), "{failure}");
         assert_eq!(
             fs::read_to_string(marker.as_std_path()).expect("VCS metadata"),
             "ref: refs/heads/main\n"
@@ -4548,6 +10081,7 @@ mod tests {
     #[test]
     fn manifest_lookup_stops_at_the_workspace_root() {
         let temporary = tempfile::tempdir().unwrap();
+        fs::write(temporary.path().join("Cargo.toml"), "[package]\nname='outside'\nversion='0.1.0'\n").unwrap();
         let root = Utf8PathBuf::from_path_buf(temporary.path().join("tree")).unwrap();
         fs::create_dir_all(root.join("crate").join("src").as_std_path()).unwrap();
         let work = unsettled_at(root, Utf8PathBuf::from("/scratch/rt"));
@@ -4804,7 +10338,6 @@ mod tests {
     #[test]
     fn non_utf8_manifests_are_skipped_while_anchoring() {
         use std::ffi::OsString;
-        use std::os::unix::ffi::OsStringExt as _;
 
         let temporary = tempfile::tempdir().unwrap();
         let source = Utf8PathBuf::from_path_buf(temporary.path().join("source")).unwrap();
@@ -4845,7 +10378,6 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("lib.rs").as_std_path()).unwrap(), "pub fn f() {}\n");
     }
 
-    #[cfg(unix)]
     #[test]
     fn an_external_manifest_link_is_refused_before_its_target_is_rewritten() {
         let temporary = tempfile::tempdir().unwrap();
@@ -4856,11 +10388,19 @@ mod tests {
 
         fs::create_dir_all(root.as_std_path()).unwrap();
         fs::write(outside.as_std_path(), original).unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(outside.as_std_path(), root.join("Cargo.toml").as_std_path()).unwrap();
+        #[cfg(windows)]
+        if let Err(cause) = std::os::windows::fs::symlink_file(outside.as_std_path(), root.join("Cargo.toml").as_std_path()) {
+            assert_eq!(cause.raw_os_error(), Some(1314), "unexpected symlink creation failure: {cause}");
+            eprintln!("Windows file-symlink fixture needs Developer Mode or symbolic-link privilege: {cause}");
+            return;
+        }
 
         let failure = anchor_manifests(&source, &root, &root.join("rt")).expect_err("an external manifest must not be rewritten");
 
         assert!(failure.to_string().contains("outside"), "{failure}");
+        assert!(failure.message().starts_with("refusing to use a scratch manifest "), "{failure}");
         assert_eq!(fs::read_to_string(outside.as_std_path()).unwrap(), original);
     }
 
@@ -4883,3 +10423,9 @@ mod tests {
         assert_eq!(fs::read_to_string(outside.as_std_path()).unwrap(), original);
     }
 }
+
+#[cfg(any(test, feature = "internals"))]
+pub(super) mod native_test_util;
+#[cfg(any(test, feature = "internals"))]
+#[doc(hidden)]
+pub(crate) use native_test_util::{create_private_dir_all_for_test, mark_cache_owned_for_test};

@@ -1,6 +1,8 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT License.
 
+#Requires -Version 7.6
+
 <#
 .SYNOPSIS
     End-to-end test of cargo-anvil's containerized execution, from a user's seat.
@@ -22,9 +24,10 @@
       2. The first run builds an image and runs the recipe inside it.
       3. A second run reuses the image (the tag resolves, nothing is built),
          no cache volume masks the tools the image installed, and a host
-         GITHUB_TOKEN is forwarded — from the environment, or from the gh CLI
-         when the environment has none.
+         GITHUB_TOKEN is forwarded only with explicit opt-in from the environment.
       3b. A recipe run from a linked worktree can still reach git history.
+     3c. Host Cargo configuration is forwarded at run time and, when supported,
+         reaches only the image build's setup command without entering the image.
       4. Changing a hashed input (the pinned toolchain) selects a new tag.
       5. Reverting that input returns to the original tag.
       6. Editing the Dockerfile is preserved by a re-run of the generator.
@@ -32,7 +35,10 @@
          reaches neither a build command nor the image filesystem.
       8. A hook returning an empty value fails closed.
       9. A hook's returned value does not change the tag; its file content does.
-     10. The recipes run natively inside the image (no nesting).
+     10. The image installs the checkout toolchain and its components while a
+         different root MSRV remains available as a bootstrap.
+     11. Full-workspace wrappers export impact mode to child processes.
+     12. The recipes run natively inside the image (no nesting).
 
 .PARAMETER Engine
     Container engine to test against. Defaults to $env:ANVIL_CONTAINER_ENGINE,
@@ -59,6 +65,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$PSNativeCommandUseErrorActionPreference = $true
 
 # ---------------------------------------------------------------- reporting --
 
@@ -156,8 +163,7 @@ function Resolve-Engine {
         return [pscustomobject]@{ Exe = $Engine; Prefix = @(); ViaWsl = $false }
     }
     if ($IsWindows -and (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
-        & wsl.exe --exec $Engine --version *> $null
-        if ($LASTEXITCODE -eq 0) {
+        if ((Invoke-Native -Command 'wsl.exe' -Arguments @('--exec', $Engine, '--version') -AllowFailure).ExitCode -eq 0) {
             return [pscustomobject]@{ Exe = 'wsl.exe'; Prefix = @('--exec', $Engine); ViaWsl = $true }
         }
     }
@@ -279,6 +285,8 @@ Assert-That 'cargo-anvil built' (Test-Path -LiteralPath $anvilExe)
 
 Write-Section 'Fixture repository'
 
+$cargoHome = $null
+try {
 # A stable directory name keeps the image name stable across runs, which is what
 # makes the pre-run cleanup below able to find leftovers.
 $fixtureName = 'anvil-e2e'
@@ -303,6 +311,7 @@ Write-Fixture (Join-Path $repo 'Cargo.toml') @'
 name = "anvil-e2e"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.85"
 
 [dependencies]
 '@
@@ -319,32 +328,38 @@ pub const fn add(left: u64, right: u64) -> u64 {
 Write-Fixture (Join-Path $repo 'rust-toolchain.toml') @'
 [toolchain]
 channel = "1.95"
+profile = "minimal"
+components = ["rust-src"]
+targets = ["wasm32-unknown-unknown"]
 '@
 Write-Fixture (Join-Path $repo 'Justfile') @'
-set unstable
-
 # A repository-owned recipe, to prove that forwarded values arrive.
 e2e-show-env:
     @echo "E2E:$ANVIL_E2E_RUNTIME"
 
-# Proves the driver forwards a host token, and invents one when it should not.
+# Proves the driver forwards only an explicitly opted-in synthetic host token.
 # `:-` because just runs recipe lines under `sh -u`, where a bare $NAME that
 # was correctly *not* forwarded would abort instead of printing empty.
 e2e-show-token:
     @echo "E2E-TOKEN:[${GITHUB_TOKEN:-}]"
 
-# The negative case for the same rule. A derived token is minted only when the
-# target's plan reads GITHUB_TOKEN, so this recipe must observe the environment
-# *without naming the variable* -- naming it is what would opt it in. Dumping
-# every name lets the assertion look for the value without the plan mentioning
-# it.
-e2e-dump-env:
-    @env | sed 's/=.*//' | sort | tr '\n' ' '
-
 # Proves git resolves inside the container, which a linked worktree breaks
 # unless the driver mounts the common git directory.
 e2e-show-git:
     @echo "E2E-GIT:[$(git rev-parse --abbrev-ref HEAD)]"
+
+# Proves the host Cargo configuration arrives at the container's canonical
+# CARGO_HOME path.
+e2e-show-cargo-config:
+    @cat /usr/local/cargo/config.toml
+
+# A run-time forwarding mount must be read-only.
+e2e-write-cargo-config:
+    @echo changed > /usr/local/cargo/config.toml
+
+# The child name follows _anvil-unscoped's _anvil-<name> convention.
+_anvil-e2e-impact:
+    @echo "E2E-IMPACT:${ANVIL_IMPACT:-}"
 '@
 
 Invoke-Native -Command 'git' -Arguments @('init', '-q') -WorkingDirectory $repo | Out-Null
@@ -362,7 +377,7 @@ Write-Section '1. Generated artifacts'
 
 $dockerfile = Join-Path $repo '.anvil/container/Dockerfile'
 $dockerignore = Join-Path $repo '.anvil/container/Dockerfile.dockerignore'
-$containerJust = Join-Path $repo 'justfiles/anvil/container.just'
+$containerJust = Join-Path $repo '.anvil/container.just'
 $hooks = Join-Path $repo '.anvil/container/hooks.ps1'
 
 Assert-That 'Dockerfile emitted' (Test-Path -LiteralPath $dockerfile)
@@ -370,13 +385,62 @@ Assert-That 'Dockerfile.dockerignore emitted' (Test-Path -LiteralPath $dockerign
 Assert-That 'container.just emitted' (Test-Path -LiteralPath $containerJust)
 Assert-That 'no hook emitted by default' (-not (Test-Path -LiteralPath $hooks))
 Assert-That 'no config file emitted' (-not (Test-Path -LiteralPath (Join-Path $repo 'anvil.toml')))
-Assert-That 'no runner seam emitted' (-not (Test-Path -LiteralPath (Join-Path $repo 'justfiles/anvil/runner.just')))
+Assert-That 'no runner seam emitted' (-not (Test-Path -LiteralPath (Join-Path $repo '.anvil/runner.just')))
 
 $containerDir = Get-ChildItem -LiteralPath (Join-Path $repo '.anvil/container') -File
 Assert-Equal 'container directory holds exactly two files' 2 $containerDir.Count
 
 $justList = Invoke-Just -Repo $repo -Arguments @('--list')
 Assert-That 'anvil-container is discoverable in just --list' ($justList.StdOut -match 'anvil-container')
+
+$buildSecretsSupported = -not ($IsWindows -and $Engine -eq 'podman' -and -not $script:EngineViaWsl)
+$cargoHome = [System.IO.Directory]::CreateTempSubdirectory('anvil-e2e-cargo-home-').FullName
+$sourceCargoHome = if (-not [string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
+    $env:CARGO_HOME
+} else {
+    Join-Path $HOME '.cargo'
+}
+$sourceCargoConfig = @('config', 'config.toml') |
+    ForEach-Object { Join-Path $sourceCargoHome $_ } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+    Select-Object -First 1
+$cargoConfigName = if ($sourceCargoConfig) { Split-Path -Leaf $sourceCargoConfig } else { 'config.toml' }
+$cargoConfig = Join-Path $cargoHome $cargoConfigName
+if ($sourceCargoConfig) {
+    Copy-Item -LiteralPath $sourceCargoConfig -Destination $cargoConfig
+} else {
+    Write-Fixture $cargoConfig ''
+}
+$cargoConfigTag = Get-ImageReference -Repo $repo -Environment @{ CARGO_HOME = $cargoHome }
+Write-Fixture $cargoConfig ((Get-Content -LiteralPath $cargoConfig -Raw) + "`n# anvil-e2e-cargo-config-sentinel`n")
+Assert-Equal 'host Cargo config contents do not change the image tag' `
+    $cargoConfigTag (Get-ImageReference -Repo $repo -Environment @{ CARGO_HOME = $cargoHome })
+
+if ($buildSecretsSupported) {
+    $originalDockerfileBody = Get-Content -LiteralPath $dockerfile -Raw
+    # Split the sentinel string across shell quotes so the copied Dockerfile
+    # does not itself match the post-build leak check.
+    $dockerfileBodyWithCargoProbe = $originalDockerfileBody.Replace(
+        '    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \',
+        @'
+    && if [ -f /run/secrets/anvil_cargo_config ] \
+        && grep -Fq "# anvil-e2e-cargo-config-"'sentinel' "${CARGO_HOME}/config.toml"; then \
+        echo "e2e: host Cargo config "'reached the image setup' >&2; \
+    fi \
+    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
+'@)
+    $dockerfileBodyWithCargoProbe = $dockerfileBodyWithCargoProbe.Replace(
+        '    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \',
+        @'
+    && mkdir -p "${CARGO_HOME}/binstall" \
+    && printf '%s\n' '{"url":"sparse+https://e2e-user:e2e-secret@example.invalid/index/"}' \
+        > "${CARGO_HOME}/binstall/crates-v1.json" \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
+'@)
+    Assert-That 'the Dockerfile probe is installed in the secret-mounted setup' `
+        ($dockerfileBodyWithCargoProbe -ne $originalDockerfileBody)
+    Write-Fixture $dockerfile $dockerfileBodyWithCargoProbe
+}
 
 # ------------------------------------------------------------- 2. first run --
 
@@ -387,12 +451,69 @@ Assert-That 'status reports an image reference' ($reference -like "$imagePrefix*
 Assert-That 'image is absent before the first run' (-not (Test-ImagePresent $reference))
 
 Write-Step "building and running (this takes several minutes on a cold cache)"
-$firstRun = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'anvil-fmt')
+$firstRun = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'anvil-fmt') `
+    -Environment @{ CARGO_HOME = $cargoHome }
 Write-Detail (($firstRun.StdErr -split "`r?`n" | Select-Object -Last 4) -join "`n")
 
 Assert-Equal 'anvil-fmt succeeds inside the container' 0 $firstRun.ExitCode
 Assert-That 'the run reported building the image' ($firstRun.StdErr -match 'building .*(inputs changed|first run)')
 Assert-That 'image is present afterwards' (Test-ImagePresent $reference)
+if ($buildSecretsSupported) {
+    Assert-That 'the host Cargo config sentinel reached image setup' `
+        ($firstRun.StdErr -match 'e2e: host Cargo config reached the image setup') `
+        "$($firstRun.StdOut)$($firstRun.StdErr)"
+    $imageConfig = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'test', '!', '-e', '/usr/local/cargo/config.toml'
+    ) -AllowFailure
+    Assert-Equal 'the built image contains no host Cargo config path' 0 $imageConfig.ExitCode
+    $imageConfigLeak = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'grep', '-rsq', 'anvil-e2e-cargo-config-sentinel', '/opt/anvil', '/usr/local/cargo', '/tmp', '/run'
+    ) -AllowFailure
+    Assert-Equal 'the build-time Cargo config sentinel is absent from the image' 1 $imageConfigLeak.ExitCode
+    $imageCredentialLeak = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'grep', '-Fq', 'e2e-secret', '/usr/local/cargo/binstall/crates-v1.json'
+    ) -AllowFailure
+    Assert-Equal 'the synthetic Cargo registry credential is absent from the image' 1 $imageCredentialLeak.ExitCode
+    $imageRegistryUrl = Invoke-Engine -Arguments @(
+        'run', '--rm', '--pull=never', $reference,
+        'grep', '-Fq', 'sparse+https://example.invalid/index/', '/usr/local/cargo/binstall/crates-v1.json'
+    ) -AllowFailure
+    Assert-Equal 'the credential-free Cargo registry URL remains in the image' 0 $imageRegistryUrl.ExitCode
+}
+
+$checkoutCompiler = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'env', 'RUSTUP_AUTO_INSTALL=0', 'rustc', '--version'
+)
+Assert-Equal 'the checkout toolchain runs with automatic installation disabled' 0 $checkoutCompiler.ExitCode
+Assert-That 'the checkout toolchain overrides the root MSRV' `
+    ($checkoutCompiler.StdOut -match 'rustc 1\.95\.\d+') "$($checkoutCompiler.StdOut)$($checkoutCompiler.StdErr)"
+
+$checkoutComponents = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'rustup', 'component', 'list', '--toolchain', '1.95', '--installed'
+)
+Assert-Equal 'the checkout toolchain components are queryable' 0 $checkoutComponents.ExitCode
+Assert-That 'the checkout toolchain includes its file-declared rust-src component' `
+    ($checkoutComponents.StdOut -match '(?m)^rust-src\r?$') $checkoutComponents.StdOut
+
+$checkoutTargets = Invoke-Just -Repo $repo -Arguments @(
+    'anvil-container', 'rustup', 'target', 'list', '--toolchain', '1.95', '--installed'
+)
+Assert-Equal 'the checkout toolchain targets are queryable' 0 $checkoutTargets.ExitCode
+Assert-That 'the checkout toolchain includes its file-declared non-host target' `
+    ($checkoutTargets.StdOut -match '(?m)^wasm32-unknown-unknown\r?$') $checkoutTargets.StdOut
+
+$unscopedImpact = Invoke-Just -Repo $repo `
+    -Arguments @('anvil-container', 'just', '_anvil-unscoped', 'e2e-impact') `
+    -Environment @{ ANVIL_IMPACT = 'consume' }
+Assert-Equal 'the unscoped wrapper runs its probe' 0 $unscopedImpact.ExitCode
+Assert-That 'the unscoped wrapper exports impact off to the child' `
+    ($unscopedImpact.StdOut -match 'E2E-IMPACT:off') $unscopedImpact.StdOut
+
+Remove-Item -LiteralPath $cargoHome -Recurse -Force -ErrorAction Stop
+$cargoHome = $null
 
 # ------------------------------------------------------------ 3. second run --
 
@@ -412,6 +533,41 @@ Assert-That 'the bare command produced its own output' ($bareCommand.StdOut -mat
 $status = Invoke-Just -Repo $repo -Arguments @('anvil-container-status')
 Assert-That 'status reports present and current' ($status.StdOut -match 'present and current') $status.StdOut
 Assert-That 'status reports the selected engine' ($status.StdOut -match "engine:\s+.*$Engine") $status.StdOut
+
+# ------------------------------------------------ 3c. host Cargo config ------
+
+Write-Section '3c. Host Cargo configuration follows the container boundary'
+
+$runtimeCargoHome = Join-Path $workRoot 'runtime-cargo-home'
+New-Item -ItemType Directory -Path $runtimeCargoHome -Force | Out-Null
+Write-Fixture (Join-Path $runtimeCargoHome 'config.toml') '# anvil-e2e-runtime-cargo-config-sentinel'
+$tomlConfig = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-cargo-config') `
+    -Environment @{ CARGO_HOME = $runtimeCargoHome }
+Assert-Equal 'run-time config.toml arrives in the container' 0 $tomlConfig.ExitCode
+Assert-That 'run-time config.toml contains the host sentinel' `
+    ($tomlConfig.StdOut -match 'anvil-e2e-runtime-cargo-config-sentinel')
+$tomlWrite = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-write-cargo-config') `
+    -Environment @{ CARGO_HOME = $runtimeCargoHome } -AllowFailure
+Assert-That 'run-time config.toml mount is read-only' ($tomlWrite.ExitCode -ne 0)
+
+$legacyCargoHome = Join-Path $workRoot 'legacy-cargo-home'
+New-Item -ItemType Directory -Path $legacyCargoHome -Force | Out-Null
+Write-Fixture (Join-Path $legacyCargoHome 'config') '# anvil-e2e-legacy-cargo-config-sentinel'
+$legacyConfig = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-cargo-config') `
+    -Environment @{ CARGO_HOME = $legacyCargoHome }
+Assert-Equal 'run-time legacy config arrives at config.toml' 0 $legacyConfig.ExitCode
+Assert-That 'run-time legacy config contains its host sentinel' `
+    ($legacyConfig.StdOut -match 'anvil-e2e-legacy-cargo-config-sentinel')
+$legacyWrite = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-write-cargo-config') `
+    -Environment @{ CARGO_HOME = $legacyCargoHome } -AllowFailure
+Assert-That 'run-time legacy config mount is read-only' ($legacyWrite.ExitCode -ne 0)
+
+$absentCargoHome = Join-Path $workRoot 'absent-cargo-home'
+New-Item -ItemType Directory -Path $absentCargoHome -Force | Out-Null
+$absentConfig = Invoke-Just -Repo $repo `
+    -Arguments @('anvil-container', 'test', '!', '-e', '/usr/local/cargo/config.toml') `
+    -Environment @{ CARGO_HOME = $absentCargoHome } -AllowFailure
+Assert-Equal 'absent host Cargo config is a clean no-op' 0 $absentConfig.ExitCode
 
 # The image's tools must not be masked by a cache volume. An engine seeds a
 # named volume from the image only when the volume is first created, so a
@@ -439,63 +595,29 @@ Assert-Equal 'a tool installed by the image survives the cache mounts' 0 $probe.
 Assert-That 'the tool resolves inside the image, not a volume' `
     ($probe.StdOut -match '/usr/local/cargo/bin/cargo-binstall') "$($probe.StdOut)$($probe.StdErr)"
 
-# anvil-aprz runs in scheduled-advisories and blocks on the rate limit without a token, so a
-# host token has to reach the container. The driver resolves it the way the
-# recipe does natively: the environment first, then the gh CLI.
-#
-# Failure details are redacted: on a developer machine the value below is a real
-# credential, and a test that prints it to the terminal on failure is a leak.
+# Only synthetic credentials are used; never inspect the developer's gh token.
 function Hide-Token([string]$Text) { $Text -replace 'E2E-TOKEN:\[[^\]]+\]', 'E2E-TOKEN:[<redacted>]' }
 
-$withToken = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-token') `
+$defaultToken = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-token') `
     -Environment @{ GITHUB_TOKEN = 'e2e-forwarded-token' }
-Assert-That 'a host GITHUB_TOKEN reaches a recipe in the container' `
+Assert-That 'a host GITHUB_TOKEN is not forwarded by default' `
+    ($defaultToken.StdOut -match 'E2E-TOKEN:\[\]') (Hide-Token "$($defaultToken.StdOut)$($defaultToken.StdErr)")
+
+$withToken = Invoke-Just -Repo $repo -Arguments @('anvil-container', '--github-token', 'just', 'e2e-show-token') `
+    -Environment @{ GITHUB_TOKEN = 'e2e-forwarded-token' }
+Assert-That 'an explicitly opted-in GITHUB_TOKEN reaches a recipe in the container' `
     ($withToken.StdOut -match 'E2E-TOKEN:\[e2e-forwarded-token\]') (Hide-Token "$($withToken.StdOut)$($withToken.StdErr)")
 
-# No environment token and no gh CLI: nothing is forwarded. gh is hidden by
-# dropping its directory from PATH, which is what the driver actually probes --
-# `GH_CONFIG_DIR` does not work here, because modern gh keeps credentials in the
-# OS keyring rather than in its config directory.
-$pathWithoutGh = $env:PATH
-$ghCommand = Get-Command gh -ErrorAction SilentlyContinue
-if ($ghCommand) {
-    $ghDir = (Split-Path $ghCommand.Source).TrimEnd('\', '/')
-    $separator = if ($IsWindows) { ';' } else { ':' }
-    $pathWithoutGh = (($env:PATH -split $separator) |
-        Where-Object { $_ -and $_.TrimEnd('\', '/') -ne $ghDir }) -join $separator
-}
 $withoutToken = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-token') `
-    -Environment @{ GITHUB_TOKEN = ''; GH_TOKEN = ''; PATH = $pathWithoutGh }
+    -Environment @{ GITHUB_TOKEN = ''; GH_TOKEN = '' }
 Assert-That 'no token is invented when the host has none' `
     ($withoutToken.StdOut -match 'E2E-TOKEN:\[\]') (Hide-Token "$($withoutToken.StdOut)$($withoutToken.StdErr)")
 
-# The gh fallback itself, which is what keeps a containerized tier from blocking
-# for a developer who signed in with `gh auth login` and never exported a token.
-# Skipped rather than failed when the host is not signed in, since that is a
-# property of the machine running the suite.
-$hostGhToken = $null
-if (Get-Command gh -ErrorAction SilentlyContinue) {
-    try { $hostGhToken = (gh auth token --hostname github.com 2>$null) } catch { $hostGhToken = $null }
-}
-if ($hostGhToken -and $hostGhToken.Trim()) {
-    $viaGh = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-show-token') `
-        -Environment @{ GITHUB_TOKEN = '' }
-    Assert-That 'the gh CLI token is used when the environment has none' `
-        ($viaGh.StdOut -match ('E2E-TOKEN:\[' + [regex]::Escape($hostGhToken.Trim()) + '\]')) `
-        (Hide-Token "$($viaGh.StdOut)$($viaGh.StdErr)")
-
-    # The other half of the rule. Minting a credential the developer never put
-    # in this environment hands it to every build script and proc macro in the
-    # container, where natively the recipe would mint it in its own process --
-    # so a target that never reads the variable must not receive it.
-    $noNeed = Invoke-Just -Repo $repo -Arguments @('anvil-container', 'just', 'e2e-dump-env') `
-        -Environment @{ GITHUB_TOKEN = '' }
-    Assert-That 'no token is derived for a target that does not read it' `
-        ($noNeed.StdOut -notmatch 'GITHUB_TOKEN') `
-        (Hide-Token "$($noNeed.StdOut)$($noNeed.StdErr)")
-} else {
-    Write-Step 'skipping the gh-fallback check: this host has no gh credential'
-}
+$missingToken = Invoke-Just -Repo $repo -Arguments @('anvil-container', '--github-token', 'just', 'e2e-show-token') `
+    -Environment @{ GITHUB_TOKEN = '' } -AllowFailure
+Assert-That 'opt-in without a supplied token fails' ($missingToken.ExitCode -ne 0)
+Assert-That 'the missing-token failure explains the explicit input' `
+    ($missingToken.StdErr -match '--github-token requires an explicitly supplied GITHUB_TOKEN')
 
 # --------------------------------------------------------- 3b. worktrees -----
 
@@ -608,7 +730,6 @@ Write-Section '7. The credential hook reaches build and run'
 # separator. That is an engine defect with no client-side workaround, documented
 # in docs/design/containers.md. Reporting it as a failure every run would train
 # the reader to ignore red, so it is called out and skipped.
-$buildSecretsSupported = -not ($Engine -eq 'podman' -and $IsWindows)
 if (-not $buildSecretsSupported) {
     Write-Step 'skipping the hook sections: podman on Windows cannot mount build secrets'
     Write-Step 'everything above is engine-agnostic and has already run'
@@ -800,3 +921,11 @@ if ($script:Failed -eq 0) {
 }
 Write-Host "FAIL  $summary ($($script:Failed) failed)" -ForegroundColor Red
 exit 1
+} finally {
+    if ($cargoHome -and (Test-Path -LiteralPath $cargoHome)) {
+        # This directory can contain a byte-for-byte copy of the developer's
+        # real Cargo configuration. Remove it even when KeepArtifacts retains
+        # the rest of the fixture for inspection.
+        Remove-Item -LiteralPath $cargoHome -Recurse -Force -ErrorAction Stop
+    }
+}

@@ -1,0 +1,5 @@
+{
+  "glspc.serverCommand": "spellotron",
+  "glspc.serverCommandArguments": ["lsp"],
+  "glspc.languageId": "rust"
+}

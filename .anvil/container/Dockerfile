@@ -11,40 +11,40 @@
 #
 # Re-declare BASE_IMAGE in the gap below to build on another base; a later ARG
 # wins, and the pins anvil maintains stay current.
-ARG BASE_IMAGE=docker.io/library/ubuntu:24.04@sha256:561618e2c15bf2397621dd04f96926663a3b5616c189cf7e38db7e82f5c538ea
+ARG BASE_IMAGE=docker.io/library/ubuntu:24.04@sha256:fe81560990fae86dc4743202b2cb4d3df98d0bcf949173cecef15ce1127ef852
 # <<< anvil-managed: anvil-container-base-image
 
 # >>> anvil-managed: anvil-container-base
 FROM ${BASE_IMAGE}
 
-ARG JUST_VERSION=1.56.0
-ARG JUST_SHA256=fa2a8ec1015d9df5330941ade12437488fc40d33f9c9f8cd4eb70a26de11b639
-ARG POWERSHELL_VERSION=7.6.3
-ARG POWERSHELL_SHA256=856d0765d2332377f9d7a4aea76efdfde4de51446e7738dde2dfda41dba9e2a7
-ARG RUSTUP_VERSION=1.29.0
-ARG RUSTUP_SHA256=4acc9acc76d5079515b46346a485974457b5a79893cfb01112423c89aeb5aa10
-ARG CARGO_BINSTALL_VERSION=1.21.1
-ARG CARGO_BINSTALL_SHA256=630c8f8803a686aa6779497f0f0fb51d49822fb5fc3c514d8ced33b34e338e6e
+ARG JUST_VERSION=1.59.0
+ARG JUST_SHA256=409044617b6f06517c1035e55ca38c8c856ff8b650e41bc2aa1ef82d5903a23e
+ARG POWERSHELL_VERSION=7.6.9
+ARG POWERSHELL_SHA256=1da6d6d6035d651f20e70ddee7c4c15ac6ab8b9fb40ee92240d91263f28a884b
+ARG RUSTUP_VERSION=1.29.2
+ARG RUSTUP_SHA256=5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+ARG CARGO_BINSTALL_VERSION=1.26.2
+ARG CARGO_BINSTALL_SHA256=9e0e064f189a9abb9f8df5fb93c3c810ef5cc19e7212d998c7a64c9e4d3527d5
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
+    CARGO_INSTALL_ROOT=/usr/local/cargo \
     RUSTUP_HOME=/usr/local/rustup \
     RUSTUP_NO_UPDATE_CHECK=1 \
     PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 # <<< anvil-managed: anvil-container-base
 
 # >>> anvil-managed: anvil-container-tools
-# clang/libclang are required by cargo-spellcheck; the rest is the usual Rust
-# link-time set. A bare base has no C runtime development files, so every link
-# step fails without build-essential.
+# The usual Rust link-time set. A bare base has no C runtime development files,
+# so every link step fails without build-essential.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        build-essential ca-certificates clang libclang-dev curl git libicu-dev \
+        build-essential ca-certificates curl git git-lfs libicu-dev \
         libssl-dev pkg-config tar \
     && rm -rf /var/lib/apt/lists/*
 
-# pwsh is not optional: every generated anvil recipe is a `script("pwsh",
-# "-NoProfile")` recipe.
+# pwsh remains required by container orchestration and selected multi-step
+# checks, even though ordinary generated recipes are direct tool invocations.
 RUN curl -fsSLo /tmp/powershell.tar.gz \
         "https://github.com/PowerShell/PowerShell/releases/download/v${POWERSHELL_VERSION}/powershell-${POWERSHELL_VERSION}-linux-x64.tar.gz" \
     && echo "${POWERSHELL_SHA256}  /tmp/powershell.tar.gz" | sha256sum -c - \
@@ -68,7 +68,10 @@ RUN curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init \
     && /tmp/rustup-init -y --profile minimal --default-toolchain none --no-modify-path \
     && rm /tmp/rustup-init
 
-RUN curl -fsSLo /tmp/cargo-binstall.tgz \
+# Retry all transport and HTTP failures because curl's default HTTP retry set
+# can omit transient release download responses. The retry window limits when
+# another attempt can start; it does not interrupt a download in progress.
+RUN curl --retry 10 --retry-all-errors --retry-max-time 300 -fsSLo /tmp/cargo-binstall.tgz \
         "https://github.com/cargo-bins/cargo-binstall/releases/download/v${CARGO_BINSTALL_VERSION}/cargo-binstall-x86_64-unknown-linux-musl.tgz" \
     && echo "${CARGO_BINSTALL_SHA256}  /tmp/cargo-binstall.tgz" | sha256sum -c - \
     && mkdir -p "${CARGO_HOME}/bin" \
@@ -91,6 +94,8 @@ RUN curl -fsSLo /tmp/cargo-binstall.tgz \
 # secret never lands in a layer, but anything the install *writes* with it is
 # ordinary content, and the `chmod` below would publish it world-readable. A
 # later `RUN` cannot undo that, because the earlier layer keeps them.
+# Cargo install metadata can retain registry URL userinfo; strip it before the
+# chmod makes the metadata world-readable.
 #
 # `HOME` is not set by this image and `docker build` does not set it either, so
 # `${HOME}/.netrc` would expand to `/.netrc` and leave the file root actually
@@ -100,40 +105,57 @@ RUN curl -fsSLo /tmp/cargo-binstall.tgz \
 # volume over each, and an engine seeds a new volume from the image path it
 # covers; a path that does not exist seeds as root-owned 0755, which the
 # `--user` mapping cannot write, so the first cargo fetch fails with EACCES.
-# The root manifest is admitted for the MSRV, the one version `anvil-setup`
-# installs that is declared in repository source rather than pinned in
-# `versions.just`. `/opt/anvil` is the root the recipes already resolve against,
-# so the resolver reads it there with no container-specific path. The workspace
-# members it names are not admitted and are not needed: the one path that reads
-# them is workspace MSRV validation, which only
-# `anvil-tool-rustc-validate-prereqs` invokes, and nothing `anvil-setup`
-# reaches depends on it.
-#
-# It is deleted once the setup has read it, so it does not survive into the
-# finished image. The tag hashes the declared MSRV rather than the file, so an
-# unrelated dependency edit computes the same tag; a manifest left in place
-# would make that tag name two different filesystems, and a reused or published
-# image would carry a manifest that does not match any checkout.
-#
-# `rustup` was initialized with `--default-toolchain none`, so the image has no
-# default until something names one. Rustup sets it as a side effect of the
-# first `rustup toolchain install` that finds none set, which today is the
-# MSRV; that is an accident of the order `anvil-setup` reaches the install
-# recipes in, not something either side states. A checkout with a root
-# toolchain file never notices, because that file overrides the default. One
-# without has nothing else to select a compiler, so plain `cargo` in the
-# container would follow whichever toolchain the setup graph happened to
-# install first. The default is named here instead, from the same declared MSRV
-# the setup installs, while the manifest it is read from is still present.
+# The driver passes the declared root MSRV as ANVIL_ROOT_MSRV. Installing and
+# selecting it before setup preserves the repository toolchain for components
+# and the separate MSRV validation. Cargo tools install with current stable so
+# their source fallbacks are not constrained by an older workspace MSRV.
+# A copied root toolchain file remains responsible for selection when no MSRV
+# is declared. If neither declaration exists, stable is the explicit bootstrap.
 WORKDIR /opt/anvil
 COPY . ./
-RUN printf "import 'justfiles/anvil/mod.just'\n" > Justfile \
-    && just anvil-setup binstall \
-    && msrv="$(just _anvil-resolve-stable root-msrv)" \
-    && if [ "${msrv}" != "none" ]; then rustup default "${msrv}"; fi \
-    && rm -f Cargo.toml \
-    && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
+ARG ANVIL_ROOT_MSRV
+# The host Cargo configuration stays outside CARGO_HOME so recursive chmod
+# cannot hit its read-only EROFS mount. Its temporary copy is restored or
+# removed before chmod and the layer commit, keeping it out of the image.
+RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
+    : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+    && rustup toolchain install stable --profile minimal \
+    && setup_toolchain="${ANVIL_ROOT_MSRV}" \
+    && if [ "${setup_toolchain}" = "none" ] \
+        && [ ! -f rust-toolchain.toml ] \
+        && [ ! -f rust-toolchain ]; then \
+        setup_toolchain=stable; \
+    fi \
+    && if [ "${setup_toolchain}" != "none" ]; then \
+        rustup toolchain install "${setup_toolchain}" --profile minimal \
+        && rustup default "${setup_toolchain}"; \
+    fi \
+    && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && had_cargo_config=0 \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ -f "${CARGO_HOME}/config.toml" ]; then \
+            cp "${CARGO_HOME}/config.toml" /tmp/anvil-prior-cargo-config.toml \
+            && had_cargo_config=1; \
+        fi \
+        && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
+    fi \
+    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
+        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ "${had_cargo_config}" -eq 1 ]; then \
+            cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
+            && rm -f /tmp/anvil-prior-cargo-config.toml; \
+        else \
+            rm -f "${CARGO_HOME}/config.toml"; \
+        fi; \
+    fi \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/.global-cache" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
+        if [ -f "${f}" ]; then \
+            sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
+        fi; \
+    done \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"
 # <<< anvil-managed: anvil-container-setup
@@ -143,6 +165,8 @@ RUN printf "import 'justfiles/anvil/mod.just'\n" > Justfile \
 # image runs the recipe natively instead of launching another container.
 ENV ANVIL_IN_CONTAINER=1
 
-WORKDIR /workspace
+RUN mkdir -p /workspace/repo && chmod 1777 /workspace
+
+WORKDIR /workspace/repo
 CMD ["bash"]
 # <<< anvil-managed: anvil-container-entry

@@ -59,6 +59,17 @@ fn run_cargo(args: &[std::ffi::OsString]) -> Result<(), String> {
         println!("release: {release}");
         return Ok(());
     }
+    if args == ["--color=never", "-Zunstable-options", "config", "get", "build.target", "--format=json"] {
+        if let Ok(json) = env::var("FAKE_CARGO_CONFIG_JSON") {
+            println!("{json}");
+        } else if let Ok(target) = env::var("CARGO_BUILD_TARGET") {
+            println!(r#"{{"build":{{"target":"{target}"}}}}"#);
+        } else {
+            eprintln!("error: config value `build.target` is not set");
+            std::process::exit(101);
+        }
+        return Ok(());
+    }
     if args.first().is_some_and(|arg| arg == "llvm-cov") && args.iter().any(|arg| arg == "--version") {
         let version = env::var("FAKE_LLVM_COV_VERSION").unwrap_or_else(|_| "0.9.0".to_owned());
         println!("cargo-llvm-cov {version}");
@@ -151,8 +162,7 @@ fn run_cargo(args: &[std::ffi::OsString]) -> Result<(), String> {
             eprintln!("error: could not load coverage information");
             return Err("requested no-coverage-data report failure".to_owned());
         }
-        let output =
-            value_after(args, "--output-path").ok_or_else(|| "cargo llvm-cov report did not receive --output-path".to_owned())?;
+        let output = value_after(args, "--output-path").ok_or_else(|| "cargo llvm-cov report did not receive --output-path".to_owned())?;
         let contents = if env::var_os("FAKE_EMPTY_LCOV").is_some() {
             String::new()
         } else {
@@ -178,18 +188,14 @@ fn run_rustc(args: &[std::ffi::OsString]) -> Result<(), String> {
     if env::var_os("FAKE_FAIL_RUSTC").is_some() {
         return Err("requested rustc failure".to_owned());
     }
-    if env::var_os("FAKE_FAIL_TARGET_LIBDIR").is_some()
-        && args.iter().any(|arg| arg == "target-libdir")
-    {
+    if env::var_os("FAKE_FAIL_TARGET_LIBDIR").is_some() && args.iter().any(|arg| arg == "target-libdir") {
         return Err("requested target-libdir failure".to_owned());
     }
     if env::var_os("FAKE_INVALID_RUSTC_OUTPUT").is_some() {
         std::io::stdout().write_all(&[0xFF]).map_err(|error| error.to_string())?;
         return Ok(());
     }
-    if env::var_os("FAKE_EMPTY_TARGET_LIBDIR").is_some()
-        && args.iter().any(|arg| arg == "target-libdir")
-    {
+    if env::var_os("FAKE_EMPTY_TARGET_LIBDIR").is_some() && args.iter().any(|arg| arg == "target-libdir") {
         println!();
         return Ok(());
     }
@@ -240,6 +246,9 @@ fn run_cov(args: &[std::ffi::OsString]) -> Result<(), String> {
     }
 
     if env::var_os("FAKE_FALLBACK_NO_COVERAGE_DATA").is_some() {
+        if env::var_os("FAKE_REPORT_STDOUT").is_some() {
+            print!("fallback-report-stdout");
+        }
         eprintln!("error: failed to load coverage: 'empty': no coverage data found");
         eprintln!("error: could not load coverage information");
         return Err("requested fallback no-coverage-data failure".to_owned());
@@ -262,26 +271,29 @@ fn fake_lcov() -> Result<String, String> {
     let mut output = String::new();
     for package in ["alpha", "beta"] {
         let source = workspace.join(package).join("src").join("lib.rs");
+        if !source.is_file() {
+            continue;
+        }
         writeln!(output, "TN:").map_err(|error| error.to_string())?;
         writeln!(output, "SF:{}", source.display()).map_err(|error| error.to_string())?;
-        writeln!(output, "DA:1,{hits}").map_err(|error| error.to_string())?;
-        writeln!(output, "LF:1").map_err(|error| error.to_string())?;
-        writeln!(output, "LH:{covered}").map_err(|error| error.to_string())?;
+        // These coordinates match the first three executable lines in
+        // released-source.rs after its three-line license header.
+        writeln!(output, "DA:4,{hits}").map_err(|error| error.to_string())?;
+        writeln!(output, "DA:5,1").map_err(|error| error.to_string())?;
+        writeln!(output, "DA:6,1").map_err(|error| error.to_string())?;
+        writeln!(output, "LF:3").map_err(|error| error.to_string())?;
+        writeln!(output, "LH:{}", covered + 2).map_err(|error| error.to_string())?;
         writeln!(output, "end_of_record").map_err(|error| error.to_string())?;
     }
     Ok(output)
 }
 
 fn value_after<'a>(args: &'a [std::ffi::OsString], expected: &str) -> Option<&'a Path> {
-    args.windows(2)
-        .find(|pair| pair[0] == expected)
-        .map(|pair| Path::new(&pair[1]))
+    args.windows(2).find(|pair| pair[0] == expected).map(|pair| Path::new(&pair[1]))
 }
 
 fn string_value_after<'a>(args: &'a [String], expected: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|pair| pair[0] == expected)
-        .map(|pair| pair[1].as_str())
+    args.windows(2).find(|pair| pair[0] == expected).map(|pair| pair[1].as_str())
 }
 
 fn render_windows_command_line(arguments: &[&str]) -> String {

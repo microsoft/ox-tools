@@ -15,6 +15,7 @@ use crate::facts::crate_spec::{self, CrateSpec};
 use crate::facts::path_utils::sanitize_path_component;
 use crate::facts::repo_spec::RepoSpec;
 use crate::facts::request_tracker::{RequestTracker, TrackedTopic};
+use crate::facts::resilient_http::LazyHttpClient;
 use crate::facts::throttler::Throttler;
 
 const LOG_TARGET: &str = "  coverage";
@@ -27,7 +28,7 @@ const MAX_CONCURRENT_REQUESTS: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct Provider {
-    client: Arc<reqwest::Client>,
+    client: LazyHttpClient,
     cache: Cache,
     base_url: String,
     throttler: Arc<Throttler>,
@@ -36,13 +37,10 @@ pub struct Provider {
 impl Provider {
     #[must_use]
     pub fn new(cache: Cache, base_url: Option<&str>) -> Self {
-        let client = reqwest::Client::builder()
-            .user_agent("cargo-aprz")
-            .build()
-            .expect("unable to create HTTP client");
+        let client = LazyHttpClient::default();
 
         Self {
-            client: Arc::new(client),
+            client,
             cache,
             base_url: base_url.unwrap_or(CODECOV_BASE_URL).to_string(),
             throttler: Throttler::new(MAX_CONCURRENT_REQUESTS),
@@ -163,7 +161,7 @@ impl Provider {
         let codecov_url = format!("{}/{service}/{owner}/{repo}/branch/{branch}/graph/badge.svg", self.base_url);
         log::debug!(target: LOG_TARGET, "Trying branch '{branch}' for repository '{repo_spec}'");
 
-        let response = crate::facts::resilient_http::resilient_get(&self.client, &codecov_url)
+        let response = crate::facts::resilient_http::resilient_get(self.client.get(), &codecov_url)
             .await
             .into_app_err_with(|| format!("sending HTTP request to {codecov_url}"))?;
 
@@ -175,7 +173,8 @@ impl Provider {
             return Err(ohno::app_err!("unexpected HTTP status {status} from {codecov_url}"));
         }
 
-        let text = response.text().await.into_app_err("reading codecov response body")?;
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "external", reason = "body-read failures require a transport that disconnects after valid response headers; the deterministic classifier seam below verifies the returned context")]
+        let text = contextualize_response_text(crate::facts::resilient_http::read_response_body(response.into_body().into_text()).await)?;
 
         log::debug!(target: LOG_TARGET, "Codecov SVG length: {} bytes", text.len());
 
@@ -206,6 +205,13 @@ impl Provider {
     }
 }
 
+fn contextualize_response_text<E>(result: core::result::Result<String, E>) -> Result<String>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    result.into_app_err_with(|| "reading codecov response body".to_owned())
+}
+
 /// Map a repository host to the Codecov service path segment.
 ///
 /// Codecov namespaces repositories by the forge that hosts them, so the segment must match
@@ -223,8 +229,37 @@ const fn codecov_service(host: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use semver::Version;
+
     use super::*;
+    use crate::facts::Progress;
+
+    /// Test-only progress adapter used to build a tracker while discarding all output.
+    #[derive(Debug)]
+    struct NoOpProgress;
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Progress for NoOpProgress {
+        fn set_phase(&self, _phase: &str) {}
+        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
+        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
+        fn println(&self, _msg: &str) {}
+        fn done(&self) {}
+    }
+
+    fn test_tracker() -> RequestTracker {
+        RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>))
+    }
+
+    fn repo_spec() -> RepoSpec {
+        RepoSpec::parse(&url::Url::parse("https://github.com/owner/repo").unwrap()).unwrap()
+    }
+
+    fn crate_spec(name: &str) -> CrateSpec {
+        CrateSpec::from_arcs_with_repo(Arc::from(name), Arc::new(Version::new(1, 0, 0)), repo_spec())
+    }
 
     #[test]
     fn test_codecov_service_mapping() {
@@ -292,15 +327,92 @@ mod tests {
 
     #[test]
     fn test_provider_new_default_base_url() {
-        let cache = Cache::new("/tmp/test", core::time::Duration::from_hours(1), false);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(temp.path(), core::time::Duration::from_hours(1), false);
         let provider = Provider::new(cache, None);
         assert_eq!(provider.base_url, CODECOV_BASE_URL);
+        let debug = format!("{:?}", provider.throttler);
+        let expected = format!("permits: {MAX_CONCURRENT_REQUESTS}");
+        assert!(debug.contains(&expected), "unexpected throttler state: {debug}");
     }
 
     #[test]
     fn test_provider_new_custom_base_url() {
-        let cache = Cache::new("/tmp/test", core::time::Duration::from_hours(1), false);
+        let temp = tempfile::tempdir().unwrap();
+        let cache = Cache::new(temp.path(), core::time::Duration::from_hours(1), false);
         let provider = Provider::new(cache, Some("https://custom.codecov.io"));
         assert_eq!(provider.base_url, "https://custom.codecov.io");
+    }
+
+    #[tokio::test]
+    async fn provider_sends_the_declared_user_agent() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<text>73%</text>"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), Some(&server.uri()));
+
+        assert_eq!(provider.try_branch_coverage(&repo_spec(), "gh", "main").await.unwrap(), Some(73.0));
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].headers.get("user-agent").unwrap().to_str().unwrap(), "cargo-aprz");
+    }
+
+    #[tokio::test]
+    async fn unknown_badge_wins_over_an_embedded_percentage() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("<text>unknown</text><text>73%</text>"))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), Some(&server.uri()));
+
+        assert_eq!(provider.try_branch_coverage(&repo_spec(), "gh", "main").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn transport_errors_are_returned_instead_of_panicking() {
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), Some("http://[::1"));
+
+        let error = provider.try_branch_coverage(&repo_spec(), "gh", "main").await.unwrap_err();
+
+        assert!(error.to_string().contains("sending HTTP request"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn coverage_requests_are_counted_by_distinct_repository() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let provider = Provider::new(Cache::new(temp.path(), core::time::Duration::MAX, false), Some(&server.uri()));
+        let tracker = test_tracker();
+        let crates: Arc<[CrateSpec]> = Arc::from(vec![crate_spec("one"), crate_spec("two")]);
+
+        assert_eq!(provider.get_coverage_data(crates, &tracker).await.count(), 2);
+        assert_eq!(
+            tracker.topic_state(TrackedTopic::Coverage),
+            (1, 1, crate::facts::request_tracker::TopicStatus::Done)
+        );
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod miri_tests {
+    use super::contextualize_response_text;
+
+    #[test]
+    fn response_text_error_is_contextualized() {
+        let error =
+            contextualize_response_text(core::result::Result::<String, _>::Err(std::io::Error::other("truncated body"))).unwrap_err();
+        assert!(error.to_string().contains("reading codecov response body"), "{error}");
+        assert_eq!(error.source().map(ToString::to_string).as_deref(), Some("truncated body"));
     }
 }

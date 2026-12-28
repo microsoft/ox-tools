@@ -7,10 +7,8 @@ use std::borrow::Cow;
 
 use serde::Deserialize;
 
-use super::report::{
-    FLAKY_PREFIX, FRAMEWORK_NAME, NOT_BUILT_PREFIX, OUT_OF_MEMORY_PREFIX, Report, SUPPORTED_SCHEMA_MAJOR, TIMEOUT_PREFIX,
-    supported_schema_version,
-};
+use super::report::{FRAMEWORK_NAME, OUT_OF_MEMORY_PREFIX, Report, SUPPORTED_SCHEMA_MAJOR, TIMEOUT_PREFIX, supported_schema_version};
+use crate::elements::is_not_built_status;
 use crate::model::{MUTANT_ID_VERSION, MutantId, Outcome};
 use crate::{HashMap, HashSet};
 
@@ -94,8 +92,8 @@ impl MutantDigest<'_> {
 ///
 /// Returns an error if the text is not a compatible report from this tool.
 #[cfg_attr(
-    not(feature = "internals"),
-    allow(
+    all(not(feature = "internals"), not(test)),
+    expect(
         dead_code,
         reason = "kept to verify that writer and incremental reader agree about settled verdicts"
     )
@@ -130,11 +128,7 @@ pub(crate) fn surviving_mutants(report: &Report) -> Result<HashSet<MutantId>, St
         ));
     }
 
-    let identity_version = report
-        .config
-        .as_ref()
-        .and_then(|config| config.mutant_id_version)
-        .unwrap_or(MUTANT_ID_VERSION);
+    let identity_version = report.identity_version();
 
     if identity_version != MUTANT_ID_VERSION {
         return Err(format!(
@@ -155,14 +149,35 @@ pub(super) fn settled_verdict(status: &str, reason: Option<&str>) -> Option<Outc
     let reason_is = |prefix: &str| reason.is_some_and(|reason| reason.starts_with(prefix));
 
     match status {
-        "Survived" if reason_is(OUT_OF_MEMORY_PREFIX) => None,
+        "Survived" if
+        // #[gamma::skip(match_guard.always_false, reason = "For status Survived with reason starting out of memory:, original arm returns None. Disabling it reaches the Survived timed out: arm, which cannot match that disjoint prefix, then wildcard None. All other statuses/reasons already skip the original guard.", tag = "equivalent")]
+        reason_is(OUT_OF_MEMORY_PREFIX) => None,
         "Survived" if reason_is(TIMEOUT_PREFIX) => Some(Outcome::Timeout),
         "Timeout" if reason.is_none() || reason_is(OUT_OF_MEMORY_PREFIX) => None,
-        "Ignored" if reason.is_none() || reason_is(NOT_BUILT_PREFIX) || reason_is(FLAKY_PREFIX) => None,
+        "Ignored" if reason.is_none() || is_not_built_status(status, reason) || super::report::is_flaky_status(status, reason) => {
+            None
+        }
         "Killed" => Some(Outcome::Killed),
         "Timeout" => Some(Outcome::Timeout),
         "CompileError" => Some(Outcome::CompileError),
         "Ignored" => Some(Outcome::Ignored),
         _other => None,
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod survivor_tests {
+    use super::*;
+
+    #[test]
+    fn survivor_compile_errors_are_settled_but_unknown_outcomes_are_not() {
+        for reason in [None, Some("compiler rejected the mutant")] {
+            assert_eq!(settled_verdict("CompileError", reason), Some(Outcome::CompileError));
+            assert_eq!(settled_verdict("Killed", reason), Some(Outcome::Killed));
+        }
+        for status in ["Pending", "NotRun", "xyzzy", ""] {
+            assert_eq!(settled_verdict(status, None), None);
+        }
     }
 }

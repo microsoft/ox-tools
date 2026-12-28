@@ -37,6 +37,16 @@ impl Cfgs {
         Self::default()
     }
 
+    /// Keeps feature predicates unknown, including beneath negation, for uncertain packages.
+    pub(crate) fn feature_uncertainty(mut self, packages: &crate::HashSet<String>) -> Self {
+        for package in packages {
+            if let Some(set) = self.per_package.get_mut(package) {
+                *set = set.clone().with_undecided(["feature".to_owned()]);
+            }
+        }
+        self
+    }
+
     /// Returns the set for a package.
     ///
     /// A package that was never resolved gets the unconditional set, so an unexpected name leaves
@@ -48,6 +58,7 @@ impl Cfgs {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -67,9 +78,12 @@ mod tests {
 
     #[test]
     fn an_unknown_package_is_left_alone() {
-        let cfgs = Cfgs::new(&CfgSet::parse("unix\n"), &HashMap::default());
+        let cfgs =
+            Cfgs::new(&CfgSet::parse("unix\n"), &HashMap::default()).feature_uncertainty(&crate::HashSet::from_iter(["nobody".to_owned()]));
 
         assert!(cfgs.for_package("nobody").holds_str("windows"));
+        assert!(cfgs.for_package("nobody").holds_str("feature = \"unknown\""));
+        assert!(cfgs.for_package("nobody").holds_str("not(feature = \"unknown\")"));
     }
 
     /// Every set the collector is handed comes from here, so this is where `--cfg test` has to be

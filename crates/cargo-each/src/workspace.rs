@@ -5,8 +5,8 @@
 //!
 //! Enumerates workspace members and captures, for each, the facts the
 //! selection and filter layers need: package identity, publication state,
-//! features, dependencies, targets, and the freeform `package.metadata`
-//! block.
+//! doctest capability, features, dependencies, targets, and the freeform
+//! `package.metadata` block.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -33,6 +33,8 @@ pub(crate) struct Workspace {
 /// A single workspace member and the facts selection/filtering key on.
 #[derive(Debug, Clone)]
 pub(crate) struct Member {
+    /// Opaque package ID supplied by Cargo metadata.
+    pub(crate) package_id: String,
     /// Cargo package name (e.g. `cargo-anvil`).
     pub(crate) name: String,
     /// Package version, rendered (e.g. `0.3.0`).
@@ -43,6 +45,8 @@ pub(crate) struct Member {
     pub(crate) manifest_path: PathBuf,
     /// Whether Cargo permits publishing this package.
     pub(crate) publishable: bool,
+    /// Whether Cargo reports at least one target with doctests enabled.
+    pub(crate) doctest: bool,
     /// Features declared by this package.
     pub(crate) features: BTreeSet<String>,
     /// Cargo targets declared by this package.
@@ -51,7 +55,7 @@ pub(crate) struct Member {
     pub(crate) dependencies: BTreeSet<String>,
     /// The member's `package.metadata` block, as freeform JSON.
     ///
-    /// Crate-private: only the in-crate [`Predicate`](crate::filter::Predicate)
+    /// Crate-private: only the in-crate [`PackagePredicate`](crate::filter::PackagePredicate)
     /// evaluation reads it, so it stays out of the public API surface (and
     /// keeps `serde_json` off the public boundary).
     pub(crate) metadata: Value,
@@ -69,6 +73,12 @@ pub(crate) struct MemberTarget {
 }
 
 impl Member {
+    /// The source-qualified Cargo selector supplied by metadata, without reconstruction.
+    #[must_use]
+    pub(crate) fn cargo_spec(&self) -> String {
+        self.package_id.clone()
+    }
+
     /// The version-qualified cargo spec, `name@version`.
     #[must_use]
     pub(crate) fn spec(&self) -> String {
@@ -103,8 +113,11 @@ impl Workspace {
     /// example a missing or invalid manifest.
     #[ohno::enrich_err("failed to load cargo workspace metadata")]
     pub(crate) fn load(manifest_path: Option<&Path>) -> Result<Self, EachError> {
-        let metadata = load_metadata(manifest_path).map_err(LoadMetadataError::caused_by)?;
+        let metadata = metadata_command(manifest_path).exec().map_err(LoadMetadataError::caused_by)?;
+        Ok(Self::from_metadata(&metadata))
+    }
 
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
         let mut members: Vec<Member> = metadata
             .workspace_packages()
             .iter()
@@ -121,11 +134,13 @@ impl Workspace {
                     .collect();
                 targets.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.kinds.cmp(&b.kinds)));
                 Member {
+                    package_id: pkg.id.to_string(),
                     name: pkg.name.to_string(),
                     version: pkg.version.to_string(),
                     rust_version: pkg.rust_version.clone(),
                     manifest_path: pkg.manifest_path.clone().into_std_path_buf(),
                     publishable: pkg.publish.as_ref().is_none_or(|registries| !registries.is_empty()),
+                    doctest: pkg.targets.iter().any(|target| target.doctest),
                     features: pkg.features.keys().cloned().collect(),
                     targets,
                     dependencies,
@@ -142,25 +157,24 @@ impl Workspace {
             .collect();
         let root_manifest_path = metadata.workspace_root.join("Cargo.toml").into_std_path_buf();
 
-        Ok(Self {
+        Self {
             members,
             default_member_names,
             root_manifest_path,
-        })
+        }
     }
 
-    /// Resolve and validate the workspace-wide Rust compatibility floor.
-    ///
-    /// This deliberately reads the root manifest only when the corresponding
-    /// placeholder is used. Ordinary selection and execution therefore do not
-    /// require a workspace Rust-version declaration.
+    /// Resolve and validate the workspace-wide Rust compatibility floor when
+    /// the root manifest declares one.
     ///
     /// # Errors
     ///
-    /// Returns [`EachError`] if the root declaration is absent or invalid, or
-    /// if any workspace member omits `rust-version` or requires a newer
-    /// compiler than the root floor.
-    pub(crate) fn workspace_rust_version(&self) -> Result<String, EachError> {
+    /// Returns [`EachError`] if the root manifest cannot be read or parsed, or,
+    /// when a root declaration exists, if it is invalid or any workspace
+    /// member omits `rust-version` or requires a newer compiler than the root
+    /// floor. Returns `None` without validating member floors when the root
+    /// declaration is absent.
+    pub(crate) fn workspace_rust_version_if_declared(&self) -> Result<Option<String>, EachError> {
         let path = self.root_manifest_path.display().to_string();
         let text = std::fs::read_to_string(&self.root_manifest_path)
             .map_err(|error| WorkspaceManifestReadError::caused_by(path.clone(), error))?;
@@ -176,12 +190,9 @@ impl Workspace {
             }
             _ => None,
         };
-        let floor = workspace_floor.or(package_floor).ok_or_else(|| {
-            WorkspaceRustVersionError::new(
-                "the root manifest must declare `[workspace.package].rust-version`, or `[package].rust-version` for a single-package repository"
-                    .to_owned(),
-            )
-        })?;
+        let Some(floor) = workspace_floor.or(package_floor) else {
+            return Ok(None);
+        };
         let Some(floor) = floor.as_str() else {
             return Err(WorkspaceRustVersionError::new("the root Rust version must be a string".to_owned()).into());
         };
@@ -214,7 +225,7 @@ impl Workspace {
             }
         }
 
-        Ok(floor.to_owned())
+        Ok(Some(floor.to_owned()))
     }
 }
 
@@ -264,7 +275,6 @@ fn parse_rust_version(value: &str) -> Result<Version, String> {
 }
 
 // #[gamma::skip(all, reason = "replacing the configured command with its default makes integration tests traverse dependency metadata until the mutation-test budget expires; the exact argument-vector test covers this adapter")]
-#[mutants::skip] // The default-command replacement traverses dependency metadata until timeout; the exact argument-vector test covers this adapter.
 fn metadata_command(manifest_path: Option<&Path>) -> MetadataCommand {
     let mut command = MetadataCommand::new();
     command.no_deps();
@@ -272,10 +282,6 @@ fn metadata_command(manifest_path: Option<&Path>) -> MetadataCommand {
         command.manifest_path(path);
     }
     command
-}
-
-fn load_metadata(manifest_path: Option<&Path>) -> cargo_metadata::Result<Metadata> {
-    metadata_command(manifest_path).exec()
 }
 
 /// Parse a supported Cargo target-kind spelling.
@@ -292,15 +298,21 @@ pub(crate) fn parse_target_kind(kind: &str) -> Option<TargetKind> {
 mod tests {
     use std::fs;
 
+    use serde_json::{from_str, from_value, json};
+
     use super::*;
+    use crate::filter::PackagePredicate;
+    use crate::select::Selection;
 
     fn member(name: &str, manifest_path: PathBuf, rust_version: &str) -> Member {
         Member {
+            package_id: format!("metadata-id-{name}"),
             name: name.to_owned(),
             version: "0.1.0".to_owned(),
             rust_version: Some(rust_version.parse().expect("the test Rust version is semver")),
             manifest_path,
             publishable: true,
+            doctest: true,
             features: BTreeSet::new(),
             targets: Vec::new(),
             dependencies: BTreeSet::new(),
@@ -341,6 +353,56 @@ mod tests {
     }
 
     #[test]
+    fn metadata_doctest_capability_drives_filtering_and_composition() {
+        let metadata: Metadata =
+            from_str(include_str!("../tests/fixtures/doctest-metadata.json")).expect("checked-in metadata fixture is valid");
+        let targets = &metadata
+            .packages
+            .iter()
+            .find(|package| package.name.as_str() == "enabled-lib")
+            .unwrap()
+            .targets;
+        assert_eq!(targets.iter().map(|target| target.doctest).collect::<Vec<_>>(), [true, false]);
+        let workspace = Workspace::from_metadata(&metadata);
+
+        let capability = workspace
+            .members
+            .iter()
+            .map(|member| (member.name.as_str(), member.doctest))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            capability,
+            [
+                ("bin-only", false),
+                ("disabled-lib", false),
+                ("enabled-lib", true),
+                ("macros", true),
+                ("private-lib", true),
+            ]
+        );
+
+        let combined = PackagePredicate::parse("doctest and publishable").expect("combined filter");
+        let repeated = [
+            PackagePredicate::parse("doctest").expect("doctest filter"),
+            PackagePredicate::parse("publishable").expect("publishable filter"),
+        ];
+        let combined_names = workspace
+            .members
+            .iter()
+            .filter(|member| combined.matches(member))
+            .map(|member| member.name.as_str())
+            .collect::<Vec<_>>();
+        let repeated_names = workspace
+            .members
+            .iter()
+            .filter(|member| repeated.iter().all(|filter| filter.matches(member)))
+            .map(|member| member.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(combined_names, ["enabled-lib", "macros"]);
+        assert_eq!(repeated_names, combined_names);
+    }
+
+    #[test]
     fn parses_cargo_rust_version_forms() {
         assert_eq!(parse_rust_version("1.80").expect("minor form"), Version::new(1, 80, 0));
         assert_eq!(parse_rust_version("1.80.1").expect("patch form"), Version::new(1, 80, 1));
@@ -365,24 +427,39 @@ mod tests {
             Err("expected `major.minor` or `major.minor.patch`".to_owned())
         );
         assert_eq!(
+            parse_rust_version("1..2"),
+            Err("expected `major.minor` or `major.minor.patch`".to_owned())
+        );
+        assert_eq!(
+            parse_rust_version("1.a"),
+            Err("expected `major.minor` or `major.minor.patch`".to_owned())
+        );
+        assert_eq!(
+            parse_rust_version("1.a2"),
+            Err("expected `major.minor` or `major.minor.patch`".to_owned())
+        );
+        assert_eq!(
             parse_rust_version("1.080"),
             Err("numeric components must not contain leading zeroes".to_owned())
         );
+        parse_rust_version("1.18446744073709551616").expect_err("an overflowing component is invalid");
         assert_eq!(parse_rust_version("2.0"), Err("expected a Rust 1.x toolchain version".to_owned()));
     }
 
     #[test]
     #[cfg_attr(miri, ignore = "uses temporary filesystem manifests")]
-    fn root_package_floor_requires_the_root_to_be_the_only_member() {
+    fn root_package_floor_applies_only_when_the_root_is_the_sole_member() {
         let temp = tempfile::tempdir().expect("create temporary workspace");
         let root = temp.path().join("Cargo.toml");
         fs::write(&root, "[package]\nname = \"root\"\nversion = \"0.1.0\"\nrust-version = \"1.80\"\n")
             .expect("write root package manifest");
         let nested = member("nested", temp.path().join("nested/Cargo.toml"), "1.70.0");
-        let error = workspace(root, vec![nested])
-            .workspace_rust_version()
-            .expect_err("a nested sole member cannot use the root package floor");
-        assert!(error.to_string().contains("[workspace.package].rust-version"));
+        assert_eq!(
+            workspace(root, vec![nested])
+                .workspace_rust_version_if_declared()
+                .expect("the root package floor is not a workspace floor"),
+            None
+        );
     }
 
     #[test]
@@ -395,10 +472,31 @@ mod tests {
         for version in ["2.0.0", "1.70.0-beta", "1.70.0+build"] {
             let invalid = member("invalid", temp.path().join("invalid/Cargo.toml"), version);
             let error = workspace(root.clone(), vec![invalid])
-                .workspace_rust_version()
+                .workspace_rust_version_if_declared()
                 .expect_err("a non-Rust member version must fail");
             assert!(error.to_string().contains("invalid Rust version"), "{version}: {error}");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "uses temporary filesystem manifests")]
+    fn optional_workspace_rust_version_distinguishes_absence_from_invalid_configuration() {
+        let temp = tempfile::tempdir().expect("create temporary workspace");
+        let root = temp.path().join("Cargo.toml");
+        fs::write(&root, "[workspace]\n").expect("write workspace manifest without a floor");
+        let workspace = workspace(root.clone(), Vec::new());
+
+        assert_eq!(
+            workspace
+                .workspace_rust_version_if_declared()
+                .expect("an absent declaration is not invalid"),
+            None
+        );
+        fs::write(&root, "[workspace]\n[workspace.package]\nrust-version = 180\n").expect("write invalid workspace floor");
+        let error = workspace
+            .workspace_rust_version_if_declared()
+            .expect_err("an invalid declaration must not become absence");
+        assert!(error.to_string().contains("must be a string"));
     }
 
     #[test]
@@ -407,21 +505,21 @@ mod tests {
         let temp = tempfile::tempdir().expect("create temporary workspace");
         let missing = temp.path().join("missing.toml");
         let error = workspace(missing, Vec::new())
-            .workspace_rust_version()
+            .workspace_rust_version_if_declared()
             .expect_err("a missing root manifest must fail");
         assert!(error.to_string().contains("could not read workspace manifest"));
 
         let malformed = temp.path().join("malformed.toml");
         fs::write(&malformed, "[workspace").expect("write malformed root manifest");
         let error = workspace(malformed, Vec::new())
-            .workspace_rust_version()
+            .workspace_rust_version_if_declared()
             .expect_err("a malformed root manifest must fail");
         assert!(error.to_string().contains("could not parse workspace manifest"));
 
         let non_string = temp.path().join("non-string.toml");
         fs::write(&non_string, "[workspace]\n[workspace.package]\nrust-version = 180\n").expect("write non-string root floor");
         let error = workspace(non_string, Vec::new())
-            .workspace_rust_version()
+            .workspace_rust_version_if_declared()
             .expect_err("a non-string root floor must fail");
         assert!(error.to_string().contains("must be a string"));
     }
@@ -442,6 +540,51 @@ mod tests {
                 &manifest.to_string_lossy(),
             ]
         );
+        assert_eq!(
+            metadata_command(None).cargo_command().get_args().collect::<Vec<_>>(),
+            ["metadata", "--format-version", "1", "--no-deps"]
+        );
+    }
+
+    #[test]
+    fn selectors_do_not_parse_legacy_or_modern_metadata_ids() {
+        let mut fixture: Value = from_str(include_str!("../tests/fixtures/doctest-metadata.json")).expect("metadata fixture");
+        let path = PathBuf::from(if cfg!(windows) { r"C:\checkouts" } else { "/checkouts" })
+            .join("checkout with spaces")
+            .join("enabled-lib")
+            .join("Cargo.toml");
+        let packages = fixture["packages"].as_array_mut().expect("packages array");
+        let original_id = packages[0]["id"].clone();
+        packages[0]["manifest_path"] = json!(path);
+        let mut registry = packages[0].clone();
+        registry["id"] = json!("registry+https://github.com/rust-lang/crates.io-index#enabled-lib@0.1.0");
+        registry["source"] = json!("registry+https://github.com/rust-lang/crates.io-index");
+        packages.push(registry);
+        for id in [
+            "enabled-lib 0.1.0 (path+file:///old/checkout)",
+            "path+file:///old/checkout#enabled-lib@0.1.0",
+            "opaque future metadata ID",
+        ] {
+            let mut value = fixture.clone();
+            value["packages"][0]["id"] = json!(id);
+            for field in ["workspace_members", "workspace_default_members"] {
+                for entry in value[field].as_array_mut().expect("member IDs") {
+                    if *entry == original_id {
+                        *entry = json!(id);
+                    }
+                }
+            }
+            let metadata: Metadata = from_value(value.clone()).expect("metadata");
+            let workspace = Workspace::from_metadata(&metadata);
+            let selected = Selection {
+                packages: vec!["enabled-lib@0.1.0".to_owned()],
+                ..Default::default()
+            };
+            let members = selected.resolve(&workspace).expect("workspace-only selection");
+            assert_eq!(members.len(), 1);
+            assert_eq!(members[0].manifest_path, path);
+            assert_eq!(members[0].cargo_spec(), id);
+        }
     }
 
     #[test]

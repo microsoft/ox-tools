@@ -1,7 +1,13 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use core::num::NonZeroUsize;
 use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use std::env::{current_dir, var_os};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, id};
 
 use compact_str::CompactString;
 use syn::parse_file;
@@ -16,12 +22,281 @@ use crate::schema::{AssignedMutant, Ordinal, instrument, instrument_with_guards}
 fn candidates(source: &str, ops: &str) -> Vec<Candidate> {
     let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
     let selection = Selection::parse(ops).unwrap();
+    let defaults = Defaults::of(&file.ast);
 
-    collect(&file, &selection)
+    collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
+}
+
+#[test]
+fn doc_heavy_attributes_preserve_the_collected_population() {
+    let plain = "fn f(value: u8) -> u8 { value + 7 }";
+    let documented = format!("{}{}", "/// a line of documentation\n".repeat(256), plain);
+    let selection = Selection::parse("arith,expr,fn_value").unwrap();
+    let cfg = CfgSet::parse("").with_test();
+    let definitions = |source: &str| {
+        let file = SourceFile::parse("fixture.rs", source.to_owned()).unwrap();
+        let candidates = collect_with(&file, &selection, &cfg, &Defaults::of_in(&file.ast, &cfg));
+        into_definitions(&file, candidates)
+            .into_iter()
+            .map(|definition| {
+                (
+                    definition.id,
+                    definition.mutator,
+                    definition.replacement,
+                    definition.site.original.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = definitions(plain);
+    assert!(!expected.is_empty(), "the fixture must produce mutant definitions: {expected:?}");
+    assert_eq!(definitions(&documented), expected);
+}
+
+#[test]
+fn spine_extents_preserve_mutant_ids_and_ranges_over_nested_corpus() {
+    let binary = format!("fn f(a: i32) -> i32 {{ {} }}", vec!["a"; 64].join(" + "));
+    let nested = format!("fn f(a: i32) -> i32 {{ {}a{} }}", "(".repeat(24), ")".repeat(24));
+    let loops = format!(
+        "fn f(a: i32) {{ {} }}",
+        "while a > 0 { for i in 0..a { if i > 0 { continue; } } }".repeat(24)
+    );
+    // Fixed fingerprints retain the legacy IDs, ranges, and replacement text without an alternate collector mode.
+    let expected = [
+        "5249e30ab4d0704aa6818c688707002d83ff950af6e254623e91032d7bf4718b",
+        "ff550bae87dd06c52a33dad9e01f900e48bd7e15e76123fe92b0379549c415aa",
+        "b71b419f740a6bbd7b7c830fd16c9a7c97b32fd99fc05083b1f78b6286c9a00d",
+        "d7b7d328e4620651293f5bc55e60930770eb9a1e42cd005c70b50eefa28758cf",
+    ];
+    for (source, expected) in [binary.as_str(), nested.as_str(), loops.as_str(), EVERY_FAMILY_FIXTURE]
+        .into_iter()
+        .zip(expected)
+    {
+        let file = SourceFile::parse("fixture.rs", source.to_owned()).unwrap();
+        let selection = Selection::parse("all").unwrap();
+        let optimized = into_definitions(&file, collect(&file, &selection))
+            .into_iter()
+            .map(|definition| (definition.id.clone(), definition.span().clone(), definition.replacement))
+            .collect::<Vec<_>>();
+        assert!(!optimized.is_empty(), "{source}");
+        assert_eq!(
+            blake3::hash(format!("{optimized:?}").as_bytes()).to_hex().as_str(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn prepared_schema_syntax_preserves_exact_nested_and_identifier_heavy_output() {
+    let mut body = "if flag { match value { 0 => 1, _ => 2 } } else { 3 } + 7".to_owned();
+    for _ in 0..8 {
+        body = format!("if flag {{ ({body}) }} else {{ match value {{ 0 => 4, _ => 5 }} }} + 9");
+    }
+    // These fingerprints pin the complete legacy-rendered source and guard mappings for each fixed input.
+    let expected = [
+        "3b301fe290e7495679368c6dd0dfbd9e1c6dbf406b67aace78ff3a0e37f303e7",
+        "b49d9fa610c176771952378e5fed48965f8acff0649fc6e3bd06d75894f3e759",
+        "1a419f3f9186be9000e60fb52c69c58c2040cf53c763e058601d9774f7453d99",
+    ];
+    for (source, expected) in [
+        format!("fn f(flag: bool, value: u8) -> u8 {{ ({body}) }}"),
+        "fn f(if_value: u8, match_value: u8, for_value: u8, loop_value: u8) -> u8 { if_value + match_value + for_value + loop_value }"
+            .to_owned(),
+        "fn f(flag: bool) -> impl Iterator<Item = u8> { if flag { return 0..7; } 0..9 }".to_owned(),
+    ]
+    .into_iter()
+    .zip(expected)
+    {
+        let file = SourceFile::parse("fixture.rs", source).unwrap();
+        let definitions = into_definitions(
+            &file,
+            collect(
+                &file,
+                &Selection::parse("cond.negate,arith,range,fn_value.empty_collection").unwrap(),
+            ),
+        );
+        assert!(!definitions.is_empty());
+        let assigned = definitions
+            .iter()
+            .enumerate()
+            .map(|(index, definition)| AssignedMutant::new(Ordinal::new(u32::try_from(index + 1).unwrap()), definition))
+            .collect::<Vec<_>>();
+        let prepared = instrument_with_guards(file.text(), &assigned).unwrap();
+        assert_eq!(blake3::hash(format!("{prepared:?}").as_bytes()).to_hex().as_str(), expected);
+        syn::parse_file(&prepared.0).unwrap();
+    }
+}
+
+#[test]
+fn nested_local_generic_collections_preserve_proven_defaults() {
+    let source = "#[derive(Default)] struct Vec<T>(T);
+        fn f() -> Vec<Vec<u8>> { original() }";
+    let found = candidates(source, "fn_value.empty_collection");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "Default::default()");
+    assert_eq!(found[0].confidence, Confidence::Proven);
+}
+
+#[test]
+fn incomplete_indexes_do_not_supply_local_generic_collection_defaults() {
+    let source = "#[derive(Default)] struct Vec<T>(T);
+        fn f() -> Vec<u8> { Vec(7) }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let defaults = Defaults::optimistic_of_in(&file.ast, &CfgSet::unconditional());
+    let found = collect_with(
+        &file,
+        &Selection::parse("fn_value.empty_collection").unwrap(),
+        &CfgSet::unconditional(),
+        &defaults,
+    );
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn incomplete_indexes_do_not_supply_local_generic_map_defaults() {
+    let source = "#[derive(Default)] struct HashMap<K, V>((K, V));
+        fn f() -> HashMap<u8, u8> { HashMap((7, 8)) }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let defaults = Defaults::optimistic_of_in(&file.ast, &CfgSet::unconditional());
+    let found = collect_with(
+        &file,
+        &Selection::parse("fn_value.empty_collection").unwrap(),
+        &CfgSet::unconditional(),
+        &defaults,
+    );
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn shadowed_nonzero_types_do_not_claim_standard_constructor_provenance() {
+    let found = candidates("struct NonZeroU8; fn f() -> NonZeroU8 { NonZeroU8 }", "fn_value.one,fn_value.two");
+
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|candidate| candidate.confidence == Confidence::Optimistic));
+
+    let standard = candidates(
+        "fn f() -> core::num::NonZeroU8 { core::num::NonZeroU8::new(3).unwrap() }",
+        "fn_value.one,fn_value.two",
+    );
+    assert_eq!(standard.len(), 2, "{standard:?}");
+    assert!(standard.iter().all(|candidate| candidate.confidence == Confidence::Proven));
 }
 
 fn mutators(source: &str, ops: &str) -> Vec<&'static str> {
     candidates(source, ops).into_iter().map(|c| c.mutator).collect()
+}
+
+struct CompileFixtureDir(PathBuf);
+
+impl CompileFixtureDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+        let current = current_dir().expect("the test process has a current directory");
+        let target = var_os("CARGO_TARGET_DIR").map_or_else(
+            || current.join("target"),
+            |configured| {
+                let configured = PathBuf::from(configured);
+                if configured.is_absolute() {
+                    configured
+                } else {
+                    current.join(configured)
+                }
+            },
+        );
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let directory = target
+            .join("cargo-gamma-engine-compile-fixtures")
+            .join(format!("{}-{sequence}", id()));
+        fs::create_dir_all(&directory).expect("the fixture output directory can be created");
+
+        Self(directory)
+    }
+}
+
+impl Drop for CompileFixtureDir {
+    fn drop(&mut self) {
+        let _removed = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn compile_fixture(directory: &Path, rustc: &std::ffi::OsStr, stem: &str, source: &str) -> Output {
+    let input = directory.join(format!("{stem}.rs"));
+    let output = directory.join(format!("{stem}.rmeta"));
+    fs::write(&input, source).expect("the compile fixture can be written");
+    let result = Command::new(rustc)
+        .arg("--crate-type=lib")
+        // Keep this aligned with `workspace.package.edition`; this helper invokes rustc directly
+        // instead of inheriting Cargo's package settings.
+        .arg("--edition=2024")
+        .arg("--emit=metadata")
+        .arg("-o")
+        .arg(&output)
+        .arg(&input)
+        .output()
+        .expect("rustc can be launched for a compile fixture");
+    let _removed = fs::remove_file(&input);
+    let _removed = fs::remove_file(&output);
+
+    result
+}
+
+fn assert_candidates_compile(source: &str, ops: &str, expected_count: NonZeroUsize) {
+    let directory = CompileFixtureDir::new();
+    let rustc = var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let fixtures: Vec<_> = candidates(source, ops)
+        .into_iter()
+        .filter(|candidate| {
+            // Direct replacement cannot validate the later schema wrapper that makes the two
+            // iterator branch types agree; dedicated instrumentation tests exercise `IterBlock`.
+            candidate.shape != Shape::IterBlock
+        })
+        .map(|candidate| {
+            let replacement = match candidate.shape {
+                Shape::Block => format!("{{ {} }}", candidate.replacement),
+                _ => candidate.replacement.to_string(),
+            };
+            let mut mutated = source.to_owned();
+            mutated.replace_range(candidate.span.clone(), &replacement);
+            (candidate, mutated)
+        })
+        .collect();
+    assert_eq!(
+        fixtures.len(),
+        expected_count.get(),
+        "compile fixture selection {ops:?} changed population"
+    );
+
+    let batch = fixtures
+        .iter()
+        .enumerate()
+        .map(|(index, (_candidate, mutated))| format!("mod candidate_{index} {{ {mutated} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let batch_result = compile_fixture(&directory.0, &rustc, "batch", &batch);
+    if batch_result.status.success() {
+        return;
+    }
+
+    for (index, (candidate, mutated)) in fixtures.iter().enumerate() {
+        let result = compile_fixture(&directory.0, &rustc, &format!("candidate-{index}"), mutated);
+        assert!(
+            result.status.success(),
+            "{} => {}\n{}",
+            candidate.mutator,
+            candidate.replacement,
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    panic!(
+        "batched candidate fixture failed although every isolated candidate compiled:\n{}",
+        String::from_utf8_lossy(&batch_result.stderr)
+    );
 }
 
 #[test]
@@ -142,12 +417,47 @@ fn occurrence_counts_sites_instead_of_replacements() {
 
     for candidate in &mut second {
         candidate.span = candidate.span.start + item.len() + 1..candidate.span.end + item.len() + 1;
+        candidate.identity_occurrence = None;
     }
 
     let mutants = into_definitions(&file, first.into_iter().chain(second).collect());
     let occurrences: Vec<u32> = mutants.iter().map(|mutant| mutant.occurrence).collect();
 
     assert_eq!(occurrences, vec![0, 0, 1, 1]);
+}
+
+#[test]
+fn reserved_occurrences_are_preloaded_before_manual_fallbacks() {
+    let item = "fn f() -> Result<i32, MyError> { Ok(1) }";
+    let source = format!("{item}\n{item}");
+    let file = SourceFile::parse("test.rs", source).unwrap();
+    let reserved = with_errors(item, &["MyError::Io", "MyError::Eof"]);
+    let mut manual = reserved.clone();
+    for candidate in &mut manual {
+        candidate.span = candidate.span.start + item.len() + 1..candidate.span.end + item.len() + 1;
+        candidate.identity_occurrence = None;
+    }
+
+    let mutants = into_definitions(&file, manual.into_iter().chain(reserved).collect());
+    let occurrences = mutants.iter().map(|mutant| mutant.occurrence).collect::<Vec<_>>();
+    let ids = mutants.iter().map(|mutant| &mutant.id).collect::<crate::HashSet<_>>();
+
+    assert_eq!(occurrences, vec![1, 1, 0, 0]);
+    assert_eq!(ids.len(), mutants.len());
+}
+
+#[test]
+fn reserved_occurrences_follow_source_order_through_nested_calls() {
+    let source = "fn f(n: u8) -> u8 { u8::from(n).max(n) }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let found = candidates(source, "expr.increment")
+        .into_iter()
+        .filter(|candidate| &source[candidate.span.clone()] == "n")
+        .collect();
+    let mutants = into_definitions(&file, found);
+    let occurrences = mutants.iter().map(|mutant| mutant.occurrence).collect::<Vec<_>>();
+
+    assert_eq!(occurrences, vec![0, 1]);
 }
 
 /// The cached per-span normalized text must produce exactly the identity a fresh, uncached
@@ -288,7 +598,11 @@ const OPERATOR_ORACLE: &[OperatorCase] = &[
     (
         "fn f(a: i32, b: i32) -> i32 { a % b }",
         "arith",
-        &[("arith.rem_to_div", "(a) / (b)"), ("arith.rem_to_mul", "(a) * (b)")],
+        &[
+            ("arith.rem_to_div", "(a) / (b)"),
+            ("arith.rem_to_mul", "(a) * (b)"),
+            ("arith.rem_to_add", "(a) + (b)"),
+        ],
     ),
     (
         "fn f(a: i32, b: i32) -> i32 { a & b }",
@@ -318,17 +632,25 @@ const OPERATOR_ORACLE: &[OperatorCase] = &[
     (
         "fn f(x: bool, y: bool) -> bool { x && y }",
         "logical",
-        &[("logical.and_to_or", "(x) || (y)")],
+        &[
+            ("logical.and_to_or", "(x) || (y)"),
+            ("logical.and_remove_left", "(y)"),
+            ("logical.and_remove_right", "(x)"),
+        ],
     ),
     (
         "fn f(x: bool, y: bool) -> bool { x || y }",
         "logical",
-        &[("logical.or_to_and", "(x) && (y)")],
+        &[
+            ("logical.or_to_and", "(x) && (y)"),
+            ("logical.or_remove_left", "(y)"),
+            ("logical.or_remove_right", "(x)"),
+        ],
     ),
     (
         "fn f(a: &mut i32, b: i32) { *a += b; }",
         "assign",
-        &[("assign.add_to_sub", "*a -= (b)")],
+        &[("assign.add_to_sub", "*a -= (b)"), ("assign.add_to_mul", "*a *= (b)")],
     ),
     (
         "fn f(a: &mut i32, b: i32) { *a -= b; }",
@@ -412,12 +734,12 @@ fn the_operator_oracle_covers_every_replacement_the_tables_offer() {
     let pairs: usize = OPERATOR_ORACLE.iter().map(|(_, _, expected)| expected.len()).sum();
 
     assert_eq!(OPERATOR_ORACLE.len(), 28, "one row per binary and compound-assignment operator");
-    assert_eq!(pairs, 38, "one assertion per `binary_replacements` entry");
+    assert_eq!(pairs, 44, "one assertion per operator substitution");
 }
 
 #[test]
 fn unselected_mutators_produce_nothing() {
-    assert!(mutators("fn f(a: i32, b: i32) -> bool { a < b }", "arith").is_empty());
+    assert_eq!(mutators("fn f(a: i32, b: i32) -> bool { a < b }", "arith").len(), 0);
 }
 
 #[test]
@@ -843,21 +1165,21 @@ fn an_ok_is_not_flipped_to_an_error_the_signature_cannot_default() {
 }
 
 #[test]
-fn an_ok_is_still_flipped_when_the_error_type_is_the_workspace_s_own() {
+fn an_ok_is_not_flipped_without_positive_workspace_default_evidence() {
     let found = mutators("fn f() -> Result<u8, crate::Error> { Ok(1) }", "result");
 
-    assert!(found.contains(&"result.ok_to_err"), "{found:?}");
+    assert!(!found.contains(&"result.ok_to_err"), "{found:?}");
 }
 
 #[test]
-fn an_ok_inside_an_aliased_result_stays_optimistic() {
+fn an_ok_inside_an_unresolved_result_alias_is_withheld() {
     let found = mutators("fn f() -> Result<u8> { Ok(1) }", "result");
 
-    assert!(found.contains(&"result.ok_to_err"), "{found:?}");
+    assert!(!found.contains(&"result.ok_to_err"), "{found:?}");
 }
 
 #[test]
-fn a_workspace_error_type_is_still_given_a_default() {
+fn a_workspace_error_type_needs_positive_default_evidence() {
     for source in [
         "fn f() -> Result<u8, crate::Error> { todo!() }",
         "fn f() -> Result<u8, super::Error> { todo!() }",
@@ -866,7 +1188,7 @@ fn a_workspace_error_type_is_still_given_a_default() {
         let found = candidates(source, "fn_value");
         let texts: Vec<&str> = found.iter().map(|c| c.replacement.as_str()).collect();
 
-        assert!(texts.contains(&"Err(Default::default())"), "{source}: {texts:?}");
+        assert!(!texts.contains(&"Err(Default::default())"), "{source}: {texts:?}");
     }
 }
 
@@ -951,6 +1273,33 @@ fn an_unsuffixed_zero_in_a_written_unsigned_context_is_not_decremented() {
 }
 
 #[test]
+fn an_unsuffixed_zero_in_a_standard_unsigned_constructor_is_not_decremented() {
+    for source in [
+        "fn f() { std::time::Duration::from_secs(0); }",
+        "use core::time::Duration; fn f() { Duration::new(0, 0); }",
+        "use std::num::NonZeroU32; fn f() { NonZeroU32::new(0); }",
+        "fn f() { core::sync::atomic::AtomicUsize::new(0); }",
+        "fn f() { char::from_u32(0); }",
+    ] {
+        let found = candidates(source, "literal.int_decrement");
+
+        assert!(found.iter().all(|candidate| candidate.replacement != "-1"), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn an_unknown_same_named_constructor_keeps_its_zero_decrement() {
+    let source = "use crate::time::Duration; fn f() { Duration::from_secs(0); }";
+    let found = candidates(source, "literal.int_decrement");
+
+    assert_eq!(
+        found.iter().filter(|candidate| candidate.replacement == "-1").count(),
+        1,
+        "{found:?}"
+    );
+}
+
+#[test]
 fn zero_decrement_is_preserved_for_signed_and_unknown_contexts() {
     for source in [
         "fn f() -> i32 { 0 }",
@@ -966,6 +1315,1345 @@ fn zero_decrement_is_preserved_for_signed_and_unknown_contexts() {
             "{source}: {found:?}"
         );
     }
+}
+
+#[test]
+fn default_selection_keeps_proven_signed_zero_decrements_and_withholds_unknown_ones() {
+    let signed = SourceFile::parse("test.rs", "fn f() -> i32 { 0 }".to_owned()).unwrap();
+    let unknown = SourceFile::parse("test.rs", "fn f() { unknown(0); }".to_owned()).unwrap();
+    let selection = Selection::default_preset();
+
+    let signed = collect(&signed, &selection);
+    let unknown = collect(&unknown, &selection);
+
+    assert!(
+        signed
+            .iter()
+            .any(|candidate| candidate.mutator == "literal.int_decrement" && candidate.confidence == Confidence::Proven)
+    );
+    assert!(
+        unknown
+            .iter()
+            .all(|candidate| candidate.mutator != "literal.int_decrement" || candidate.replacement != "-1")
+    );
+}
+
+#[test]
+fn confidence_filtering_does_not_reassign_common_mutant_ids() {
+    let source = "fn f() { external(0); let n: i32 = 0; consume(n); }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let defaults = into_definitions(&file, collect(&file, &Selection::default_preset()));
+    let explicit = into_definitions(&file, collect(&file, &Selection::parse("literal.int_decrement").unwrap()));
+    let common = defaults
+        .iter()
+        .find(|mutant| mutant.mutator.as_ref() == "literal.int_decrement")
+        .expect("the proven decrement remains in the default population");
+    let explicit_common = explicit
+        .iter()
+        .find(|mutant| mutant.site.span == common.site.span)
+        .expect("the explicit population contains the common site");
+
+    assert_eq!(explicit.len(), 2, "{explicit:?}");
+    assert_eq!(common.occurrence, 1);
+    assert_eq!(common.id, explicit_common.id);
+}
+
+#[test]
+fn explicit_selection_restores_unknown_zero_decrements_as_optimistic() {
+    let found = candidates("fn f() { unknown(0); }", "literal.int_decrement");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn unresolved_default_returns_are_withheld_under_default_and_explicit_selection() {
+    let file = SourceFile::parse("test.rs", "fn f() -> dependency::Value { original() }".to_owned()).unwrap();
+    let default_candidates = collect(&file, &Selection::default_preset());
+    let explicit_candidates = collect(&file, &Selection::parse("fn_value.default").unwrap());
+
+    assert!(default_candidates.is_empty(), "{default_candidates:?}");
+    assert!(explicit_candidates.is_empty(), "{explicit_candidates:?}");
+}
+
+#[test]
+fn explicitly_stated_defaults_do_not_require_generated_default_evidence() {
+    let found = candidates(
+        "#[gamma::value(Default::default())] fn f() -> dependency::Value { original() }",
+        "fn_value",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].mutator, "fn_value.stated");
+    assert_eq!(found[0].replacement, "Default::default()");
+    assert_eq!(found[0].confidence, Confidence::Explicit);
+}
+
+#[test]
+fn foreign_type_does_not_borrow_same_named_local_default_evidence() {
+    let file = SourceFile::parse("test.rs", "struct Value;\nfn f() -> dependency::Value { original() }".to_owned()).unwrap();
+    let found = collect(&file, &Selection::parse("fn_value.default").unwrap());
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn ambiguous_numeric_use_is_optional_and_classified_as_optimistic() {
+    let source = "fn f(mut suggestions: Suggestions, normalized: Names) {
+        for (requested_name, best) in &mut suggestions {
+            consume((&normalized[requested_name], best));
+        }
+    }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let default_candidates = collect(&file, &Selection::default_preset());
+    let explicit_candidates = collect(&file, &Selection::parse("expr.increment,expr.decrement").unwrap());
+
+    assert!(
+        default_candidates
+            .iter()
+            .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement")),
+        "{default_candidates:?}"
+    );
+    assert_eq!(explicit_candidates.len(), 2, "{explicit_candidates:?}");
+    assert!(
+        explicit_candidates
+            .iter()
+            .all(|candidate| candidate.confidence == Confidence::Optimistic)
+    );
+}
+
+#[test]
+fn numeric_associated_calls_require_primitive_path_provenance() {
+    let source = "
+        mod custom { pub struct u32; impl u32 { fn from<T>(value: T) -> Self { original() } } }
+        fn f(value: Unknown) {
+            consume(custom::u32::from(value));
+            consume(std::primitive::u32::from(value));
+        }
+    ";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let default_candidates = collect(&file, &Selection::default_preset());
+    let explicit_candidates = collect(&file, &Selection::parse("expr.increment,expr.decrement").unwrap());
+
+    let numeric = |candidate: &&Candidate| matches!(candidate.mutator, "expr.increment" | "expr.decrement");
+    let default_numeric = default_candidates.iter().filter(numeric).collect::<Vec<_>>();
+    let explicit_numeric = explicit_candidates.iter().filter(numeric).collect::<Vec<_>>();
+
+    assert_eq!(default_numeric.len(), 2, "{default_numeric:?}");
+    assert!(
+        default_numeric.iter().all(|candidate| {
+            &source[candidate.span.clone()] == "std::primitive::u32::from(value)" && candidate.confidence == Confidence::Proven
+        }),
+        "{default_numeric:?}"
+    );
+    assert_eq!(explicit_numeric.len(), 4, "{explicit_numeric:?}");
+    assert!(
+        explicit_numeric.iter().all(|candidate| {
+            let original = &source[candidate.span.clone()];
+            candidate.confidence
+                == if original == "std::primitive::u32::from(value)" {
+                    Confidence::Proven
+                } else {
+                    Confidence::Optimistic
+                }
+        }),
+        "{explicit_numeric:?}"
+    );
+}
+
+#[test]
+fn numeric_associated_functions_and_nonzero_constants_are_optional() {
+    for source in [
+        "fn f() { consume(i64::cast_unsigned); }",
+        "fn f() { consume(std::num::NonZeroU32::MAX); }",
+        "use std::num::*; fn f() { consume(NonZeroU32::MAX); }",
+    ] {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        let default_candidates = collect(&file, &Selection::default_preset());
+        let explicit_candidates = collect(&file, &Selection::parse("expr.increment,expr.decrement").unwrap());
+
+        assert!(
+            default_candidates
+                .iter()
+                .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement")),
+            "{source}: {default_candidates:?}"
+        );
+        assert_eq!(explicit_candidates.len(), 2, "{source}: {explicit_candidates:?}");
+        assert!(
+            explicit_candidates
+                .iter()
+                .all(|candidate| candidate.confidence == Confidence::Optimistic),
+            "{source}: {explicit_candidates:?}"
+        );
+    }
+}
+
+#[test]
+fn filter_removal_requires_positive_iterator_evidence_by_default() {
+    let source = "fn f(value: Unknown) -> Unknown { value.filter(|item| keep(item)) }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let default_candidates = collect(&file, &Selection::default_preset());
+    let explicit_candidates = collect(&file, &Selection::parse("iter.remove_filter").unwrap());
+
+    assert!(
+        default_candidates.iter().all(|candidate| candidate.mutator != "iter.remove_filter"),
+        "{default_candidates:?}"
+    );
+    assert_eq!(explicit_candidates.len(), 1, "{explicit_candidates:?}");
+    assert_eq!(explicit_candidates[0].confidence, Confidence::Optimistic);
+
+    let proven = SourceFile::parse(
+        "test.rs",
+        "fn f(value: impl Iterator<Item = u8>) -> impl Iterator<Item = u8> { value.filter(|item| *item > 0) }".to_owned(),
+    )
+    .unwrap();
+    let proven_candidates = collect(&proven, &Selection::default_preset());
+
+    assert!(
+        proven_candidates
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{proven_candidates:?}"
+    );
+}
+
+#[test]
+fn generic_standard_iterator_bounds_prove_filter_removal() {
+    for source in [
+        "fn f<T: std::iter::Iterator<Item = u8>>(value: T) { value.filter(keep); }",
+        "fn f<T>(value: T) where T: core::iter::Iterator<Item = u8> { value.filter(keep); }",
+        "mod std {} fn f(value: impl ::std::iter::Iterator<Item = u8>) { value.filter(keep); }",
+    ] {
+        let found = candidates(source, "@default");
+        assert!(
+            found
+                .iter()
+                .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+            "{source}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_functions_do_not_inherit_function_iterator_bounds() {
+    let source = "
+        trait Custom {
+            fn filter(self, predicate: fn(u8) -> bool);
+        }
+        fn outer<T: std::iter::Iterator<Item = u8>>() {
+            fn inner<T: Custom>(value: T) {
+                value.filter(keep);
+            }
+        }
+    ";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn shadowed_and_wildcard_iterator_traits_remain_optimistic() {
+    for source in [
+        "trait Iterator: Sized { fn filter(self, predicate: fn(u8) -> bool) -> bool; }
+         fn f(value: impl Iterator) -> bool { value.filter(keep) }",
+        "use dependency::*; fn f(value: impl Iterator) { value.filter(keep); }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| candidate.mutator != "iter.remove_filter"),
+            "{source}"
+        );
+        let explicit = candidates(source, "iter.remove_filter");
+        assert_eq!(explicit.len(), 1, "{source}: {explicit:?}");
+        assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        let defaults = Defaults::of(&file.ast);
+        let fused = check_stated_and_collect_with(&file, &Selection::default_preset(), &CfgSet::unconditional(), &defaults)
+            .expect("the iterator fixture has no stated-value fault");
+        assert!(fused.iter().all(|candidate| candidate.mutator != "iter.remove_filter"));
+    }
+}
+
+#[test]
+fn wildcard_imports_do_not_leak_into_sibling_modules() {
+    let source = "
+        mod noisy {
+            use dependency::*;
+        }
+        mod target {
+            fn f(value: impl Iterator<Item = u8>) {
+                value.filter(keep);
+            }
+        }
+    ";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn block_local_imports_do_not_leak_into_sibling_functions() {
+    let source = "
+        mod other { pub trait Iterator {} }
+        fn unrelated() { use crate::other::Iterator; }
+        fn target(value: impl Iterator<Item = u8>) {
+            value.filter(keep);
+        }
+    ";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn child_shadows_do_not_reinterpret_inherited_imports() {
+    let source = "
+        use std::vec::Vec;
+        fn target(values: Vec<u8>) {
+            mod std {}
+            values.iter().filter(keep);
+        }
+    ";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn body_import_shadows_do_not_reinterpret_parameter_types() {
+    let source = "
+        use std::vec::Vec;
+        mod other { pub struct Other; }
+        fn target(values: Vec<u8>) {
+            use crate::other::Other as Vec;
+            values.iter().filter(keep);
+        }
+    ";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn root_imports_do_not_override_child_module_shadows() {
+    let source = "
+        use std::vec::Vec;
+        mod child {
+            struct Vec<T>(T);
+            fn make() -> Vec<bool> {
+                Vec(true)
+            }
+        }
+    ";
+    let found = candidates(source, "fn_value");
+    let child = found
+        .iter()
+        .filter(|candidate| candidate.item_path.as_ref() == "child::make")
+        .collect::<Vec<_>>();
+
+    assert!(!child.is_empty(), "{found:?}");
+    assert!(
+        child.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+        "{found:?}"
+    );
+    assert!(child.iter().all(|candidate| candidate.replacement != "Vec::new()"), "{found:?}");
+}
+
+#[test]
+fn unresolved_iterator_adapter_chains_remain_optimistic() {
+    let source = "fn f(value: Unknown) -> Unknown { value.filter(keep).filter(keep) }";
+    let default_candidates = candidates(source, "@default");
+    let explicit_candidates = candidates(source, "iter.remove_filter");
+
+    assert!(
+        default_candidates.iter().all(|candidate| candidate.mutator != "iter.remove_filter"),
+        "{default_candidates:?}"
+    );
+    assert_eq!(explicit_candidates.len(), 2, "{explicit_candidates:?}");
+    assert!(
+        explicit_candidates
+            .iter()
+            .all(|candidate| candidate.confidence == Confidence::Optimistic),
+        "{explicit_candidates:?}"
+    );
+
+    let proven = candidates(
+        "fn f(values: Vec<u8>, other: impl Iterator<Item = u8>) {
+            values.iter().rev().take(1).skip(1).chain(values.iter()).zip(values.iter()).cloned().copied().by_ref().filter(keep).filter(keep);
+            std::iter::empty::<u8>().filter(keep);
+            std::iter::once(1u8).filter(keep);
+            core::iter::empty::<u8>().filter(keep);
+            core::iter::once(1u8).filter(keep);
+            other.filter(keep);
+        }",
+        "@default",
+    );
+    assert_eq!(
+        proven.iter().filter(|candidate| candidate.mutator == "iter.remove_filter").count(),
+        7,
+        "{proven:?}"
+    );
+}
+
+#[test]
+fn primitive_arithmetic_expressions_are_proven_in_default_selection() {
+    let found = candidates(
+        "fn sink<T>(_: T) {} fn f(a: i32, b: i32, x: f32, y: f32) { sink(a * b); sink(x / y); }",
+        "@default",
+    );
+    let perturbations = found
+        .iter()
+        .filter(|candidate| matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(perturbations.len(), 4, "{found:?}");
+    assert!(
+        perturbations.iter().all(|candidate| candidate.confidence == Confidence::Proven),
+        "{perturbations:?}"
+    );
+    assert!(
+        perturbations.iter().any(|candidate| candidate.replacement.contains("1.0")),
+        "{perturbations:?}"
+    );
+}
+
+#[test]
+fn primitive_methods_on_references_retain_numeric_evidence() {
+    let source = "fn f(value: &f64) { consume(value.sqrt()); }";
+    let found = candidates(source, "@default");
+    let perturbations = found
+        .iter()
+        .filter(|candidate| matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+        .collect::<Vec<_>>();
+
+    assert_eq!(perturbations.len(), 2, "{found:?}");
+    assert!(
+        perturbations
+            .iter()
+            .all(|candidate| candidate.confidence == Confidence::Proven && candidate.replacement.contains("1.0")),
+        "{perturbations:?}"
+    );
+}
+
+#[test]
+fn numeric_confidence_requires_resolved_field_ownership() {
+    let source = "struct Record { count: usize } fn f(record: Record, mystery: Mystery) {
+            consume(usize::from(1u8));
+            consume(record.count);
+            consume(mystery.value);
+            let _ = (&mystery).value + 1;
+        }";
+    let found = candidates(source, "expr.increment,expr.decrement");
+    let original = |candidate: &&Candidate| &source[candidate.span.clone()];
+    let observed = |needle: &str| {
+        let mut values = found
+            .iter()
+            .filter(|candidate| original(candidate) == needle)
+            .map(|candidate| (candidate.span.clone(), candidate.mutator, candidate.confidence))
+            .collect::<Vec<_>>();
+        values.sort_by_key(|(span, mutator, _)| (span.start, span.end, *mutator));
+        values
+    };
+    let expected = |needle: &str, confidence| {
+        let mut values = source
+            .match_indices(needle)
+            .flat_map(|(start, matched)| {
+                ["expr.increment", "expr.decrement"].map(move |mutator| (start..start + matched.len(), mutator, confidence))
+            })
+            .collect::<Vec<_>>();
+        values.sort_by_key(|(span, mutator, _)| (span.start, span.end, *mutator));
+        values
+    };
+
+    assert_eq!(observed("usize::from(1u8)"), expected("usize::from(1u8)", Confidence::Proven));
+    assert_eq!(observed("record.count"), expected("record.count", Confidence::Optimistic));
+    assert_eq!(observed("mystery.value"), expected("mystery.value", Confidence::Optimistic));
+}
+
+#[test]
+fn signed_aliases_prove_zero_decrements() {
+    let found = candidates(
+        "type Signed = i32; fn returned() -> Signed { 0 } fn local() { let value: Signed = 0; consume(value); }",
+        "@default",
+    );
+    let decrements = found
+        .iter()
+        .filter(|candidate| candidate.mutator == "literal.int_decrement" && candidate.replacement == "-1")
+        .collect::<Vec<_>>();
+
+    assert_eq!(decrements.len(), 2, "{found:?}");
+    assert!(decrements.iter().all(|candidate| candidate.confidence == Confidence::Proven));
+}
+
+#[test]
+fn inherited_primitive_aliases_ignore_later_type_shadows() {
+    for target in ["Signed", "Chained", "Nested"] {
+        let source = format!(
+            "type Signed = i32; type Chained = Signed;
+             fn f() {{ type i32 = u32; type Nested = Chained; let value: {target} = 0; consume(value); }}"
+        );
+        let found = candidates(&source, "@default");
+        let decrements = found
+            .iter()
+            .filter(|candidate| candidate.mutator == "literal.int_decrement" && candidate.replacement == "-1")
+            .collect::<Vec<_>>();
+        assert_eq!(decrements.len(), 1, "{target}: {found:?}");
+        assert_eq!(decrements[0].confidence, Confidence::Proven);
+    }
+    let found = candidates("type Generic<i32> = Option<i32>; fn f() -> Generic<bool> { None }", "fn_value.some");
+    assert_eq!(
+        found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+        ["Some(true)", "Some(false)"],
+        "an alias's type parameter named like a primitive remains substitutable"
+    );
+}
+
+#[test]
+fn wildcard_imports_do_not_prove_primitive_signedness() {
+    let source = "mod aliases; use aliases::*; fn f() -> i32 { 0 }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "literal.int_decrement"),
+    );
+    let explicit = candidates(source, "literal.int_decrement");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn local_generic_option_defaults_are_eligible() {
+    let source = "#[derive(Default)] struct Option<T>(T); fn f(value: Option<u8>) { consume(value); }";
+    let found = candidates(source, "parameter.default_shadow");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        found[0].replacement,
+        "{ let value: Option<u8> = Default::default(); consume(value); }"
+    );
+    assert_eq!(found[0].confidence, Confidence::Proven);
+}
+
+#[test]
+fn imports_in_nested_modules_do_not_override_local_collection_declarations() {
+    let source = "#[derive(Default)] struct Vec<T>(T);
+        mod child { use std::vec::Vec; fn f() -> Vec<u8> { Vec::new() } }
+        fn f() -> Vec<u8> { original() }";
+    let found = candidates(source, "fn_value.empty_collection");
+    let root = found.last().expect("the root function keeps its local Default replacement");
+
+    assert_eq!(&source[root.span.clone()], "{ original() }");
+    assert_eq!(root.replacement, "Default::default()");
+    assert_eq!(root.confidence, Confidence::Proven);
+}
+
+#[test]
+fn explicit_imports_do_not_borrow_unrelated_package_default_evidence() {
+    let source = "mod local { struct Config; }
+        use other_package::Config;
+        fn f() -> Config { original() }";
+    let found = candidates(source, "fn_value.default");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn renamed_generic_imports_do_not_borrow_unrelated_package_evidence() {
+    let source = "mod unused { struct Value; }
+        mod selected { #[derive(Default)] pub struct Data<T>(pub T); }
+        use selected::Data as Value;
+        fn f() -> Value<bool> { original() }";
+    let found = candidates(source, "fn_value.default");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn typed_integer_ranges_preserve_iterator_evidence() {
+    for source in [
+        "fn f(range: core::ops::Range<u8>) -> usize { range.filter(|x| *x > 0).count() }",
+        "fn f() -> usize { (0u8..4).filter(|x| *x > 0).count() }",
+    ] {
+        let found = candidates(source, "@default");
+        assert!(
+            found
+                .iter()
+                .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+            "{source}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn shadowed_or_unsupported_range_types_remain_optimistic() {
+    for source in [
+        "struct Range<T>(T); fn f(range: Range<u8>) -> usize { range.filter(keep).count() }",
+        "fn f(range: core::ops::Range<f32>) -> usize { range.filter(keep).count() }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| candidate.mutator != "iter.remove_filter"),
+            "{source}"
+        );
+        let explicit = candidates(source, "iter.remove_filter");
+        assert_eq!(explicit.len(), 1, "{source}: {explicit:?}");
+        assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+    }
+}
+
+#[test]
+fn named_array_lengths_do_not_prove_a_defaultable_length() {
+    let source = "const LEN: usize = 2; fn f() -> [u8; LEN] { [1; LEN] }";
+    let found = candidates(source, "fn_value.default");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn renamed_self_imports_preserve_the_module_path() {
+    let found = candidates(
+        "use std::fmt::{self as formatting}; fn f() -> formatting::Result { original() }",
+        "fn_value",
+    );
+
+    assert!(
+        found.iter().any(|candidate| candidate.replacement == "Ok(Default::default())"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn imported_collection_spellings_preserve_elements_without_guessing_a_default() {
+    let found = candidates("use dependency::Thing as HashSet; fn f() -> HashSet<u8> { original() }", "fn_value");
+    assert!(!found.is_empty(), "{found:?}");
+    assert!(
+        found.iter().all(|candidate| candidate.mutator != "fn_value.empty_collection"),
+        "{found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .filter(|candidate| candidate.mutator == "fn_value.one_element")
+            .all(|candidate| candidate.confidence == Confidence::Optimistic),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn wildcard_imports_do_not_prove_bare_collection_apis() {
+    let source = "use dependency::*; fn f(value: HashSet<u8>) { value.iter().filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn shadowed_result_and_string_replacements_remain_optimistic() {
+    for source in [
+        "struct Result<T, E>(T, E); fn f() -> Result<u8, u8> { original() }",
+        "struct String; fn f() -> String { original() }",
+    ] {
+        let found = candidates(source, "fn_value");
+
+        assert!(!found.is_empty(), "{source}: {found:?}");
+        assert!(
+            found.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+            "{source}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn cross_kind_collection_imports_remain_optimistic() {
+    let source = "use std::collections::HashMap as Vec; fn f() -> Vec<bool, bool> { original() }";
+    let found = candidates(source, "fn_value");
+    let one_element = found
+        .iter()
+        .find(|candidate| candidate.mutator == "fn_value.one_element")
+        .expect("the unresolved collection shape remains available explicitly");
+
+    assert_eq!(one_element.confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn same_named_dependency_collections_remain_optimistic() {
+    let source = "use dependency::HashSet; fn f(value: HashSet<u8>) -> HashSet<u8> {
+        value.iter().filter(keep); original()
+    }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter"),
+    );
+    let explicit = candidates(source, "iter.remove_filter,fn_value");
+    assert!(
+        explicit
+            .iter()
+            .filter(|candidate| matches!(candidate.mutator, "iter.remove_filter" | "fn_value.one_element"))
+            .all(|candidate| candidate.confidence == Confidence::Optimistic),
+        "{explicit:?}"
+    );
+}
+
+#[test]
+fn dependency_collection_aliases_do_not_supply_default_evidence() {
+    let source = "type Alias<T> = dependency::HashSet<T>; fn f() -> Alias<u8> { original() }";
+    let found = candidates(source, "fn_value");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn bounded_payloads_prove_defaults_for_local_generic_collections() {
+    let source = "#[derive(Default)] struct Vec<T>(T);
+        fn f<T: Default>() -> Vec<T> { original() }";
+    let found = candidates(source, "fn_value.empty_collection");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "Default::default()");
+    assert_eq!(found[0].confidence, Confidence::Proven);
+}
+
+#[test]
+fn directly_qualified_dependency_collections_do_not_prove_iterator_methods() {
+    let source = "fn f(value: dependency::Vec<u8>) { value.iter().filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn attributed_calls_do_not_offer_default_replacements() {
+    let source = "fn local() -> usize { 1 } fn f() -> usize { #[allow(unused)] local() }";
+    let found = candidates(source, "call.replace_with_default,call_result.default");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn imported_collection_aliases_with_known_default_use_the_trait_constructor() {
+    let source = "
+        use rustc_hash::FxHashSet as HashSet;
+        fn f() -> HashSet<u8> { original() }
+    ";
+    let found = candidates(source, "fn_value.empty_collection");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "Default::default()");
+    assert_eq!(found[0].confidence, Confidence::Proven);
+}
+
+#[test]
+fn custom_typed_iterator_roots_remain_optimistic() {
+    let source = "fn f(value: Input) { value.iter().filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn primitive_extension_methods_do_not_borrow_numeric_return_evidence() {
+    for source in [
+        "trait Count { fn count(&self) -> bool; }
+         impl Count for u8 { fn count(&self) -> bool { true } }
+         fn f(n: u8) { consume(n.count()); }",
+        "trait Power { fn pow(&self) -> bool; }
+         impl Power for f32 { fn pow(&self) -> bool { true } }
+         fn f(n: f32) { consume(n.pow()); }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+        );
+        let explicit = candidates(source, "expr.increment,expr.decrement");
+        assert_eq!(explicit.len(), 2, "{source}: {explicit:?}");
+        assert!(explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic));
+    }
+}
+
+#[test]
+fn collection_extension_methods_do_not_borrow_numeric_return_evidence() {
+    let source = "trait Absolute { fn abs(&self) -> bool; }
+        impl Absolute for Vec<u8> { fn abs(&self) -> bool { true } }
+        fn f(values: Vec<u8>) { consume(values.abs()); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+    );
+    let explicit = candidates(source, "expr.increment,expr.decrement");
+    assert_eq!(explicit.len(), 2, "{explicit:?}");
+    assert!(explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic));
+}
+
+#[test]
+fn custom_impl_iterator_traits_remain_optimistic() {
+    let source = "fn f(value: impl dependency::Iterator) { value.filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn imported_collection_spellings_do_not_prove_iterator_roots() {
+    let source = "use dependency::Thing as Vec; fn f(value: Vec<u8>) { value.iter().filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn renamed_standard_iterator_constructors_are_proven() {
+    let source = "use std::iter::once as singleton; fn f() { singleton(1).filter(keep); }";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn parenthesized_iterator_receivers_are_proven() {
+    let found = candidates("fn f() { (0..4).filter(keep); }", "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn unresolved_range_receivers_remain_optimistic() {
+    let source = "fn f(a: External, b: External) { (a..b).filter(keep); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| candidate.mutator != "iter.remove_filter")
+    );
+    let explicit = candidates(source, "iter.remove_filter");
+    assert_eq!(explicit.len(), 1, "{explicit:?}");
+    assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn upper_bound_only_ranges_remain_optimistic() {
+    for source in ["fn f() { (..4).filter(keep); }", "fn f() { (..=4).filter(keep); }"] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| candidate.mutator != "iter.remove_filter"),
+            "{source}"
+        );
+        let explicit = candidates(source, "iter.remove_filter");
+        assert_eq!(explicit.len(), 1, "{source}: {explicit:?}");
+        assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+    }
+}
+
+#[test]
+fn standard_iterator_adapters_preserve_proven_receivers() {
+    for adapter in [
+        "scan(0, scan)",
+        "step_by(2)",
+        "take_while(keep)",
+        "skip_while(keep)",
+        "map_while(map)",
+        "cycle()",
+    ] {
+        let source = format!("fn f() {{ (0..4).{adapter}.filter(keep); }}");
+        let found = candidates(&source, "@default");
+        assert!(
+            found
+                .iter()
+                .any(|candidate| candidate.mutator == "iter.remove_filter" && candidate.confidence == Confidence::Proven),
+            "{adapter}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn overloaded_arithmetic_and_negation_remain_optimistic() {
+    for source in [
+        "fn f(value: Input, amount: i32) { consume(value + amount); }",
+        "fn f(value: Input) { consume(-value); }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement")),
+            "{source}"
+        );
+        let explicit = candidates(source, "expr.increment,expr.decrement");
+        assert!(!explicit.is_empty(), "{source}");
+        assert!(
+            explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+            "{source}: {explicit:?}"
+        );
+    }
+}
+
+#[test]
+fn unresolved_fields_iterator_extrema_and_fallible_numeric_calls_remain_optimistic() {
+    for (source, target) in [
+        (
+            "struct Local { count: usize } fn f(external: dependency::Record) { consume(external.count); }",
+            "external.count",
+        ),
+        ("fn f(values: Vec<u8>) { consume(values.iter().max()); }", "values.iter().max()"),
+        ("fn f(value: u8) { consume(u32::try_from(value)); }", "u32::try_from(value)"),
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .filter(|candidate| &source[candidate.span.clone()] == target)
+                .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement")),
+            "{source}"
+        );
+        let explicit = candidates(source, "expr.increment,expr.decrement")
+            .into_iter()
+            .filter(|candidate| &source[candidate.span.clone()] == target)
+            .collect::<Vec<_>>();
+        assert!(!explicit.is_empty(), "{source}");
+        assert!(
+            explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+            "{source}: {explicit:?}"
+        );
+    }
+}
+
+#[test]
+fn custom_collection_parameters_require_positive_default_evidence() {
+    for ty in [
+        "std::collections::HashSet<u8, CustomBuildHasher>",
+        "std::collections::HashMap<u8, u8, CustomBuildHasher>",
+    ] {
+        let source = format!("fn f() -> {ty} {{ original() }}");
+        let found = candidates(&source, "fn_value.empty_collection");
+
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn floating_point_ranges_do_not_prove_iterator_adapters() {
+    for source in [
+        "fn f() { (0.0..1.0).filter(keep); }",
+        "fn f(start: f32, end: f32) { (start..end).filter(keep); }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| candidate.mutator != "iter.remove_filter"),
+            "{source}"
+        );
+        let explicit = candidates(source, "iter.remove_filter");
+        assert_eq!(explicit.len(), 1, "{source}: {explicit:?}");
+        assert_eq!(explicit[0].confidence, Confidence::Optimistic);
+    }
+}
+
+#[test]
+fn unknown_array_elements_do_not_supply_default_evidence_under_any_selection() {
+    let source = "fn f() -> [dependency::Value; 1] { original() }";
+
+    let defaults = candidates(source, "@default");
+    assert!(defaults.is_empty(), "{defaults:?}");
+    let explicit = candidates(source, "fn_value.default");
+    assert!(explicit.is_empty(), "{explicit:?}");
+}
+
+#[test]
+fn arrays_of_promotable_references_have_proven_defaults() {
+    for source in [
+        "fn f() -> [&'static str; 1] { original() }",
+        "fn f() -> [&'static [u8]; 1] { original() }",
+        "fn f() -> [[&'static str; 1]; 1] { original() }",
+    ] {
+        for selection in ["@default", "fn_value.default"] {
+            let found = candidates(source, selection);
+            assert_eq!(found.len(), 1, "{source} with {selection}: {found:?}");
+            assert_eq!(found[0].mutator, "fn_value.default");
+            assert_eq!(found[0].replacement, "Default::default()");
+            assert_eq!(found[0].confidence, Confidence::Proven);
+        }
+    }
+}
+
+#[test]
+fn arrays_of_string_references_require_trusted_primitive_identity() {
+    for root in ["core", "std"] {
+        let declaration = format!("mod {root} {{ pub mod primitive {{ pub struct str; }} }}");
+        for (path, trusted) in [
+            (format!("::{root}::primitive::str"), true),
+            (format!("{root}::primitive::str"), false),
+        ] {
+            for length in [0, 1] {
+                let source = format!("{declaration} fn f() -> [&'static {path}; {length}] {{ loop {{}} }}");
+                for selection in ["@default", "fn_value.default"] {
+                    let found = candidates(&source, selection);
+                    assert_eq!(found.len(), usize::from(trusted || length == 0), "{source}: {found:?}");
+                    assert!(
+                        found.iter().all(|candidate| candidate.confidence == Confidence::Proven),
+                        "{source}: {found:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shadowed_option_replacements_remain_optimistic() {
+    let source = "struct Option<T>(T); fn f() -> Option<u8> { Option(1) }";
+    let found = candidates(source, "fn_value");
+    let option_values = found
+        .iter()
+        .filter(|candidate| matches!(candidate.mutator, "fn_value.none" | "fn_value.some" | "fn_value.some_default"))
+        .collect::<Vec<_>>();
+
+    assert!(!option_values.is_empty(), "{found:?}");
+    assert!(
+        option_values.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn incomplete_default_indexes_do_not_prove_local_default_implementations() {
+    let file = SourceFile::parse("test.rs", "struct Config; fn f() -> Config { original() }".to_owned()).unwrap();
+    let found = collect(&file, &Selection::parse("fn_value.default").unwrap());
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn custom_numeric_method_spellings_remain_optimistic() {
+    let source = "fn f(value: Input) { consume(value.len()); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+    );
+    let explicit = candidates(source, "expr.increment,expr.decrement");
+    assert_eq!(explicit.len(), 2, "{explicit:?}");
+    assert!(explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic));
+}
+
+#[test]
+fn qualified_constants_do_not_borrow_local_numeric_evidence() {
+    let source = "const LIMIT: usize = 1; fn f() { consume(dependency::LIMIT); }";
+
+    assert!(
+        candidates(source, "@default")
+            .iter()
+            .all(|candidate| !matches!(candidate.mutator, "expr.increment" | "expr.decrement"))
+    );
+    assert!(candidates(source, "expr.increment,expr.decrement").is_empty());
+}
+
+#[test]
+fn signed_comparisons_and_assignments_prove_zero_decrements() {
+    for source in [
+        "fn f(n: i32) -> bool { n < 0 }",
+        "fn f(n: i32) -> bool { 0 < n }",
+        "fn f(a: i32, b: i32) -> bool { (a + b) < 0 }",
+        "fn f(mut n: i32) { n = 0; consume(n); }",
+    ] {
+        let found = candidates(source, "@default");
+        assert!(
+            found.iter().any(|candidate| {
+                candidate.mutator == "literal.int_decrement" && candidate.replacement == "-1" && candidate.confidence == Confidence::Proven
+            }),
+            "{source}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn expression_perturbations_use_a_float_unit_when_the_type_is_written() {
+    for source in [
+        "fn f(value: f64) { consume(value); }",
+        "fn f(value: f32) -> f32 { value }",
+        "fn f(value: f64) -> f64 { return value; }",
+        "fn f(value: usize) { consume(value as f64); }",
+        "fn f(value: std::time::Duration) { consume(value.as_secs_f64()); }",
+    ] {
+        let found = candidates(source, "expr.increment,expr.decrement");
+        let replacements = found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>();
+
+        assert!(
+            replacements.iter().any(|replacement| replacement.ends_with("+ 1.0")),
+            "{source}: {found:?}"
+        );
+        assert!(
+            replacements.iter().any(|replacement| replacement.ends_with("- 1.0")),
+            "{source}: {found:?}"
+        );
+        assert!(
+            replacements
+                .iter()
+                .all(|replacement| !replacement.ends_with("+ 1") && !replacement.ends_with("- 1"))
+        );
+    }
+}
+
+#[test]
+fn float_named_methods_on_unresolved_receivers_are_not_assumed_numeric() {
+    let source = "trait Clock { fn as_secs_f64(&self) -> f64; } fn f(value: impl Clock) { consume(value.as_secs_f64()); }";
+    let found = candidates(source, "expr.increment,expr.decrement");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn inferred_local_types_override_file_wide_numeric_name_evidence() {
+    let source = "
+        fn text_newline() -> &'static str { \"\\n\" }
+        fn writes() {
+            let newline = text_newline();
+            consume(newline);
+        }
+        fn numeric(newline: usize) {
+            consume(newline + 1);
+        }
+    ";
+    let found = candidates(source, "expr.increment,expr.decrement");
+
+    assert!(
+        found
+            .iter()
+            .all(|candidate| !candidate.replacement.contains("(newline)") || candidate.item_path.as_ref() == "numeric"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn qualified_calls_do_not_consume_bare_local_return_signatures() {
+    let source = "
+        fn value() -> String { String::new() }
+        fn f() -> i32 { external::value() }
+    ";
+    let found = candidates(source, "expr.increment,expr.decrement");
+
+    assert!(
+        found.iter().any(|candidate| candidate.replacement == "(external::value()) + 1"),
+        "{found:?}"
+    );
+    assert!(
+        found.iter().any(|candidate| candidate.replacement == "(external::value()) - 1"),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn collector_inference_classes_keep_their_positive_and_shadow_boundaries() {
+    struct Case {
+        source: &'static str,
+        mutators: &'static str,
+        forbidden: &'static str,
+        expected_control: Option<&'static str>,
+    }
+
+    let cases = [
+        Case {
+            source: "fn f(mut value: Option<String>) { value.as_mut().filter(|value| !value.is_empty()); }",
+            mutators: "iter.remove_filter",
+            forbidden: "filter",
+            expected_control: None,
+        },
+        Case {
+            source: "fn f(name: &str) { std::env::var(name).ok().filter(|value| !value.is_empty()); }",
+            mutators: "iter.remove_filter",
+            forbidden: "filter",
+            expected_control: None,
+        },
+        Case {
+            source: "use chrono::DateTime; fn f() { let value = DateTime::from_timestamp(0, 0); consume(value + 1); }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "(value)",
+            expected_control: None,
+        },
+        Case {
+            source: "use chrono::NaiveDateTime; fn f() { let value = NaiveDateTime::from_timestamp_opt(0, 0); consume(value + 1); }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "(value)",
+            expected_control: None,
+        },
+        Case {
+            source: "use std::time::Instant; fn f() { let value = Instant::now(); consume(value + 1); }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "(value)",
+            expected_control: None,
+        },
+        Case {
+            source: "use core::time::Duration; fn f() { let value = Duration::from_secs(1); consume(value + 1); }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "(value)",
+            expected_control: None,
+        },
+        Case {
+            source: "struct Cell; impl Cell { fn as_mut(&mut self) -> usize { 0 } fn filter(self, _: impl Fn(usize) -> bool) {} } fn f(mut value: Cell) { value.as_mut(); value.filter(|_| true); }",
+            mutators: "iter.remove_filter",
+            forbidden: "unreachable",
+            expected_control: Some("value"),
+        },
+        Case {
+            source: "mod env { pub fn var(_: &str) -> usize { 0 } } fn f() -> usize { env::var(\"X\") }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "unreachable",
+            expected_control: Some("(env::var(\"X\")) + 1"),
+        },
+        Case {
+            source: "struct DateTime; impl DateTime { fn now() -> usize { 0 } } fn f() -> usize { DateTime::now() }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "unreachable",
+            expected_control: Some("(DateTime::now()) + 1"),
+        },
+        Case {
+            source: "struct Duration; impl Duration { fn from_secs(_: usize) -> usize { 0 } } fn f() -> usize { Duration::from_secs(1) }",
+            mutators: "expr.increment,expr.decrement",
+            forbidden: "unreachable",
+            expected_control: Some("(Duration::from_secs(1)) + 1"),
+        },
+    ];
+
+    for case in cases {
+        let found = candidates(case.source, case.mutators);
+        assert!(
+            found.iter().all(|candidate| !candidate.replacement.contains(case.forbidden)),
+            "{}: {found:?}",
+            case.source
+        );
+        if let Some(expected) = case.expected_control {
+            assert!(
+                found.iter().any(|candidate| candidate.replacement.contains(expected)),
+                "{}: {found:?}",
+                case.source
+            );
+        }
+    }
+}
+
+#[test]
+fn an_inferred_unsigned_index_marks_its_zero_initializer() {
+    let source = "fn f(bytes: &[u8]) { let mut cursor = 0; consume(&bytes[cursor..]); cursor += 1; }";
+    let found = candidates(source, "literal.int_decrement");
+
+    assert!(found.iter().all(|candidate| candidate.replacement != "-1"), "{found:?}");
+}
+
+#[test]
+fn option_producing_chains_do_not_offer_iterator_filter_removal() {
+    for source in [
+        "fn f(name: &str) -> Option<std::ffi::OsString> { std::env::var_os(name).filter(|value| !value.is_empty()) }",
+        "fn f(value: Option<String>) -> Option<&String> { value.as_ref().filter(|value| !value.is_empty()) }",
+        "fn read() -> Result<String, ()> { todo!() } fn f() -> Option<String> { read().ok().filter(|value| !value.is_empty()) }",
+    ] {
+        let found = candidates(source, "iter.remove_filter");
+
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn an_inferred_float_local_uses_float_perturbation_units() {
+    let source = "fn ratio() -> f64 { 0.5 } fn f() { let value = ratio(); consume(value); }";
+    let found = candidates(source, "expr.increment,expr.decrement");
+    let replacements = found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>();
+
+    assert!(replacements.contains(&"(value) + 1.0"), "{found:?}");
+    assert!(replacements.contains(&"(value) - 1.0"), "{found:?}");
+}
+
+#[test]
+fn a_generic_local_collection_shadow_uses_its_proven_default() {
+    let source = "#[derive(Default)] struct Vec<T>(std::marker::PhantomData<T>); fn f() -> Vec<u8> { make() }";
+    let found = candidates(source, "fn_value.empty_collection");
+
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "Default::default()");
+}
+
+#[test]
+fn a_generic_local_collection_shadow_without_satisfied_default_bounds_has_no_empty_constructor() {
+    let source = "
+        struct NoDefault;
+        #[derive(Default)]
+        struct Vec<T>(T);
+        fn f() -> Vec<NoDefault> { make() }
+    ";
+    let found = candidates(source, "fn_value.empty_collection");
+
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
@@ -1010,7 +2698,7 @@ fn an_explicitly_typed_closure_uses_its_own_error_context() {
     let source = "use std::io; fn f() -> Result<u8, io::Error> { let nested = || -> Result<u8, crate::Error> { Ok(1) }; nested() }";
     let found = mutators(source, "result.ok_to_err");
 
-    assert_eq!(found, vec!["result.ok_to_err"], "{source}: {found:?}");
+    assert!(found.is_empty(), "{source}: {found:?}");
 }
 
 #[test]
@@ -1178,7 +2866,7 @@ fn a_string_returning_function_gets_an_owned_marker() {
     // every one of these mutants is withdrawn as unviable.
     let found = candidates("fn f() -> String { String::new() }", "fn_value.xyzzy_string");
 
-    assert_eq!(found[0].replacement, "\"xyzzy\".to_owned()");
+    assert_eq!(found[0].replacement, "String::from(\"xyzzy\")");
 }
 
 #[test]
@@ -1193,6 +2881,42 @@ fn compound_assignment_is_mutated() {
     let found = mutators("fn f(a: &mut i32) { *a += 1; }", "assign");
 
     assert_eq!(found, vec!["assign.add_to_sub"]);
+}
+
+#[test]
+fn unit_increments_keep_subtraction_but_skip_multiplication() {
+    for right in ["1", "1u32", "1_u32", "01", "0b1", "0o1", "0x1u32", "((1))"] {
+        let source = format!("fn f(a: &mut u32) {{ *a += {right}; }}");
+        for selection in ["assign", "@default", "assign.add_to_mul,assign.add_to_sub"] {
+            let found = candidates(&source, selection)
+                .into_iter()
+                .filter(|candidate| candidate.mutator.starts_with("assign."))
+                .map(|candidate| (candidate.mutator, candidate.replacement.to_string()))
+                .collect::<Vec<_>>();
+
+            assert_eq!(found, [("assign.add_to_sub", format!("*a -= ({right})"))], "{source}: {selection}");
+        }
+    }
+}
+
+#[test]
+fn other_increment_operands_keep_multiplication_candidates() {
+    for right in ["0", "2", "-1", "amount", "STEP", "step()", "1 + 0", "{ 1 }", "1 as i32"] {
+        let source = format!(
+            "const STEP: i32 = 1; fn step() -> i32 {{ 1 }}
+             fn f(a: &mut i32, amount: i32) {{ *a += {right}; }}"
+        );
+        let found = candidates(&source, "assign.add_to_mul")
+            .into_iter()
+            .map(|candidate| candidate.replacement.to_string())
+            .collect::<Vec<_>>();
+
+        assert_eq!(found, [format!("*a *= ({right})")], "{source}");
+    }
+
+    let found = candidates("fn f(a: &mut f64) { *a += 1.0; }", "assign.add_to_mul");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].replacement, "*a *= (1.0)");
 }
 
 #[test]
@@ -1421,7 +3145,6 @@ fn function_value_replacements_cover_return_type_shapes() {
         "fn_value.xyzzy_string",
         "fn_value.empty_collection",
         "fn_value.one_element",
-        "fn_value.default",
     ] {
         assert!(found.contains(&expected), "{expected} not in {found:?}");
     }
@@ -1468,10 +3191,13 @@ fn unselected_function_values_are_filtered_at_emit_time() {
 }
 
 #[test]
-fn literals_without_literal_mutators_are_ignored() {
+fn character_literals_have_focused_replacements() {
     let found = candidates("fn f() -> char { 'x' }", "literal");
 
-    assert!(found.is_empty());
+    assert_eq!(
+        found.iter().map(|candidate| candidate.mutator).collect::<Vec<_>>(),
+        ["literal.char_to_distinct", "literal.char_to_nul"]
+    );
 }
 
 #[test]
@@ -1621,6 +3347,27 @@ fn a_match_guard_is_mutated_the_way_a_branch_condition_is() {
     assert!(found.contains(&"match_guard.negate"), "{found:?}");
     assert!(found.contains(&"match_guard.always_true"), "{found:?}");
     assert!(found.contains(&"match_guard.always_false"), "{found:?}");
+}
+
+#[test]
+fn a_comparison_inside_a_match_guard_receives_relational_mutants() {
+    let source = "fn f(v: i32) -> i32 { match v { n if n > 0 => n, _ => 0 } }";
+    let found = candidates(source, "relational");
+
+    assert_eq!(
+        found
+            .iter()
+            .map(|candidate| (candidate.mutator, candidate.replacement.as_str()))
+            .collect::<Vec<_>>(),
+        [("relational.gt_to_ge", "(n) >= (0)"), ("relational.gt_to_lt", "(n) < (0)"),]
+    );
+}
+
+#[test]
+fn a_pattern_literal_before_a_match_guard_is_not_mutated() {
+    let source = "fn f(v: i32, enabled: bool) -> i32 { match v { 1 if enabled => v, _ => v } }";
+
+    assert!(candidates(source, "literal").is_empty());
 }
 
 #[test]
@@ -1994,12 +3741,12 @@ fn a_non_numeric_argument_is_not_perturbed() {
 }
 
 #[test]
-fn a_parameter_the_source_declares_a_number_is_still_perturbed_through_a_reference() {
-    // `&usize + 1` compiles, so treating every reference as unaddable would throw away a
-    // mutant that builds, runs and can genuinely be missed.
+fn numeric_perturbations_preserve_reference_results_and_allow_explicit_dereferences() {
     let found = candidates("fn f(n: &usize) { g(n); }", "expr");
+    assert!(found.is_empty(), "{found:?}");
 
-    assert!(found.iter().any(|c| c.replacement == "(n) + 1"), "{found:?}");
+    let found = candidates("fn f(n: &usize) -> usize { *n }", "expr");
+    assert!(found.iter().any(|c| c.replacement == "(*n) + 1"), "{found:?}");
 }
 
 #[test]
@@ -2111,14 +3858,14 @@ fn a_default_is_not_invented_for_a_trait_object() {
 }
 
 #[test]
-fn an_associated_type_of_self_is_still_given_a_default() {
+fn an_unresolved_associated_type_of_self_is_not_given_a_default() {
     // `Self::Value` looks like `D::Error` but is not: inside an `impl` it resolves to a type
     // that block chose, which often does have a `Default`. Treating it as abstract cost six
     // mutants a real suite had caught.
     let source = "impl Visitor for V { fn visit(self) -> Result<Self::Value, u8> { h() } }";
     let found = candidates(source, "fn_value");
 
-    assert!(found.iter().any(|c| c.replacement == "Ok(Default::default())"), "{found:?}");
+    assert!(!found.iter().any(|c| c.replacement == "Ok(Default::default())"), "{found:?}");
 }
 
 #[test]
@@ -2131,12 +3878,18 @@ fn perturbation_is_on_by_default() {
 
 #[test]
 fn option_and_result_construction_is_mutated_both_ways() {
-    let found = mutators("fn f(flag: bool) { let _ = if flag { Some(1) } else { None }; }", "option");
+    let found = mutators(
+        "fn f(flag: bool) { let _: Option<u8> = if flag { Some(1) } else { None }; }",
+        "option",
+    );
 
     assert!(found.contains(&"option.some_to_none"), "{found:?}");
     assert!(found.contains(&"option.none_to_some"), "{found:?}");
 
-    let found = mutators("fn f(flag: bool) { let _ = if flag { Ok(1) } else { Err(2) }; }", "result");
+    let found = mutators(
+        "fn f(flag: bool) { let _: Result<u8, u8> = if flag { Ok(1) } else { Err(2) }; }",
+        "result",
+    );
 
     assert!(found.contains(&"result.ok_to_err"), "{found:?}");
     assert!(found.contains(&"result.err_to_ok"), "{found:?}");
@@ -2188,6 +3941,1678 @@ fn explicit_return_types_keep_defaultable_option_payloads() {
 }
 
 #[test]
+fn bounded_value_flow_shapes_produce_only_in_bounds_candidates() {
+    const BODIES: &[&str] = &[
+        "let result: usize = value; result",
+        "let result = (value); result",
+        "let result = { value }; result",
+        "let result = if ready { value } else { fallback }; result",
+        "let result = option.map_or(fallback, |item| item); result",
+        "let mut result = fallback; result = value; result",
+        "return value;",
+    ];
+    const SELECTIONS: &[&str] = &[
+        "literal.int_decrement,expr.increment,expr.decrement",
+        "fn_value,assign_value.default",
+        "fallback,return_value.default",
+    ];
+
+    bolero::check!().with_type::<(u8, u8)>().for_each(|(body_index, selection_index)| {
+        let body = BODIES[usize::from(*body_index) % BODIES.len()];
+        let selection = SELECTIONS[usize::from(*selection_index) % SELECTIONS.len()];
+        let source = format!("fn value_flow(value: usize, fallback: usize, ready: bool, option: Option<usize>) -> usize {{ {body} }}");
+
+        for candidate in candidates(&source, selection) {
+            assert!(candidate.span.start <= candidate.span.end, "{candidate:?}");
+            assert!(candidate.span.end <= source.len(), "{candidate:?}");
+            assert!(source.is_char_boundary(candidate.span.start), "{candidate:?}");
+            assert!(source.is_char_boundary(candidate.span.end), "{candidate:?}");
+        }
+    });
+}
+
+#[test]
+fn syntax_type_evidence_withholds_only_proven_incompatible_numeric_mutations() {
+    let source = r#"
+                use std::ops::Range;
+                use std::time::Instant;
+                struct Record { at: usize, text: String, when: Instant }
+                fn takes_index(_: usize) {}
+                fn f(record: Record, signed: i32, unknown: impl core::ops::Add<Output = i32> + Copy) {
+                    let local: usize = 0;
+                    let signed_zero: i32 = 0;
+                    let range: Range<usize> = 0..1;
+                    takes_index(0);
+                    unknown_call(0);
+                    let _ = [1][0];
+                    let _ = Record { at: 0, text: String::new(), when: Instant::now() };
+                    let _ = record.text + "x";
+                    let _ = record.when + std::time::Duration::from_secs(1);
+                    let _ = signed + signed;
+                    let _ = unknown + unknown;
+                    consume((local, signed_zero, range));
+                }
+            "#;
+    let found = candidates(source, "literal.int_decrement,arith.add_to_mul");
+    let originals: Vec<_> = found.iter().map(|candidate| &source[candidate.span.clone()]).collect();
+
+    assert_eq!(
+        found
+            .iter()
+            .filter(|candidate| candidate.mutator == "literal.int_decrement" && candidate.replacement == "-1")
+            .count(),
+        2,
+        "signed and unknown unsuffixed zero remain while every proven unsigned zero is withheld: {found:?}"
+    );
+    let multiplications = found.iter().filter(|candidate| candidate.mutator == "arith.add_to_mul").count();
+    assert_eq!(multiplications, 2, "signed and unresolved overloaded additions remain: {found:?}");
+    assert_eq!(
+        originals.iter().filter(|original| **original == "0").count(),
+        2,
+        "only the signed and unresolved zero sites remain: {originals:?}"
+    );
+    assert!(originals.contains(&"signed + signed"), "{originals:?}");
+    assert!(originals.contains(&"unknown + unknown"), "{originals:?}");
+}
+
+#[test]
+fn qualified_primitive_named_aliases_do_not_prove_signedness() {
+    for source in [
+        "mod m { pub type i32 = u32; } fn f() -> m::i32 { 0 }",
+        "use crate::types::i32; fn f() -> i32 { 0 }",
+    ] {
+        assert!(
+            candidates(source, "@default")
+                .iter()
+                .all(|candidate| candidate.mutator != "literal.int_decrement")
+        );
+        let explicit = candidates(source, "literal.int_decrement,fn_value");
+        assert!(
+            explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic),
+            "{source}: {explicit:?}"
+        );
+        assert!(explicit.iter().any(|candidate| candidate.mutator == "fn_value.minus_one"));
+    }
+}
+
+#[test]
+fn unsigned_zero_inference_does_not_cross_function_or_binding_scopes() {
+    let source = r"
+        struct Record { count: usize }
+        fn takes_index(_: usize) {}
+        fn signed_shadow() { let i: i32 = 0; consume(i); }
+        fn f(data: &[u8], text: &str, names: usize, option: Option<usize>, values: &[usize]) {
+            let mut i = 0;
+            consume(data[i]);
+            let mut cursor = 1;
+            cursor = 0;
+            consume(&text[..cursor]);
+            consume(names == 0);
+            takes_index(0);
+            let _ = Record { count: 0 };
+            consume(&data[..option.map_or(0, |i| i + 1)]);
+            let total = values.iter().map(|_| 0).sum();
+            consume(&data[..total]);
+            let signed: i32 = 0;
+            consume(signed);
+            unknown(0);
+        }
+    ";
+    let found = candidates(source, "literal.int_decrement");
+    let negative_zeros = found.iter().filter(|candidate| candidate.replacement == "-1").count();
+
+    assert_eq!(
+        negative_zeros, 3,
+        "file-wide name reuse must not make unrelated or shadowed bindings unsigned: {found:?}"
+    );
+}
+
+#[test]
+fn explicit_non_numeric_types_veto_numeric_use_guesses_and_local_call_arguments() {
+    let source = r"
+        fn takes_text(_: &str) {}
+        fn takes_option(_: Option<usize>) {}
+        fn f(newline: &str, position: Option<usize>) {
+            takes_text(newline);
+            takes_option(position);
+            consume(newline, position);
+        }
+    ";
+
+    assert!(candidates(source, "expr.increment,expr.decrement").is_empty());
+}
+
+#[test]
+fn textual_and_temporal_additions_keep_only_compatible_arithmetic_replacements() {
+    let source = r#"
+        use std::time::{Duration, Instant};
+        fn f(when: Instant, number: i32, unknown: impl core::ops::Add<Output = i32> + Copy) {
+            consume("a".to_owned() + "b");
+            consume(String::from("a") + "b");
+            consume(when + Duration::from_secs(1));
+            consume(number + 1);
+            consume(unknown + unknown);
+        }
+    "#;
+    let found = candidates(source, "arith.add_to_sub,arith.add_to_mul");
+
+    assert_eq!(
+        found.len(),
+        5,
+        "the valid `Instant + Duration` to subtraction replacement remains: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "arith.add_to_sub" && candidate.replacement.contains("when")),
+        "{found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|candidate| candidate.mutator == "arith.add_to_mul" && candidate.replacement.contains("when")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn local_types_with_temporal_names_do_not_lose_arithmetic_candidates() {
+    let source = "struct Duration; fn f(left: Duration, right: Duration) { consume(left + right); }";
+    let found = candidates(source, "arith.add_to_sub,arith.add_to_mul");
+
+    assert_eq!(found.len(), 2, "{found:?}");
+}
+
+#[test]
+fn unshadowed_prelude_string_keeps_only_compatible_arithmetic_replacements() {
+    let found = candidates(
+        "fn f(left: String, right: &str) { consume(left + right); }",
+        "arith.add_to_sub,arith.add_to_mul",
+    );
+    assert!(found.is_empty(), "{found:?}");
+
+    let local = candidates(
+        "struct String; fn f(left: String, right: String) { consume(left + right); }",
+        "arith.add_to_sub,arith.add_to_mul",
+    );
+    assert_eq!(local.len(), 2, "{local:?}");
+}
+
+#[test]
+fn let_else_and_value_required_loops_reject_type_breaking_mutations() {
+    let source = r"
+        fn value() -> i32 { loop { continue; } }
+        fn scan(values: &[Option<i32>]) {
+            for value in values {
+                let Some(value) = value else { continue; };
+                consume(value);
+            }
+            loop { continue; }
+        }
+    ";
+    let found = candidates(source, "loop.continue_to_break,loop.delete_continue");
+
+    assert_eq!(
+        found
+            .iter()
+            .filter(|candidate| candidate.mutator == "loop.continue_to_break")
+            .count(),
+        2,
+        "the let-else and ordinary unit-loop replacements remain viable: {found:?}"
+    );
+    assert_eq!(
+        found.iter().filter(|candidate| candidate.mutator == "loop.delete_continue").count(),
+        2,
+        "the let-else tail is load-bearing while both loop tails remain deletable: {found:?}"
+    );
+}
+
+#[test]
+fn last_to_first_requires_a_receiver_with_a_proven_first_method() {
+    let source = r"
+        fn slice(values: &[u8]) { consume(values.last()); }
+        fn vector(values: Vec<u8>) { consume(values.last()); }
+        fn iterator(text: &str) { consume(text.split_whitespace().last()); }
+        fn unknown<T: Iterator<Item = u8>>(values: T) { consume(values.last()); }
+    ";
+    let found = candidates(source, "iter.last_to_first");
+
+    assert_eq!(found.len(), 2, "only slice and Vec receivers prove `.first()`: {found:?}");
+    assert!(found.iter().all(|candidate| candidate.replacement.contains(".first()")));
+}
+
+#[test]
+fn match_sibling_protection_reads_block_local_types() {
+    for (locals, tail, expected) in [
+        ("let x = true;", "x", 0),
+        ("let x: bool = true;", "x", 0),
+        ("let x = true; let y = x;", "y", 0),
+        ("let (x, _) = (true, ());", "x", 0),
+        ("let x = \"text\";", "x", 0),
+        ("let x = ();", "x", 1),
+        ("#[cfg(any())] let x = true; let x = ();", "x", 1),
+    ] {
+        let source = format!(
+            "fn f(x: u8, flag: bool) {{ loop {{ let _ = match flag {{ true => {{ {locals} {tail} }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn match_sibling_protection_reads_successful_let_else_bindings() {
+    for (ty, pattern, expected) in [("bool", "Some(x)", 0), ("()", "Some(x)", 1), ("(bool, ())", "Some((x, _))", 0)] {
+        let source = format!(
+            "fn f(value: Option<{ty}>, flag: bool) {{ loop {{ let _ = match flag {{ true => {{ let {pattern} = value else {{ continue; }}; x }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn match_sibling_protection_preserves_inherited_source_imports() {
+    for (root, opening, closing) in [("crate", "", ""), ("self", "", ""), ("super", "mod nested {", "}")] {
+        for import in ["use v::VALUE;", "use v as w; use w::VALUE;"] {
+            let source = format!(
+                "mod values {{ pub const VALUE: bool = true; }} {opening} use {root}::values as v; fn f(flag: bool) {{ loop {{ let _ = match flag {{ true => {{ {import} VALUE }}, false => {{ continue; }} }}; }} }} {closing}"
+            );
+            let found = candidates(&source, "loop.delete_continue");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn match_sibling_protection_resolves_extern_self_aliases_from_the_crate_root() {
+    for (root, inner, expected) in [("()", "bool", 1), ("bool", "()", 0)] {
+        let value = |ty| if ty == "bool" { "true" } else { "()" };
+        let source = format!(
+            "const VALUE: {root} = {}; mod inner {{ extern crate self as this; const VALUE: {inner} = {}; fn f(flag: bool) {{ loop {{ let _ = match flag {{ true => {{ use this::VALUE; VALUE }}, false => {{ continue; }} }}; }} }} }}",
+            value(root),
+            value(inner)
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn absolute_self_alias_value_imports_preserve_declaration_evidence() {
+    for (import, value) in [("use ::this::VALUE;", "VALUE"), ("use ::this::VALUE as IMPORTED;", "IMPORTED")] {
+        let source =
+            format!("extern crate self as this; const VALUE: &bool = &true; mod caller {{ fn f() -> bool {{ {import} !{value} }} }}");
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, format!("*({value})"), "{source}");
+        assert_eq!(found[0].confidence, Confidence::Proven, "{source}");
+        for (ty, initializer, expected) in [("bool", "true", 0), ("()", "()", 1)] {
+            let source = format!(
+                "extern crate self as this; const VALUE: {ty} = {initializer}; mod caller {{ fn f(flag: bool) {{ loop {{ let _ = match flag {{ true => {{ {import} {value} }}, false => {{ continue; }} }}; }} }} }}"
+            );
+            let found = candidates(&source, "loop.delete_continue");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+    let source = "const VALUE: &bool = &true; mod std { pub mod u8 { pub const MAX: &bool = &true; } } fn f() -> u8 { use ::std::u8::MAX as VALUE; !VALUE }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "VALUE");
+    assert_eq!(found[0].confidence, Confidence::Optimistic);
+}
+
+#[test]
+fn mixed_primitive_roots_preserve_match_branch_agreement() {
+    for (ty, value) in [("bool", "true"), ("char", "'x'"), ("&'static str", "\"text\"")] {
+        for (binding, literal) in [
+            ("x", "{ extern crate std as core; VALUE }"),
+            ("{ extern crate std as core; x }", "VALUE"),
+        ] {
+            let literal = literal.replace("VALUE", value);
+            let source = format!(
+                "fn f(x: {ty}, a: bool, b: bool) {{ loop {{ let _ = match a {{ true => match b {{ true => {binding}, false => {literal} }}, false => {{ continue; }} }}; }} }}"
+            );
+            let found = candidates(&source, "loop.delete_continue");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn composite_match_branches_preserve_frozen_element_evidence() {
+    for root in ["core", "std"] {
+        for (binding, literal) in [("(x,)", "(false,)"), ("(&x,)", "(&false,)")] {
+            let source = format!(
+                "fn f(x: bool, a: bool, b: bool) {{ extern crate self as {root}; loop {{ let _ = match a {{ true => match b {{ true => {binding}, false => {literal} }}, false => {{ continue; }} }}; }} }}"
+            );
+            let found = candidates(&source, "loop.delete_continue");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn source_constructor_paths_freeze_before_composite_inference() {
+    for (declaration, suffix) in [
+        ("pub struct Value;", ""),
+        ("pub struct Value();", "()"),
+        ("pub struct Value {}", " {}"),
+    ] {
+        let source = format!(
+            "mod values {{ {declaration} }} fn f(a: bool, b: bool) {{ loop {{ let _ = match a {{ true => match b {{ true => (crate::values::Value{suffix},), false => {{ use crate::values as local; (local::Value{suffix},) }} }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn character_literals_ignore_aliases_in_match_branch_scopes() {
+    for alias in ["()", "u8"] {
+        let source = format!(
+            "fn f(a: bool, b: bool) {{ loop {{ let _ = match a {{ true => match b {{ true => {{ type char = {alias}; 'x' }}, false => 'y' }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn absolute_string_result_evidence_ignores_local_type_root_shadows() {
+    for (declaration, generics) in [("struct std;", ""), ("type std = ();", ""), ("", "<std>"), ("", "<std: Default>")] {
+        let source = format!(
+            "fn f{generics}(flag: bool) {{ loop {{ let _ = match flag {{ true => {{ {declaration} \"text\".to_owned() }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn absolute_value_imports_do_not_resolve_against_source_modules() {
+    let declarations = "const io: () = (); mod std { pub const io: bool = true; }";
+    let source = format!(
+        "{declarations} fn work() {{}} fn f(flag: bool) {{ match flag {{ true => {{ use ::std::io; io }}, false => {{ work(); }} }} }}"
+    );
+    let found = candidates(&source, "stmt.delete_call");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+
+    for (import, expected) in [("::std::io", 1), ("crate::std::io", 0)] {
+        let source = format!(
+            "{declarations} fn f(flag: bool) {{ loop {{ let _ = match flag {{ true => {{ use {import}; io }}, false => {{ continue; }} }}; }} }}"
+        );
+        let found = candidates(&source, "loop.delete_continue");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn bare_primitive_evidence_ignores_out_of_scope_external_alias_names() {
+    let source = "fn outer() { extern crate self as bool; mod nested { pub fn f(x: &bool) -> bool { !x } } }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    assert_eq!(found[0].replacement, "*(x)");
+}
+
+#[test]
+fn operator_rhs_matching_compares_mixed_root_primitive_identities() {
+    for (rhs, expression) in [("u8", "b as u8"), ("(u8,)", "(b as u8,)"), ("Box<u8>", "Box::new(b as u8)")] {
+        for (output, expected) in [("A", 1), ("B", 0)] {
+            let source = format!(
+                "struct A; struct B; impl ::core::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ unreachable!() }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = {output}; fn sub(self, _: {rhs}) -> {output} {{ unreachable!() }} }} fn f(a: A, b: u8) -> A {{ extern crate std as core; a + ({expression}) }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn constructor_payloads_preserve_frozen_operands_across_caller_rebinding() {
+    for (rhs, expression) in [
+        ("Box<u8>", "Box::new(b)"),
+        ("Box<Box<u8>>", "Box::new(Box::new(b))"),
+        ("::std::rc::Rc<u8>", "::std::rc::Rc::new(b)"),
+    ] {
+        for (output, expected) in [("A", 1), ("B", 0)] {
+            let source = format!(
+                "struct A; struct B; impl ::core::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = {output}; fn sub(self, _: {rhs}) -> {output} {{ {output} }} }} fn f(a: A, b: u8) -> A {{ extern crate self as core; a + {expression} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn operator_outputs_distinguish_source_local_extern_roots() {
+    for root in ["core", "this"] {
+        let standard = "std";
+        for (output, expected) in [
+            (format!("::{standard}::option::Option<u8>"), 0),
+            (format!("::{root}::option::Option<u8>"), 1),
+            (format!("{root}::option::Option<u8>"), 1),
+            ("crate::option::Option<u8>".to_owned(), 1),
+        ] {
+            let source = format!(
+                "extern crate self as {root}; mod option {{ pub struct Option<T>(pub ::{standard}::marker::PhantomData<T>); }} struct A; impl ::{standard}::ops::Add<u8> for A {{ type Output = ::{root}::option::Option<u8>; fn add(self, _: u8) -> Self::Output {{ unreachable!() }} }} impl ::{standard}::ops::Sub<u8> for A {{ type Output = {output}; fn sub(self, _: u8) -> Self::Output {{ unreachable!() }} }} fn f(a: A, b: u8) -> ::{root}::option::Option<u8> {{ a + b }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn indexed_absolute_local_aliases_ignore_lexical_alias_rebinding() {
+    for root in ["core", "this"] {
+        let source = format!(
+            "extern crate self as {root}; struct Owner; impl Owner {{ fn unwrap(self) -> &'static bool {{ &true }} }} mod fake {{ pub struct Owner; impl Owner {{ pub fn unwrap(self) -> u8 {{ 1 }} }} }} mod caller {{ use crate::fake as {root}; fn value() -> ::{root}::Owner {{ crate::Owner }} fn f() -> bool {{ !value().unwrap() }} }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(value().unwrap())", "{source}");
+    }
+}
+
+#[test]
+fn imported_constants_override_hidden_binding_import_context() {
+    for (name, import) in [
+        ("VALUE", "use crate::values::VALUE;"),
+        ("RENAMED", "use crate::values::VALUE as RENAMED;"),
+    ] {
+        for expression in [name.to_owned(), format!("({name})")] {
+            let source = format!(
+                "mod values {{ pub const VALUE: Option<&'static bool> = Some(&true); }} fn f() -> bool {{ extern crate self as std; let {name} = (); {{ {import} !{expression}.unwrap() }} }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({expression}.unwrap())"));
+        }
+    }
+}
+
+#[test]
+fn concrete_wrapper_alias_constructors_preserve_owner_arguments() {
+    for (aliases, rhs, expression) in [
+        ("type Flags = Box<bool>;", "Box<bool>", "Flags::new(true)"),
+        ("type Flags = Box<u16>;", "Box<u16>", "Flags::new(1)"),
+        (
+            "type Inner = Box<bool>; type Flags = Box<Inner>;",
+            "Box<Box<bool>>",
+            "Flags::new(Inner::new(true))",
+        ),
+        ("type Flags = ::std::rc::Rc<bool>;", "::std::rc::Rc<bool>", "Flags::new(true)"),
+        ("type Flags<T> = Box<T>;", "Box<bool>", "Flags::<bool>::new(true)"),
+        ("", "Box<bool>", "Box::<bool>::new(true)"),
+        ("", "Box<Box<bool>>", "Box::<Box::<bool>>::new(Box::<bool>::new(true))"),
+    ] {
+        for (output, expected) in [("A", 1), ("B", 0)] {
+            let source = format!(
+                "{aliases} struct A; struct B; impl ::core::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = {output}; fn sub(self, _: {rhs}) -> {output} {{ {output} }} }} fn f(a: A) -> A {{ a + {expression} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn extern_self_field_types_retain_borrowed_method_outputs() {
+    for owner in ["this::Owner", "::this::Owner"] {
+        let source = format!(
+            "extern crate self as this; struct Owner; impl Owner {{ fn unwrap(self) -> &'static bool {{ &true }} }} struct Holder {{ owner: {owner} }} fn f(holder: Holder) -> bool {{ !holder.owner.unwrap() }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(holder.owner.unwrap())");
+    }
+}
+
+#[test]
+fn field_backed_method_chains_use_output_declaration_context() {
+    for method in ["unwrap", "build"] {
+        for receiver in ["h.maker", "(h.maker)"] {
+            let source = format!(
+                "struct Maker; impl Maker {{ fn {method}(self) -> Option<&'static bool> {{ Some(&true) }} }} mod caller {{ extern crate self as std; struct Holder {{ maker: crate::Maker }} fn f(h: Holder) -> bool {{ !{receiver}.{method}().unwrap() }} }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({receiver}.{method}().unwrap())"));
+        }
+    }
+}
+
+#[test]
+fn absolute_option_fields_do_not_borrow_lexical_lookalike_methods() {
+    let source = "struct Holder { value: Option<&'static bool> } mod fake { pub mod option { pub struct Option; impl Option { pub fn unwrap(self) -> u8 { 1 } } } } fn f(holder: Holder) -> bool { use crate::fake as std; !holder.value.unwrap() }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    assert_eq!(found[0].replacement, "*(holder.value.unwrap())");
+}
+
+#[test]
+fn genuine_extern_roots_cannot_supply_source_local_option_methods() {
+    let source = "extern crate std; struct Holder { value: Option<&'static bool> } mod option { pub struct Option; impl Option { pub fn unwrap(self) -> u8 { 1 } } } fn f(holder: Holder) -> bool { !holder.value.unwrap() }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    assert_eq!(found[0].replacement, "*(holder.value.unwrap())");
+}
+
+#[test]
+fn frozen_io_result_fields_do_not_borrow_lexical_lookalike_methods() {
+    let source = "struct Holder { value: ::std::io::Result<&'static bool> } mod fake { pub mod result { pub struct Result; impl Result { pub fn unwrap(self) -> u8 { 1 } } } } fn f(holder: Holder) -> bool { use crate::fake as std; !holder.value.unwrap() }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    assert_eq!(found[0].replacement, "*(holder.value.unwrap())");
+}
+
+#[test]
+fn frozen_fields_preserve_declaration_roots_under_block_local_extern_self_aliases() {
+    for (definition, field) in [
+        ("struct Holder { value: Option<&'static bool> }", "holder.value"),
+        ("struct Holder(Option<&'static bool>);", "holder.0"),
+        ("struct Holder { value: ::std::io::Result<&'static bool> }", "holder.value"),
+    ] {
+        let source = format!(
+            "{definition} mod option {{ pub struct Option; impl Option {{ pub fn unwrap(self) -> u8 {{ 1 }} }} }} fn f(holder: Holder) -> bool {{ extern crate self as std; !{field}.unwrap() }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, format!("*({field}.unwrap())"));
+    }
+}
+
+#[test]
+fn absolute_crate_root_extern_self_aliases_retain_nominal_methods() {
+    for root in ["this", "std"] {
+        let source = format!(
+            "#![no_std] extern crate self as {root}; struct Owner; impl Owner {{ fn unwrap(self) -> &'static bool {{ &true }} }} mod nested {{ fn f(owner: ::{root}::Owner) -> bool {{ !owner.unwrap() }} }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(owner.unwrap())");
+    }
+}
+
+#[test]
+fn genuine_external_operator_outputs_do_not_become_local_crate_aliases() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        for output in ["real::time::Duration", "Imported", "Alias"] {
+            let source = format!(
+                "extern crate self as {root}; mod time {{ pub struct Duration; }} struct A; mod implementation {{ extern crate {root} as real; use real::time::Duration as Imported; type Alias = real::time::Duration; impl ::{traits}::ops::Add<u8> for crate::A {{ type Output = {output}; fn add(self, _: u8) -> Self::Output {{ unreachable!() }} }} impl ::{traits}::ops::Sub<u8> for crate::A {{ type Output = crate::time::Duration; fn sub(self, _: u8) -> Self::Output {{ unreachable!() }} }} }} fn f(a: A, b: u8) -> ::{traits}::time::Duration {{ a + b }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn genuine_external_constant_imports_do_not_borrow_local_alias_types() {
+    for (root, primitives) in [("core", "std"), ("std", "core")] {
+        let source = format!(
+            "extern crate self as {root}; mod u32 {{ pub const MAX: &bool = &true; }} fn f() -> ::{primitives}::primitive::u32 {{ extern crate {root} as real; use real::u32::MAX as VALUE; !VALUE }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "VALUE", "{source}");
+        assert_eq!(found[0].confidence, Confidence::Optimistic, "{source}");
+    }
+}
+
+#[test]
+fn genuine_external_method_payloads_do_not_use_local_alias_methods() {
+    for root in ["core", "std"] {
+        for output in ["real::option::Option<&'static bool>", "Imported<&'static bool>", "Alias"] {
+            let source = format!(
+                "extern crate self as {root}; mod option {{ pub struct Option<T>(T); impl<T> Option<T> {{ pub fn unwrap(self) -> u8 {{ 1 }} }} }} mod maker {{ extern crate {root} as real; use real::option::Option as Imported; type Alias = real::option::Option<&'static bool>; pub struct Maker; impl Maker {{ pub fn value(&self) -> {output} {{ Some(&true) }} }} }} fn f(m: &maker::Maker) -> bool {{ !m.value().unwrap() }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, "*(m.value().unwrap())", "{source}");
+        }
+    }
+}
+
+#[test]
+fn genuine_external_fields_do_not_use_local_alias_layouts() {
+    for root in ["core", "std"] {
+        let source = format!(
+            "extern crate self as {root}; mod ops {{ pub struct Range {{ pub start: &'static bool }} }} mod consumer {{ extern crate {root} as real; fn f(r: real::ops::Range<u32>) -> u32 {{ !r.start }} }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "r.start", "{source}");
+        assert_eq!(found[0].confidence, Confidence::Optimistic, "{source}");
+    }
+}
+
+#[test]
+fn frozen_external_operator_rhs_do_not_match_local_lookalikes() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        for (original, replacement) in [("real", "crate"), ("crate", "real")] {
+            let source = format!(
+                "extern crate self as {root}; mod time {{ pub struct Duration; }} struct A; mod implementation {{ extern crate {root} as real; impl ::{traits}::ops::Add<{original}::time::Duration> for crate::A {{ type Output = crate::A; fn add(self, _: {original}::time::Duration) -> Self::Output {{ self }} }} impl ::{traits}::ops::Sub<{replacement}::time::Duration> for crate::A {{ type Output = crate::A; fn sub(self, _: {replacement}::time::Duration) -> Self::Output {{ self }} }} fn f(a: crate::A, b: {original}::time::Duration) -> crate::A {{ a + b }} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn frozen_external_operator_owners_do_not_consult_local_implementations() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        let source = format!(
+            "extern crate self as {root}; mod time {{ pub struct Duration; }} mod implementation {{ extern crate {root} as real; impl ::{traits}::ops::Add<real::time::Duration> for crate::time::Duration {{ type Output = crate::time::Duration; fn add(self, _: real::time::Duration) -> Self::Output {{ self }} }} fn f(a: real::time::Duration, b: real::time::Duration) -> real::time::Duration {{ a + b }} }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "(a) - (b)");
+    }
+}
+
+#[test]
+fn indexed_frozen_external_constants_and_statics_keep_their_payload_identity() {
+    for root in ["core", "std"] {
+        for storage in ["const", "static"] {
+            for (reference, initializer, expression) in [("", "Some(&true)", "VALUE.unwrap()"), ("&", "&Some(&true)", "(*VALUE).unwrap()")]
+            {
+                for imported in [false, true] {
+                    let function = format!("fn f() -> bool {{ !{expression} }}");
+                    let local = if imported { "" } else { &function };
+                    let consumer = if imported {
+                        format!("mod consumer {{ use crate::values::VALUE; {function} }}")
+                    } else {
+                        String::new()
+                    };
+                    let source = format!(
+                        "extern crate self as {root}; mod option {{ pub struct Option<T>(T); impl<T> Option<T> {{ pub fn unwrap(self) -> u8 {{ 1 }} }} }} mod values {{ extern crate {root} as real; pub {storage} VALUE: {reference}real::option::Option<&'static bool> = {initializer}; {local} }} {consumer}"
+                    );
+                    let found = candidates(&source, "unary.remove_not");
+                    assert_eq!(found.len(), 1, "{source}: {found:?}");
+                    assert_eq!(found[0].replacement, format!("*({expression})"), "{source}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn inferred_literal_primitives_do_not_select_absolute_self_alias_roots() {
+    for source in [
+        "extern crate self as core; mod nested { extern crate core; fn f() -> bool { !&true } }",
+        "extern crate self as core; extern crate core as std; mod nested { extern crate core; extern crate std; fn f() -> bool { !&true } }",
+    ] {
+        let found = candidates(source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(&true)", "{source}");
+    }
+}
+
+#[test]
+fn child_operator_outputs_resolve_relative_self_aliases_before_freezing() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        for declaration in [String::new(), format!("extern crate {root};"), format!("use ::{traits} as {root};")] {
+            let genuine = !declaration.is_empty();
+            let value = if genuine { "0" } else { "crate::primitive::u8" };
+            let source = format!(
+                "extern crate self as {root}; mod primitive {{ pub struct u8; }} struct A; mod child {{ {declaration} impl ::{traits}::ops::Add<::{traits}::primitive::u8> for crate::A {{ type Output = {root}::primitive::u8; fn add(self, _: ::{traits}::primitive::u8) -> Self::Output {{ {value} }} }} impl ::{traits}::ops::Sub<::{traits}::primitive::u8> for crate::A {{ type Output = ::{traits}::primitive::u8; fn sub(self, _: ::{traits}::primitive::u8) -> Self::Output {{ 0 }} }} fn f(a: crate::A, b: ::{traits}::primitive::u8) -> {root}::primitive::u8 {{ a + b }} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), usize::from(genuine), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn source_absolute_string_payloads_use_crate_root_not_lexical_extern_provenance() {
+    for root in ["core", "std"] {
+        for (path, expected) in [(format!("::{root}::primitive::str"), 0), (format!("{root}::primitive::str"), 2)] {
+            let source = format!(
+                "extern crate self as {root}; mod primitive {{ pub struct str; }} mod child {{ extern crate {root}; fn f() -> &'static {path} {{ unreachable!() }} }}"
+            );
+            let found = candidates(&source, "fn_value.empty_string,fn_value.xyzzy_string");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn source_absolute_prelude_types_do_not_use_nested_genuine_extern_bindings() {
+    for root in ["core", "std"] {
+        for (import, path, borrowed) in [
+            (String::new(), format!("::{root}::option::Option<bool>"), true),
+            (String::new(), format!("{root}::option::Option<bool>"), false),
+            (format!("use {root}::option::Option as Imported;"), "Imported<bool>".into(), false),
+        ] {
+            let source = format!(
+                "extern crate self as {root}; mod option {{ pub struct Option<T>(T); impl<T> Option<T> {{ pub fn unwrap(self) -> &'static bool {{ &true }} }} }} mod child {{ extern crate {root}; {import} fn f(o: {path}) -> bool {{ !o.unwrap() }} }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            let expected = if borrowed { "*(o.unwrap())" } else { "o.unwrap()" };
+            assert_eq!(found[0].replacement, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn payload_constructors_do_not_rebind_frozen_external_roots() {
+    let source = "extern crate self as core;
+        mod option { pub struct Option<T>(T); }
+        struct A; struct B;
+        mod implementation {
+            extern crate core as real;
+            impl ::std::ops::Add<Box<real::option::Option<&'static bool>>> for crate::A {
+                type Output = crate::A;
+                fn add(self, _: Box<real::option::Option<&'static bool>>) -> Self::Output { self }
+            }
+            impl ::std::ops::Sub<Box<real::option::Option<&'static bool>>> for crate::A {
+                type Output = crate::B;
+                fn sub(self, _: Box<real::option::Option<&'static bool>>) -> Self::Output { crate::B }
+            }
+            pub fn value() -> real::option::Option<&'static bool> { Some(&true) }
+        }
+        fn f(a: A) -> A { a + Box::new(implementation::value()) }";
+    let found = candidates(source, "arith.add_to_sub");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn generic_alias_arguments_resolve_source_roots_before_entering_frozen_targets() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        for parentheses in ["", "(", "(("] {
+            let closing = ")".repeat(parentheses.len());
+            let source = format!(
+                "extern crate self as {root};
+                mod option {{ pub struct Option; }}
+                type Alias<T> = (T,);
+                struct A; struct B;
+                impl ::{traits}::ops::Add<(crate::option::Option,)> for A {{
+                    type Output = A;
+                    fn add(self, _: (crate::option::Option,)) -> A {{ self }}
+                }}
+                impl ::{traits}::ops::Sub<(crate::option::Option,)> for A {{
+                    type Output = B;
+                    fn sub(self, _: (crate::option::Option,)) -> B {{ B }}
+                }}
+                fn f(a: A, b: {parentheses}Alias<::{root}::option::Option>{closing}) -> A {{ a + b }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn payload_constructor_aliases_infer_omitted_but_preserve_declared_arguments() {
+    for (declaration, expression, rhs) in [
+        ("type Handle<T> = Box<T>;", "Handle::new(true)", "Box<bool>"),
+        ("type Handle<T> = Box<(T,)>;", "Handle::new((true,))", "Box<(bool,)>"),
+        (
+            "type Handle<T> = Box<Option<T>>; fn value() -> Option<bool> { Some(true) }",
+            "Handle::new(value())",
+            "Box<Option<bool>>",
+        ),
+        ("type Handle = Box<u16>;", "Handle::new(1)", "Box<u16>"),
+        ("type Handle<T> = Box<T>;", "Handle::<u16>::new(1)", "Box<u16>"),
+    ] {
+        let source = format!(
+            "{declaration} struct A; struct B; impl ::std::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::std::ops::Sub<{rhs}> for A {{ type Output = B; fn sub(self, _: {rhs}) -> B {{ B }} }} fn f(a: A) -> A {{ a + {expression} }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn frozen_operator_operands_ignore_caller_root_rebinding() {
+    for declaration in ["extern crate core as std;", "extern crate self as std;", "use core as std;"] {
+        let source = format!("fn make() -> String {{ String::new() }} fn f() {{ {declaration} let _ = make() + \"\"; }}");
+        let found = candidates(&source, "arith.add_to_sub");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn frozen_external_range_owners_do_not_borrow_local_operator_absence() {
+    for (ty, expected) in [("real::Count", 1), ("Count", 0)] {
+        let source = format!(
+            "extern crate dependency as real; extern crate self as dependency; struct Count; fn f(lo: {ty}, hi: {ty}) {{ let _ = lo..hi; }}"
+        );
+        let found = candidates(&source, "range.exclusive_to_inclusive");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn imported_values_resolve_inherited_relative_self_aliases_without_overriding_local_roots() {
+    for (declaration, borrowed) in [
+        ("", true),
+        ("mod this { pub const VALUE: u8 = 1; }", false),
+        ("use crate::other as this;", false),
+    ] {
+        let source = format!(
+            "extern crate self as this; const VALUE: &bool = &true; mod other {{ pub const VALUE: u8 = 1; }} mod caller {{ {declaration} use this::VALUE; fn f() {{ let _ = !VALUE; }} }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        let expected = if borrowed { "*(VALUE)" } else { "VALUE" };
+        assert_eq!(found[0].replacement, expected, "{source}");
+    }
+    let source = "extern crate self as this; mod u8 { pub const MAX: &bool = &true; } mod caller { extern crate core as this; use this::u8::MAX as VALUE; fn f() { let _ = !VALUE; } }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{source}: {found:?}");
+    assert_eq!(found[0].replacement, "VALUE", "{source}");
+}
+
+#[test]
+fn inferred_try_payloads_select_genuine_absolute_prelude_roots() {
+    for root in ["core", "std"] {
+        let source = format!(
+            "extern crate self as {root}; mod child {{ extern crate {root}; fn f(value: Option<&bool>) -> Option<bool> {{ let negated = !value?; Some(negated) }} }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(value?)", "{source}");
+    }
+}
+
+#[test]
+fn inferred_iterator_outputs_select_genuine_absolute_standard_roots() {
+    for (root, traits) in [("core", "std"), ("std", "core")] {
+        for (output, expected) in [("A", 1), ("B", 0)] {
+            let source = format!(
+                "extern crate self as {root}; struct A; struct B; impl ::{traits}::ops::Add<char> for A {{ type Output = A; fn add(self, _: char) -> A {{ self }} }} impl ::{traits}::ops::Sub<char> for A {{ type Output = {output}; fn sub(self, _: char) -> {output} {{ {output} }} }} mod child {{ extern crate {root}; fn f(a: crate::A, text: &str) -> crate::A {{ a + text.chars().next().unwrap() }} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn bare_primitive_names_are_not_absolute_extern_aliases_in_child_modules() {
+    let source = "extern crate self as bool; mod nested { fn f(value: &bool) -> bool { !value } }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "*(value)");
+}
+
+#[test]
+fn composite_operator_operands_preserve_crate_root_alias_identity() {
+    for rhs in [
+        "Box<::this::Payload>",
+        "(Box<::this::Payload>,)",
+        "&'static [::this::Payload]",
+        "*const ::this::Payload",
+        "Box<P>",
+        "(Box<P>,)",
+        "&'static [P]",
+        "*const P",
+        "Box<Relative>",
+    ] {
+        for alias in ["", "use crate::fake as this;", "extern crate std as this;"] {
+            for (output, expected) in [("A", 1), ("B", 0)] {
+                let source = format!(
+                    "extern crate self as this; use ::this::Payload as P; use crate::Payload as Relative; struct Payload; mod fake {{ pub struct Payload; }} struct A; struct B; impl ::std::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::std::ops::Sub<{rhs}> for A {{ type Output = {output}; fn sub(self, _: {rhs}) -> {output} {{ unreachable!() }} }} fn f(a: A, b: {rhs}) -> A {{ {alias} a + b }}"
+                );
+                let found = candidates(&source, "arith.add_to_sub");
+                assert_eq!(found.len(), expected, "{source}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn operator_outputs_expand_slice_and_pointer_element_aliases() {
+    for shape in ["&'static [ELEMENT]", "*const ELEMENT", "*mut ELEMENT"] {
+        let original = shape.replace("ELEMENT", "Byte");
+        let replacement = shape.replace("ELEMENT", "OtherByte");
+        for (other, expected) in [("u8", 1), ("bool", 0)] {
+            let source = format!(
+                "type Byte = u8; type OtherByte = {other}; struct A; impl ::core::ops::Add<u8> for A {{ type Output = {original}; fn add(self, _: u8) -> {original} {{ unreachable!() }} }} impl ::core::ops::Sub<u8> for A {{ type Output = {replacement}; fn sub(self, _: u8) -> {replacement} {{ unreachable!() }} }} fn f(a: A, b: u8) -> {original} {{ a + b }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn frozen_operator_outputs_ignore_caller_root_rebinding() {
+    for alias in ["", "extern crate self as core;"] {
+        for (original, replacement) in [("u8", "bool"), ("Option<u8>", "Option<bool>")] {
+            let source = format!(
+                "struct A; impl ::core::ops::Add<u8> for A {{ type Output = {original}; fn add(self, _: u8) -> {original} {{ unreachable!() }} }} impl ::core::ops::Sub<u8> for A {{ type Output = {replacement}; fn sub(self, _: u8) -> {replacement} {{ unreachable!() }} }} fn f(a: A, b: u8) -> {original} {{ {alias} a + b }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn frozen_operator_outputs_compare_equivalent_result_spelling() {
+    for error in ["std::io::Error", "::std::io::Error"] {
+        let source = format!(
+            "struct A; impl ::core::ops::Add<u8> for A {{ type Output = ::std::io::Result<()>; fn add(self, _: u8) -> ::std::io::Result<()> {{ unreachable!() }} }} impl ::core::ops::Sub<u8> for A {{ type Output = Result<(), {error}>; fn sub(self, _: u8) -> Result<(), {error}> {{ unreachable!() }} }} fn f(a: A, b: u8) -> ::std::io::Result<()> {{ a + b }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn iterator_operator_rhs_types_ignore_shadowing_primitive_aliases() {
+    for (rhs, expression) in [
+        ("char", "text.chars().next().unwrap()"),
+        ("(usize, char)", "text.chars().enumerate().next().unwrap()"),
+    ] {
+        for (output, expected) in [("A", 1), ("B", 0)] {
+            let source = format!(
+                "struct A; struct B; impl ::core::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = {output}; fn sub(self, _: {rhs}) -> {output} {{ {output} }} }} fn f(a: A, text: &str) -> A {{ type char = u8; type usize = u8; a + {expression} }}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_boolean_inference_rejects_a_self_aliased_primitive_root() {
+    let source = r"
+        #![no_std]
+        extern crate self as std;
+        pub mod primitive { pub struct bool; }
+        impl<'a> ::core::ops::Not for &'a primitive::bool {
+            type Output = Self;
+            fn not(self) -> Self { self }
+        }
+        fn f(x: &::std::primitive::bool) -> &::std::primitive::bool { !x }
+    ";
+    let found = candidates(source, "unary.remove_not");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn absolute_primitive_lookalikes_ignore_nested_extern_rebinding() {
+    for (root, external) in [("core", "std"), ("std", "core")] {
+        for (binding, expression) in [
+            (String::new(), format!("(x as &::{root}::primitive::bool)")),
+            (format!("let y: &::{root}::primitive::bool = x;"), "y".to_owned()),
+            (format!("use ::{root}::primitive::bool as Flag; let y: &Flag = x;"), "y".to_owned()),
+        ] {
+            let source = format!(
+                "extern crate self as {root}; mod primitive {{ pub struct bool; }} impl<'a> ::{external}::ops::Not for &'a primitive::bool {{ type Output = Self; fn not(self) -> Self {{ self }} }} fn f(x: &primitive::bool) -> &primitive::bool {{ extern crate {external} as {root}; {binding} !{expression} }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn absolute_standard_primitives_ignore_nested_extern_self_aliases() {
+    for root in ["core", "std"] {
+        for (binding, expression) in [
+            (String::new(), format!("(x as &::{root}::primitive::bool)")),
+            (format!("let y: &::{root}::primitive::bool = x;"), "y".to_owned()),
+            (format!("use ::{root}::primitive::bool as Flag; let y: &Flag = x;"), "y".to_owned()),
+        ] {
+            let source = format!("fn f(x: &bool) -> bool {{ extern crate self as {root}; {binding} !{expression} }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({expression})"), "{source}");
+            assert_eq!(found[0].confidence, Confidence::Proven, "{source}");
+        }
+    }
+}
+
+#[test]
+fn borrowed_boolean_payloads_keep_their_validated_root_across_caller_rebinding() {
+    let source = "fn f(x: Option<&bool>) -> bool { extern crate std as core; !x.unwrap() }";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "*(x.unwrap())");
+}
+
+#[test]
+fn borrowed_boolean_payloads_survive_caller_external_root_rebinding() {
+    for alias in [
+        "extern crate self as core;",
+        "extern crate self as std;",
+        "extern crate alloc as core;",
+    ] {
+        for expression in [
+            "x.unwrap()",
+            "x.expect(\"present\")",
+            "x.unwrap_or(&true)",
+            "x.unwrap_or_else(|| &true)",
+        ] {
+            let source = format!("fn f(x: Option<&bool>) -> bool {{ {alias} !{expression} }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({expression})"), "{source}");
+        }
+    }
+}
+
+#[test]
+fn indexed_boolean_outputs_ignore_caller_generic_names() {
+    for generics in ["bool", "bool: Default"] {
+        for (declaration, expression) in [
+            ("struct Maker; impl Maker { fn value(&self) -> &bool { &true } }", "m.value()"),
+            ("struct Maker; impl Maker { fn value(&self) -> &bool { &true } }", "(m.value())"),
+            ("struct Maker; fn value() -> &'static bool { &true }", "value()"),
+            ("struct Maker; fn value() -> &'static bool { &true }", "(value())"),
+        ] {
+            let source = format!("{declaration} fn f<{generics}>(m: Maker) -> ::core::primitive::bool {{ !{expression} }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({expression})"), "{source}");
+        }
+    }
+    let source = "struct Maker; impl Maker { fn value<T>(&self, x: T) -> T { x } } fn f<bool: ::core::ops::Not<Output = ::core::primitive::bool>>(m: Maker, x: bool) -> ::core::primitive::bool { !m.value::<bool>(x) }";
+    let found = candidates(source, "unary.remove_not");
+    assert!(found.is_empty(), "the declaration's own generic output remains unknown: {found:?}");
+}
+
+#[test]
+fn absolute_boolean_types_ignore_generic_root_shadows() {
+    for root in ["core", "std"] {
+        for generics in [root.to_owned(), format!("{root}: Default")] {
+            let source = format!("fn f<{generics}>(x: &::{root}::primitive::bool) -> bool {{ !x }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, "*(x)", "{source}");
+        }
+    }
+}
+
+#[test]
+fn direct_unit_constructors_shadow_enclosing_borrowed_constants() {
+    for outer in [
+        "const X: &bool = &true;",
+        "mod values { pub const VALUE: &bool = &true; } use values::VALUE as X;",
+    ] {
+        let source = format!(
+            "{outer} fn f() {{ struct X; impl ::core::ops::Not for X {{ type Output = Self; fn not(self) -> Self {{ self }} }} let _: X = !X; }}"
+        );
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "X", "{source}");
+    }
+    for declaration in ["#[cfg(any())] struct X;", "struct X { field: u8 }"] {
+        let source = format!("const X: &bool = &true; fn f() {{ {declaration} let _: bool = !X; }}");
+        let file = SourceFile::parse("test.rs", source.clone()).unwrap();
+        let selection = Selection::parse("unary.remove_not").unwrap();
+        let defaults = Defaults::of(&file.ast);
+        let found = collect_with(&file, &selection, &CfgSet::parse(""), &defaults);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(X)", "{source}");
+    }
+}
+
+#[test]
+fn conditional_constants_do_not_reuse_one_alternatives_borrowed_type() {
+    let source = r#"
+        const X: &bool = &true;
+        fn f() -> bool {
+            #[cfg(feature = "first")] const X: &bool = &true;
+            #[cfg(not(feature = "first"))] const X: bool = true;
+            !X
+        }
+    "#;
+    for (cfg, replacement, confidence) in [
+        (CfgSet::unconditional(), "X", Confidence::Optimistic),
+        (CfgSet::parse(""), "X", Confidence::Proven),
+        (CfgSet::parse("feature=\"first\""), "*(X)", Confidence::Proven),
+    ] {
+        let file = SourceFile::parse("test.rs", source.into()).unwrap();
+        let selection = Selection::parse("unary.remove_not").unwrap();
+        let defaults = Defaults::of(&file.ast);
+        let found = collect_with(&file, &selection, &cfg, &defaults);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].replacement, replacement, "{found:?}");
+        assert_eq!(found[0].confidence, confidence, "{found:?}");
+    }
+}
+
+#[test]
+fn type_only_named_imports_do_not_hide_value_globs() {
+    for import in ["crate::types::VALUE", "crate as VALUE"] {
+        for (glob, output, replacement, confidence) in [
+            ("", "bool", "*(VALUE)", Confidence::Proven),
+            ("use crate::values::*;", "u8", "VALUE", Confidence::Optimistic),
+        ] {
+            let source = format!(
+                "const VALUE: &bool = &true; mod types {{ pub type VALUE = (); }} mod values {{ pub const VALUE: u8 = 1; }} fn f() -> {output} {{ use {import}; {glob} !VALUE }}"
+            );
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, replacement, "{source}");
+            assert_eq!(found[0].confidence, confidence, "{source}");
+        }
+    }
+}
+
+#[test]
+fn unknown_operator_rhs_identities_do_not_prove_operator_absence() {
+    for rhs in ["u8", "Option<u8>"] {
+        for (root_operator, root_method, nested_operator, nested_method, opening, closing) in [
+            ("Add", "add", "Sub", "sub", "", ""),
+            ("Sub", "sub", "Add", "add", "mod caller {", "}"),
+        ] {
+            let source = format!(
+                "mod helpers {{}} use helpers::*; struct A; impl ::core::ops::{root_operator}<{rhs}> for A {{ type Output = A; fn {root_method}(self, _: {rhs}) -> A {{ self }} }} mod implementation {{ impl ::core::ops::{nested_operator}<{rhs}> for crate::A {{ type Output = crate::A; fn {nested_method}(self, _: {rhs}) -> crate::A {{ self }} }} }} {opening} fn f(a: crate::A, b: {rhs}) -> crate::A {{ a + b }} {closing}"
+            );
+            let found = candidates(&source, "arith.add_to_sub");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn frozen_boolean_evidence_survives_inferred_locals_and_chained_extraction() {
+    for (ty, locals, expression) in [
+        ("&bool", "let y = x;", "y"),
+        ("Option<Option<&bool>>", "", "x.unwrap().unwrap()"),
+        ("Option<Option<&bool>>", "let y = x.unwrap();", "y.unwrap()"),
+    ] {
+        for alias in ["extern crate self as core;", "extern crate self as std;"] {
+            let source = format!("fn f(x: {ty}) -> bool {{ {alias} {locals} !{expression} }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), 1, "{source}: {found:?}");
+            assert_eq!(found[0].replacement, format!("*({expression})"), "{source}");
+        }
+    }
+}
+
+#[test]
+fn frozen_payload_context_uses_indexed_method_declarations() {
+    for (source, replacement) in [
+        (
+            "struct Maker; impl Maker { fn unwrap(self) -> Option<&'static bool> { Some(&true) } } mod caller { extern crate self as std; fn f(x: crate::Maker) -> bool { !x.unwrap().unwrap() } }",
+            "*(x.unwrap().unwrap())",
+        ),
+        (
+            "#![no_std] extern crate self as std; pub mod option { pub struct Option<T>(pub ::core::marker::PhantomData<T>); impl<T> Option<T> { pub fn unwrap(self) -> u8 { 1 } } } mod origin { pub struct Maker; impl Maker { pub fn unwrap(self) -> ::std::option::Option<&'static bool> { crate::option::Option(::core::marker::PhantomData) } } } fn f(x: origin::Maker) -> u8 { !x.unwrap().unwrap() }",
+            "x.unwrap().unwrap()",
+        ),
+    ] {
+        let found = candidates(source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, replacement, "{source}");
+    }
+}
+
+#[test]
+fn string_wrapper_replacements_require_a_trusted_payload_identity() {
+    for wrapper in ["Box", "::std::rc::Rc", "::std::sync::Arc"] {
+        for root in ["core", "std"] {
+            for (declaration, path, expected) in [
+                (String::new(), format!("::{root}::primitive::str"), 2),
+                (
+                    format!("mod {root} {{ pub mod primitive {{ pub struct str; }} }}"),
+                    format!("{root}::primitive::str"),
+                    0,
+                ),
+            ] {
+                let source = format!("{declaration} fn f() -> {wrapper}<{path}> {{ unreachable!() }}");
+                let found = candidates(&source, "fn_value.empty_string,fn_value.xyzzy_string");
+                assert_eq!(found.len(), expected, "{source}: {found:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_string_returns_ignore_unrelated_bare_name_shadows() {
+    for (declaration, generics) in [
+        ("use std::fmt::*;", ""),
+        ("struct str;", ""),
+        ("type str = u8;", ""),
+        ("", "<str>"),
+        ("", "<str: Default>"),
+    ] {
+        for root in ["core", "std"] {
+            let source = format!("{declaration} fn f{generics}() -> &'static ::{root}::primitive::str {{ \"text\" }}");
+            let found = candidates(&source, "fn_value.empty_string,fn_value.xyzzy_string");
+            assert_eq!(found.len(), 2, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn string_return_replacements_require_a_trusted_primitive_identity() {
+    for root in ["std", "core"] {
+        for (declaration, path, expected) in [
+            (String::new(), format!("{root}::primitive::str"), 2),
+            (String::new(), format!("::{root}::primitive::str"), 2),
+            (
+                format!("mod {root} {{ pub mod primitive {{ pub struct str; }} }}"),
+                format!("{root}::primitive::str"),
+                0,
+            ),
+            (format!("mod {root} {{}}"), format!("::{root}::primitive::str"), 2),
+            (
+                format!("mod local {{ pub mod primitive {{ pub struct str; }} }} use local as {root};"),
+                format!("{root}::primitive::str"),
+                0,
+            ),
+            (
+                format!("extern crate {} as {root};", if root == "std" { "core" } else { "std" }),
+                format!("::{root}::primitive::str"),
+                0,
+            ),
+        ] {
+            let source = format!("{declaration} fn f() -> &'static {path} {{ unreachable!() }}");
+            let found = candidates(&source, "fn_value.empty_string,fn_value.xyzzy_string");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn chained_standard_methods_preserve_external_result_identities() {
+    for declaration in [
+        "mod helpers {}",
+        "#![no_std] extern crate alloc; extern crate core as std; use alloc::string::String; mod helpers {}",
+    ] {
+        for shadow in ["mod std {}", "use crate::helpers as std;"] {
+            let source = format!(
+                "{declaration} fn f(flag: bool, x: String) {{ loop {{ let _ = match flag {{ true => {{ {shadow} x.to_owned().to_owned() }}, false => {{ continue; }} }}; }} }}"
+            );
+            let found = candidates(&source, "loop.delete_continue");
+            assert!(found.is_empty(), "{source}: {found:?}");
+        }
+    }
+}
+
+#[test]
+fn operator_rhs_matching_requires_a_shared_resolved_identity() {
+    for rhs in ["bool", "String", "u8"] {
+        let source = format!(
+            "struct A; impl ::core::ops::Add<u8> for A {{ type Output = A; fn add(self, _: u8) -> A {{ self }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = A; fn sub(self, _: {rhs}) -> A {{ self }} }} fn f(a: A, value: u8) -> A {{ a + value }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert_eq!(found.len(), usize::from(rhs == "u8"), "{rhs}: {found:?}");
+    }
+}
+
+#[test]
+fn field_operator_operands_preserve_declaration_identities() {
+    for (declaration, record) in [
+        ("struct Record { value: u8 }", "Record"),
+        (
+            "mod model { type Byte = u8; pub struct Record { pub value: Byte } }",
+            "model::Record",
+        ),
+    ] {
+        let source = format!(
+            "{declaration} struct A; struct B; impl ::core::ops::Add<u8> for A {{ type Output = A; fn add(self, _: u8) -> A {{ self }} }} impl ::core::ops::Sub<u8> for A {{ type Output = B; fn sub(self, _: u8) -> B {{ B }} }} fn f(a: A, record: {record}) -> A {{ type u8 = bool; a + record.value }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn primitive_inference_selects_an_unrebound_external_root() {
+    for (declaration, expected) in [
+        ("extern crate std as core;", 1),
+        ("extern crate core as core;", 1),
+        ("mod std {} mod core {}", 1),
+        ("extern crate std as core; extern crate core as std;", 0),
+    ] {
+        for (parameters, expression, replacement) in [
+            ("x: &bool", "!x", "*(x)"),
+            ("", "!&true", "*(&true)"),
+            ("x: Option<&bool>", "!x.unwrap()", "*(x.unwrap())"),
+        ] {
+            let source = format!("{declaration} fn f({parameters}) -> bool {{ {expression} }}");
+            let found = candidates(&source, "unary.remove_not");
+            assert_eq!(found.len(), expected, "{source}: {found:?}");
+            if expected != 0 {
+                assert_eq!(found[0].replacement, replacement, "{source}");
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_not_withholds_unknown_glob_imported_operand_types() {
+    let found = candidates("mod helpers {} use helpers::*; fn f(x: &bool) -> bool { !x }", "unary.remove_not");
+    assert!(found.is_empty(), "{found:?}");
+    let found = candidates(
+        "mod helpers {} use helpers::*; fn f(x: &::core::primitive::bool) -> bool { !x }",
+        "unary.remove_not",
+    );
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].replacement, "*(x)");
+}
+
+#[test]
+fn removing_not_preserves_payload_identity_when_std_is_rebound() {
+    for declaration in ["extern crate core as std;", "extern crate std as std;"] {
+        let source = format!("{declaration} fn f(x: ::core::option::Option<&bool>) -> bool {{ !x.unwrap() }}");
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "*(x.unwrap())", "{source}");
+        assert_eq!(found[0].replacement_index, 1, "{source}");
+    }
+}
+
+#[test]
+fn inline_constructor_operator_results_preserve_exact_rhs_identity() {
+    for (rhs, expression) in [
+        ("String", "String::new()"),
+        ("String", "std::string::String::from(\"x\")"),
+        ("String", "String::new().to_owned()"),
+        ("Box<String>", "Box::new(String::new())"),
+    ] {
+        let source = format!(
+            "struct A; struct B; impl ::core::ops::Add<{rhs}> for A {{ type Output = A; fn add(self, _: {rhs}) -> A {{ self }} }} impl ::core::ops::Sub<{rhs}> for A {{ type Output = B; fn sub(self, _: {rhs}) -> B {{ B }} }} fn f(a: A) -> A {{ a + {expression} }}"
+        );
+        let found = candidates(&source, "arith.add_to_sub");
+        assert!(found.is_empty(), "{expression}: {found:?}");
+    }
+}
+
+#[test]
+fn result_payload_reuse_compares_declaration_type_identities() {
+    for shadow in ["", "type u8 = ();"] {
+        let source = format!("fn f(error: &'static u8) -> Result<u8, &'static u8> {{ {shadow} let error = error; Ok(1) }}");
+        let found = candidates(&source, "result.ok_to_err");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "Err(error)");
+    }
+    let found = candidates(
+        "fn f(error: &'static u8) -> Result<u8, &'static u8> { let error = true; Ok(1) }",
+        "result.ok_to_err",
+    );
+    assert!(found.is_empty(), "{found:?}");
+    for (shadow, expected) in [
+        ("", 1),
+        ("let error = other;", 0),
+        ("type T = u8; let error: &'static T = &1;", 0),
+        ("struct T; let error: &'static T = &T;", 0),
+    ] {
+        let source =
+            format!("fn f<T: 'static, U: 'static>(error: &'static T, other: &'static U) -> Result<(), &'static T> {{ {shadow} Ok(()) }}");
+        let found = candidates(&source, "result.ok_to_err");
+        assert_eq!(found.len(), expected, "{source}: {found:?}");
+        if expected != 0 {
+            assert_eq!(found[0].replacement, "Err(error)");
+        }
+    }
+    let found = candidates(
+        "fn f(error: &'static u8) -> Result<u8, &'static u8> { let error = std::hint::black_box(true); Ok(1) }",
+        "result.ok_to_err",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn result_payload_reuse_restores_parameter_scope_after_nested_functions() {
+    let found = candidates(
+        "type Byte = u8; fn f(error: &'static Byte) -> Result<u8, &'static Byte> { type Byte = bool; fn inner() {} Ok(1) }",
+        "result.ok_to_err",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].replacement, "Err(error)");
+}
+
+#[test]
+fn freezing_nonstandard_prelude_names_preserves_import_identity() {
+    let source = "mod model { #[derive(Clone, Copy)] pub struct String; } use model::String as Text; fn f(flag: bool, value: Text) { type Text = (); loop { let _ = match flag { true => value, false => { continue; } }; } }";
+    let found = candidates(source, "loop.delete_continue");
+    assert!(found.is_empty(), "{source}: {found:?}");
+}
+
+#[test]
+fn removing_not_preserves_the_value_type_of_borrowed_bools() {
+    let found = candidates(
+        "fn f(flag: &bool, owned: bool) -> (bool, bool) { (!flag, !owned) }",
+        "unary.remove_not",
+    );
+    let replacements = found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>();
+
+    assert_eq!(replacements, ["*(flag)", "owned"]);
+    assert_eq!(
+        found.iter().map(|candidate| candidate.replacement_index).collect::<Vec<_>>(),
+        [1, 0]
+    );
+}
+
+#[test]
+fn removing_not_retains_same_output_generic_operands_as_optimistic() {
+    for source in [
+        "fn f<T: ::core::ops::Not<Output = T>>(value: T) -> T { !value }",
+        "fn f<T>(value: T) -> T where T: ::core::ops::Not<Output = T> { !value }",
+        "fn f<T: Default + ::core::ops::Not<Output = T>>(value: T) -> T { !value }",
+    ] {
+        let found = candidates(source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, "value");
+        assert_eq!(found[0].confidence, Confidence::Optimistic);
+        assert_eq!(found[0].shape, Shape::Expr);
+    }
+}
+
+#[test]
+fn removing_not_preserves_extracted_and_qualified_borrowed_bools() {
+    for (ty, operand, replacement) in [
+        ("Option<&bool>", "x.unwrap()", "*(x.unwrap())"),
+        ("Option<&mut bool>", "x.unwrap()", "*(x.unwrap())"),
+        ("Result<&bool, ()>", "x.expect(\"present\")", "*(x.expect(\"present\"))"),
+        ("&::core::primitive::bool", "x", "*(x)"),
+        ("&::std::primitive::bool", "x", "*(x)"),
+        ("Option<bool>", "x.unwrap()", "x.unwrap()"),
+    ] {
+        let source = format!("fn f(x: {ty}) -> bool {{ !{operand} }}");
+        let found = candidates(&source, "unary.remove_not");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(found[0].replacement, replacement, "{source}");
+        assert_eq!(found[0].replacement_index, u32::from(replacement.starts_with('*')), "{source}");
+    }
+}
+
+#[test]
+fn removing_not_emits_one_candidate_per_site_without_speculative_dereferences() {
+    let source = r"
+        fn flags(values: &[(u8, bool)], owned: bool, bits: u32) {
+            values.iter().any(|(_, flag)| !flag);
+            !owned;
+            !bits;
+            !values.is_empty();
+            !unknown();
+        }
+    ";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(found.len(), 5, "{found:?}");
+    assert_eq!(
+        found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+        ["*(flag)", "owned", "bits", "values.is_empty()", "unknown()"]
+    );
+}
+
+#[test]
+fn iterator_boolean_evidence_is_scoped_and_does_not_assume_custom_iterators() {
+    let source = r"
+        struct Custom;
+        impl Custom {
+            fn iter(&self) -> Custom { todo!() }
+            fn any(&self, callback: impl Fn(bool) -> bool) -> bool { todo!() }
+        }
+        fn flags(slice: &[(u8, bool)], vector: Vec<bool>, array: [bool; 2], custom: Custom, flag: bool) {
+            slice.iter().all(|(_, flag)| !flag);
+            vector.iter().any(|flag| !flag);
+            array.iter().any(|flag| !flag);
+            custom.iter().any(|flag| !flag);
+            !flag;
+        }
+    ";
+    let found = candidates(source, "unary.remove_not");
+    assert_eq!(
+        found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+        ["*(flag)", "*(flag)", "*(flag)", "flag", "flag"]
+    );
+}
+
+#[test]
+fn default_payloads_require_positive_evidence_through_aliases_closures_and_assignments() {
+    let source = r#"
+                type Maybe<T> = Option<T>;
+                type Outcome<T, E> = Result<T, E>;
+                #[derive(Default)]
+                enum LocalError { #[default] Missing }
+                enum NoDefault { Missing }
+                fn bounded<T: Default>() -> Maybe<T> { None }
+                fn unbounded<T>() -> Maybe<T> { None }
+                fn reuse(value: core::num::NonZeroU8) -> Option<core::num::NonZeroU8> { None }
+                fn f(flag: bool) {
+                    let _: Maybe<u8> = if flag { None } else { Some(1) };
+                    let _: Outcome<u8, LocalError> = Ok(1);
+                    let _: Outcome<u8, NoDefault> = Ok(1);
+                    let closure = || -> Outcome<u8, LocalError> { Err(LocalError::Missing) };
+                    let mut value: String = String::from("x");
+                    value = String::from("y");
+                    consume(closure);
+                }
+            "#;
+    let found = candidates(source, "option.none_to_some,result.ok_to_err,result.err_to_ok,assign_value.default");
+    let names = found.iter().map(|candidate| candidate.mutator).collect::<Vec<_>>();
+
+    assert_eq!(names.iter().filter(|&&name| name == "option.none_to_some").count(), 3, "{found:?}");
+    assert!(found.iter().any(|candidate| candidate.replacement == "Some(value)"), "{found:?}");
+    assert_eq!(names.iter().filter(|&&name| name == "result.ok_to_err").count(), 1, "{found:?}");
+    assert_eq!(names.iter().filter(|&&name| name == "result.err_to_ok").count(), 1, "{found:?}");
+    assert_eq!(names.iter().filter(|&&name| name == "assign_value.default").count(), 1, "{found:?}");
+}
+
+#[test]
+fn absolute_wrapper_replacements_retain_external_root_qualification() {
+    for path in ["::std::rc::Rc", "::std::sync::Arc", "::std::boxed::Box"] {
+        let source = format!("mod std {{}} fn f() -> {path}<::core::primitive::str> {{ loop {{}} }}");
+        let found = candidates(&source, "fn_value.empty_string,fn_value.xyzzy_string");
+        assert_eq!(
+            found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+            [format!("{path}::from(\"\")"), format!("{path}::from(\"xyzzy\")")],
+            "{source}: {found:?}"
+        );
+        assert!(found.iter().all(|candidate| candidate.confidence == Confidence::Proven));
+    }
+}
+
+#[test]
+fn whole_function_values_preserve_alias_unsized_iterator_tuple_and_reference_shapes() {
+    let source = r"
+                use std::collections::{HashMap, HashSet};
+                use std::sync::Arc;
+                type Map = HashMap<u8, u8, std::collections::hash_map::RandomState>;
+                type Set = std::collections::HashSet<u8>;
+                fn map() -> Map { make() }
+                fn set() -> Set { make() }
+                fn text() -> Arc<str> { make() }
+                fn shared() -> &'static [u8] { &[1] }
+                fn mutable() -> &'static mut u8 { make() }
+                fn opaque() -> impl Iterator<Item = u8> { core::iter::once(1) }
+                fn mixed<T>() -> (u8, T) { make() }
+            ";
+    let found = candidates(source, "fn_value");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.item_path.as_ref() == "map" && candidate.replacement == "Default::default()")
+    );
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.item_path.as_ref() == "set" && candidate.replacement == "Default::default()")
+    );
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.item_path.as_ref() == "text" && candidate.replacement == "Arc::from(\"\")")
+    );
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.item_path.as_ref() == "shared" && candidate.replacement == "&[]")
+    );
+    assert!(!found.iter().any(|candidate| candidate.item_path.as_ref() == "mutable"));
+    assert!(found.iter().any(|candidate| candidate.item_path.as_ref() == "opaque"));
+    assert!(!found.iter().any(|candidate| candidate.item_path.as_ref() == "mixed"));
+    assert!(found.iter().all(|candidate| !candidate.replacement.contains("Box::leak")));
+}
+
+#[test]
+fn deletion_gates_only_concrete_local_data_flow_hazards() {
+    let source = r"
+                fn f(mut value: u8, permit: Permit, flag: bool) {
+                    let deferred;
+                    deferred = 1;
+                    drop(permit);
+                    value = 2;
+                    if flag { continue_here(); }
+                    consume((deferred, value));
+                }
+            ";
+    let found = candidates(source, "stmt.delete_call,stmt.delete_assign");
+
+    assert!(
+        !found
+            .iter()
+            .any(|candidate| candidate.replacement.is_empty() && &source[candidate.span.clone()] == "drop(permit);")
+    );
+    assert!(!found.iter().any(|candidate| &source[candidate.span.clone()] == "deferred = 1;"));
+    assert!(found.iter().any(|candidate| &source[candidate.span.clone()] == "value = 2;"));
+    assert!(found.iter().any(|candidate| &source[candidate.span.clone()] == "continue_here();"));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "writes compile fixtures and spawns rustc; Miri supports neither")]
+fn representative_emitted_candidates_compile_after_direct_replacement() {
+    assert_candidates_compile(
+        "pub fn arithmetic(a: i32, b: i32) -> i32 { a + b }",
+        "arith.add_to_mul,expr.increment,expr.decrement",
+        NonZeroUsize::new(3).unwrap(),
+    );
+    assert_candidates_compile(
+        r#"
+            #[derive(Default)]
+            pub enum LocalError { #[default] Missing }
+            pub fn option() -> Option<u8> { None }
+            pub fn okay() -> Result<u8, LocalError> { Ok(1) }
+            pub fn error() -> Result<u8, LocalError> { Err(LocalError::Missing) }
+            pub fn assign(mut value: String) { value = String::from("x"); drop(value); }
+        "#,
+        "option.none_to_some,result.ok_to_err,result.err_to_ok,assign_value.default",
+        NonZeroUsize::new(4).unwrap(),
+    );
+    assert_candidates_compile(
+        r#"
+            use std::collections::HashMap;
+            use std::sync::Arc;
+            type Map = HashMap<u8, u8, std::collections::hash_map::RandomState>;
+            pub fn vector() -> Vec<u8> { vec![7] }
+            pub fn map() -> Map { HashMap::from([(7, 8)]) }
+            pub fn text() -> Arc<str> { Arc::from("x") }
+            pub fn tuple() -> (u8, bool) { (7, true) }
+            pub fn shared() -> &'static [u8] { &[7] }
+        "#,
+        "fn_value",
+        NonZeroUsize::new(12).unwrap(),
+    );
+}
+
+#[test]
 fn function_generics_without_default_bounds_reject_default_payloads() {
     let source = "
         fn tail<T>() -> Option<T> { None }
@@ -2201,7 +5626,7 @@ fn function_generics_without_default_bounds_reject_default_payloads() {
 }
 
 #[test]
-fn inferred_replacement_payloads_remain_candidates() {
+fn inferred_replacement_payloads_without_type_evidence_are_withheld() {
     let source = "
         fn f(flag: bool) {
             let option = if flag { None } else { Some(make_value()) };
@@ -2211,22 +5636,22 @@ fn inferred_replacement_payloads_remain_candidates() {
     ";
     let found = mutators(source, "option.none_to_some,result.ok_to_err,result.err_to_ok");
 
-    assert!(found.contains(&"option.none_to_some"), "{found:?}");
-    assert!(found.contains(&"result.ok_to_err"), "{found:?}");
-    assert!(found.contains(&"result.err_to_ok"), "{found:?}");
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
-fn iterator_methods_swap_only_where_the_types_agree() {
+fn iterator_methods_with_different_types_use_the_iterator_expression_shape() {
     let found = mutators("fn f(v: &[u32]) { let _ = v.iter().any(|n| *n > 0); }", "iter");
 
     assert!(found.contains(&"iter.any_to_all"), "{found:?}");
 
-    // `take` and `skip` return different types, so no mutant may be offered for them. This
-    // would otherwise be generated on every chain in a codebase and withdrawn on every run.
-    let found = mutators("fn f(v: &[u32], n: usize) { let _ = v.iter().take(n).count(); }", "iter");
+    let found = candidates(
+        "fn f(v: &[u32], n: usize) { let _ = v.iter().take(n).count(); }",
+        "iter.take_to_skip",
+    );
 
-    assert!(!found.contains(&"iter.take_to_skip"), "{found:?}");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].shape, Shape::IterExpr);
 }
 
 #[test]
@@ -2399,7 +5824,7 @@ fn a_cfg_test_impl_block_is_not_mutated() {
 fn parenthesised_bindings_still_answer_whether_a_value_is_a_number() {
     // Redundant parentheses are common after a refactor or a macro expansion site, and a
     // reader would not expect them to change what is offered. Without seeing through them
-    // here, a parenthesised reference to a `String` parameter would be perturbed as though it
+    // here, a parenthesized reference to a `String` parameter would be perturbed as though it
     // were a number, offering a mutant that could never compile.
     let found = mutators("fn f(name: String) { g((name)); }", "expr");
 
@@ -2420,7 +5845,7 @@ fn a_parenthesised_true_is_not_offered_true_again() {
 
 #[test]
 fn a_parenthesised_arithmetic_expression_is_still_perturbable() {
-    // A caller sometimes parenthesises an argument for its own clarity, and that should not
+    // A caller sometimes parenthesizes an argument for its own clarity, and that should not
     // hide the arithmetic inside it from the family whose whole purpose is asking whether an
     // off-by-one there would be caught.
     let found = mutators("fn f(a: i32, b: i32) { g((a + b)); }", "expr");
@@ -2456,16 +5881,119 @@ fn a_numeric_type_qualifier_proves_an_external_constant_is_numeric() {
         "use std::usize::MAX; fn f() { g(MAX); }",
         "use std::usize::MAX as LIMIT; fn f() { g(LIMIT); }",
     ] {
-        let found = candidates(source, "expr");
+        let found = candidates(source, "@default");
 
         assert!(
-            found.iter().any(|candidate| candidate.mutator == "expr.increment"),
+            found
+                .iter()
+                .any(|candidate| candidate.mutator == "expr.increment" && candidate.confidence == Confidence::Proven),
             "{source}: {found:?}"
         );
         assert!(
-            found.iter().any(|candidate| candidate.mutator == "expr.decrement"),
+            found
+                .iter()
+                .any(|candidate| candidate.mutator == "expr.decrement" && candidate.confidence == Confidence::Proven),
             "{source}: {found:?}"
         );
+    }
+}
+
+#[test]
+fn dependency_modules_named_like_primitives_do_not_prove_constants() {
+    let source = "fn f() { consume(dependency::usize::MAX); }";
+
+    let defaults = candidates(source, "@default");
+    assert!(
+        defaults
+            .iter()
+            .all(|candidate| candidate.mutator != "expr.increment" && candidate.mutator != "expr.decrement"),
+        "{defaults:?}"
+    );
+    let explicit = candidates(source, "expr.increment,expr.decrement");
+    assert_eq!(explicit.len(), 2, "{explicit:?}");
+    assert!(explicit.iter().all(|candidate| candidate.confidence == Confidence::Optimistic));
+}
+
+#[test]
+fn qualified_aliases_do_not_borrow_root_type_default_evidence() {
+    let source = "
+        struct Value;
+        mod definitions { pub mod aliases { pub type Value = bool; } }
+        use crate::definitions::aliases;
+        fn f() -> aliases::Value { original() }
+    ";
+    let found = candidates(source, "fn_value.default");
+
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn cross_file_qualified_aliases_do_not_borrow_root_type_default_evidence() {
+    let defaults_file = syn::parse_file("struct Value;").expect("the defaults fixture parses");
+    let defaults = Defaults::of_in(&defaults_file, &CfgSet::unconditional());
+    for source in [
+        "mod model { pub type Value = bool; } fn f() -> model::Value { original() }",
+        "mod model { pub type Value = bool; } use model::Value; fn f() -> Value { original() }",
+    ] {
+        let file = SourceFile::parse("model.rs", source.to_owned()).expect("the candidate fixture parses");
+        let found = collect_with(
+            &file,
+            &Selection::parse("fn_value.default").expect("the selector resolves"),
+            &CfgSet::unconditional(),
+            &defaults,
+        );
+
+        assert!(found.is_empty(), "{source}: {found:?}");
+    }
+}
+
+#[test]
+fn local_aliases_keep_their_file_module_and_inline_module_identity() {
+    for (inline, defaulted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let derive = if defaulted { "" } else { "#[derive(Default)]" };
+        let root = SourceFile::parse("lib.rs", format!("{derive} struct Value; mod model;")).unwrap();
+        let derive = if defaulted { "#[derive(Default)]" } else { "" };
+        let declarations = format!("{derive} pub struct Value; type Alias = Value; fn f() -> Alias {{ original() }}");
+        let source = if inline {
+            format!("mod nested {{ {declarations} }}")
+        } else {
+            declarations
+        };
+        let file = SourceFile::parse("model.rs", source).unwrap();
+        let cfg = CfgSet::unconditional();
+        let mut defaults = Defaults::of_source_in(&root.ast, &cfg, "lib.rs");
+        defaults.absorb(Defaults::of_source_in(&file.ast, &cfg, "model.rs"));
+        defaults.bind_sources(&[
+            ("lib.rs".into(), "lib.rs".into(), Vec::new()),
+            ("model.rs".into(), "lib.rs".into(), vec!["model".into()]),
+        ]);
+        let found = collect_with(&file, &Selection::parse("fn_value.default").unwrap(), &cfg, &defaults);
+        assert_eq!(
+            found.len(),
+            usize::from(defaulted),
+            "inline={inline}, defaulted={defaulted}: {found:?}"
+        );
+        if defaulted {
+            assert_eq!(found[0].confidence, Confidence::Proven);
+            assert_eq!(found[0].replacement, "Default::default()");
+        }
+    }
+}
+
+#[test]
+fn conditional_let_temporary_borrows_keep_the_binding_and_body_in_one_guard() {
+    for construct in [
+        "if let Some(value) = Some(make().as_str()) { consume(value); }",
+        "while let Some(value) = Some(make().as_str()) { consume(value); break; }",
+        "if true && let Some(value) = Some(make().as_str()) { consume(value); }",
+        "while true && let Some(value) = Some(make().as_str()) { consume(value); break; }",
+    ] {
+        let source = format!("fn f() {{ {construct} }}");
+        let found = candidates(&source, "option.some_to_none");
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert_eq!(&source[found[0].span.clone()], construct);
+        assert_eq!(found[0].shape, Shape::Expr);
+        assert_eq!(found[0].replacement, construct.replace("Some(make().as_str())", "None"));
     }
 }
 
@@ -2528,7 +6056,7 @@ fn text_the_source_builds_on_the_spot_is_not_perturbed() {
 
 #[test]
 fn a_parenthesised_callee_is_still_recognised_by_its_type() {
-    // `(Vec::new)()` calls a parenthesised path, which is unusual but legal Rust, and the
+    // `(Vec::new)()` calls a parenthesized path, which is unusual but legal Rust, and the
     // qualifying type still has to be read through the parentheses. Missing it here would
     // offer `+ 1` on a `Vec`, a mutant that can never compile.
     let found = mutators("fn f() { g((Vec::new)()); }", "expr");
@@ -2574,7 +6102,7 @@ fn a_bare_call_to_a_capacity_named_function_is_not_perturbed() {
 #[test]
 fn a_parenthesised_type_the_caller_chooses_is_still_treated_as_abstract() {
     // `D::Error` wrapped in redundant parentheses is exactly as unconstrained as the bare
-    // form, and a rule that stopped recognising it once parenthesised would start inventing
+    // form, and a rule that stopped recognizing it once parenthesized would start inventing
     // `Default::default()` values for a type nothing promises has one.
     let source = "fn f<D: Reader>(d: D) -> Result<usize, (D::Error)> { g(d); Ok(1) }";
     let found = candidates(source, "fn_value");
@@ -2597,7 +6125,7 @@ fn a_parenthesised_numeric_type_annotation_still_marks_a_binding_numeric() {
 
 #[test]
 fn a_parenthesised_callee_path_still_names_the_variant_it_constructs() {
-    // `(Some)(1)` calls a parenthesised path, which is legal Rust and behaves exactly like
+    // `(Some)(1)` calls a parenthesized path, which is legal Rust and behaves exactly like
     // `Some(1)`; missing the wrapped path here would quietly drop `option.some_to_none` for
     // every call written this way.
     let found = mutators("fn f() { let _ = (Some)(1); }", "option");
@@ -2633,7 +6161,7 @@ fn a_local_type_that_shares_a_collection_name_but_has_no_generics_falls_back_to_
 }
 
 #[test]
-fn a_bare_box_with_no_generic_argument_is_not_treated_as_unconstructable() {
+fn a_bare_box_with_no_default_evidence_is_not_invented() {
     // `Box` is only as unconstructable as whatever it wraps, and asking what it wraps when
     // nothing was written down should be answered with "nothing", not with a guess. A `Box`
     // spelled without its argument at all — a locally shadowed name, since the real type
@@ -2642,19 +6170,25 @@ fn a_bare_box_with_no_generic_argument_is_not_treated_as_unconstructable() {
     let source = "struct Box; fn f() -> Result<i32, Box> { g() }";
     let found = candidates(source, "fn_value");
 
-    assert!(found.iter().any(|c| c.replacement == "Err(Default::default())"), "{found:?}");
+    assert!(!found.iter().any(|c| c.replacement == "Err(Default::default())"), "{found:?}");
 }
 
 #[test]
 fn a_return_type_nested_deeper_than_the_recursion_bound_falls_back_to_default() {
-    // The recursion is bounded so that a deeply nested return type costs a constant number of
-    // mutants rather than one for every level of nesting; past that bound, the family still
-    // has to offer something, and `Default::default()` is the one expression that type-checks
-    // regardless of how deep the type turned out to be.
     let source = "fn f() -> Option<Option<Option<Option<bool>>>> { None }";
     let found = candidates(source, "fn_value");
 
     assert!(found.iter().any(|c| c.replacement.contains("Default::default()")), "{found:?}");
+}
+
+#[test]
+fn deeply_nested_shadowed_strings_do_not_gain_a_default_at_the_depth_limit() {
+    let source = "struct String; fn f() -> Option<Option<Option<String>>> { original() }";
+    let found = candidates(source, "fn_value");
+    assert_eq!(
+        found.iter().map(|candidate| candidate.replacement.as_str()).collect::<Vec<_>>(),
+        ["None", "Some(None)", "Some(Some(None))"]
+    );
 }
 
 #[test]
@@ -2792,12 +6326,15 @@ fn the_default_method_of_a_default_impl_is_not_replaced_by_a_call_to_itself() {
 /// named method inside `impl Default` is not what `Default::default()` resolves to either.
 #[test]
 fn only_the_default_method_of_a_default_impl_loses_that_replacement() {
-    let inherent = candidates("impl Thing { fn default() -> Self { Thing { n: 7 } } }", "fn_value.default");
+    let inherent = candidates(
+        "#[derive(Default)] struct Thing { n: u8 } impl Thing { fn default() -> Self { Thing { n: 7 } } }",
+        "fn_value.default",
+    );
 
     assert!(!inherent.is_empty(), "an inherent `default` is not the trait method: {inherent:?}");
 
     let sibling = candidates(
-        "impl Default for Thing { fn helper() -> Other { Other { n: 7 } } }",
+        "#[derive(Default)] struct Other { n: u8 } struct Thing; impl Default for Thing { fn default() -> Self { Thing } } impl Thing { fn helper() -> Other { Other { n: 7 } } }",
         "fn_value.default",
     );
 
@@ -2852,6 +6389,49 @@ fn the_standard_fmt_result_alias_gets_a_compiling_result_value() {
 }
 
 #[test]
+fn a_renamed_standard_fmt_result_gets_a_compiling_result_value() {
+    let found = candidates("use std::fmt::Result as FmtResult; fn fmt() -> FmtResult { Ok(()) }", "fn_value");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "fn_value.ok_default" && candidate.replacement == "Ok(Default::default())"),
+        "`std::fmt::Result` keeps its identity through an import rename: {found:?}"
+    );
+    assert!(
+        found.iter().all(|candidate| candidate.replacement != "Default::default()"),
+        "`Result` itself does not implement `Default`: {found:?}"
+    );
+}
+
+#[test]
+fn an_absolute_standard_type_ignores_a_shadowing_root_module() {
+    let source = "mod std { pub mod fmt { pub type Result = String; } } fn fmt() -> ::std::fmt::Result { Ok(()) }";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "fn_value.ok_default" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn an_absolute_standard_import_ignores_a_shadowing_root_module() {
+    let source =
+        "mod std { pub mod fmt { pub type Result = String; } } use ::std::fmt::Result as FmtResult; fn fmt() -> FmtResult { Ok(()) }";
+    let found = candidates(source, "@default");
+
+    assert!(
+        found
+            .iter()
+            .any(|candidate| candidate.mutator == "fn_value.ok_default" && candidate.confidence == Confidence::Proven),
+        "{found:?}"
+    );
+}
+
+#[test]
 fn standard_time_types_are_not_replaced_with_default() {
     for source in [
         "use std::time::Instant; fn now() -> Instant { Instant::now() }",
@@ -2872,21 +6452,18 @@ fn standard_time_types_are_not_replaced_with_default() {
 /// position, but not where the value is what a type is *inferred* from — an
 /// `impl Iterator<Item = &T>` would infer `Once<&mut T>` and be withdrawn as unviable.
 #[test]
-fn a_shared_reference_return_is_served_by_reborrowing_a_leaked_box() {
+fn a_shared_reference_return_is_not_fabricated_by_leaking_a_box() {
     let found = candidates("fn f(v: &Vec<String>) -> &String { &v[0] }", "fn_value");
 
-    assert!(
-        found.iter().any(|c| c.replacement == "&*Box::leak(Box::new(String::new()))"),
-        "{found:?}"
-    );
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// A mutable reference is not reborrowed, because `Box::leak` already yields exactly that.
 #[test]
-fn a_mutable_reference_return_is_served_by_the_leak_alone() {
+fn a_mutable_reference_return_is_not_fabricated_by_leaking_a_box() {
     let found = candidates("fn f(v: &mut Vec<u8>) -> &mut u8 { &mut v[0] }", "fn_value");
 
-    assert!(found.iter().any(|c| c.replacement == "Box::leak(Box::new(1))"), "{found:?}");
+    assert!(found.is_empty(), "{found:?}");
 }
 
 /// A reference to something abstract still yields nothing. `Box::new` needs a value of the
@@ -2958,7 +6535,7 @@ fn a_result_that_names_its_error_still_offers_one() {
 fn a_lifetime_does_not_count_towards_the_type_arguments() {
     let found = candidates("fn f() -> Cow<'static, str> { borrow() }", "fn_value");
 
-    assert!(found.iter().any(|c| c.replacement.contains("Cow::Owned")), "{found:?}");
+    assert!(found.is_empty(), "{found:?}");
 }
 
 fn span_of(text: &str, needle: &str) -> core::ops::Range<usize> {
@@ -3118,22 +6695,17 @@ fn a_stated_value_displaces_the_guessed_ones() {
             "#[gamma::value(h())] fn f() -> String { g() }",
             "String::new()",
         ),
-        (
-            "fn f() -> MyAlias { g() }",
-            "#[gamma::value(h())] fn f() -> MyAlias { g() }",
-            "Default::default()",
-        ),
-        (
-            "impl Trait for S { type Item = u8; fn f(&self) -> Self::Item { g() } }",
-            "impl Trait for S { type Item = u8; #[gamma::value(h())] fn f(&self) -> Self::Item { g() } }",
-            "Default::default()",
-        ),
     ] {
         assert!(
             fn_values(source).iter().any(|(_, value)| value == guessed),
             "the premise is that `{guessed}` is guessed"
         );
+        let found = candidates(stated, "fn_value");
         assert_eq!(fn_values(stated), vec![("fn_value.stated", "h()".to_owned())], "for `{source}`");
+        assert!(
+            found.iter().all(|candidate| candidate.confidence == Confidence::Explicit),
+            "stated values are explicit for `{source}`: {found:?}"
+        );
     }
 }
 
@@ -3236,6 +6808,41 @@ fn stating_a_value_leaves_every_other_family_alone() {
     }
 }
 
+#[test]
+fn default_on_registry_families_are_discoverable() {
+    let file = SourceFile::parse("fixture.rs", EVERY_FAMILY_FIXTURE.to_owned()).unwrap();
+    let defaults = Defaults::of(&file.ast);
+
+    for mutator in REGISTRY.iter().filter(|mutator| mutator.default_on) {
+        let mut selection = Selection::parse(mutator.name).unwrap();
+        if mutator.name == "fn_value.err_with" {
+            selection.set_errors(vec!["MyError::Boom".to_owned()]);
+        }
+        let found = collect_with(&file, &selection, &CfgSet::unconditional(), &defaults);
+
+        assert!(
+            found.iter().any(|candidate| candidate.mutator == mutator.name),
+            "`{}` was not discovered: {found:#?}",
+            mutator.name
+        );
+    }
+}
+
+#[test]
+fn regex_end_anchor_is_active_after_an_even_backslash_run() {
+    for source in [
+        r#"struct Regex; impl Regex { fn new(_: &str) {} } fn f() { Regex::new(r"\\$"); }"#,
+        r#"struct Regex; impl Regex { fn new(_: &str) {} } fn f() { Regex::new(r"\\\\$"); }"#,
+    ] {
+        let found = mutators(source, "regex.remove_end_anchor");
+
+        assert_eq!(found, vec!["regex.remove_end_anchor"], "{source}: {found:?}");
+    }
+
+    let escaped = r#"struct Regex; impl Regex { fn new(_: &str) {} } fn f() { Regex::new(r"\$"); }"#;
+    assert_eq!(mutators(escaped, "regex.remove_end_anchor").len(), 0);
+}
+
 /// The named error values keep the replacement indices they had before.
 ///
 /// Their indices continue the guessed list's, so if a stated value shortened that list the
@@ -3254,8 +6861,19 @@ fn a_stated_value_does_not_renumber_the_named_error_mutants() {
             .collect()
     };
 
-    assert_eq!(indices(&plain), vec![4], "the premise is that the errors follow the guessed values");
+    assert_eq!(
+        indices(&plain),
+        vec![3],
+        "the errors follow the positively constructed guessed values"
+    );
     assert_eq!(indices(&stated), indices(&plain));
+    assert!(
+        plain
+            .iter()
+            .chain(&stated)
+            .filter(|candidate| candidate.mutator == "fn_value.err_with")
+            .all(|candidate| candidate.confidence == Confidence::Explicit)
+    );
 }
 
 /// A stated mutant does not inherit the identity of the guess it displaced.
@@ -3286,9 +6904,9 @@ fn a_stated_mutant_has_an_identity_of_its_own() {
 
 /// A file with no attribute remains pinned to the site-counted identity baseline.
 ///
-/// The baseline includes the corrected rule that replacements at one site share an occurrence.
-/// Once established, these ids must remain stable across runs because stored verdicts and
-/// suppressions name mutants by id.
+/// The baseline includes shared site occurrences and normalized composed replacements.
+/// These ids must remain stable across runs because stored verdicts and suppressions name
+/// mutants by id.
 #[test]
 fn a_file_that_states_nothing_uses_the_site_counted_identity_baseline() {
     let source = "fn a() -> bool { g() }\nfn b() -> Result<i32, MyError> { Ok(1) }\nfn c(x: i32) -> i32 { x + 1 }\n";
@@ -3301,15 +6919,15 @@ fn a_file_that_states_nothing_uses_the_site_counted_identity_baseline() {
         vec![
             "2b643388f655",
             "6ecb982becec",
-            "c0fc1efe0f11",
-            "3c5e85253765",
-            "0a42ad003f48",
-            "496b6928efc8",
+            "14fa38baad8e",
+            "f1e1b2ff0afd",
+            "d40ff146595d",
             "2c30ededa685",
             "6b3d0f1f4c8a",
             "7db3aae5c3f8",
             "14e9e208d250",
             "1a5c3cad1dc5",
+            "806bb4676d2a",
             "e7e1046f74d6",
             "bee0a88bd144",
             "3e4f9ce3258f",
@@ -3371,7 +6989,7 @@ fn a_stated_value_is_still_subject_to_the_selection() {
 /// compile for a reason that has nothing to do with what the author stated.
 #[test]
 fn a_stated_value_on_a_const_fn_produces_nothing() {
-    assert!(fn_values("#[gamma::value(9)]\nconst fn f() -> u8 { g() }").is_empty());
+    assert_eq!(fn_values("#[gamma::value(9)]\nconst fn f() -> u8 { g() }").len(), 0);
 }
 
 // ---- Every catalog entry must actually fire. ---------------------------------------------
@@ -3383,6 +7001,8 @@ fn a_stated_value_on_a_const_fn_produces_nothing() {
 /// fixture can name the exact return shapes the `fn_value` family keys on without carrying the
 /// machinery to make them real.
 const EVERY_FAMILY_FIXTURE: &str = r#"
+#[derive(Default)]
+enum MyError { #[default] Boom }
 fn returns_unit() { do_work(); }
 fn returns_bool() -> bool { compute() }
 fn returns_signed() -> i32 { compute() }
@@ -3395,9 +7015,26 @@ fn returns_option() -> Option<i32> { compute() }
 fn returns_option_ref() -> Option<&'static dyn core::fmt::Debug> { compute() }
 fn returns_result() -> Result<i32, MyError> { compute() }
 fn returns_result_ref() -> Result<&'static dyn core::fmt::Debug, MyError> { compute() }
+fn returns_control_flow() -> core::ops::ControlFlow<u8, bool> { compute() }
+fn returns_ordering() -> core::cmp::Ordering { compute() }
+fn enum_ops(order: core::cmp::Ordering, flow: core::ops::ControlFlow<u8>, flag: bool) {
+    order.is_lt(); order.is_le(); order.is_gt();
+    order.is_ge(); order.is_eq(); order.is_ne();
+    flow.is_break(); flow.is_continue();
+    consume(core::cmp::Ordering::Less);
+    consume(core::cmp::Ordering::Equal);
+    consume(core::cmp::Ordering::Greater);
+    let value: core::ops::ControlFlow<u8, bool> =
+        if flag { core::ops::ControlFlow::Break(7) } else { core::ops::ControlFlow::Continue(true) };
+}
 fn returns_vec() -> Vec<i32> { compute() }
 fn returns_tuple() -> (i32, bool) { compute() }
 fn returns_custom() -> Custom { compute() }
+#[derive(Default)]
+struct Defaultable;
+fn returns_defaultable() -> Defaultable { compute() }
+fn returns_optional_defaultable() -> Option<Defaultable> { compute() }
+fn returns_result_defaultable() -> Result<Defaultable, MyError> { compute() }
 
 #[gamma::value(Custom::EMPTY)]
 fn returns_a_stated_value() -> Custom { compute() }
@@ -3477,6 +7114,7 @@ fn loop_op(v: &[i32]) {
         if *x == 1 {
             break;
         }
+        let _: i32 = loop { break 2; };
     }
 }
 
@@ -3488,6 +7126,9 @@ fn unary_op(a: i32, c: bool) -> i32 {
 fn literal_op() -> i32 {
     let _b = true;
     let _s = "hello";
+    let _f = 2.5f64;
+    let _c = 'a';
+    let _y = b'a';
     5
 }
 
@@ -3503,11 +7144,24 @@ fn expr_op(n: usize) {
 }
 
 fn option_op(flag: bool) {
-    let _ = if flag { Some(1) } else { None };
+    let value: Option<u8> = if flag { Some(1) } else { None };
+    let _ = value.is_some();
+    let _ = value.is_none();
+    let _ = value.unwrap_or(2);
+    let _ = value.unwrap_or_else(|| 2);
+    let _ = value.map_or(2, |item| item);
+    let _ = value.map_or_else(|| 2, |item| item);
 }
 
 fn result_op(flag: bool) {
-    let _ = if flag { Ok(1) } else { Err(2) };
+    let value: Result<u8, u8> = if flag { Ok(1) } else { Err(2) };
+    let _ = value.is_ok();
+    let _ = value.is_err();
+}
+
+fn try_op(value: Result<u8, MyError>) -> Result<u8, MyError> {
+    let item = value?;
+    return Ok(item);
 }
 
 fn iter_op(v: &[u32], mut w: Vec<u32>) {
@@ -3519,6 +7173,7 @@ fn iter_op(v: &[u32], mut w: Vec<u32>) {
     let _ = v.last();
     w.sort();
     w.dedup();
+    let _ = v.iter().rev().filter(|n| **n > 0).take(2).skip(1).count();
 }
 
 fn string_op(s: &str) {
@@ -3532,12 +7187,21 @@ fn string_op(s: &str) {
 
 fn collection_op() {
     let _ = vec![1, 2, 3];
+    let _ = [1, 2, 3];
 }
 
 fn assign_value_op(mut n: u32) {
     n = n + 1;
     let _ = n;
 }
+
+fn local_value() -> i32 { 7 }
+fn call_op() -> i32 { local_value() }
+fn early_return(flag: bool) -> i32 { if flag { return 7; } 8 }
+
+struct Regex;
+impl Regex { fn new(_: &str) -> Result<Self, ()> { Ok(Self) } }
+fn regex_op() { let _ = Regex::new("^a+b*[cd]?$"); }
 "#;
 
 /// Every entry in `REGISTRY` must produce at least one candidate that is attributed to it.
@@ -3561,6 +7225,7 @@ fn assign_value_op(mut n: u32) {
 #[test]
 fn every_registry_entry_produces_at_least_one_candidate_against_the_composite_fixture() {
     let file = SourceFile::parse("fixture.rs", EVERY_FAMILY_FIXTURE.to_owned()).unwrap();
+    let defaults = Defaults::of(&file.ast);
 
     for mutator in REGISTRY {
         let mut selection = Selection::parse(mutator.name).unwrap();
@@ -3571,7 +7236,7 @@ fn every_registry_entry_produces_at_least_one_candidate_against_the_composite_fi
             selection.set_errors(vec!["MyError::Boom".to_owned()]);
         }
 
-        let found = collect(&file, &selection);
+        let found = collect_with(&file, &selection, &CfgSet::unconditional(), &defaults);
         let family = mutator.name.split('.').next().unwrap_or(mutator.name);
 
         assert!(
@@ -3584,6 +7249,15 @@ fn every_registry_entry_produces_at_least_one_candidate_against_the_composite_fi
             mutator.description,
             found.iter().map(|candidate| candidate.mutator).collect::<Vec<_>>(),
         );
+        let definitions = into_definitions(&file, found);
+        let assigned = definitions
+            .iter()
+            .enumerate()
+            .map(|(index, definition)| AssignedMutant::new(Ordinal::new(u32::try_from(index + 1).unwrap()), definition))
+            .collect::<Vec<_>>();
+        let instrumented = instrument(file.text(), &assigned).unwrap();
+        syn::parse_file(&instrumented)
+            .unwrap_or_else(|cause| panic!("{} produced invalid schema syntax: {cause}\n{instrumented}", mutator.name));
     }
 }
 
@@ -3632,6 +7306,14 @@ fn the_fused_pass_produces_the_same_candidates_as_check_stated_then_collect_with
     check_stated(&file).expect("the composite fixture states nothing that cannot be honoured");
     let separately = collect_with(&file, &selection, &cfg, &defaults);
     let fused = check_stated_and_collect_with(&file, &selection, &cfg, &defaults).expect("the composite fixture has no fault to report");
+    let definitions = into_definitions(&file, fused.clone());
+    let assigned = definitions
+        .iter()
+        .enumerate()
+        .map(|(index, definition)| AssignedMutant::new(Ordinal::new(u32::try_from(index + 1).unwrap()), definition))
+        .collect::<Vec<_>>();
+    let instrumented = instrument(file.text(), &assigned).unwrap();
+    syn::parse_file(&instrumented).unwrap_or_else(|cause| panic!("full registry schema is invalid: {cause}\n{instrumented}"));
 
     assert!(
         !fused.is_empty(),
@@ -3664,17 +7346,23 @@ fn the_fused_pass_reports_the_same_fault_as_check_stated_and_collects_nothing() 
     let cfg = CfgSet::unconditional();
     let defaults = Defaults::of(&file.ast);
 
-    let expected = check_stated(&file)
-        .expect_err("the fixture states two values on one item")
-        .to_string();
+    let expected = check_stated(&file).expect_err("the fixture states two values on one item");
     let actual = check_stated_and_collect_with(&file, &selection, &cfg, &defaults)
-        .expect_err("the fused pass must reject what check_stated alone rejects")
-        .to_string();
+        .expect_err("the fused pass must reject what check_stated alone rejects");
 
     assert_eq!(
-        actual, expected,
+        actual.to_string(),
+        expected.to_string(),
         "the fused pass must report the identical fault check_stated would have reported alone"
     );
+    for error in [expected, actual] {
+        let parts = error.into_parts();
+        assert_eq!(
+            parts.cause.as_deref().and_then(|cause| cause.downcast_ref::<StatedValueError>()),
+            Some(&StatedValueError::Duplicated),
+            "both public entry points preserve the typed stated-value fault"
+        );
+    }
 }
 
 /// Runs both entry points over one fixture and returns their candidates side by side, reduced to
@@ -3879,5 +7567,39 @@ fn the_positions_a_stated_value_is_refused_on_emit_no_candidate() {
         let file = SourceFile::parse("fixture.rs", source.to_owned()).unwrap();
 
         let _rejected = check_stated(&file).expect_err("an inert position must be reported rather than silently ignored");
+    }
+}
+
+#[test]
+fn assignment_candidates_do_not_depend_on_unrelated_type_names() {
+    for source in [
+        "struct State { value: std::time::Instant }
+         struct Counter;
+         impl std::ops::AddAssign<i32> for Counter { fn add_assign(&mut self, _: i32) {} }
+         impl std::ops::MulAssign<i32> for Counter { fn mul_assign(&mut self, _: i32) {} }
+         fn target() { let mut value = Counter; value += 2; }",
+        "use std::time::Instant as Clock;
+         fn target(raw: &mut i32) {
+             type Clock = i32;
+             let value: &mut Clock = raw;
+             *value += 2;
+         }",
+        "type Clock = std::time::Instant;
+         fn target(raw: &mut i32) {
+             type Clock = i32;
+             let value: &mut Clock = raw;
+             *value += 2;
+         }",
+        "struct Clock;
+         type Ref<'a, T> = &'a mut T;
+         fn target(mut raw: &mut i32) {
+             use core::primitive::i32 as Clock;
+             let value: &mut Ref<'_, Clock> = &mut raw;
+             **value += 2;
+         }",
+    ] {
+        let found = candidates(source, "assign.add_to_mul");
+        let replacements = found.iter().map(|candidate| candidate.mutator).collect::<Vec<_>>();
+        assert_eq!(replacements, ["assign.add_to_mul"], "{source}: {found:?}");
     }
 }

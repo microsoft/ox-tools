@@ -14,6 +14,8 @@
 
 use core::fmt::Write as _;
 
+use clap::Command;
+
 use crate::ops::registry::{PRESETS, REGISTRY, families};
 
 /// The marker that opens a generated block in a documentation file.
@@ -71,8 +73,8 @@ fn options() -> String {
     let command = <crate::commands::Cli as clap::CommandFactory>::command();
     let mut out = String::new();
 
-    // The globals are declared on the root rather than on any subcommand, so walking the
-    // subcommands alone would silently omit the two options that apply to all of them.
+    // Globals are declared on the root rather than on any subcommand, so walking the subcommands
+    // alone would silently omit the options that apply to all of them.
     let _ = writeln!(out, "### Accepted by every subcommand\n");
 
     for (heading, arguments) in grouped(&command) {
@@ -93,43 +95,58 @@ fn options() -> String {
         out.push('\n');
     }
 
-    for sub in command.get_subcommands() {
-        let _ = writeln!(out, "### `gamma {}`\n", sub.get_name());
-
-        if let Some(about) = sub.get_about() {
-            let _ = writeln!(out, "{about}\n");
-        }
-
-        let _ = writeln!(out, "```text\n{}\n```\n", usage(sub));
-
-        for (heading, arguments) in grouped(sub) {
-            let _ = writeln!(out, "**{heading}**\n");
-            let _ = writeln!(out, "| Option | Value | What it does |");
-            let _ = writeln!(out, "| --- | --- | --- |");
-
-            for argument in arguments {
-                let _ = writeln!(
-                    out,
-                    "| {} | {} | {} |",
-                    spelling(argument),
-                    value_of(argument),
-                    escape(&help_of(argument))
-                );
-            }
-
-            out.push('\n');
-        }
-    }
+    render_subcommands(&mut out, "gamma", &command);
 
     out.trim_end().to_owned()
 }
 
-/// The usage line clap would print for `sub`, spelled the way a user types it.
-fn usage(sub: &clap::Command) -> String {
+fn render_subcommands(out: &mut String, parent: &str, command: &Command) {
+    for subcommand in command.get_subcommands() {
+        let invocation = format!("{parent} {}", subcommand.get_name());
+        render_options(out, &invocation, subcommand);
+        render_subcommands(out, &invocation, subcommand);
+    }
+}
+
+fn render_options(out: &mut String, invocation: &str, command: &Command) {
+    let _ = writeln!(out, "### `{invocation}`\n");
+
+    if let Some(about) = command.get_about() {
+        let _ = writeln!(out, "{about}\n");
+    }
+
+    // clap renders usage with the binary name first; `usage` replaces that prefix with this
+    // command's documented invocation.
+    let _ = writeln!(out, "```text\n{}\n```\n", usage(invocation, command));
+
+    for (heading, arguments) in grouped(command) {
+        let _ = writeln!(out, "**{heading}**\n");
+        let _ = writeln!(out, "| Option | Value | What it does |");
+        let _ = writeln!(out, "| --- | --- | --- |");
+
+        for argument in arguments {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} |",
+                spelling(argument),
+                value_of(argument),
+                escape(&help_of(argument))
+            );
+        }
+
+        out.push('\n');
+    }
+}
+
+/// The usage line clap would print for `sub`, spelled with its complete command path.
+fn usage(invocation: &str, sub: &clap::Command) -> String {
     let mut sub = sub.clone();
     let rendered = sub.render_usage().to_string().replace("Usage: ", "");
+    let suffix = rendered
+        .strip_prefix(sub.get_name())
+        .expect("clap usage begins with the command name supplied by the same Command");
 
-    format!("cargo gamma {rendered}")
+    format!("cargo {invocation}{suffix}")
 }
 
 /// The arguments of `sub`, grouped by help heading in the order the headings first appear.
@@ -190,7 +207,12 @@ fn value_of(argument: &clap::Arg) -> String {
 fn help_of(argument: &clap::Arg) -> String {
     let mut text = argument.get_help().map(ToString::to_string).unwrap_or_default().replace('\n', " ");
 
-    if !text.is_empty() && !text.ends_with(['.', '!', '?']) {
+    if !text.is_empty()
+        && !text.ends_with(
+            // #[gamma::skip(collection.reverse_array, reason = "The character array is a pattern membership set; reversing its order leaves every match unchanged.", tag = "equivalent")]
+            ['.', '!', '?'],
+        )
+    {
         text.push('.');
     }
 
@@ -303,10 +325,12 @@ fn question(family: &str) -> &'static str {
         "assign" => "Does this compound assignment's operator matter?",
         "assign_value" => "Is the value assigned here ever read in a way that would notice?",
         "logical" => "Is this `&&` really an `&&`?",
+        "bool_expr" => "Does anything observe whether this boolean value is true or false?",
         "cond" => "Does anything depend on this branch being taken?",
         "match_guard" => "Does anything depend on this guard being right?",
-        "match_arm" => "Is this arm reachable, and does anything notice when it stops matching?",
+        "match_arm" => "Does anything depend on what this pattern matches?",
         "loop" => "Does this `break` or `continue` carry the loop's meaning?",
+        "return_value" => "Does this early return carry the value its caller needs?",
         "range" => "Is this bound inclusive on purpose?",
         "literal" => "Does this constant's exact value matter?",
         "expr" => "Would an off-by-one here be caught?",
@@ -315,9 +339,17 @@ fn question(family: &str) -> &'static str {
         "struct_field" => "Does this field's value matter, or is the default good enough?",
         "option" => "Is the present case distinguished from the absent one?",
         "result" => "Is success distinguished from failure?",
+        "control_flow" => "Is early termination distinguished from continuing?",
+        "ordering" => "Does comparison distinguish less, equal, and greater?",
+        "try" => "Does anything distinguish propagation with `?` from a panic?",
+        "fallback" => "Does the absent or error path produce the right fallback value?",
         "iter" => "Does anything observe that this was ordered, deduplicated, or taken from one end?",
         "string" => "Does the prefix, the case, or the trimmed end actually matter?",
         "collection" => "Does every element of this literal earn its place?",
+        "call" => "Does this call's execution matter?",
+        "call_result" => "Does this call's result matter independently of its side effects?",
+        "parameter" => "Does this function parameter contribute to behavior?",
+        "regex" => "Does this pattern's matching semantics matter?",
         _ => "",
     }
 }
@@ -328,8 +360,29 @@ fn escape(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survivor_reference_groups_omit_real_help_version_and_hidden_arguments() {
+        let mut command = clap::Command::new("probe")
+            .version("1.0")
+            .disable_help_flag(true)
+            .disable_version_flag(true)
+            .arg(clap::Arg::new("help").long("help").action(clap::ArgAction::Help))
+            .arg(clap::Arg::new("version").long("version").action(clap::ArgAction::Version))
+            .arg(clap::Arg::new("hidden").long("hidden").hide(true))
+            .arg(clap::Arg::new("visible").long("visible"));
+        command.build();
+        let groups = grouped(&command);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "Options");
+        assert_eq!(
+            groups[0].1.iter().map(|argument| argument.get_id().as_str()).collect::<Vec<_>>(),
+            ["visible"]
+        );
+    }
 
     #[test]
     fn every_registered_mutator_appears_in_the_mutator_table() {
@@ -381,5 +434,46 @@ mod tests {
         // documentation and pass every check that follows.
         assert!(block("mutators").is_some());
         assert!(block("nonesuch").is_none());
+    }
+
+    #[test]
+    fn nested_usage_replaces_claps_command_name_with_the_complete_invocation() {
+        let command = clap::Command::new("mutants").arg(clap::Arg::new("json").long("json"));
+
+        assert_eq!(usage("gamma list mutants", &command), "cargo gamma list mutants [OPTIONS]");
+    }
+
+    #[test]
+    fn option_reference_walks_the_complete_subcommand_tree() {
+        let command =
+            clap::Command::new("gamma")
+                .subcommand(clap::Command::new("one").subcommand(
+                    clap::Command::new("two").subcommand(clap::Command::new("three").arg(clap::Arg::new("deep").long("deep"))),
+                ));
+        let mut rendered = String::new();
+
+        render_subcommands(&mut rendered, "gamma", &command);
+
+        assert!(rendered.contains("### `gamma one two three`"), "{rendered}");
+        assert!(rendered.contains("`--deep`"), "{rendered}");
+    }
+}
+#[test]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn survivor_help_punctuation_newlines_and_multiple_defaults_are_exact() {
+    for (text, expected) in [
+        ("", ""),
+        ("First\nsecond", "First second."),
+        ("Done.", "Done."),
+        ("Stop!", "Stop!"),
+        ("Ready?", "Ready?"),
+        ("Trailing x", "Trailing x."),
+    ] {
+        let argument = clap::Arg::new("choice").help(text);
+        assert_eq!(help_of(&argument), expected);
+        assert_eq!(
+            help_of(&argument.default_values(["first", "second"])),
+            format!("{expected} Defaults to `first, second`.")
+        );
     }
 }

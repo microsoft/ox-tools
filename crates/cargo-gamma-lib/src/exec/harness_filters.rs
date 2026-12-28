@@ -25,6 +25,8 @@ pub(super) struct HarnessFilters<'args> {
     /// The positional filters, which libtest matches with `or`.
     filters: Vec<&'args str>,
 
+    skips: Vec<&'args str>,
+
     /// Whether the user asked for whole-name matching rather than substring matching.
     exact: bool,
 }
@@ -53,11 +55,19 @@ impl<'args> HarnessFilters<'args> {
         while let Some(arg) = args.get(index) {
             let arg = arg.as_str();
 
+            if arg == "--" {
+                parsed.filters.extend(args[index + 1..].iter().map(String::as_str));
+                // #[gamma::skip(loop.break_to_continue, tag = "outofmemory", reason = "continuing here appends the same positional filters forever without advancing index")]
+                break;
+            }
             if arg.starts_with('-') {
                 parsed.flags.push(arg);
 
                 if arg == "--exact" {
                     parsed.exact = true;
+                }
+                if let Some(skip) = arg.strip_prefix("--skip=") {
+                    parsed.skips.push(skip);
                 }
 
                 // The value belongs to the option, not to the filters, so it is consumed here and
@@ -66,12 +76,16 @@ impl<'args> HarnessFilters<'args> {
                     && let Some(value) = args.get(index + 1)
                 {
                     parsed.flags.push(value.as_str());
+                    if arg == "--skip" {
+                        parsed.skips.push(value.as_str());
+                    }
                     index += 1;
                 }
             } else {
                 parsed.filters.push(arg);
             }
 
+            // #[gamma::skip(stmt.delete_assign, literal.int_decrement, tag = "outofmemory", reason = "not advancing the argument cursor accumulates the same filter indefinitely")]
             index += 1;
         }
 
@@ -84,6 +98,13 @@ impl<'args> HarnessFilters<'args> {
     /// everything. Anything else is matched the way libtest would have matched it, so that the
     /// answer here and the answer the harness would have given cannot differ.
     pub(super) fn admits(&self, name: &str) -> bool {
+        if self
+            .skips
+            .iter()
+            .any(|skip| if self.exact { name == *skip } else { name.contains(skip) })
+        {
+            return false;
+        }
         if self.filters.is_empty() {
             return true;
         }
@@ -105,17 +126,57 @@ impl<'args> HarnessFilters<'args> {
         &self.flags
     }
 
+    /// Adds only fail-fast options not already supplied as harness flags.
+    pub(super) fn libtest_fail_fast_args(&self) -> Vec<&'static str> {
+        let mut unstable = false;
+        let mut fail_fast = false;
+        let mut flags = self.flags.iter().copied();
+        while let Some(flag) = flags.next() {
+            if VALUED.contains(&flag) {
+                let value = flags.next();
+                unstable |= flag == "-Z" && value == Some("unstable-options");
+            } else {
+                unstable |= flag == "-Zunstable-options";
+                fail_fast |= flag == "--fail-fast";
+            }
+        }
+        let mut added = Vec::new();
+        if !unstable {
+            added.extend(["-Z", "unstable-options"]);
+        }
+        if !fail_fast {
+            added.push("--fail-fast");
+        }
+        added
+    }
+
+    /// The user's flags without a harness thread-count override.
+    pub(super) fn flags_without_test_threads(&self) -> Vec<&'args str> {
+        without_test_threads(&self.flags)
+    }
+
+    /// The user's complete argument selection without a harness thread-count override.
+    pub(super) fn without_test_threads(&self) -> Vec<&'args str> {
+        let mut args = without_test_threads(&self.flags);
+        if self.filters.iter().any(|filter| filter.starts_with('-')) {
+            args.push("--");
+        }
+        args.extend_from_slice(&self.filters);
+        args
+    }
+
     /// The user's arguments as a listing pass should carry them.
     ///
-    /// A listing has to see exactly the population the user's filters allow, or the census records
-    /// tests that are never going to run. That population is decided by more than the positional
+    /// A listing has to see exactly the population the user's filters allow, or resource discovery
+    /// includes tests that are never going to run. That population is decided by more than the positional
     /// filters — `--include-ignored` and `--exclude-should-panic` move it too — so everything is
     /// carried rather than an allowlist that would silently drop the next such option. The one
     /// exception is `--format`, which would fight with the one the listing asks for.
     pub(super) fn selecting(&self) -> Vec<&'args str> {
-        // Each stored argument is pushed at most once, and the tail appends every filter, so this
-        // sum is an upper bound available up front.
-        let mut args: Vec<&str> = Vec::with_capacity(self.flags.len() + self.filters.len());
+        let mut args: Vec<&str> = Vec::with_capacity(
+            // #[gamma::skip(arith.add_to_mul, reason = "Only private initial allocation capacity changes; subsequent pushes/writes determine identical output contents.", tag = "equivalent")]
+            self.flags.len() + self.filters.len(),
+        );
         let mut index = 0;
 
         while let Some(flag) = self.flags.get(index) {
@@ -126,20 +187,106 @@ impl<'args> HarnessFilters<'args> {
                 args.extend(value);
             }
 
+            // #[gamma::skip(stmt.delete_assign, arith.add_to_mul, tag = "timeout", reason = "the argument cursor must advance even for valueless flags")]
+            // #[gamma::skip(arith.add_to_sub, literal.int_decrement, tag = "outofmemory", reason = "a zero cursor step repeatedly accumulates the same argument")]
+            // #[gamma::skip(assign.add_to_mul, tag = "outofmem", reason = "multiplication leaves the initially zero argument cursor at zero, repeatedly accumulating the same flag and value")]
             index += 1 + usize::from(value.is_some());
         }
 
+        if self.filters.iter().any(|filter| filter.starts_with('-')) {
+            args.push("--");
+        }
         args.extend_from_slice(&self.filters);
         args
     }
 }
 
+fn without_test_threads<'args>(flags: &[&'args str]) -> Vec<&'args str> {
+    let mut kept = Vec::with_capacity(flags.len());
+    let mut index = 0;
+
+    while let Some(flag) = flags.get(index) {
+        let value = VALUED.contains(flag).then(|| flags.get(index + 1)).flatten();
+        let valid_split = *flag == "--test-threads" && value.is_some_and(|value| valid_test_threads(value));
+        let valid_joined = flag.strip_prefix("--test-threads=").is_some_and(valid_test_threads);
+
+        if !valid_split && !valid_joined {
+            kept.push(*flag);
+            kept.extend(value);
+        }
+        // #[gamma::skip(stmt.delete_assign, arith.add_to_mul, arith.add_to_sub, tag = "timeout", reason = "the argument cursor must advance past the flag and any value")]
+        // #[gamma::skip(literal.int_decrement, tag = "outofmemory", reason = "a zero cursor step repeatedly accumulates the same argument")]
+        // #[gamma::skip(assign.add_to_mul, tag = "timeout", reason = "multiplication leaves the initially zero cursor at zero instead of advancing past the flag and any value")]
+        index += 1 + usize::from(value.is_some());
+    }
+
+    kept
+}
+
+fn valid_test_threads(value: &str) -> bool {
+    value.parse::<core::num::NonZeroUsize>().is_ok()
+}
+
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::HarnessFilters;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn fail_fast_injection_reuses_only_actual_harness_options() {
+        for (raw, expected) in [
+            (vec![], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["-Z", "unstable-options"], vec!["--fail-fast"]),
+            (vec!["-Zunstable-options"], vec!["--fail-fast"]),
+            (vec!["--fail-fast"], vec!["-Z", "unstable-options"]),
+            (vec!["-Z", "unstable-options", "--fail-fast"], vec![]),
+            (vec!["-Zunstable-options", "--fail-fast"], vec![]),
+            (vec!["--skip", "--fail-fast"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["--skip", "unstable-options"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["-Z", "unsupported-option"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (vec!["--skip", "-Zunstable-options"], vec!["-Z", "unstable-options", "--fail-fast"]),
+            (
+                vec!["--skip", "-Z", "unstable-options"],
+                vec!["-Z", "unstable-options", "--fail-fast"],
+            ),
+            (
+                vec!["--", "-Z", "unstable-options", "--fail-fast"],
+                vec!["-Z", "unstable-options", "--fail-fast"],
+            ),
+        ] {
+            assert_eq!(HarnessFilters::parse(&args(&raw)).libtest_fail_fast_args(), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn filters_after_the_option_terminator_remain_literal_names() {
+        let raw = args(&["--nocapture", "--", "--exact"]);
+        let parsed = HarnessFilters::parse(&raw);
+        assert!(!parsed.exact);
+        assert!(parsed.admits("case--exact"));
+        assert_eq!(parsed.selecting(), ["--nocapture", "--", "--exact"]);
+        assert_eq!(parsed.without_test_threads(), ["--nocapture", "--", "--exact"]);
+    }
+
+    #[test]
+    fn mixed_literal_names_retain_the_option_terminator_in_both_launch_forms() {
+        let raw = args(&["--nocapture", "--", "ordinary", "--literal"]);
+        let parsed = HarnessFilters::parse(&raw);
+        assert_eq!(parsed.selecting(), ["--nocapture", "--", "ordinary", "--literal"]);
+        assert_eq!(parsed.without_test_threads(), ["--nocapture", "--", "ordinary", "--literal"]);
+    }
+
+    #[test]
+    fn values_of_other_harness_options_do_not_become_skip_filters() {
+        let raw = args(&["--test-threads", "4", "--color", "always"]);
+        let parsed = HarnessFilters::parse(&raw);
+        assert!(parsed.admits("test4"));
+        assert!(parsed.admits("always_ready"));
+        assert_eq!(parsed.selecting(), ["--test-threads", "4", "--color", "always"]);
     }
 
     #[test]
@@ -164,11 +311,60 @@ mod tests {
     }
 
     #[test]
+    fn resource_constrained_arguments_drop_both_thread_count_spellings() {
+        for raw in [
+            args(&["--test-threads", "4", "--nocapture", "parser"]),
+            args(&["--test-threads=4", "--nocapture", "parser"]),
+        ] {
+            let parsed = HarnessFilters::parse(&raw);
+
+            assert_eq!(parsed.flags_without_test_threads(), ["--nocapture"]);
+            assert_eq!(parsed.without_test_threads(), ["--nocapture", "parser"]);
+        }
+    }
+
+    #[test]
+    fn resource_constrained_arguments_preserve_malformed_thread_counts_for_libtest() {
+        for raw in [
+            args(&["--test-threads=abc", "--nocapture"]),
+            args(&["--test-threads=0", "--nocapture"]),
+            args(&["--test-threads", "abc", "--nocapture"]),
+            args(&["--test-threads", "--nocapture"]),
+        ] {
+            let parsed = HarnessFilters::parse(&raw);
+            let expected: Vec<&str> = raw.iter().map(String::as_str).collect();
+
+            assert_eq!(parsed.flags_without_test_threads(), expected);
+        }
+    }
+
+    #[test]
     fn no_positional_filter_admits_everything() {
         let raw = args(&["--nocapture"]);
         let parsed = HarnessFilters::parse(&raw);
 
         assert!(parsed.admits("anything at all"));
+    }
+
+    #[test]
+    fn skip_filters_exclude_named_probes_with_the_same_matching_rules_as_libtest() {
+        for skip in [args(&["--skip", "suite::slow"]), args(&["--skip=suite::slow"])] {
+            let parsed = HarnessFilters::parse(&skip);
+            assert!(!parsed.admits("suite::slow"));
+            assert!(!parsed.admits("suite::slower"));
+            assert!(parsed.admits("other::slow"));
+            assert!(parsed.admits("suite::fast"));
+            let mut exact = skip;
+            exact.push("--exact".into());
+            let parsed = HarnessFilters::parse(&exact);
+            assert!(!parsed.admits("suite::slow"));
+            assert!(parsed.admits("suite::slower"));
+        }
+        let raw = args(&["suite", "--skip", "slow", "--include-ignored"]);
+        let parsed = HarnessFilters::parse(&raw);
+        assert!(!parsed.admits("suite::slow"));
+        assert!(parsed.admits("suite::fast"));
+        assert!(!parsed.admits("other::fast"));
     }
 
     #[test]
@@ -219,5 +415,23 @@ mod tests {
         let parsed = HarnessFilters::parse(&raw);
 
         assert_eq!(parsed.selecting(), ["--skip=slow", "parser"]);
+    }
+
+    #[test]
+    fn numeric_values_of_other_options_are_not_thread_overrides() {
+        for flag in ["--skip", "--shuffle-seed", "--logfile", "--color", "--format", "-Z"] {
+            let raw = args(&[flag, "4", "--test-threads", "2", "--nocapture", "parser"]);
+            let parsed = HarnessFilters::parse(&raw);
+            assert_eq!(parsed.flags_without_test_threads(), [flag, "4", "--nocapture"], "{flag}");
+            assert_eq!(parsed.without_test_threads(), [flag, "4", "--nocapture", "parser"], "{flag}");
+        }
+    }
+
+    #[test]
+    fn listings_preserve_filter_only_arguments_without_capacity_underflow() {
+        let raw = args(&["parser", "lexer"]);
+        let parsed = HarnessFilters::parse(&raw);
+        assert_eq!(parsed.selecting(), ["parser", "lexer"]);
+        assert_eq!(parsed.flags().len(), 0);
     }
 }

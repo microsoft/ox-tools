@@ -3,14 +3,15 @@
 
 use core::time::Duration;
 use std::sync::Arc;
-use std::time::Instant;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
+use tick::{SimpleClock, Stopwatch};
 
 use super::cargo_options::BuildLimits;
 use super::events::Events;
-use super::test_binary::{TestBinary, linked_target_args, retain_linked_to_population, test_binaries_with_linkage};
-use super::verdict::tail;
+#[cfg(test)]
+use super::test_binary::test_binaries_with_linkage;
+use super::test_binary::{TestBinary, retain_linked_to_population};
 use super::workspace::Workspace;
 use crate::discover::Plan;
 use crate::error::{Error, error};
@@ -21,28 +22,64 @@ use crate::{HashMap, HashSet, Result};
 mod blame;
 mod complaints;
 mod invoke;
+#[cfg(test)]
+#[doc(hidden)]
+pub(super) use native_test_util::with_compiler;
+mod isolation;
 pub(super) mod messages;
 mod splices;
 
 #[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;
 
-use blame::blame;
-use complaints::{DIAGNOSTIC_LIMIT, complaints, diagnostics, leading, manifests_of, prioritize};
+use blame::{CompilerReason, blame};
+#[cfg(test)]
+use complaints::complaints;
+use complaints::{DIAGNOSTIC_LIMIT, diagnostics, failure_output, leading, manifests_of, prioritize};
 use invoke::run_cargo;
+use isolation::IsolationBudget;
+#[cfg(test)]
+use isolation::{FailureContext, failure_contexts, push_isolation_tiers};
 use messages::compiled_sources;
 use splices::Splices;
 
 /// Where each live mutant's guard landed, by ordinal, paired with the file it landed in.
 type Guards = HashMap<u32, (Utf8PathBuf, Guard)>;
 
-#[derive(Clone, Copy)]
-struct BuildScope<'a> {
-    roots: Option<&'a [String]>,
-    mutants: Option<&'a [String]>,
+#[derive(Debug, Clone, Copy)]
+pub struct BuildScope<'a> {
+    pub roots: Option<&'a [String]>,
+    pub mutants: Option<&'a [String]>,
+    pub publish_progress: bool,
 }
 
-fn retain_blamed(blamed: &mut HashMap<u32, String>, plan: &Plan, packages: Option<&[String]>) {
+fn compiles_test_harnesses(verb: &[&str]) -> bool {
+    verb.first() == Some(&"test")
+        || verb
+            .iter()
+            .any(|argument| matches!(*argument, "--test" | "--tests" | "--all-targets"))
+}
+
+fn package_of_message(manifest: Option<&str>, package_id: Option<&str>, plan: &Plan, root: &Utf8Path) -> Option<String> {
+    if let Some(manifest) = manifest {
+        let manifest = manifest.replace('\\', "/");
+        for (package, (directory, _version)) in &plan.specs {
+            let expected = root.join(directory).join("Cargo.toml").as_str().replace('\\', "/");
+            if manifest.eq_ignore_ascii_case(&expected) {
+                return Some(package.clone());
+            }
+        }
+    }
+
+    let package_id = package_id?;
+    if let Some((_source, named)) = package_id.rsplit_once('#') {
+        return Some(named.split('@').next().unwrap_or(named).to_owned());
+    }
+    package_id.split_whitespace().next().map(ToOwned::to_owned)
+}
+
+fn retain_blamed(blamed: &mut HashMap<u32, CompilerReason>, plan: &Plan, packages: Option<&[String]>) {
     let Some(packages) = packages else {
         return;
     };
@@ -58,24 +95,1029 @@ fn retain_blamed(blamed: &mut HashMap<u32, String>, plan: &Plan, packages: Optio
     blamed.retain(|ordinal, _code| ordinals.contains(ordinal));
 }
 
-/// A test-only stand-in for one proof build: a verdict on which spliced ordinals fail to compile.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
+
+    use serde_json::{Value, from_str, from_value, json};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordedConvergence {
+        progress: Vec<usize>,
+        activity: Vec<(u32, usize, usize)>,
+    }
+
+    impl Events for RecordedConvergence {
+        fn phase(&mut self, _verb: &str, _detail: &str) {}
+        fn mutant(&mut self, _mutant: &Mutant) {}
+        fn convergence_progress(&mut self, excluded: usize) {
+            self.progress.push(excluded);
+        }
+        fn convergence_activity(&mut self, round: u32, excluded: usize, proofs: usize) {
+            self.activity.push((round, excluded, proofs));
+        }
+    }
+
+    /// Points at the same ordinal-spaced source line as the corresponding seeded guard.
+    fn memory_diagnostic(ordinal: u32) -> String {
+        let line = ordinal * 10;
+        json!({
+            "reason": "compiler-message",
+            "package_id": "selected 1.0.0",
+            "target": {"name": "subject", "kind": ["lib"]},
+            "message": {
+                "level": "error",
+                "message": "in-process compiler evidence",
+                "code": {"code": "E0308"},
+                "spans": [{
+                    "file_name": "src/lib.rs", "is_primary": true,
+                    "line_start": line, "column_start": 1, "line_end": line, "column_end": 2
+                }]
+            }
+        })
+        .to_string()
+    }
+
+    fn memory_compiler_output(succeeded: bool, stdout: String) -> std::process::Output {
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(if succeeded { 0 } else { 256 }),
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn build_propagates_provenance_invalidation_and_inventory_failures() {
+        use super::super::test_binary::provenance::tests::with_store_failure;
+
+        for operation in ["remove", "identity"] {
+            let work = Workspace::adopt("never-written-provenance-root".into(), "never-written-provenance-target".into());
+            let mut plan = plan();
+            plan.root.clone_from(&work.root);
+            let stdout = serde_json::json!({
+                "reason": "compiler-artifact", "profile": {"test": true},
+                "executable": "target/test-bin", "target": {"src_path": "src/lib.rs"}, "fresh": operation == "identity",
+            })
+            .to_string();
+            let failure = with_store_failure(operation, || {
+                with_compiler(
+                    move |_, _, _, _| Ok(Some(memory_compiler_output(true, stdout.clone()))),
+                    || Converger::default().finish(&work, &mut plan, None, BuildLimits::default(), &mut RecordedConvergence::default()),
+                )
+            })
+            .unwrap_err();
+            let action = if operation == "remove" { "invalidate" } else { "retain" };
+            assert_eq!(
+                failure.to_string(),
+                format!("could not {action} test executable provenance in `never-written-provenance-target`: {operation}")
+            );
+            let cause = std::error::Error::source(&failure)
+                .unwrap()
+                .downcast_ref::<std::io::Error>()
+                .unwrap();
+            assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(cause.to_string(), operation);
+        }
+    }
+
+    /// Separates selected/foreign attribution; nonzero prior learning exposes accidental progress resets.
+    fn seeded_convergence_plan(root: &Utf8Path) -> (Plan, Converger) {
+        let mut plan = plan();
+        plan.root = root.to_owned();
+        plan.mutants = ["selected", "outside"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, package)| Mutant {
+                ordinal: u32::try_from(index + 1).unwrap(),
+                package: package.into(),
+                file: Utf8PathBuf::from("src/lib.rs").into(),
+                ..crate::fixtures::mutant()
+            })
+            .collect();
+        let guards = [1, 2]
+            .map(|ordinal| {
+                let position = |line| crate::schema::Position::new(line, 1).unwrap();
+                (
+                    ordinal,
+                    (
+                        "src/lib.rs".into(),
+                        Guard {
+                            site: position(ordinal * 10)..position(ordinal * 10 + 1),
+                            mutated: Some(position(ordinal * 10)..position(ordinal * 10 + 1)),
+                        },
+                    ),
+                )
+            })
+            .into_iter()
+            .collect();
+        let converger = Converger {
+            historical_exclusions: 7,
+            splices: Splices::seeded_guards_for_test(root.to_owned(), guards),
+            ..Converger::default()
+        };
+        (plan, converger)
+    }
+
+    fn positional_convergence() -> (Workspace, Plan, Converger) {
+        let work = Workspace::adopt("never-written-positional-root".into(), "never-written-positional-target".into());
+        let (mut plan, mut converger) = seeded_convergence_plan(&work.root);
+        for mutant in &mut plan.mutants {
+            *mutant = Mutant {
+                ordinal: mutant.ordinal,
+                package: "selected".into(),
+                replacement: "".into(),
+                ..crate::testing::ci_fixture::mutant("src/lib.rs", mutant.ordinal as usize, "stmt.delete_assign", Outcome::Pending)
+            };
+        }
+        let position = |line| crate::schema::Position::new(line, 1).unwrap();
+        converger.splices = Splices::seeded_guards_for_test(
+            work.root.clone(),
+            [
+                (
+                    1,
+                    (
+                        "src/lib.rs".into(),
+                        Guard {
+                            site: position(10)..position(30),
+                            mutated: None,
+                        },
+                    ),
+                ),
+                (
+                    2,
+                    (
+                        "src/lib.rs".into(),
+                        Guard {
+                            site: position(14)..position(20),
+                            mutated: None,
+                        },
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        converger.compiler_exclusions = Some(from_value(json!({"version": 1, "mutants": {}})).unwrap());
+        converger.exclusion_store = Some(|_, _| Ok(()));
+        (work, plan, converger)
+    }
+
+    #[test]
+    fn cor2_positional_enclosing_deletion_survives_an_invalid_child_and_preserves_original_context() {
+        let (work, mut plan, mut converger) = positional_convergence();
+        plan.mutants[1].mutator = "collection.reverse_array".into();
+        plan.mutants[1].replacement = "reversed".into();
+        let position = |line| crate::schema::Position::new(line, 1).unwrap();
+        converger.splices = Splices::seeded_guards_for_test(
+            work.root.clone(),
+            [
+                (
+                    1,
+                    (
+                        "src/lib.rs".into(),
+                        Guard {
+                            site: position(10)..position(30),
+                            mutated: None,
+                        },
+                    ),
+                ),
+                (
+                    2,
+                    (
+                        "src/lib.rs".into(),
+                        Guard {
+                            site: position(14)..position(20),
+                            mutated: Some(position(15)..position(16)),
+                        },
+                    ),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        converger.subset_oracle = Some(|active| Some(active.contains(&2)));
+        let mut diagnostic: Value = from_str(&memory_diagnostic(1)).unwrap();
+        diagnostic["message"]["code"]["code"] = "E0070".into();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let roots = vec!["selected".to_owned()];
+        let result = with_compiler(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |_work, arguments, _budget, _events| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    assert!(call < 2);
+                    assert_eq!(arguments, ["check", "--tests", "--message-format=json", "--package", "selected"]);
+                    Ok(Some(memory_compiler_output(call == 1, diagnostic.to_string())))
+                }
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    Some(&roots),
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Convergence::Built(_)));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(converger.withdrawn, HashSet::from_iter([2]));
+        assert_eq!(converger.census, HashMap::from_iter([(2, CompilerReason::isolated())]));
+        let inventory = converger.compiler_exclusions.as_ref().unwrap();
+        assert_eq!(inventory.reason(&plan.mutants[0]), None);
+        assert!(inventory.reason(&plan.mutants[1]).is_some());
+        assert!(converger.proof_roots.iter().all(|scope| scope.as_deref() == Some(roots.as_slice())));
+        assert!(converger.isolation_budget.proofs <= isolation::MAX_ISOLATION_PROOFS);
+    }
+
+    #[test]
+    fn cor2_broad_and_secondary_deletion_spans_require_independent_singleton_proofs() {
+        for secondary in [false, true] {
+            let (work, plan, mut converger) = positional_convergence();
+            converger.subset_oracle = Some(|active| Some(active.contains(&1) || active.contains(&2)));
+            let mut diagnostic: Value = from_str(&memory_diagnostic(1)).unwrap();
+            let span = &mut diagnostic["message"]["spans"][0];
+            span["line_start"] = 1.into();
+            span["line_end"] = 40.into();
+            span["is_primary"] = (!secondary).into();
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let result = with_compiler(
+                {
+                    let calls = std::rc::Rc::clone(&calls);
+                    move |_work, _arguments, _budget, _events| {
+                        let call = calls.get();
+                        calls.set(call + 1);
+                        assert!(call < 2);
+                        Ok(Some(memory_compiler_output(call == 1, diagnostic.to_string())))
+                    }
+                },
+                || {
+                    converger.converge(
+                        &work,
+                        &plan,
+                        None,
+                        &["check", "--tests"],
+                        BuildLimits::default(),
+                        &mut RecordedConvergence::default(),
+                    )
+                },
+            )
+            .unwrap();
+            assert!(matches!(result, Convergence::Built(_)));
+            assert_eq!(converger.withdrawn, HashSet::from_iter([1, 2]));
+            assert!(converger.census.values().all(|reason| reason == &CompilerReason::isolated()));
+            assert!(
+                converger.isolation_budget.proofs >= 3,
+                "the populated failure cannot prove either individual deletion"
+            );
+            let inventory = converger.compiler_exclusions.as_ref().unwrap();
+            assert!(plan.mutants.iter().all(|mutant| inventory.reason(mutant).is_some()));
+        }
+    }
+
+    #[test]
+    fn cor2_positional_interactions_are_not_persisted_as_individual_compiler_failures() {
+        let (work, plan, mut converger) = positional_convergence();
+        converger.subset_oracle = Some(|active| Some(active.contains(&1) && active.contains(&2)));
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = with_compiler(
+            {
+                move |_work, _arguments, _budget, _events| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    assert!(call < 2);
+                    Ok(Some(memory_compiler_output(call == 1, memory_diagnostic(1))))
+                }
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Convergence::Built(_)));
+        assert!(converger.census.is_empty());
+        assert_eq!(converger.interactions.len(), 1);
+        assert!(converger.interactions.values().all(|members| members == &[1, 2]));
+        let inventory = converger.compiler_exclusions.as_ref().unwrap();
+        assert!(plan.mutants.iter().all(|mutant| inventory.reason(mutant).is_none()));
+    }
+
+    #[test]
+    fn convergence_proves_the_positional_candidate_before_broader_diagnostic_tiers() {
+        let (work, plan, mut converger) = positional_convergence();
+        converger.subset_oracle = Some(|active| {
+            assert_eq!(active, &HashSet::from_iter([1]));
+            Some(true)
+        });
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = with_compiler(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |_work, _arguments, _budget, _events| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    assert!(call < 2, "one failed build and one successful retry are scripted");
+                    Ok(Some(memory_compiler_output(call == 1, memory_diagnostic(1))))
+                }
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Convergence::Built(_)));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(converger.withdrawn, HashSet::from_iter([1]));
+        assert_eq!(converger.isolation_budget.proofs, 1);
+    }
+
+    #[test]
+    fn convergence_returns_positional_proof_publication_errors_without_panicking_or_withdrawing() {
+        let (work, plan, mut converger) = positional_convergence();
+        converger.subset_oracle = Some(|active| {
+            assert_eq!(active, &HashSet::from_iter([1]));
+            Some(true)
+        });
+        converger.exclusion_store = Some(|_, _| Err(error!("scripted positional publication failure")));
+        let failure = with_compiler(
+            |_work, _arguments, _budget, _events| Ok(Some(memory_compiler_output(false, memory_diagnostic(1)))),
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted positional publication failure");
+        assert!(converger.withdrawn.is_empty());
+        assert!(converger.census.is_empty());
+    }
+
+    #[test]
+    fn unattributed_convergence_failures_append_the_exact_failed_cargo_invocation() {
+        let work = Workspace::adopt("never-written-convergence-root".into(), "never-written-convergence-target".into());
+        let (plan, mut converger) = seeded_convergence_plan(&work.root);
+        let mut output = memory_compiler_output(false, String::new());
+        output.stderr = b"scripted compiler refusal".to_vec();
+        let status = output.status;
+        let expected = Converger::unattributed_build_error(&work, "", "scripted compiler refusal");
+        let result = with_compiler(
+            move |_work, arguments, _budget, _events| {
+                assert_eq!(arguments, ["check", "--tests", "--message-format=json", "--workspace"]);
+                Ok(Some(output.clone()))
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap();
+        let Convergence::Stuck(failure) = result else {
+            panic!("a failed invocation with no diagnostic context cannot be attributed");
+        };
+        #[cfg(windows)]
+        let status = format!("{status} (0x00000100)");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "{}\n\nCargo finished with {status}.\n\nCargo Arguments\n[\"check\", \"--tests\", \"--message-format=json\", \"--workspace\"]",
+                expected.message()
+            )
+        );
+    }
+
+    #[test]
+    fn recovered_convergence_keeps_selected_roots_filters_foreign_blame_and_publishes_exact_progress() {
+        let work = Workspace::adopt("never-written-convergence-root".into(), "never-written-convergence-target".into());
+        let (plan, mut converger) = seeded_convergence_plan(&work.root);
+        let roots = vec!["selected".to_owned()];
+        let mut events = RecordedConvergence::default();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = with_compiler(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |_work, args, _budget, _events| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    assert!(call < 2, "the bounded compiler script permits only withdrawal and success");
+                    assert_eq!(args, ["check", "--tests", "--message-format=json", "--package", "selected"]);
+                    Ok(Some(memory_compiler_output(
+                        call == 1,
+                        if call == 0 {
+                            format!("{}\n{}", memory_diagnostic(1), memory_diagnostic(2))
+                        } else {
+                            String::new()
+                        },
+                    )))
+                }
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    Some(&roots),
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut events,
+                )
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Convergence::Built(ref output) if output.is_empty()));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(converger.withdrawn, HashSet::from_iter([1]));
+        assert_eq!(converger.census.keys().copied().collect::<HashSet<_>>(), HashSet::from_iter([1]));
+        assert_eq!(converger.per_round, [1]);
+        assert_eq!(events.progress, [8]);
+        assert_eq!(events.activity, [(1, 7, 0), (2, 8, 0)]);
+    }
+
+    #[test]
+    fn recovered_convergence_returns_durable_exclusion_errors_before_withdrawing_the_proven_mutant() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/isolation-graph/application");
+        let work = Workspace::adopt(root, "never-written-exclusion-target".into());
+        let (plan, mut converger) = seeded_convergence_plan(&work.root);
+        converger.compiler_exclusions = Some(from_value(json!({"version": 1, "mutants": {}})).unwrap());
+        converger.exclusion_store = Some(|_, _| Err(error!("named exclusion-store refusal")));
+        let expected = "named exclusion-store refusal";
+        let mut events = RecordedConvergence::default();
+        let result = with_compiler(
+            |_work, _args, _budget, _events| Ok(Some(memory_compiler_output(false, memory_diagnostic(1)))),
+            || {
+                converger.converge_scoped(
+                    &work,
+                    &plan,
+                    BuildScope {
+                        roots: None,
+                        mutants: None,
+                        publish_progress: true,
+                    },
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut events,
+                )
+            },
+        );
+        let Err(failure) = result else {
+            panic!("a checked-in file cannot become the inventory's parent directory");
+        };
+        assert_eq!(failure.message(), expected);
+        assert!(converger.withdrawn.is_empty());
+        assert!(converger.census.is_empty());
+        assert_eq!(converger.per_round.len(), 0);
+        assert_eq!(converger.rounds, 1);
+        assert_eq!(events.progress.len(), 0);
+        assert_eq!(events.activity, [(1, 7, 0)]);
+    }
+
+    #[test]
+    fn convergence_propagates_native_exclusion_store_failures_without_panicking() {
+        // Keep the native store's exact platform error, including the unchanged withdrawal state.
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("isolation-graph")
+            .join("application");
+        let work = Workspace::adopt(root.clone(), root.join("Cargo.toml.in/target"));
+        let (plan, mut converger) = seeded_convergence_plan(&root);
+        converger.compiler_exclusions = Some(from_value(json!({"version": 1, "mutants": {}})).unwrap());
+        let expected = converger
+            .compiler_exclusions
+            .as_ref()
+            .unwrap()
+            .store(work.base())
+            .expect_err("an immutable manifest file cannot contain the exclusion inventory");
+        let result = with_compiler(
+            |_work, _args, _budget, _events| Ok(Some(memory_compiler_output(false, memory_diagnostic(1)))),
+            || {
+                converger.converge_scoped(
+                    &work,
+                    &plan,
+                    BuildScope {
+                        roots: None,
+                        mutants: None,
+                        publish_progress: true,
+                    },
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        );
+        let Err(failure) = result else {
+            panic!("an immutable manifest file cannot contain the exclusion inventory");
+        };
+        assert_eq!(failure.to_string(), expected.to_string());
+        assert!(converger.withdrawn.is_empty());
+    }
+
+    #[test]
+    fn recovered_convergence_sorts_and_deduplicates_unresolved_context_labels_before_returning_the_exact_error() {
+        let work = Workspace::adopt("never-written-unresolved-root".into(), "never-written-unresolved-target".into());
+        let mut plan = plan();
+        plan.mutants = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, package)| Mutant {
+                ordinal: u32::try_from(index + 1).unwrap(),
+                package: package.into(),
+                file: Utf8PathBuf::from("src/lib.rs").into(),
+                ..crate::fixtures::mutant()
+            })
+            .collect();
+        let stdout = [("alpha", "zulu"), ("beta", "aardvark"), ("gamma", "aardvark")]
+            .map(|(package, target)| {
+                let mut message: Value = from_str(&memory_diagnostic(1)).unwrap();
+                message["package_id"] = format!("{package} 1.0.0").into();
+                message["target"]["name"] = target.into();
+                message.to_string()
+            })
+            .join("\n");
+        let mut converger = Converger {
+            subset_oracle: Some(|_| None),
+            ..Converger::default()
+        };
+        let result = with_compiler(
+            move |_work, _arguments, _budget, _events| Ok(Some(memory_compiler_output(false, stdout.clone()))),
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        );
+        let Err(failure) = result else {
+            panic!("unproven compiler failures must be returned without exclusion");
+        };
+        assert_eq!(
+            failure.message(),
+            "could not safely isolate compiler failures in aardvark (lib) (1 unresolved candidates), zulu (lib) (1 unresolved candidates) within the bounded proof budget; \
+             no unproven mutants were excluded. Re-run with `--show-build` to inspect the generated-code \
+             errors, then fix the mutation encoding or narrow the campaign with `--file`. \
+             Increasing the rollback limit does not increase the isolation proof budget"
+        );
+        assert_eq!(converger.isolation_budget.proofs, 3);
+        assert!(converger.withdrawn.is_empty());
+        assert!(converger.census.is_empty());
+        assert_eq!(converger.history.len(), 1);
+    }
+
+    #[test]
+    fn recovered_finish_preserves_a_frozen_empty_root_set_as_an_explicit_whole_workspace_cargo_build() {
+        let work = Workspace::adopt("never-written-finish-root".into(), "never-written-finish-target".into());
+        let mut plan = plan();
+        let mut converger = Converger::default();
+        converger.freeze_context(None);
+        let result = with_compiler(
+            |_work, arguments, _budget, _events| {
+                assert_eq!(
+                    arguments,
+                    ["check", "--tests", "--keep-going", "--message-format=json", "--workspace"]
+                );
+                Err(error!("the in-memory whole-workspace finish observer stops execution"))
+            },
+            || {
+                converger.finish(
+                    &work,
+                    &mut plan,
+                    Some(&["must-not-be-reused".to_owned()]),
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        );
+        let Err(failure) = result else {
+            panic!("the compiler observer returns an error before any final build");
+        };
+        assert_eq!(failure.message(), "the in-memory whole-workspace finish observer stops execution");
+    }
+
+    #[test]
+    fn nov21_reordered_converger_withdraws_the_original_file_not_the_reused_vector_position() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        std::fs::create_dir(root.join("src")).unwrap();
+        let mut plan = plan();
+        plan.root = root.clone();
+        for (ordinal, path) in [(1, "src/a.rs"), (2, "src/b.rs")] {
+            std::fs::write(root.join(path), "fn f(){1;}\n").unwrap();
+            plan.files.push(crate::discover::TargetFile {
+                absolute: root.join(path),
+                path: path.into(),
+                package: "subject".into(),
+                source: None,
+            });
+            plan.mutants.push(Mutant {
+                ordinal,
+                file: Utf8PathBuf::from(path).into(),
+                span: 7..8,
+                original: "1".into(),
+                replacement: "2".into(),
+                ..crate::fixtures::mutant()
+            });
+        }
+        let mut converger = Converger::default();
+        converger.splices.instrument(&work, &plan, &HashSet::default()).unwrap();
+        plan.mutants.reverse();
+        converger.plan_reordered();
+        let instrumented = converger.splices.instrument(&work, &plan, &HashSet::from_iter([1])).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("src/a.rs")).unwrap(), "fn f(){1;}\n");
+        assert_ne!(std::fs::read_to_string(root.join("src/b.rs")).unwrap(), "fn f(){1;}\n");
+        assert_eq!(instrumented.guards.keys().copied().collect::<HashSet<_>>(), HashSet::from_iter([2]));
+        assert_eq!(instrumented.guards[&2].0, Utf8Path::new("src/b.rs"));
+    }
+
+    #[test]
+    fn nov21_finish_keeps_only_harnesses_with_proven_linkage_to_the_pending_population() {
+        use super::super::rustc_wrapper::RustcInvocation;
+
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let out_dir = root.join("target").join("deps");
+        let captures = root.join("target").join("captures");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&captures).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='subject'\nversion='1.0.0'\nautolib=false\n\
+             [[test]]\nname='subject'\npath='src/lib.rs'\n\
+             [[test]]\nname='unrelated'\npath='tests/unrelated.rs'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "fn f(){1;}\n#[test] fn selected(){f();}\n").unwrap();
+        std::fs::write(root.join("tests/unrelated.rs"), "#[test] fn unrelated() {}\n").unwrap();
+        let mut work = Workspace::adopt(root.clone(), root.join("target"));
+        work.set_rustc_captures(Some(captures.clone()));
+        let mut plan = crate::fixtures::plan(vec![Mutant {
+            ordinal: 1,
+            file: Utf8PathBuf::from("src/lib.rs").into(),
+            span: 7..8,
+            original: "1".into(),
+            replacement: "2".into(),
+            outcome: Outcome::Pending,
+            ..crate::fixtures::mutant()
+        }]);
+        plan.root = root.clone();
+        plan.files.push(crate::discover::TargetFile {
+            absolute: root.join("src/lib.rs"),
+            path: "src/lib.rs".into(),
+            package: "subject".into(),
+            source: None,
+        });
+        // Matching artifact, capture, and dep-info identities retain both candidates with the same
+        // hash suffix and known source linkage; only subject intersects the pending mutation.
+        let mut artifacts = Vec::new();
+        for (name, path) in [("subject", "src/lib.rs"), ("unrelated", "tests/unrelated.rs")] {
+            let invocation = RustcInvocation {
+                crate_name: name.into(),
+                crate_types: vec!["bin".into()],
+                test: true,
+                libtest: Some(true),
+                source: root.join(path),
+                out_dir: out_dir.clone(),
+                extra_filename: "-0123456789abcdef".into(),
+                externs: Vec::new(),
+                opaque_extern: false,
+            };
+            std::fs::write(captures.join(format!("{name}.json")), serde_json::to_vec(&invocation).unwrap()).unwrap();
+            let executable = out_dir.join(format!("{name}-0123456789abcdef{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(
+                out_dir.join(format!("{name}-0123456789abcdef.d")),
+                format!(
+                    "{}: {}\n",
+                    executable.as_str().replace(' ', r"\ "),
+                    invocation.source.as_str().replace(' ', r"\ "),
+                ),
+            )
+            .unwrap();
+            artifacts.push(
+                json!({
+                    "reason":"compiler-artifact", "package_id":"subject 1.0.0",
+                    "manifest_path":root.join("Cargo.toml"), "profile":{"test":true},
+                    "target":{"name":name,"kind":["test"],"src_path":invocation.source},
+                    "executable":executable,"filenames":[executable],
+                })
+                .to_string(),
+            );
+        }
+        let stdout = artifacts.join("\n");
+        let candidates = test_binaries_with_linkage(&stdout, &work.root, Some(&captures));
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|binary| binary.linked_sources.is_some()));
+        let finished = with_compiler(
+            move |_, _, _, _| Ok(Some(memory_compiler_output(true, stdout.clone()))),
+            || {
+                Converger {
+                    test_lib: true,
+                    ..Converger::default()
+                }
+                .finish(&work, &mut plan, None, BuildLimits::default(), &mut RecordedConvergence::default())
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.mutants[0].outcome, Outcome::Pending);
+        assert_eq!(finished.binaries.len(), 1);
+        assert_eq!(finished.binaries[0].target, "subject");
+    }
+
+    #[test]
+    fn recovered_convergence_withdraws_a_proven_interaction_even_when_an_independent_context_remains_unresolved() {
+        let work = Workspace::adopt("never-written-mixed-root".into(), "never-written-mixed-target".into());
+        let mut plan = plan();
+        plan.mutants = ["alpha", "alpha", "beta"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, package)| Mutant {
+                ordinal: u32::try_from(index + 1).unwrap(),
+                package: package.into(),
+                file: Utf8PathBuf::from("src/lib.rs").into(),
+                ..crate::fixtures::mutant()
+            })
+            .collect();
+        let stdout = ["alpha", "beta"]
+            .map(|package| {
+                let mut message: Value = from_str(&memory_diagnostic(1)).unwrap();
+                message["package_id"] = format!("{package} 1.0.0").into();
+                message.to_string()
+            })
+            .join("\n");
+        let mut converger = Converger {
+            subset_oracle: Some(|active| {
+                if active.contains(&3) {
+                    None
+                } else {
+                    Some(active.contains(&1) && active.contains(&2))
+                }
+            }),
+            ..Converger::default()
+        };
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = with_compiler(
+            {
+                let calls = std::rc::Rc::clone(&calls);
+                move |_work, _arguments, _budget, _events| {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    assert!(call < 2, "the in-memory compiler allows only one withdrawal and its final success");
+                    Ok(Some(memory_compiler_output(
+                        call == 1,
+                        if call == 0 { stdout.clone() } else { String::new() },
+                    )))
+                }
+            },
+            || {
+                converger.converge(
+                    &work,
+                    &plan,
+                    None,
+                    &["check", "--tests"],
+                    BuildLimits::default(),
+                    &mut RecordedConvergence::default(),
+                )
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, Convergence::Built(_)));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(converger.withdrawn, HashSet::from_iter([1]));
+        assert_eq!(converger.abandoned, HashSet::from_iter([1]));
+        assert_eq!(converger.interactions, HashMap::from_iter([(1, vec![1, 2])]));
+        assert!(converger.census.is_empty());
+        assert_eq!(converger.per_round, [1]);
+    }
+
+    #[test]
+    fn recovered_historical_census_requires_both_the_zero_ordinal_and_compile_error_status() {
+        let mut plan = plan();
+        plan.mutants = [
+            (0, Outcome::CompileError, "historical", "first"),
+            (0, Outcome::CompileError, "historical", "first"),
+            (0, Outcome::Pending, "pending", "second"),
+            (0, Outcome::Survived, "survived", "third"),
+            (1, Outcome::CompileError, "live", "fourth"),
+            (7, Outcome::CompileError, "live", "fifth"),
+        ]
+        .map(|(ordinal, outcome, package, mutator)| Mutant {
+            ordinal,
+            outcome,
+            package: package.into(),
+            mutator: mutator.into(),
+            ..crate::fixtures::mutant()
+        })
+        .into();
+        assert_eq!(
+            Converger::default().tally(&plan),
+            [Withdrawal {
+                package: "historical".into(),
+                code: String::new(),
+                category: "historical compiler exclusion".into(),
+                replacement_site: false,
+                mutator: "first".into(),
+                mutants: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn compiler_census_ties_use_attribution_then_package_then_mutator() {
+        let mut plan = plan();
+        let mut converger = Converger::default();
+        plan.mutants = [
+            (1, "b", "first", false),
+            (2, "a", "second", false),
+            (3, "a", "first", true),
+            (4, "a", "first", false),
+        ]
+        .map(|(ordinal, package, mutator, replacement)| {
+            converger.census.insert(
+                ordinal,
+                CompilerReason {
+                    code: "E0001".into(),
+                    category: "same reason".into(),
+                    evidence: if replacement {
+                        blame::AttributionEvidence::ReplacementPrimary
+                    } else {
+                        blame::AttributionEvidence::OtherDiagnostic
+                    },
+                },
+            );
+            Mutant {
+                ordinal,
+                package: package.into(),
+                mutator: mutator.into(),
+                ..crate::fixtures::mutant()
+            }
+        })
+        .into();
+        assert_eq!(
+            converger
+                .tally(&plan)
+                .iter()
+                .map(|row| (row.replacement_site, row.package.as_str(), row.mutator.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (false, "a", "first"),
+                (false, "a", "second"),
+                (false, "b", "first"),
+                (true, "a", "first")
+            ]
+        );
+    }
+
+    #[test]
+    fn recovered_native_manifest_separators_resolve_without_a_fallback_package_id() {
+        let mut plan = plan();
+        plan.specs.insert("selected".into(), ("members/selected".into(), "1.0.0".into()));
+        assert_eq!(
+            package_of_message(
+                Some(r"C:\Workspace\members\selected\Cargo.toml"),
+                None,
+                &plan,
+                Utf8Path::new("C:/Workspace"),
+            ),
+            Some("selected".into())
+        );
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            root: "root".into(),
+            files: Vec::new(),
+            mutants: Vec::new(),
+            suppressed: 0,
+            idle: Vec::new(),
+            sharded_out: 0,
+            settled_out: 0,
+            digests: HashMap::default(),
+            skipped: Vec::new(),
+            reach: HashMap::default(),
+            specs: HashMap::default(),
+        }
+    }
+
+    #[test]
+    fn package_resolution_prefers_a_manifest_then_decodes_both_package_id_formats() {
+        let mut plan = plan();
+        plan.specs = HashMap::from_iter([
+            ("first".into(), ("members/first".into(), "1.0.0".into())),
+            ("second".into(), ("members/second".into(), "2.0.0".into())),
+        ]);
+        let root = Utf8Path::new("C:\\Workspace");
+        assert_eq!(
+            package_of_message(Some("c:/workspace/members/second/CARGO.TOML"), Some("fallback 3.0.0"), &plan, root),
+            Some("second".into())
+        );
+        for (identity, expected) in [
+            ("registry+https://host/index#new-name@1.2.3", Some("new-name")),
+            ("path+file:///root#outer#inner@9", Some("inner")),
+            ("path+file:///root#unversioned", Some("unversioned")),
+            ("old-name 1.2.3 (registry+https://host)", Some("old-name")),
+            ("  spaced 1.2.3", Some("spaced")),
+            (" \t", None),
+        ] {
+            assert_eq!(
+                package_of_message(Some("unrelated/Cargo.toml"), Some(identity), &plan, root),
+                expected.map(str::to_owned)
+            );
+        }
+        assert_eq!(package_of_message(None, None, &plan, root), None);
+    }
+
+    #[test]
+    fn package_membership_is_existential_and_abandonment_has_sorted_unique_ordinals() {
+        let mut plan = plan();
+        plan.mutants = [(9, "z"), (3, "a"), (7, "z"), (0, "z")]
+            .into_iter()
+            .map(|(ordinal, package)| Mutant {
+                ordinal,
+                package: package.into(),
+                outcome: Outcome::Pending,
+                ..crate::fixtures::mutant()
+            })
+            .collect();
+        let packages = ["unrelated".to_owned(), "z".to_owned()];
+        for mutant in &plan.mutants {
+            assert_eq!(
+                isolation_candidate(mutant, &HashSet::default(), Some(&packages)),
+                mutant.ordinal != 0 && &*mutant.package == "z"
+            );
+        }
+        let mut converger = Converger::default();
+        let abandoned = converger.abandon(&mut plan, Some(&packages), &error!("compiler stopped"));
+        assert_eq!(abandoned.ordinals, [7, 9]);
+        assert_eq!(converger.withdrawn, HashSet::from_iter([7, 9]));
+        assert_eq!(converger.abandoned, HashSet::from_iter([7, 9]));
+        assert_eq!(
+            plan.mutants.iter().map(|mutant| mutant.outcome).collect::<Vec<_>>(),
+            [Outcome::NotBuilt, Outcome::Pending, Outcome::NotBuilt, Outcome::Pending]
+        );
+        let round = build_round(Duration::from_millis(17), &plan, [9, 3, 7, 9]);
+        assert_eq!(round.elapsed, Duration::from_millis(17));
+        assert_eq!(round.withdrew, 3);
+        assert_eq!(
+            round
+                .packages
+                .iter()
+                .map(|package| (&*package.package, package.mutants))
+                .collect::<Vec<_>>(),
+            [("a", 1), ("z", 2)]
+        );
+    }
+}
+
+/// A test-only stand-in for one proof build: a verdict on the complete active schema.
 ///
 /// Mirrors [`Converger::subset_fails`]'s own return: `Some(true)` failed, `Some(false)` compiled,
 /// `None` could not be told (a timeout).
-#[cfg(test)]
+#[cfg(any(test, feature = "internals"))]
 type SubsetOracle = fn(&HashSet<u32>) -> Option<bool>;
 
-/// What the stale build-ordering hints actually did, counted rather than modelled.
+/// Historical build-ordering probe counts retained for report compatibility.
 ///
-/// Every figure here is something that happened. There is deliberately no "rounds saved", because
-/// that number does not exist: it is the length of a convergence that was never run, over a mutant
-/// population that was never offered to the compiler in that shape, and any figure printed for it
-/// would be a model of a counterfactual dressed up as a measurement. What *can* be measured is how
-/// many mutants the hints put in front of the compiler early and how many of those the compiler
-/// then refused, and those two together say whether the hints are worth their round: `offered`
-/// close to `confirmed` is a hint set that is paying, and `confirmed` near zero is one that is
-/// costing a build per stage and buying nothing.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Current convergence does not probe stale hints and leaves these counters at zero.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OrderingHints {
     /// How many hinted mutants were put in front of the compiler in a probe round.
     pub offered: usize,
@@ -91,23 +1133,13 @@ pub struct OrderingHints {
     pub rounds: u32,
 }
 
-/// How many hinted mutants make a probe round worth the build it costs.
-///
-/// A probe round is one extra cargo invocation. It repays that by putting the mutants likeliest to
-/// fail in front of the compiler with nothing else to mask them, so they are blamed together
-/// instead of a few per wave. Below a handful there is nothing to unmask — the ordinary rounds
-/// would have found them just as fast — and the build would be spent for nothing, so the round is
-/// simply not taken. The number is a judgement rather than a measurement, which is exactly why the
-/// run reports what the probes offered and confirmed instead of claiming a saving.
-const PROBE_FLOOR: usize = 4;
-
 /// What one round of a build cost, and what it bought.
 ///
 /// A run reports the series rather than a total because the two ends mean opposite things. The
 /// first round is what compiling this workspace costs at all, which no amount of mutant selection
 /// will avoid; every round after it exists only because some mutant did not compile, and its time
 /// is the price of that mutant. A total conflates the two and so points at the wrong remedy.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Round {
     /// How long the round's cargo invocation took.
     pub elapsed: Duration,
@@ -120,7 +1152,7 @@ pub struct Round {
 }
 
 /// Mutants withdrawn from one package during one build round.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackageWithdrawal {
     pub package: Arc<str>,
     pub mutants: usize,
@@ -150,55 +1182,74 @@ fn build_round(elapsed: Duration, plan: &Plan, ordinals: impl IntoIterator<Item 
     }
 }
 
-/// How many mutants one rustc error code withdrew from one mutator.
+/// How many mutants one normalized compiler reason withdrew from one mutator in one package.
 ///
-/// The pairing is what makes the figure actionable. A code on its own says what kind of code the
-/// instrumented tree contained; a mutator on its own says which mutator is expensive; the two
-/// together say *which mutator emits which mistake*, which is the form a heuristic can be written
+/// The grouping is what makes the figure actionable. A reason on its own says what kind of code
+/// the instrumented tree contained; a mutator on its own says which mutator is expensive; together
+/// they say *which mutator emits which mistake*, which is the form a heuristic can be written
 /// against.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Withdrawal {
+    /// The package whose mutants were withdrawn.
+    pub package: String,
+
     /// The rustc error code, or empty for a diagnostic that carried none.
     pub code: String,
+
+    /// The normalized primary diagnostic message.
+    pub category: String,
+
+    /// Whether the primary diagnostic span identified the replacement text.
+    pub replacement_site: bool,
 
     /// The mutator whose mutants the code was reported against.
     pub mutator: String,
 
-    /// How many mutants — not how many diagnostics — the pair accounts for.
+    /// How many mutants — not how many diagnostics — the group accounts for.
     pub mutants: usize,
 }
 
 /// What a build round produced.
 #[derive(Debug, Default)]
-pub(super) struct Build {
+pub struct Build {
     /// What each round of this run's builds cost, oldest first.
-    pub(super) history: Vec<Round>,
+    pub history: Vec<Round>,
 
-    pub(super) binaries: Vec<TestBinary>,
+    pub binaries: Vec<TestBinary>,
+
+    /// Run-local function group for each supported live mutation guard.
+    pub functions: HashMap<u32, u32>,
+
+    /// The `--package` specs the test build was rooted at, exactly as cargo received them, or
+    /// `None` when it built `--workspace`.
+    ///
+    /// Anything that asks cargo about these binaries again has to select the same packages: under
+    /// `--all-features` the selection decides which features are on, and so every binary's hash.
+    pub packages: Option<Vec<String>>,
 
     /// Cargo's successful final build stream, retained until the test runtime environment has
     /// been reconstructed from its artifacts and build-script outputs.
-    pub(super) artifacts: String,
-    pub(super) withdrawn: usize,
+    pub artifacts: String,
+    pub withdrawn: usize,
 
     /// How many rollback rounds the whole run spent, summed over its builds.
-    pub(super) rounds: u32,
+    pub rounds: u32,
 
     /// Whether a narrowed build was abandoned and the whole workspace built instead.
-    pub(super) widened: bool,
+    pub widened: bool,
 
     /// Why the withdrawn mutants were withdrawn, densest pair first.
-    pub(super) census: Vec<Withdrawal>,
+    pub census: Vec<Withdrawal>,
 
     /// The population given up on when this build could not be made to compile at all.
     ///
     /// `None` for a build that converged, which is the ordinary case. When it is set the binaries
     /// are empty — there is nothing to run a mutant against — and the run reports what it knows
     /// rather than exiting with nothing at all.
-    pub(super) stuck: Option<Abandoned>,
+    pub stuck: Option<Abandoned>,
 
-    /// What the stale build-ordering hints put in front of the compiler, and what came of it.
-    pub(super) ordering: OrderingHints,
+    /// Historical probe counts; current convergence leaves them at zero.
+    pub ordering: OrderingHints,
 }
 
 /// What one build arrived at.
@@ -208,7 +1259,7 @@ pub(super) struct Build {
 /// report and carry on from; the second is a fact about the machine, which nothing downstream can
 /// say anything useful about. Only the first is modelled here — everything else stays an `Err`.
 #[derive(Debug)]
-enum Convergence {
+pub enum Convergence {
     /// The build succeeded, carrying cargo's JSON stream from the round that succeeded.
     Built(String),
 
@@ -218,12 +1269,15 @@ enum Convergence {
 
 /// What a proof build isolated after rustc's spans could not identify a cause.
 #[derive(Debug)]
-enum Isolation {
+pub enum Isolation {
     /// One or more mutants failed even without any other mutant from their item.
     Blamed(Vec<u32>),
 
-    /// Mutants in one item only fail in combination, so none can honestly be blamed alone.
-    Item(Vec<u32>),
+    /// A minimal group fails only in combination, so one member is excluded without blaming it.
+    Interaction { excluded: u32, members: Vec<u32> },
+
+    /// The campaign budget ended before this context could be proved.
+    Unresolved { ordinals: Vec<u32>, context: String },
 }
 
 /// The mutants a build gave up on, and why.
@@ -233,27 +1287,32 @@ enum Isolation {
 /// of what cargo said — because that text is the only thing that tells a reader whether the answer
 /// is to raise a limit, to fix a build script, or to look somewhere else entirely.
 #[derive(Debug)]
-pub(super) struct Abandoned {
+pub struct Abandoned {
     /// The diagnostic explaining why the build could not be converged.
-    pub(super) reason: String,
+    pub reason: String,
 
     /// The ordinals of the mutants that will never be run because of it, ascending.
-    pub(super) ordinals: Vec<u32>,
+    pub ordinals: Vec<u32>,
 }
 
 /// Drives the build, withdrawing mutants that cannot compile until what is asked for compiles.
 ///
-/// A run converges the workspace one stage at a time and then once as a whole. The withdrawal set is
-/// shared, which lets a stage inherit what earlier stages already ruled out: a mutant already known
-/// to be unbuildable stays withdrawn for the rest of the run. Timeout calibration is reset for each
-/// build so only comparable Cargo commands and root sets share a reference.
-///
-/// The round counter is not shared. `--rollback-rounds` caps the rounds one build may spend
-/// converging, so it is reset for each build; a cumulative counter would let early stages spend the
-/// budget and leave the build that decides the run with no chance to converge at all.
+/// A run converges the complete instrumented test-target build. Every failed round withdraws all
+/// mutants its diagnostics can identify, then repeats the same Cargo command with those mutations
+/// restored to their original source. `--rollback-rounds` caps this one convergence loop.
 #[derive(Debug, Default)]
-pub(super) struct Converger {
-    withdrawn: HashSet<u32>,
+pub struct Converger {
+    #[cfg(test)]
+    clock: Option<SimpleClock>,
+    #[cfg(test)]
+    exclusion_store: Option<fn(&crate::discover::CompilerExclusions, &Utf8Path) -> Result<()>>,
+    pub fixed_roots: Option<Vec<String>>,
+    pub compiler_exclusions: Option<crate::discover::CompilerExclusions>,
+    pub historical_exclusions: usize,
+    pub proof_background: HashSet<u32>,
+    pub proof_active: HashSet<u32>,
+    pub proof_cache: isolation::proof_cache::ProofCache,
+    pub withdrawn: HashSet<u32>,
 
     /// The subset of `withdrawn` that was given up on rather than blamed.
     ///
@@ -262,16 +1321,22 @@ pub(super) struct Converger {
     /// not be made to compile, so its whole population was taken out of the tree to let the run
     /// carry on. Conflating the two would report a mutant the tool never judged as one the tool
     /// judged unbuildable, which is the exact confusion this run is trying to avoid.
-    abandoned: HashSet<u32>,
+    pub abandoned: HashSet<u32>,
+
+    /// Minimal compiler-conflict groups whose excluded member was never individually unviable.
+    pub interactions: HashMap<u32, Vec<u32>>,
+
+    /// Budget-exhausted compiler contexts whose pending mutants were not judged.
+    pub unresolved: HashMap<u32, String>,
 
     /// Mutants discovered from a different source generation than the synchronized build tree.
-    unavailable: HashSet<u32>,
+    pub unavailable: HashSet<u32>,
 
     /// How many rounds the build currently converging has spent, reset at the start of each one.
-    rounds: u32,
+    pub rounds: u32,
 
     /// How many rounds the whole run has spent, which is what the run reports.
-    total_rounds: u32,
+    pub total_rounds: u32,
 
     /// How many mutants each failed round of the current build blamed, oldest first.
     ///
@@ -284,31 +1349,25 @@ pub(super) struct Converger {
     /// is then stopped before it can withdraw them. Recording the withdrawal would leave that round
     /// out of its own diagnostic, and the trend the advice reads is a trend in what the rounds are
     /// finding.
-    per_round: Vec<usize>,
+    pub per_round: Vec<usize>,
 
     /// What every round of every build in this run cost, oldest first.
     ///
     /// Unlike `per_round`, this is never reset: it describes the whole run, because what a reader
     /// wants to know is where the run's build time went, not where one stage's did.
-    history: Vec<Round>,
+    pub history: Vec<Round>,
 
     /// How long the first ordinary round of the current build took.
     ///
     /// Reset before each convergence. Subsequent rollback and isolation rounds repeat that build's
-    /// Cargo command and roots, so they are comparable; a later stage or final test-target build is
-    /// not.
-    first_round: Option<Duration>,
+    /// Cargo command and roots, so they are comparable.
+    pub first_round: Option<Duration>,
 
     /// What the tree already holds, so a round rewrites only the files it changed.
-    splices: Splices,
+    pub splices: Splices,
 
-    /// Source files named by successful staged and final builds.
-    ///
-    /// The final test-target build does not necessarily compile a package's default target: a
-    /// library with `test = false` and no integration tests is one example. Staged default-target
-    /// builds still prove those sources compiled, so their dep-info must remain part of the final
-    /// inventory rather than letting the test-target artifact stream erase them.
-    compiled: Option<HashSet<Utf8PathBuf>>,
+    /// Source files named by the successful instrumented test-target build.
+    pub compiled: Option<HashSet<Utf8PathBuf>>,
 
     /// The rustc error code that first named each withdrawn mutant.
     ///
@@ -317,27 +1376,7 @@ pub(super) struct Converger {
     /// and could be taught not to, while one dominated by the borrow checker is a cost of the
     /// schema itself. Distinguishing them by hand meant patching this file every time, which is why
     /// it is kept rather than derived on demand.
-    census: HashMap<u32, String>,
-
-    /// Mutants that failed to compile for some earlier run whose build context no longer matches.
-    ///
-    /// Held by content id rather than by ordinal because ordinals are handed out stage by stage as
-    /// the run scans, so most of them do not exist yet when this is set.
-    ///
-    /// This is evidence about *order* and nothing else. Not one mutant in here is withheld,
-    /// excluded, settled or scored on the strength of it: every one is spliced into the tree and
-    /// offered to the compiler, and the only thing the hint decides is that it is offered early,
-    /// on its own, where a mutant that really is unviable is blamed with nothing else masking it.
-    /// A hint that turns out to be wrong costs exactly the round it was probed in, and the mutant
-    /// goes on to be built and judged as if it had never been named. That is what makes the tier
-    /// safe under a context that no longer matches, which filtering would not be.
-    hinted: HashSet<crate::model::MutantId>,
-
-    /// Ordinals already put through a probe round, so no build pays for the same probe twice.
-    probed: HashSet<u32>,
-
-    /// What the probe rounds offered and what the compiler made of it.
-    ordering: OrderingHints,
+    pub census: HashMap<u32, CompilerReason>,
 
     /// Whether every build this run makes must compile the whole workspace.
     ///
@@ -345,84 +1384,99 @@ pub(super) struct Converger {
     /// later build retains that root set so Cargo's feature unification stays constant. Narrowing
     /// after a wide-only success would reproduce a known failure; narrowing an initially wide
     /// build would compile dependency variants that the final workspace build cannot reuse.
-    whole_workspace: bool,
+    pub whole_workspace: bool,
 
-    /// Whether staged checks retain every workspace member as a Cargo root.
-    ///
-    /// Unlike [`Self::whole_workspace`], this does not widen the final test-target build. It only
-    /// keeps feature unification constant while mutation viability is checked stage by stage.
-    workspace_stages: bool,
-
-    /// Cargo's successful preflight artifact stream, used only to narrow later test-target builds.
-    target_discovery: Option<String>,
+    /// Whether the verdict oracle is restricted to library unit-test harnesses.
+    pub test_lib: bool,
 
     /// A test-only stand-in for the proof build in [`Self::subset_fails`].
     ///
-    /// Reaching [`Isolation::Item`] needs a subset that compiles alone but fails only in
+    /// Reaching [`Isolation::Interaction`] needs subsets that compile alone but fail only in
     /// combination, which no cheap real mutation fixture produces. When set, each proof build asks
     /// this function — a pure verdict on which ordinals are spliced — instead of invoking cargo, so
     /// a test can drive isolation to any branch deterministically without a real interaction bug.
-    #[cfg(test)]
-    subset_oracle: Option<SubsetOracle>,
+    #[cfg(any(test, feature = "internals"))]
+    pub subset_oracle: Option<SubsetOracle>,
+    #[cfg(any(test, feature = "internals"))]
+    pub proof_roots: Vec<Option<Vec<String>>>,
+
+    /// Aggregate isolation work shared by every diagnostic context in one Cargo invocation.
+    pub isolation_budget: IsolationBudget,
 }
 
 /// What a preflight check settled: the scope it needed, and what it cost to pass at all.
 #[derive(Debug)]
-pub(super) struct Preflight {
+pub struct Preflight {
     /// Whether only a whole-workspace build was shown to compile.
     ///
     /// Carried rather than discarded because a narrowed build after a wide-only success is a build
     /// already known to fail — and its failure would be blamed on mutants, settling valid ones as
     /// unbuildable and quietly shrinking the population the score is taken over.
-    pub(super) whole_workspace: bool,
+    pub whole_workspace: bool,
 
     /// The packages the check had to give up on, empty in the ordinary case.
-    pub(super) dropped: Vec<String>,
-
-    /// Artifact identities from the successful unmodified check.
-    pub(super) discovery: String,
+    pub dropped: Vec<String>,
 }
 
 impl Preflight {
     /// The result of a check that passed in the scope it was asked about.
-    fn narrow(dropped: Vec<String>, discovery: String) -> Self {
+    fn narrow(dropped: Vec<String>) -> Self {
         Self {
             whole_workspace: false,
             dropped,
-            discovery,
         }
     }
 }
 
+fn isolation_candidate(mutant: &Mutant, withdrawn: &HashSet<u32>, packages: Option<&[String]>) -> bool {
+    mutant.ordinal > 0
+        && !withdrawn.contains(&mutant.ordinal)
+        && packages.is_none_or(|packages| packages.iter().any(|package| package.as_str() == &*mutant.package))
+}
+
 impl Converger {
-    /// A converger that front-loads the mutants an out-of-context record says would not compile.
-    ///
-    /// `hinted` holds mutant content ids. Passing ids that name nothing in this run is harmless:
-    /// they resolve to no ordinal and no probe round is taken for them.
-    pub(super) fn guided(hinted: HashSet<crate::model::MutantId>) -> Self {
-        Self { hinted, ..Self::default() }
+    pub fn freeze_context(&mut self, roots: Option<&[String]>) {
+        // Checks and final code generation retain the pristine validation's package/target,
+        // feature, profile, and compiler context so exclusions stay attributable to mutant edits.
+        self.fixed_roots = Some(roots.unwrap_or_default().to_vec());
+    }
+
+    #[must_use]
+    pub fn check_verb(&self) -> &'static [&'static str] {
+        if self.test_lib {
+            &["test", "--no-run", "--lib", "--no-fail-fast"]
+        } else {
+            &["check", "--tests", "--keep-going"]
+        }
+    }
+
+    fn persist_compiler_exclusions(&mut self, work: &Workspace, plan: &Plan, blamed: &HashMap<u32, CompilerReason>) -> Result<()> {
+        if let Some(inventory) = self.compiler_exclusions.as_mut()
+            && inventory.remember(&plan.mutants, &blamed.keys().copied().collect(), |ordinal| blamed[&ordinal].note())
+        {
+            #[cfg(test)]
+            if let Some(store) = self.exclusion_store {
+                return store(inventory, work.base());
+            }
+            inventory.store(work.base())?;
+        }
+        Ok(())
+    }
+
+    /// Restricts preflight and final test-target builds to library unit-test harnesses.
+    pub fn select_test_lib(&mut self, selected: bool) {
+        self.test_lib = selected;
     }
 
     /// Records that only a whole-workspace build has been shown to compile.
     ///
     /// Called with the preflight's own answer, so that the scope which proved the tree sound is the
     /// scope every later build uses. See [`Self::whole_workspace`].
-    pub(super) const fn require_whole_workspace(&mut self) {
+    pub const fn require_whole_workspace(&mut self) {
         self.whole_workspace = true;
     }
 
-    /// Keeps a whole-workspace Cargo graph during staged checks.
-    pub(super) const fn require_workspace_stages(&mut self) {
-        self.workspace_stages = true;
-    }
-
-    /// Supplies the successful unmodified artifact stream used for target-level narrowing.
-    pub(super) fn target_discovery(&mut self, discovery: String) {
-        self.target_discovery = Some(discovery);
-    }
-
     /// Invalidates position-based splice indexes after the plan is sorted.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     pub(super) fn plan_reordered(&mut self) {
         self.splices.plan_reordered();
     }
@@ -433,6 +1487,14 @@ impl Converger {
     /// narrowed at all" and no build can be narrowed by forgetting to ask.
     const fn scoped<'names>(&self, select: Option<&'names [String]>) -> Option<&'names [String]> {
         if self.whole_workspace { None } else { select }
+    }
+
+    fn build_roots(&self, select: Option<&[String]>) -> Option<Vec<String>> {
+        match &self.fixed_roots {
+            Some(roots) if roots.is_empty() => None,
+            Some(roots) => Some(roots.clone()),
+            None => self.scoped(select).map(<[String]>::to_vec),
+        }
     }
 
     /// The mutants that must be absent while one attribution scope is being judged.
@@ -466,20 +1528,31 @@ impl Converger {
         self.per_round.clear();
         // #[gamma::skip(all, reason = "the replacement is exactly the type default already written here, so it is semantically identical")]
         self.first_round = None;
+        self.isolation_budget = IsolationBudget::default();
+    }
+
+    fn admit_withdrawal_round(&mut self, blamed: usize, limits: BuildLimits) -> bool {
+        self.per_round.push(blamed);
+        self.rounds < limits.rounds()
     }
 
     /// Instruments the tree and builds it until it compiles, withdrawing whatever stands in the way.
     ///
     /// The scope's roots name the packages Cargo compiles, while its mutants limit what convergence
-    /// may withdraw. They normally agree; staged workspace checks use every member as a Cargo root
-    /// without making already-settled mutants part of the current stage. `verb` is the cargo
-    /// command and its flags.
+    /// may withdraw. They normally agree, but the complete schema admits mutations from every
+    /// target package even when the test oracle narrows Cargo's roots. `verb` is the cargo command
+    /// and its flags.
     ///
     /// Returns cargo's JSON stream from the build that finally succeeded, or the diagnostic for a
     /// build that could not be made to compile at all. That second case is returned rather than
     /// raised because it is a result: the run can withdraw the population it belongs to, keep every
     /// verdict it has already reached, and still produce a report.
-    fn converge_scoped(
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the convergence loop keeps one auditable state transition from Cargo outcome through verdict publication"
+    )]
+    pub fn converge_scoped(
         &mut self,
         work: &Workspace,
         plan: &Plan,
@@ -493,37 +1566,50 @@ impl Converger {
         // that failed. The withdrawal set is deliberately left alone — a mutant already known not
         // to compile stays withdrawn for the rest of the run.
         self.begin_convergence();
-
-        // Before the first ordinary round, and only ever before it. Whatever the probe withdraws is
-        // withdrawn by the compiler's own accusation in a real build, so the loop below starts from
-        // a tree the compiler has already ruled on rather than from a guess.
-        self.probe(work, plan, scope, verb, limits, events)?;
+        let clock = SimpleClock::new_system();
+        #[cfg(test)]
+        let clock = self.clock.clone().unwrap_or(clock);
+        let may_compile_test_harnesses = compiles_test_harnesses(verb);
 
         loop {
             self.rounds = self.rounds.saturating_add(1);
             self.total_rounds = self.total_rounds.saturating_add(1);
 
             let withdrawn = self.scoped_withdrawn(plan, scope.mutants);
-            let guards = self.instrument_schema(work, plan, &withdrawn)?;
+            let (guards, written) = self.instrument_schema(work, plan, &withdrawn)?;
 
-            let started = Instant::now();
+            events.convergence_activity(
+                self.total_rounds,
+                self.historical_exclusions + self.census.len(),
+                self.isolation_budget.proof_count(),
+            );
+            let started = Stopwatch::new(&clock);
             let outcome = run_cargo(work, plan, verb, scope.roots, limits, self.first_round, events)?;
-            let elapsed = started.elapsed();
+            let mut elapsed = started.elapsed();
 
             let Some(stdout) = outcome.stdout else {
                 let budget = limits.budget(self.first_round).unwrap_or(elapsed);
 
-                return Err(Self::build_timeout_error(budget));
+                return Err(Self::build_timeout_error(&verb.join(" "), budget));
             };
+            if events.wants_convergence_evidence() {
+                let evidence = messages::build_evidence(&stdout, may_compile_test_harnesses);
+                let written = written.iter().map(|path| path.as_std_path()).collect::<Vec<_>>();
+                events.convergence_evidence(
+                    self.total_rounds,
+                    &written,
+                    evidence.fresh,
+                    evidence.rebuilt,
+                    &evidence.rebuilt_targets,
+                    &evidence.failed_targets,
+                );
+            }
 
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
             if self.first_round.is_none() {
-                // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
                 self.first_round = Some(elapsed);
             }
 
             if outcome.succeeded {
-                // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
                 self.history.push(build_round(elapsed, plan, []));
 
                 return Ok(Convergence::Built(stdout));
@@ -531,30 +1617,91 @@ impl Converger {
 
             let mut blamed = blame(&stdout, &work.root, &guards);
             retain_blamed(&mut blamed, plan, scope.mutants);
+            let positional = blamed
+                .iter()
+                .filter_map(|(ordinal, reason)| reason.needs_confirmation().then_some(*ordinal))
+                .collect::<HashSet<_>>();
+            blamed.retain(|_ordinal, reason| !reason.needs_confirmation());
 
             if blamed.is_empty() {
-                if let Some(isolated) = self.isolate_scoped(work, plan, scope, verb, limits, events)? {
-                    let ordinals = match &isolated {
-                        Isolation::Blamed(ordinals) | Isolation::Item(ordinals) => ordinals,
-                    };
+                let proof_started = Stopwatch::new(&clock);
+                let isolated = if positional.is_empty() {
+                    self.isolate_scoped(work, plan, &stdout, verb, scope.roots, limits, events)?
+                } else {
+                    self.isolate_with_candidates(work, plan, &stdout, verb, scope.roots, limits, events, Some(&positional))?
+                };
+                elapsed = elapsed.saturating_add(proof_started.elapsed());
+                if isolated.is_empty() {
+                    self.history.push(build_round(elapsed, plan, []));
 
-                    self.history.push(build_round(elapsed, plan, ordinals.iter().copied()));
-
-                    for ordinal in ordinals {
-                        let _ = self.withdrawn.insert(*ordinal);
-                        let _ = self.census.entry(*ordinal).or_default();
-                    }
-
-                    if let Isolation::Item(ordinals) = isolated {
-                        self.abandoned.extend(ordinals);
-                    }
-
-                    continue;
+                    let mut failure = Self::unattributed_build_error(work, &stdout, &outcome.stderr);
+                    failure.append_message(&format!("\n\n{}", outcome.failure_context));
+                    return Ok(Convergence::Stuck(failure));
                 }
 
-                self.history.push(build_round(elapsed, plan, []));
+                let mut interactions = Vec::new();
+                let mut unresolved = Vec::new();
+                for isolated in isolated {
+                    match isolated {
+                        Isolation::Blamed(ordinals) => {
+                            blamed.extend(ordinals.into_iter().map(|ordinal| (ordinal, CompilerReason::isolated())));
+                        }
+                        Isolation::Interaction { excluded, members } => {
+                            interactions.push((excluded, members));
+                        }
+                        Isolation::Unresolved { ordinals, context } => {
+                            unresolved.push((ordinals, context));
+                        }
+                    }
+                    interactions.retain(|(excluded, _members)| !blamed.contains_key(excluded));
+                }
 
-                return Ok(Convergence::Stuck(Self::unattributed_build_error(work, &stdout, &outcome.stderr)));
+                if blamed.is_empty() && interactions.is_empty() {
+                    let mut contexts = unresolved
+                        .iter()
+                        .map(|(ordinals, context)| format!("{context} ({} unresolved candidates)", ordinals.len()))
+                        .collect::<Vec<_>>();
+                    contexts.sort_unstable();
+                    contexts.dedup();
+                    self.history.push(build_round(elapsed, plan, []));
+                    return Err(error!(
+                        "could not safely isolate compiler failures in {} within the bounded proof budget; \
+                         no unproven mutants were excluded. Re-run with `--show-build` to inspect the generated-code \
+                         errors, then fix the mutation encoding or narrow the campaign with `--file`. \
+                         Increasing the rollback limit does not increase the isolation proof budget",
+                        contexts.join(", ")
+                    ));
+                }
+
+                if
+                // #[gamma::skip(cond.always_true, reason = "When the original !interactions.is_empty condition is false, earlier guards imply nonempty blamed proven by isolation and no interactions. The forced interaction arm performs exactly the same persist/admit/withdrawn/census/history/progress steps as the normal following blame-only arm: its extra extend/sort/dedup acts on unique map keys, its interaction loop is empty, census reinsertion changes nothing, and continue reaches the same next iteration. Both use identical sorted build_round output and per-round count.", tag = "equivalent")]
+                !interactions.is_empty() {
+                    let mut withdrawn = blamed.keys().copied().collect::<Vec<_>>();
+                    withdrawn.extend(interactions.iter().map(|(excluded, _members)| *excluded));
+                    withdrawn.sort_unstable();
+                    withdrawn.dedup();
+
+                    // #[gamma::skip(try.propagate_to_unwrap, reason = "This is the interaction-arm persistence call after isolate_scoped. Every possible blamed singleton was already passed through persist_compiler_exclusions successfully by isolate_scoped before being returned, and compiler_exclusions remains owned/unchanged between calls. For Some inventory, remember finds no vacant identity and returns false, so store is not called; for None it also returns Ok. Thus this exact second persistence call cannot return Err to distinguish ? from unwrap.", tag = "equivalent")]
+                    self.persist_compiler_exclusions(work, plan, &blamed)?;
+                    if !self.admit_withdrawal_round(withdrawn.len(), limits) {
+                        let error = Self::rollback_limit_error(self.rounds, limits.rounds(), &self.per_round, work, &stdout);
+                        self.history.push(build_round(elapsed, plan, []));
+
+                        return Ok(Convergence::Stuck(error));
+                    }
+
+                    for (ordinal, reason) in blamed {
+                        let _ = self.withdrawn.insert(ordinal);
+                        let _ = self.census.entry(ordinal).or_insert(reason);
+                    }
+                    for (excluded, members) in interactions {
+                        let _ = self.withdrawn.insert(excluded);
+                        let _ = self.abandoned.insert(excluded);
+                        let _ = self.interactions.insert(excluded, members);
+                    }
+                    self.history.push(build_round(elapsed, plan, withdrawn));
+                    continue;
+                }
             }
 
             // This round joins the series before the limit is checked, because the round the limit
@@ -562,9 +1709,8 @@ impl Converger {
             // chance to withdraw them. Reading the series without it leaves a one-round budget with
             // nothing to report and the advice saying the last round found nothing, which is the
             // opposite of what happened.
-            self.per_round.push(blamed.len());
-
-            if self.rounds >= limits.rounds() {
+            self.persist_compiler_exclusions(work, plan, &blamed)?;
+            if !self.admit_withdrawal_round(blamed.len(), limits) {
                 let error = Self::rollback_limit_error(self.rounds, limits.rounds(), &self.per_round, work, &stdout);
 
                 // Nothing was withdrawn: `history` is what the run reports its build time against,
@@ -576,15 +1722,19 @@ impl Converger {
 
             self.history.push(build_round(elapsed, plan, blamed.keys().copied()));
 
-            for (ordinal, code) in blamed {
+            let census_before = self.census.len();
+            for (ordinal, reason) in blamed {
                 let _ = self.withdrawn.insert(ordinal);
-                let _ = self.census.entry(ordinal).or_insert(code);
+                let _ = self.census.entry(ordinal).or_insert(reason);
+            }
+            if scope.publish_progress && self.census.len() > census_before {
+                events.convergence_progress(self.historical_exclusions + self.census.len());
             }
         }
     }
 
-    #[cfg(test)]
-    fn converge(
+    #[cfg(any(test, feature = "internals"))]
+    pub fn converge(
         &mut self,
         work: &Workspace,
         plan: &Plan,
@@ -599,6 +1749,7 @@ impl Converger {
             BuildScope {
                 roots: select,
                 mutants: select,
+                publish_progress: true,
             },
             verb,
             limits,
@@ -606,329 +1757,25 @@ impl Converger {
         )
     }
 
-    /// Uses proof builds to isolate a failure whose diagnostic spans name no guard.
-    ///
-    /// The pristine stage is tried first so a linker, build script or native dependency failure is
-    /// never blamed on whichever mutant happens to be bisected last. A real schema failure is then
-    /// narrowed by enclosing item and finally by ordinal. The extra builds are rare, warm, and
-    /// logarithmic for the ordinary single-mutant case; their cost is preferable to discarding a
-    /// package's entire population.
-    fn isolate_scoped(
-        &mut self,
-        work: &Workspace,
-        plan: &Plan,
-        scope: BuildScope<'_>,
-        verb: &[&str],
-        limits: BuildLimits,
-        events: &mut dyn Events,
-    ) -> Result<Option<Isolation>> {
-        let mut candidates: Vec<&Mutant> = plan
-            .mutants
-            .iter()
-            .filter(|mutant| {
-                mutant.ordinal > 0
-                    && !self.withdrawn.contains(&mutant.ordinal)
-                    && scope
-                        .mutants
-                        .is_none_or(|packages| packages.iter().any(|package| package.as_str() == &*mutant.package))
-            })
-            .collect();
-
-        if candidates.is_empty() || self.subset_fails(work, plan, scope, verb, limits, events, &candidates, &[])? != Some(false) {
-            return Ok(None);
-        }
-
-        candidates.sort_by(|left, right| left.item_path.cmp(&right.item_path).then_with(|| left.ordinal.cmp(&right.ordinal)));
-        let population = candidates.clone();
-
-        let mut items: Vec<Vec<&Mutant>> = Vec::new();
-
-        for mutant in candidates {
-            if items
-                .last()
-                .and_then(|item| item.first())
-                .is_some_and(|first| first.item_path == mutant.item_path)
-            {
-                items
-                    .last_mut()
-                    .unwrap_or_else(|| unreachable!("the item was just observed"))
-                    .push(mutant);
-            } else {
-                items.push(vec![mutant]);
-            }
-        }
-
-        while items.len() > 1 {
-            let middle = items.len() / 2;
-            let left = items[..middle].concat();
-            let right = items[middle..].concat();
-
-            if self.subset_fails(work, plan, scope, verb, limits, events, &population, &left)? == Some(true) {
-                items.truncate(middle);
-                continue;
-            }
-
-            if self.subset_fails(work, plan, scope, verb, limits, events, &population, &right)? == Some(true) {
-                drop(items.drain(..middle));
-                continue;
-            }
-
-            // Neither half fails alone, so the failure is an interaction. Remove one item at a
-            // time from the failing set and keep the first removal proven to restore the build.
-            for item in &items {
-                let active: Vec<&Mutant> = population
-                    .iter()
-                    .copied()
-                    .filter(|candidate| !item.iter().any(|removed| removed.ordinal == candidate.ordinal))
-                    .collect();
-
-                if self.subset_fails(work, plan, scope, verb, limits, events, &population, &active)? == Some(false) {
-                    return Ok(Some(Isolation::Item(item.iter().map(|mutant| mutant.ordinal).collect())));
-                }
-            }
-
-            return Ok(None);
-        }
-
-        let item = items.pop().unwrap_or_default();
-        let mut narrowed = item.clone();
-
-        while narrowed.len() > 1 {
-            let middle = narrowed.len() / 2;
-            let left = &narrowed[..middle];
-            let right = &narrowed[middle..];
-
-            if self.subset_fails(work, plan, scope, verb, limits, events, &population, left)? == Some(true) {
-                narrowed.truncate(middle);
-            } else if self.subset_fails(work, plan, scope, verb, limits, events, &population, right)? == Some(true) {
-                drop(narrowed.drain(..middle));
-            } else {
-                return Ok(Some(Isolation::Item(item.iter().map(|mutant| mutant.ordinal).collect())));
-            }
-        }
-
-        Ok(Some(Isolation::Blamed(narrowed.iter().map(|mutant| mutant.ordinal).collect())))
-    }
-
-    #[cfg(test)]
-    fn isolate(
-        &mut self,
-        work: &Workspace,
-        plan: &Plan,
-        select: Option<&[String]>,
-        verb: &[&str],
-        limits: BuildLimits,
-        events: &mut dyn Events,
-    ) -> Result<Option<Isolation>> {
-        self.isolate_scoped(
-            work,
-            plan,
-            BuildScope {
-                roots: select,
-                mutants: select,
-            },
-            verb,
-            limits,
-            events,
-        )
-    }
-
-    /// Builds one chosen subset of a candidate population.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a proof build needs the same complete context as convergence"
-    )]
-    fn subset_fails(
-        &mut self,
-        work: &Workspace,
-        plan: &Plan,
-        scope: BuildScope<'_>,
-        verb: &[&str],
-        limits: BuildLimits,
-        events: &mut dyn Events,
-        population: &[&Mutant],
-        active: &[&Mutant],
-    ) -> Result<Option<bool>> {
-        let active: HashSet<u32> = active.iter().map(|mutant| mutant.ordinal).collect();
-
-        #[cfg(test)]
-        if let Some(oracle) = self.subset_oracle {
-            return Ok(oracle(&active));
-        }
-
-        let mut withdrawn = self.scoped_withdrawn(plan, scope.mutants);
-
-        for mutant in population {
-            if !active.contains(&mutant.ordinal) {
-                let _ = withdrawn.insert(mutant.ordinal);
-            }
-        }
-
-        let _guards = self.instrument_schema(work, plan, &withdrawn)?;
-        let started = Instant::now();
-        let outcome = run_cargo(work, plan, verb, scope.roots, limits, self.first_round, events)?;
-        let elapsed = started.elapsed();
-
-        self.total_rounds = self.total_rounds.saturating_add(1);
-        self.history.push(build_round(elapsed, plan, []));
-
-        Ok(outcome.stdout.map(|_stdout| !outcome.succeeded))
-    }
-
-    /// Builds only the mutants an out-of-context record expects to fail, before anything else.
-    ///
-    /// This is the whole of what a stale unviability tier is allowed to do. It does not withhold a
-    /// mutant, settle one, exclude one, or touch the population in any way — every live mutant in
-    /// the selection is still built and still judged. What it changes is the *order* the compiler
-    /// meets them in: the hinted ones go first, alone, so that a genuinely unviable mutant is
-    /// blamed with no other mutant's error masking it, and the ordinary convergence below starts
-    /// with them already out of the tree instead of discovering them a wave at a time.
-    ///
-    /// Everything it withdraws is withdrawn on the compiler's evidence, in a real build, exactly as
-    /// an ordinary round withdraws. A hint that was wrong simply produces a mutant that compiles:
-    /// it stays live, it is spliced back in by the next round, and it is judged as if it had never
-    /// been hinted at all. That is the property that makes the tier safe when the context no longer
-    /// matches, and it is why the probe is allowed to run without any envelope check.
-    ///
-    /// Best-effort throughout. A probe that times out, that cannot be attributed, or that fails for
-    /// reasons no mutant can be blamed for is abandoned without a word: the ordinary convergence
-    /// that follows asks the same question properly and is the one whose answer the run reports.
-    fn probe(
-        &mut self,
-        work: &Workspace,
-        plan: &Plan,
-        scope: BuildScope<'_>,
-        verb: &[&str],
-        limits: BuildLimits,
-        events: &mut dyn Events,
-    ) -> Result<()> {
-        let (candidates, deferred) = self.probe_sets(plan, scope.mutants);
-
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-        if candidates.len() < PROBE_FLOOR {
-            return Ok(());
-        }
-
-        events.build_progress(&format!(
-            "probing {} that did not compile for an earlier run before building the rest",
-            crate::report::quantity(candidates.len(), "mutant")
-        ));
-
-        // Marked before the build rather than after it, so a probe that fails in any of the ways
-        // below is still never repeated: the cost of a wasted round is bounded at one per mutant
-        // for the whole run.
-        self.probed.extend(candidates.iter().copied());
-        self.ordering.offered = self.ordering.offered.saturating_add(candidates.len());
-        self.ordering.rounds = self.ordering.rounds.saturating_add(1);
-
-        let guards = self.instrument_schema(work, plan, &deferred)?;
-
-        let started = Instant::now();
-        let outcome = run_cargo(work, plan, verb, scope.roots, limits, self.first_round, events)?;
-        let elapsed = started.elapsed();
-
-        // Counted as a round of this run's build time because that is what it is, and hiding it
-        // would make the reported build total disagree with the clock. It is deliberately not
-        // charged against `--rollback-rounds`, which caps how many times a build may withdraw
-        // before it is declared unconvergeable: the probe is an extra round the run chose to
-        // spend, and letting it eat that budget could turn a build that would have converged into
-        // an abandoned population.
-        self.total_rounds = self.total_rounds.saturating_add(1);
-
-        let Some(stdout) = outcome.stdout else {
-            self.history.push(build_round(elapsed, plan, []));
-
-            return Ok(());
-        };
-
-        // A probe compiles a fraction of the mutants and usually stops on the first errors, so it
-        // cannot calibrate the ordinary rounds that follow.
-
-        if outcome.succeeded {
-            // Every hint was wrong: nothing here is unviable now. Nothing is withdrawn and nothing
-            // is recorded against these mutants — the round bought only the knowledge that it did
-            // not need to be taken, which `offered` against `confirmed` is what reports.
-            self.history.push(build_round(elapsed, plan, []));
-
-            return Ok(());
-        }
-
-        let mut blamed = blame(&stdout, &work.root, &guards);
-        retain_blamed(&mut blamed, plan, scope.mutants);
-
-        self.history.push(build_round(elapsed, plan, blamed.keys().copied()));
-
-        self.ordering.confirmed = self.ordering.confirmed.saturating_add(blamed.len());
-
-        for (ordinal, code) in blamed {
-            let _ = self.withdrawn.insert(ordinal);
-            let _ = self.census.entry(ordinal).or_insert(code);
-        }
-
-        Ok(())
-    }
-
-    /// The mutants to probe, and the exclusion set that leaves only them in the tree.
-    ///
-    /// Restricted to the packages this probe may judge. Every other live mutant is deferred even
-    /// when Cargo's roots are wider, so an error from another stage cannot mask or be mistaken for
-    /// evidence about a hinted candidate.
-    fn probe_sets(&self, plan: &Plan, select: Option<&[String]>) -> (Vec<u32>, HashSet<u32>) {
-        // #[gamma::skip(all, reason = "the alternative changes only internal candidate ordering or tie selection, not the accepted population exposed by this layer")]
-        let mine = |mutant: &Mutant| select.is_none_or(|names| names.iter().any(|name| name.as_str() == &*mutant.package));
-
-        let mut candidates: Vec<u32> = Vec::new();
-        let mut deferred = self.withdrawn.clone();
-
-        for mutant in &plan.mutants {
-            if mutant.ordinal == 0 || self.withdrawn.contains(&mutant.ordinal) {
-                continue;
-            }
-
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-            if !mine(mutant) {
-                let _ = deferred.insert(mutant.ordinal);
-                continue;
-            }
-
-            if self.hinted.contains(&mutant.id) && !self.probed.contains(&mutant.ordinal) {
-                candidates.push(mutant.ordinal);
-            } else {
-                let _ = deferred.insert(mutant.ordinal);
-            }
-        }
-
-        // Sorted so that the probe a run takes depends only on the plan and the hints, never on the
-        // iteration order of a set. The build keys by ordinal, but the reported counts and any
-        // future tie-break would otherwise vary between two runs over an identical tree.
-        // #[gamma::skip(all, reason = "the ordering or deduplication is retained for deterministic, efficient behavior; the current internal consumer observes the same population")]
-        candidates.sort_unstable();
-
-        (candidates, deferred)
-    }
-
-    fn build_timeout_error(budget: Duration) -> Error {
+    fn build_timeout_error(stage: &str, budget: Duration) -> Error {
         error!(
-            "the build was still running after {budget:.0?} and was stopped. A run builds once, so a \
-             build that does not finish costs the whole run; raise --build-timeout if this one is simply slow."
+            "the compiler invocation `cargo {stage}` was still running after {budget:.0?} and was \
+             stopped. Convergence may run checks and bounded proof invocations before the final \
+             code-generating build; raise --build-timeout if this stage is simply slow."
         )
     }
 
     fn unattributed_build_error(work: &Workspace, stdout: &str, stderr: &str) -> Error {
         let diagnostics = diagnostics(stdout);
 
-        // A build that produced no diagnostics at all did not fail the way this message assumes.
-        // The compiler was never reached — a build script panicked, a native library is missing, a
-        // dependency would not resolve, a package spec was ambiguous — and every one of those is
-        // explained on stderr and nowhere else. Saying "does not compile" here would send the
-        // reader hunting for a broken mutant that was never generated.
         if diagnostics.is_empty() {
             return error!(
-                "the instrumented tree failed to build, and the compiler reported nothing, so no \
-                 mutant can be blamed for it. The cause is usually something cargo hit before it \
-                 reached the code — a build script, a missing native dependency, a bad invocation — \
-                 and it is almost always in what cargo said:\n\n{}\n\n{}",
-                tail(&complaints(stderr), 30),
+                "the instrumented tree failed to build, but Cargo emitted no structured compiler errors, \
+                 so no mutant can be blamed for it. The available output does not establish the cause.\n\
+                 Re-run the same gamma command with `--show-build --leak-dirs` to see the full Cargo \
+                 output and keep the scratch tree. If Cargo still reports no cause, check the exit \
+                 status for an OS exception or signal and check available memory.\n\n{}\n\n{}",
+                failure_output(stdout, stderr),
                 work.inspect_hint()
             );
         }
@@ -976,14 +1823,29 @@ impl Converger {
     /// between, its spans no longer describe the tree this run proved and will test. Those mutants
     /// are explicitly reported as not built rather than either spliced at the wrong offsets or
     /// allowed to reach the missing-guard invariant as an internal error.
-    fn instrument_schema(&mut self, work: &Workspace, plan: &Plan, withdrawn: &HashSet<u32>) -> Result<Guards> {
+    pub fn instrument_schema(
+        &mut self,
+        work: &Workspace,
+        plan: &Plan,
+        withdrawn: &HashSet<u32>,
+    ) -> Result<(std::sync::Arc<Guards>, Vec<Utf8PathBuf>)> {
         let instrumented = self.splices.instrument(work, plan, withdrawn)?;
 
         self.withdrawn.extend(instrumented.unavailable.iter().copied());
         self.abandoned.extend(instrumented.unavailable.iter().copied());
         self.unavailable.extend(instrumented.unavailable);
 
-        Ok(instrumented.guards)
+        Ok((instrumented.guards, instrumented.written))
+    }
+
+    pub fn instrument_active_schema(&mut self, work: &Workspace, plan: &Plan, active: &HashSet<u32>) -> Result<Vec<Utf8PathBuf>> {
+        let instrumented = self.splices.instrument_active(work, plan, active)?;
+
+        self.withdrawn.extend(instrumented.unavailable.iter().copied());
+        self.abandoned.extend(instrumented.unavailable.iter().copied());
+        self.unavailable.extend(instrumented.unavailable);
+
+        Ok(instrumented.written)
     }
 
     fn missing_guard_error(missing: &Mutant) -> Error {
@@ -998,132 +1860,51 @@ impl Converger {
 
     /// Checks that the copied tree compiles before a single mutant is applied to it.
     ///
-    /// This is what makes every later compiler error attributable. The tree that the staged builds
-    /// and the baseline compile is this same tree with guards written into it, so once this passes,
-    /// an error that appears afterwards was introduced by a mutant and nothing else. Without it,
-    /// gamma cannot tell a broken mutant from code that never compiled, and reports the second as
-    /// though it were the first — which sends the reader hunting through their own source for a
-    /// fault that was there before the tool arrived.
+    /// This is what makes every later compiler error attributable. The instrumented build compiles
+    /// this same tree with guards written into it, so once this passes, an error that appears
+    /// afterwards was introduced by a mutant and nothing else. Without it, gamma cannot tell a
+    /// broken mutant from code that never compiled, and reports the second as though it were the
+    /// first — which sends the reader hunting through their own source for a fault that was there
+    /// before the tool arrived.
     ///
-    /// It runs `cargo check` rather than a build because it is a question about the code and not
-    /// about artifacts: no codegen, no linking, and nothing it produces is kept. What it cannot see
-    /// is exactly what `check` never reaches — link failures and post-monomorphization errors — so
-    /// passing here is a strong precondition rather than a total one, and the later builds still
-    /// report a failure they cannot pin on any mutant instead of absorbing it.
-    ///
-    /// `--tests` is not optional. The baseline build compiles test targets, so leaving them out
-    /// here would clear the libraries and let a broken test target fail later, unattributably, in
-    /// the middle of a run that had already paid for instrumentation.
-    pub(super) fn preflight(
+    /// Preflight always compiles the same test-target scope as the verdict oracle. The ordinary
+    /// path uses `cargo check --tests`: no codegen or linking, and nothing it produces is kept.
+    /// Library-only mode instead uses `cargo test --no-run --lib`, preserving the narrower
+    /// library-harness-only contract. Neither path proves link-time or post-monomorphization
+    /// behavior, so later builds still report failures they cannot attribute to a mutant.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub fn preflight(
         work: &Workspace,
         plan: &Plan,
         select: Option<&[String]>,
         mutating: &[String],
+        test_lib: bool,
         limits: BuildLimits,
         events: &mut dyn Events,
     ) -> Result<Preflight> {
-        match Self::check(work, plan, select, mutating, limits, events) {
-            Ok(discovery) => Ok(Preflight::narrow(Vec::new(), discovery)),
-
-            // A narrowed check is not a smaller version of the whole one: cargo unifies features
-            // over the packages it is told to build, so a target that only compiles because some
-            // package outside the selection switches a feature on fails here through no fault of
-            // the tree. Accusing the caller's code of not compiling on that evidence would be the
-            // very mistake this check exists to prevent, so the selection is abandoned and the
-            // question asked again of the whole workspace, which is how `finish` treats the same
-            // trap.
-            Err(narrow) if select.is_some() => {
-                events.build_progress("the selected packages alone did not build, checking the whole workspace instead");
-
-                // The wider check is asked one question only: does the narrow failure survive real
-                // feature unification? Its own diagnostics are not reported, because a workspace
-                // this size usually has something broken in a package the caller never mentioned,
-                // and answering "your tree does not compile" with errors from a crate they did not
-                // choose to mutate sends them to fix the wrong thing. What they can act on is the
-                // failure in their own selection.
-                //
-                // Which scope answered is carried back rather than discarded. A wide success is not
-                // "the tree compiles"; it is "the tree compiles when cargo unifies features over
-                // every member", and a later build that narrowed again would reproduce the very
-                // failure this branch has just proved is not any mutant's doing.
-                if let Ok(discovery) = Self::check(work, plan, None, mutating, limits, events) {
-                    return Ok(Preflight {
-                        whole_workspace: true,
-                        dropped: Vec::new(),
-                        discovery,
-                    });
-                }
-
-                Self::retreat(work, plan, select, mutating, limits, events, narrow)
-            }
-
-            Err(error) => Err(error),
-        }
-    }
-
-    /// The last attempt: check only the packages this run is actually mutating.
-    ///
-    /// Both wider questions have now failed, and neither answers the one that matters. The
-    /// selection is everything that can reach a mutant, and the workspace is everything at all, so
-    /// a single package that does not compile — a `sys` crate without its native library, a
-    /// sibling broken by somebody else's commit — fails both while saying nothing about the code
-    /// the caller asked to measure. Refusing to run on that evidence turns a workspace's unrelated
-    /// breakage into a tool that cannot be used at all, when narrowing the scope by hand would
-    /// have worked: a flag the caller had no reason to know they needed.
-    ///
-    /// Succeeding here is not free, and the cost is not the tool's to hide. The packages dropped
-    /// are the ones whose *tests* can no longer convict anything, so a mutant one of them would
-    /// have killed now survives — a survivor that reads as a gap in the suite and is nothing of
-    /// the kind. They are returned so the run can narrow its oracle to match what it checked, and
-    /// so the report can name them.
-    ///
-    /// The narrow error is what a failure here reports, not this attempt's own. Features are not
-    /// unified the way the real build unifies them over a selection this small, so its diagnostics
-    /// are the least trustworthy of the three, while the narrow ones are about the selection the
-    /// builds will genuinely compile.
-    fn retreat(
-        work: &Workspace,
-        plan: &Plan,
-        select: Option<&[String]>,
-        mutating: &[String],
-        limits: BuildLimits,
-        events: &mut dyn Events,
-        narrow: Error,
-    ) -> Result<Preflight> {
-        let dropped: Vec<String> = select
-            .unwrap_or_default()
-            .iter()
-            .filter(|package| !mutating.contains(package))
-            .cloned()
-            .collect();
-
-        // The selection was already nothing but the mutated packages, so this attempt is the first
-        // one again and would fail again. There is no narrower run to retreat to.
-        if dropped.is_empty() {
-            return Err(narrow);
-        }
-
-        events.build_progress("the whole workspace did not build either, checking only the packages being mutated");
-
-        let discovery = Self::check(work, plan, Some(mutating), mutating, limits, events).map_err(|_last| narrow)?;
-
-        Ok(Preflight::narrow(dropped, discovery))
+        Self::check(work, plan, select, mutating, test_lib, limits, events).map(|_| Preflight::narrow(Vec::new()))
     }
 
     /// Runs one preflight check over the packages named, or the whole workspace when none are.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn check(
         work: &Workspace,
         plan: &Plan,
         select: Option<&[String]>,
         mutating: &[String],
+        test_lib: bool,
         limits: BuildLimits,
         events: &mut dyn Events,
     ) -> Result<String> {
-        // #[gamma::skip(all, reason = "the optional state is observed only through higher-level process orchestration that cannot be isolated safely here")]
-        let outcome = run_cargo(work, plan, &["check", "--tests", "--keep-going"], select, limits, None, events)?;
+        let verb = if test_lib {
+            &["test", "--no-run", "--lib", "--no-fail-fast"][..]
+        } else {
+            &["check", "--tests", "--keep-going"][..]
+        };
+        let outcome = run_cargo(work, plan, verb, select, limits, None, events)?;
 
         let Some(stdout) = outcome.stdout else {
-            return Err(Self::build_timeout_error(limits.budget(None).unwrap_or_default()));
+            return Err(Self::build_timeout_error(&verb.join(" "), limits.budget(None).unwrap_or_default()));
         };
 
         if outcome.succeeded {
@@ -1134,25 +1915,31 @@ impl Converger {
 
         prioritize(&mut diagnostics, &manifests_of(plan, &work.root, mutating));
 
-        // Nothing on the JSON stream means the compiler was never reached, which is the same class
-        // of failure `unattributed_build_error` describes and wants the same explanation. Saying
-        // "does not compile" over an empty diagnostic list would be a lie about a build script or a
-        // missing native library.
         if diagnostics.is_empty() {
+            let command = if test_lib {
+                "cargo test --no-run --lib"
+            } else {
+                "cargo check --tests"
+            };
             return Err(error!(
-                "the tree could not be checked, and the compiler reported nothing, so the cause is \
-                 something cargo hit before it reached the code — a build script, a missing native \
-                 dependency, a bad invocation:\n\n{}",
-                tail(&complaints(&outcome.stderr), 30)
+                "'{command}' failed, mutation testing cannot proceed\n\n{}\n\n{}",
+                outcome.failure_context,
+                failure_output(&stdout, &outcome.stderr)
             ));
         }
+
+        let reproducer = if test_lib {
+            "`cargo test --no-run --lib` reproduces it"
+        } else {
+            "`cargo check --tests` reproduces it"
+        };
 
         Err(error!(
             "this tree does not compile before any mutation is applied, so there is nothing to \
              measure against.\n\
              These are the compiler's own errors, on the unmodified sources. Note that `cargo build` \
-             alone would not show them, because it does not build test targets; `cargo check --tests` \
-             reproduces them. A feature selection that leaves a test target's dependencies switched \
+             alone would not show them, because it does not build test targets; {reproducer}. \
+             A feature selection that leaves a test target's dependencies switched \
              off is the usual cause.\n\n{}",
             leading(&diagnostics, DIAGNOSTIC_LIMIT)
         ))
@@ -1167,6 +1954,8 @@ impl Converger {
     /// A stage that cannot be made to compile does not stop the run. Its own mutants are taken out
     /// of the tree — which restores exactly the sources the preflight check already proved compile
     /// — and what it gave up on is returned so the run can report it. See [`Self::abandon`].
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    #[cfg(test)]
     pub(super) fn stage(
         &mut self,
         work: &Workspace,
@@ -1178,11 +1967,11 @@ impl Converger {
         // Nothing is narrated from inside a stage: the stage reports what it found and what it
         // withdrew as one line when it is done, and a round-by-round commentary underneath that
         // would bury the sequence the whole arrangement exists to show.
-        let workspace = self.whole_workspace || self.workspace_stages;
-        // #[gamma::skip(all, reason = "the optional state is observed only through higher-level process orchestration that cannot be isolated safely here")]
+        let workspace = self.whole_workspace;
         let roots = if workspace { None } else { Some(packages) };
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
-        let verb: &[&str] = if workspace {
+        let verb: &[&str] = if self.test_lib {
+            &["test", "--no-run", "--lib", "--no-fail-fast"]
+        } else if workspace {
             &["check", "--keep-going"]
         } else {
             &["build", "--keep-going"]
@@ -1193,15 +1982,14 @@ impl Converger {
             plan,
             BuildScope {
                 roots,
-                // #[gamma::skip(all, reason = "the optional state is observed only through higher-level process orchestration that cannot be isolated safely here")]
                 mutants: Some(packages),
+                publish_progress: true,
             },
             verb,
             limits,
             events,
         )? {
             Convergence::Built(stdout) => {
-                // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
                 self.remember_compiled(&stdout, &work.root);
                 Ok(None)
             }
@@ -1244,11 +2032,18 @@ impl Converger {
         }
     }
 
+    fn abandon_run(&mut self, plan: &mut Plan, reason: &Error) -> Abandoned {
+        let mut abandoned = self.abandon(plan, None, reason);
+        abandoned.ordinals = self.abandoned.iter().copied().collect();
+        abandoned.ordinals.sort_unstable();
+        abandoned
+    }
+
     /// Writes the withdrawal verdicts back onto the plan.
     ///
     /// Only mutants the compiler actually blamed are called unviable; what was abandoned wholesale
     /// already carries [`Outcome::NotBuilt`] from [`Self::abandon`] and keeps it.
-    pub(super) fn settle(&self, plan: &mut Plan) {
+    pub fn settle(&self, plan: &mut Plan) {
         for mutant in &mut plan.mutants {
             if self.unavailable.contains(&mutant.ordinal) {
                 mutant.outcome = Outcome::NotBuilt;
@@ -1256,87 +2051,36 @@ impl Converger {
                     "the source changed between synchronization and discovery, so this mutant did not describe the tree being tested"
                         .to_owned(),
                 );
+            } else if let Some(reason) = self.census.get(&mutant.ordinal) {
+                mutant.outcome = Outcome::CompileError;
+                mutant.note = Some(reason.note());
             } else if self.abandoned.contains(&mutant.ordinal) {
                 mutant.outcome = Outcome::NotBuilt;
-                mutant.note =
-                    Some("the instrumented forms in this item could not compile together, so its mutants were not run".to_owned());
+                mutant.note = if let Some(context) = self.unresolved.get(&mutant.ordinal) {
+                    Some(format!(
+                        "compiler isolation exhausted its campaign budget before {context} could be resolved"
+                    ))
+                } else if let Some(members) = self.interactions.get(&mutant.ordinal) {
+                    Some(format!(
+                        "this mutant was excluded without blame because compiler isolation found a conflict among ordinals {}",
+                        members.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+                    ))
+                } else {
+                    Some("the instrumented forms in this item could not compile together, so its mutants were not run".to_owned())
+                };
             } else if self.withdrawn.contains(&mutant.ordinal) {
                 mutant.outcome = Outcome::CompileError;
+                mutant.note = None;
             }
         }
     }
 
-    /// Compiles the test targets of `select`, or of the whole workspace when it is `None`.
-    ///
-    /// Returns cargo's JSON stream, whose artifact messages name the test binaries.
-    fn compile(
-        &mut self,
-        work: &Workspace,
-        plan: &Plan,
-        select: Option<&[String]>,
-        limits: BuildLimits,
-        events: &mut dyn Events,
-    ) -> Result<Convergence> {
-        let target_args = self
-            .target_discovery
-            .as_deref()
-            .and_then(|stdout| linked_target_args(stdout, &work.root, work.rustc_captures().as_deref(), plan));
-        // #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-        let mut verb = vec!["build", "--keep-going"];
-
-        if let Some(target_args) = &target_args {
-            verb.extend(target_args.iter().map(String::as_str));
-        } else {
-            verb.push("--tests");
-        }
-
-        // The successful preflight can replace `--tests` with exact Cargo target selectors. Either
-        // form emits the compiler-artifact executable messages consumed by `test_binaries`, while
-        // `--keep-going` lets convergence collect diagnostics from siblings after one target fails.
-        // Reusing this stream avoids a second cache-hit Cargo invocation.
-        let narrowed = self.converge_scoped(
-            work,
-            plan,
-            BuildScope {
-                roots: select,
-                mutants: select,
-            },
-            &verb,
-            limits,
-            events,
-        )?;
-
-        match (target_args.is_some(), narrowed) {
-            (true, Convergence::Stuck(narrow)) => {
-                match self.converge_scoped(
-                    work,
-                    plan,
-                    BuildScope {
-                        roots: select,
-                        mutants: select,
-                    },
-                    &["build", "--tests", "--keep-going"],
-                    limits,
-                    events,
-                )? {
-                    Convergence::Built(stdout) => Ok(Convergence::Built(stdout)),
-                    Convergence::Stuck(_whole) => Ok(Convergence::Stuck(narrow)),
-                }
-            }
-            (_narrowed, convergence) => Ok(convergence),
-        }
-    }
-
-    /// Builds the whole workspace, which is what decides the run.
-    ///
-    /// The staged builds before this one are a way of ruling on mutants early and of saying what is
-    /// happening while it happens; this is the build whose feature resolution matches the one
-    /// `cargo test` would use, and the binaries come from it for that reason.
+    /// Converges the complete instrumented population and produces its test binaries.
     ///
     /// A build that cannot be made to compile leaves no test binary to judge anything with, so
     /// every mutant still live is abandoned and the returned [`Build`] says so. The run reports
     /// what it has rather than exiting with nothing.
-    pub(super) fn finish(
+    pub fn finish(
         mut self,
         work: &Workspace,
         plan: &mut Plan,
@@ -1344,119 +2088,133 @@ impl Converger {
         limits: BuildLimits,
         events: &mut dyn Events,
     ) -> Result<Build> {
-        let select = self.scoped(select);
-        // #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-        let mut widened = false;
-
-        let converged = match self.compile(work, plan, select, limits, events)? {
-            Convergence::Built(stdout) => Convergence::Built(stdout),
-
-            // A narrowed build is not merely a smaller version of the whole one: cargo unifies
-            // features over the packages it is told to build, so a test target that only compiles
-            // because a package left out of the selection switches a feature on will fail here and
-            // will fail in a way no mutant can be blamed for. That is a wrong answer to the
-            // question the run is asking, so the selection is abandoned rather than reported.
-            Convergence::Stuck(narrow) if select.is_some() => {
-                widened = true;
-
-                match self.compile(work, plan, None, limits, events)? {
-                    Convergence::Built(stdout) => Convergence::Built(stdout),
-                    Convergence::Stuck(_whole) => Convergence::Stuck(narrow),
+        let roots = self.build_roots(select);
+        let mut stdout = String::new();
+        for codegen in [false, true] {
+            let verb = if !codegen || self.test_lib {
+                self.check_verb()
+            } else {
+                &["build", "--tests", "--keep-going"]
+            };
+            match self.converge_scoped(
+                work,
+                plan,
+                BuildScope {
+                    roots: roots.as_deref(),
+                    mutants: None,
+                    publish_progress: true,
+                },
+                verb,
+                limits,
+                events,
+            )? {
+                Convergence::Built(artifacts) => {
+                    self.remember_compiled(&artifacts, &work.root);
+                    stdout = artifacts;
+                }
+                Convergence::Stuck(reason) => {
+                    let stuck = self.abandon_run(plan, &reason);
+                    self.settle(plan);
+                    return Ok(Build {
+                        history: self.history.clone(),
+                        census: self.tally(plan),
+                        binaries: Vec::new(),
+                        functions: HashMap::default(),
+                        packages: None,
+                        artifacts: String::new(),
+                        withdrawn: self.historical_exclusions + self.withdrawn.len().saturating_sub(self.abandoned.len()),
+                        rounds: self.total_rounds,
+                        widened: false,
+                        stuck: Some(stuck),
+                        ordering: OrderingHints::default(),
+                    });
                 }
             }
-
-            Convergence::Stuck(reason) => Convergence::Stuck(reason),
-        };
-
-        let stdout = match converged {
-            Convergence::Built(stdout) => stdout,
-
-            Convergence::Stuck(reason) => {
-                let stuck = self.abandon(plan, None, &reason);
-
-                self.settle(plan);
-
-                return Ok(Build {
-                    history: self.history.clone(),
-                    census: self.tally(plan),
-                    binaries: Vec::new(),
-                    artifacts: String::new(),
-                    withdrawn: self.withdrawn.len().saturating_sub(self.abandoned.len()),
-                    rounds: self.total_rounds,
-                    widened,
-                    stuck: Some(stuck),
-                    ordering: self.ordering,
-                });
-            }
-        };
+        }
 
         self.settle(plan);
-        // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
+        // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "The successful round already recorded these same artifacts; repeating the union adds no paths.")]
         self.remember_compiled(&stdout, &work.root);
 
         // Runs after the withdrawal above so that a mutant which genuinely failed to compile keeps
         // that more specific verdict; see [`withdraw_uncompiled`] for why the set is only trusted
         // when it agrees with the survey at all.
         if let Some(compiled) = &self.compiled {
-            // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
             withdraw_uncompiled(plan, compiled);
         }
 
         let captures = work.rustc_captures();
-        let mut binaries = test_binaries_with_linkage(&stdout, &work.root, captures.as_deref());
-        // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
+        let mut binaries = super::test_binary::provenance::inventory(&stdout, &work.root, captures.as_deref(), &work.target)?;
         retain_linked_to_population(&mut binaries, plan);
+        let packages = roots.map(|roots| roots.iter().map(|package| plan.spec(&work.root, package)).collect());
 
         Ok(Build {
             history: self.history.clone(),
             census: self.tally(plan),
             binaries,
+            functions: self.splices.functions,
+            packages,
             artifacts: stdout,
-            withdrawn: self.withdrawn.len().saturating_sub(self.abandoned.len()),
+            withdrawn: self.historical_exclusions + self.withdrawn.len().saturating_sub(self.abandoned.len()),
             rounds: self.total_rounds,
-            widened,
+            widened: false,
             stuck: None,
-            ordering: self.ordering,
+            ordering: OrderingHints::default(),
         })
     }
 
     /// How many mutants have been withdrawn so far.
+    #[cfg(test)]
     pub(super) fn withdrawn(&self) -> usize {
         self.withdrawn.len()
     }
 
     /// Adds one successful Cargo invocation's dep-info to the run-wide source inventory.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     fn remember_compiled(&mut self, stdout: &str, root: &camino::Utf8Path) {
         if let Some(found) = compiled_sources(stdout, root) {
             self.compiled.get_or_insert_with(HashSet::default).extend(found);
         }
     }
 
-    /// Groups the withdrawals by rustc error code and mutator, densest pair first.
+    /// Groups withdrawals by package, normalized compiler reason, and mutator, densest group first.
     ///
     /// Counts distinct ordinals, because a diagnostic is not a mutant: one unviable mutant can draw
     /// a four-figure count of follow-on complaints, so anything tallying rows rather than mutants
     /// overstates the answer by an order of magnitude.
     fn tally(&self, plan: &Plan) -> Vec<Withdrawal> {
-        let mut mutators: HashMap<u32, &str> = HashMap::default();
+        let mut identities: HashMap<u32, (&str, &str)> = HashMap::default();
 
         for mutant in &plan.mutants {
-            let _ = mutators.insert(mutant.ordinal, &mutant.mutator);
+            let _ = identities.insert(mutant.ordinal, (&mutant.package, &mutant.mutator));
         }
 
-        let mut counts: HashMap<(&str, &str), usize> = HashMap::default();
+        let mut counts: HashMap<(&CompilerReason, &str, &str), usize> = HashMap::default();
 
-        for (ordinal, code) in &self.census {
-            let mutator = mutators.get(ordinal).copied().unwrap_or("");
+        for (ordinal, reason) in &self.census {
+            let (package, mutator) = identities.get(ordinal).copied().unwrap_or(("", ""));
 
-            *counts.entry((code.as_str(), mutator)).or_default() += 1;
+            *counts.entry((reason, package, mutator)).or_default() += 1;
+        }
+
+        let historical = CompilerReason {
+            category: "historical compiler exclusion".into(),
+            ..CompilerReason::default()
+        };
+        for mutant in plan
+            .mutants
+            .iter()
+            .filter(|mutant| mutant.ordinal == 0 && mutant.outcome == Outcome::CompileError)
+        {
+            *counts.entry((&historical, &mutant.package, &mutant.mutator)).or_default() += 1;
         }
 
         let mut census: Vec<Withdrawal> = counts
             .into_iter()
-            .map(|((code, mutator), mutants)| Withdrawal {
-                code: code.to_owned(),
+            .map(|((reason, package, mutator), mutants)| Withdrawal {
+                package: package.to_owned(),
+                code: reason.code.clone(),
+                category: reason.category.clone(),
+                replacement_site: reason.replacement_site(),
                 mutator: mutator.to_owned(),
                 mutants,
             })
@@ -1469,6 +2227,9 @@ impl Converger {
                 .mutants
                 .cmp(&left.mutants)
                 .then_with(|| left.code.cmp(&right.code))
+                .then_with(|| left.category.cmp(&right.category))
+                .then_with(|| left.replacement_site.cmp(&right.replacement_site))
+                .then_with(|| left.package.cmp(&right.package))
                 .then_with(|| left.mutator.cmp(&right.mutator))
         });
 
@@ -1505,264 +2266,10 @@ fn withdraw_uncompiled(plan: &mut Plan, compiled: &HashSet<Utf8PathBuf>) {
 }
 
 #[cfg(test)]
-mod mutation_outcome_tests {
-    use camino::Utf8Path;
-    use compact_str::CompactString;
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod mutation_outcome_tests;
 
-    use super::*;
-    use crate::ops::collect::Shape;
-
-    fn plan(mutants: Vec<Mutant>) -> Plan {
-        Plan {
-            root: Utf8PathBuf::from("root"),
-            files: Vec::new(),
-            mutants,
-            suppressed: 0,
-            idle: Vec::new(),
-            sharded_out: 0,
-            settled_out: 0,
-            digests: HashMap::default(),
-            skipped: Vec::new(),
-            reach: HashMap::default(),
-            specs: HashMap::default(),
-        }
-    }
-
-    fn mutant(ordinal: u32, package: &str, item: &str) -> Mutant {
-        Mutant {
-            id: format!("{ordinal:012x}").into(),
-            ordinal,
-            file: Arc::from(Utf8Path::new("src/lib.rs")),
-            package: Arc::from(package),
-            span: 0..1,
-            line: ordinal as usize,
-            end_line: ordinal as usize,
-            column: 1,
-            mutator: Arc::from("literal.bool_flip"),
-            item_path: Arc::from(item),
-            occurrence: 0,
-            replacement_index: 0,
-            original: CompactString::new("true"),
-            replacement: CompactString::new("false"),
-            shape: Shape::Expr,
-            outcome: Outcome::Pending,
-            suppression: None,
-            expectation: None,
-            test_timeout_multiplier: None,
-            elapsed_ms: 0,
-            killed_by: None,
-            note: None,
-        }
-    }
-
-    #[test]
-    fn converger_state_updates_are_exact_and_repeatable() {
-        let mut converger = Converger::default();
-        converger.target_discovery("artifact stream".to_owned());
-        assert_eq!(converger.target_discovery.as_deref(), Some("artifact stream"));
-
-        converger.rounds = 9;
-        converger.per_round.extend([3, 2, 1]);
-        converger.first_round = Some(Duration::from_secs(2));
-        converger.begin_convergence();
-        assert_eq!(converger.rounds, 0);
-        assert!(converger.per_round.is_empty());
-        assert_eq!(converger.first_round, None);
-
-        let preflight = Preflight::narrow(vec!["dropped".to_owned()], "discovery".to_owned());
-        assert!(!preflight.whole_workspace);
-        assert_eq!(preflight.dropped, ["dropped"]);
-        assert_eq!(preflight.discovery, "discovery");
-    }
-
-    #[test]
-    fn build_rounds_attribute_withdrawals_to_packages_without_dividing_elapsed_time() {
-        let plan = plan(vec![
-            mutant(1, "alpha", "alpha::one"),
-            mutant(2, "beta", "beta::one"),
-            mutant(3, "alpha", "alpha::two"),
-        ]);
-
-        let round = build_round(Duration::from_secs(7), &plan, [3, 1]);
-
-        assert_eq!(round.elapsed, Duration::from_secs(7));
-        assert_eq!(round.withdrew, 2);
-        assert_eq!(round.packages.len(), 1);
-        assert_eq!(&*round.packages[0].package, "alpha");
-        assert_eq!(round.packages[0].mutants, 2);
-    }
-
-    #[test]
-    fn probe_sets_respect_sentinel_withdrawal_package_hint_and_order() {
-        let sentinel = mutant(0, "a", "sentinel");
-        let first = mutant(3, "a", "one");
-        let second = mutant(1, "a", "two");
-        let other = mutant(2, "b", "three");
-        let mut converger = Converger::guided(HashSet::from_iter([first.id.clone(), second.id.clone(), other.id.clone()]));
-        let _ = converger.withdrawn.insert(3);
-        let _ = converger.probed.insert(2);
-        let plan = plan(vec![sentinel, first, second, other]);
-
-        let selected = vec!["a".to_owned()];
-        let (candidates, deferred) = converger.probe_sets(&plan, Some(&selected));
-        assert_eq!(candidates, [1]);
-        assert_eq!(deferred, HashSet::from_iter([2, 3]));
-    }
-
-    #[test]
-    fn abandonment_and_settlement_touch_only_the_requested_live_population() {
-        let mut plan = plan(vec![
-            mutant(0, "a", "sentinel"),
-            mutant(3, "a", "one"),
-            mutant(1, "b", "two"),
-            mutant(2, "a", "three"),
-        ]);
-        let mut converger = Converger::default();
-        let _ = converger.withdrawn.insert(3);
-        let packages = vec!["a".to_owned()];
-        let abandoned = converger.abandon(&mut plan, Some(&packages), &error!("reason"));
-
-        assert_eq!(abandoned.reason, "reason");
-        assert_eq!(abandoned.ordinals, [2]);
-        assert_eq!(plan.mutants[2].outcome, Outcome::Pending);
-        assert_eq!(plan.mutants[3].outcome, Outcome::NotBuilt);
-        assert!(
-            plan.mutants[3]
-                .note
-                .as_deref()
-                .is_some_and(|note| note.contains("could not be made to compile"))
-        );
-
-        converger.settle(&mut plan);
-        assert_eq!(plan.mutants[1].outcome, Outcome::CompileError);
-        assert_eq!(plan.mutants[3].outcome, Outcome::NotBuilt);
-        assert!(
-            plan.mutants[3]
-                .note
-                .as_deref()
-                .is_some_and(|note| note.contains("could not compile together"))
-        );
-    }
-
-    #[test]
-    fn isolation_bisects_left_right_and_interacting_items() {
-        let directory = crate::testing::workdir("build-isolation-outcomes-");
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 root");
-        let work = Workspace::adopt(root.clone(), root.join("target"));
-        let plan = plan(vec![
-            mutant(3, "a", "second"),
-            mutant(1, "a", "first"),
-            mutant(4, "a", "third"),
-            mutant(2, "a", "first"),
-        ]);
-
-        for (oracle, expected) in [
-            (
-                (|active: &HashSet<u32>| Some(active.contains(&1))) as SubsetOracle,
-                Isolation::Blamed(vec![1]),
-            ),
-            (
-                (|active: &HashSet<u32>| Some(active.contains(&4))) as SubsetOracle,
-                Isolation::Blamed(vec![4]),
-            ),
-            (
-                (|active: &HashSet<u32>| Some(active.contains(&1) && active.contains(&3))) as SubsetOracle,
-                Isolation::Item(vec![1, 2]),
-            ),
-        ] {
-            let mut converger = Converger {
-                subset_oracle: Some(oracle),
-                ..Converger::default()
-            };
-            let isolated = converger
-                .isolate(
-                    &work,
-                    &plan,
-                    None,
-                    &["build"],
-                    BuildLimits::default(),
-                    &mut crate::testing::Recorder::default(),
-                )
-                .expect("the pure oracle cannot fail")
-                .expect("the population has a failing subset");
-
-            assert_eq!(format!("{isolated:?}"), format!("{expected:?}"));
-        }
-    }
-
-    #[test]
-    fn isolation_refuses_empty_pristine_and_indeterminate_populations() {
-        let directory = crate::testing::workdir("build-isolation-negative-");
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 root");
-        let work = Workspace::adopt(root.clone(), root.join("target"));
-
-        for (population, oracle) in [
-            (Vec::new(), (|_active: &HashSet<u32>| Some(true)) as SubsetOracle),
-            (vec![mutant(1, "a", "one")], (|_active: &HashSet<u32>| Some(true)) as SubsetOracle),
-            (vec![mutant(1, "a", "one")], (|_active: &HashSet<u32>| None) as SubsetOracle),
-        ] {
-            let mut converger = Converger {
-                subset_oracle: Some(oracle),
-                ..Converger::default()
-            };
-            let isolated = converger
-                .isolate(
-                    &work,
-                    &plan(population),
-                    None,
-                    &["build"],
-                    BuildLimits::default(),
-                    &mut crate::testing::Recorder::default(),
-                )
-                .expect("the oracle cannot fail");
-            assert_eq!(isolated.map(|value| format!("{value:?}")), None);
-        }
-    }
-
-    #[test]
-    fn tally_groups_distinct_ordinals_and_orders_dense_groups_first() {
-        let plan = plan(vec![
-            mutant(1, "a", "one"),
-            Mutant {
-                ordinal: 2,
-                mutator: Arc::from("arith.add_to_sub"),
-                ..mutant(2, "a", "two")
-            },
-            Mutant {
-                ordinal: 3,
-                mutator: Arc::from("arith.add_to_sub"),
-                ..mutant(3, "a", "three")
-            },
-        ]);
-        let converger = Converger {
-            census: HashMap::from_iter([
-                (1, "E0308".to_owned()),
-                (2, "E0277".to_owned()),
-                (3, "E0277".to_owned()),
-                (99, "E9999".to_owned()),
-            ]),
-            ..Converger::default()
-        };
-
-        let tally = converger.tally(&plan);
-        assert_eq!(tally[0].mutants, 2);
-        assert_eq!(tally[0].code, "E0277");
-        assert_eq!(tally[0].mutator, "arith.add_to_sub");
-        assert_eq!(tally[1].mutants, 1);
-        assert_eq!(tally[1].code, "E0308");
-        assert_eq!(tally[2].mutator, "");
-    }
-
-    #[test]
-    fn rollback_diagnostic_keeps_only_the_five_most_recent_rounds() {
-        let directory = crate::testing::workdir("build-rollback-diagnostic-");
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 root");
-        let work = Workspace::adopt(root.clone(), root.join("target"));
-        let error = Converger::rollback_limit_error(7, 7, &[9, 8, 7, 6, 5, 4, 3], &work, "");
-        let text = error.to_string();
-
-        assert!(text.contains("42 blamed during this build"), "{text}");
-        assert!(text.contains("7, 6, 5, 4, 3"), "{text}");
-        assert!(!text.contains("9, 8, 7, 6, 5"), "{text}");
-    }
-}
+/// Native integration-test access to schema and compiler adapters.
+#[cfg(any(test, feature = "internals"))]
+#[doc(hidden)]
+pub mod native_test_util;

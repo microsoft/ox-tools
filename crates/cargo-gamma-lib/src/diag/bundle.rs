@@ -15,10 +15,20 @@ use crate::model::{Mutant, Outcome, Summary};
 /// The same discipline as [`crate::elements`]: a consumer reading a figure whose meaning has
 /// silently changed is worse off than one that refuses to read it. Bump this whenever a field's
 /// meaning changes or a field is removed; adding one does not need it.
-const SCHEMA_VERSION: &str = "3";
+const SCHEMA_VERSION: &str = "7";
 
-/// How many rows the ranked tables keep, matching the prose dump.
+/// How many rows bounded ranking tables keep, matching the prose dump.
+///
+/// Compiler-withdrawal groups are intentionally exempt so failed campaigns remain classifiable.
 const TOP: usize = 20;
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if predicates receive shared references"
+)]
+const fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
 
 /// How much of the identifier hash is kept.
 ///
@@ -109,9 +119,9 @@ pub struct Bundle {
     /// Where the run's time went, phase by phase. Absent when nothing was built, so no phase ran.
     ///
     /// The aggregates above say how much time the run spent; this says where. The copy and the
-    /// preflight are components of `build.elapsedMs`; the census and the sweep are components of
+    /// preflight are components of `build.elapsedMs`; the sweep is a component of
     /// `run.testingMs`. Neither set sums to its aggregate — compiling sits between the copy and the
-    /// baseline, and bookkeeping between the census and the sweep — because the point is to see
+    /// baseline, and bookkeeping before the sweep — because the point is to see
     /// which phase a slow run is slow in, not to reconcile the totals. Every phase that did not run
     /// is absent rather than zero: `null` means it did not happen, `0` would claim it happened
     /// instantly.
@@ -130,6 +140,10 @@ pub struct Bundle {
     /// Never redacted: a mutator name is ours, not the user's, and it is the single most useful
     /// axis in the whole document.
     pub mutators: Vec<Breakdown>,
+
+    /// Outcomes grouped by source-evidence confidence.
+    #[serde(default)]
+    pub confidence: Vec<Breakdown>,
 
     /// What each package cost, most expensive first.
     pub packages: Vec<Breakdown>,
@@ -177,6 +191,10 @@ pub struct Host {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Config {
+    /// The effective Cargo profile, subject to identifier redaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cargo_profile: Option<String>,
+
     /// The mutators that were selected, in registry order.
     pub mutators: Vec<String>,
 
@@ -308,6 +326,20 @@ pub struct Build {
     /// unavoidable cost of instrumenting the tree at all.
     pub withdrawals: Vec<Withdrawal>,
 
+    /// How many lower-density withdrawal groups were omitted from [`Self::withdrawals`].
+    ///
+    /// Kept for compatibility with older readers. New writers retain every compiler
+    /// withdrawal group and therefore leave this at zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withdrawal_groups_omitted: usize,
+
+    /// How many mutants the omitted withdrawal groups account for.
+    ///
+    /// Kept for compatibility with older readers. New writers retain every compiler
+    /// withdrawal group and therefore leave this at zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withdrawal_mutants_omitted: usize,
+
     /// The largest peak memory any one test binary reached during the baseline.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_peak_bytes: Option<u64>,
@@ -384,23 +416,36 @@ impl RoundPackage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Withdrawal {
+    /// The package identifier after applying the bundle's redaction policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) package: Option<String>,
+
     /// The rustc error code, or empty when the diagnostic carried none.
     pub code: String,
+
+    /// The normalized primary diagnostic message category after applying the bundle's redaction
+    /// policy.
+    #[serde(default)]
+    pub(crate) category: String,
+
+    /// Whether the diagnostic's primary span identified the replacement text.
+    ///
+    /// `None` means the bundle predates this observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) replacement_site: Option<bool>,
 
     /// The mutator whose mutants drew it, or empty when it could not be attributed.
     pub mutator: String,
 
-    /// How many mutants this pair accounts for.
+    /// How many mutants this reason-and-mutator group accounts for.
     pub mutants: usize,
 }
 
 /// Where the run's time went, phase by phase.
 ///
 /// The copy and the preflight are components of `build.elapsedMs`; the baseline is `build.baselineMs`
-/// restated so the fixed cost reads as a sequence rather than two unrelated numbers; the census and
-/// the sweep are components of `run.testingMs`. The value of the split is that whether the per-test
-/// census pays for itself — its cost against the launches it saves the sweep — can be read off one
-/// run, where before it was folded invisibly inside the build.
+/// restated so the fixed cost reads as a sequence rather than two unrelated numbers. The sweep is
+/// a component of `run.testingMs`; its launch and probe counts show how execution used that time.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Phases {
@@ -414,13 +459,6 @@ pub struct Phases {
     /// What the baseline suite cost. The same figure as `build.baselineMs`.
     pub baseline: Phase,
 
-    /// Whether census was disabled, declined, incomplete, or complete.
-    pub census_status: String,
-
-    /// What the per-test census cost and covered. Absent when census was disabled or declined.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub census: Option<CensusPhase>,
-
     /// What the sweep cost and launched. Absent when nothing was swept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepPhase>,
@@ -433,58 +471,38 @@ pub struct Phase {
     pub elapsed_ms: u64,
 }
 
-/// What the per-test census cost and covered.
-///
-/// The census spends one subprocess per test per binary; `walked` is exactly that count, and it is
-/// the figure the census's cost has to be weighed against the sweep's launch count to know whether
-/// the trade was positive.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct CensusPhase {
-    pub elapsed_ms: u64,
-
-    /// How many test executions the census walked, one subprocess apiece.
-    pub walked: usize,
-
-    /// How many test binaries the census examined.
-    pub binaries: usize,
-    pub candidate_binaries: usize,
-    pub candidate_sites: usize,
-    pub listing_launches: usize,
-    pub listed_binaries: usize,
-    pub estimated_cost_ms: u64,
-    pub walk_admitted: bool,
-    pub maximum_savings_ms: u64,
-    pub complete_binaries: usize,
-    pub incomplete_binaries: usize,
-}
-
 /// What the sweep cost and how it spent its launches.
 ///
 /// `launches` is what turns the cost model's `build + Σ(launch + prefix)` from a formula into a
-/// measurement; `probes` is what says whether the killer hints and the census are earning their
+/// measurement; `probes` is what says whether the killer hints are earning their
 /// keep, since a probe is a launch the run only made because a hint pointed at it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SweepPhase {
+    /// File-only, summed binary execution costs; `elapsedMs` remains campaign sweep wall time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accounting: Option<crate::exec::SweepAccounting>,
     pub elapsed_ms: u64,
 
-    /// How many test-binary subprocesses the sweep launched in total.
+    /// Legacy requested binary runs, excluding additional confirmation attempts.
     pub launches: usize,
 
     /// How many of those launches were hint-directed probes.
     pub probes: usize,
     pub exact_probes: usize,
     pub exact_hits: usize,
-    pub generalized_probes: usize,
-    pub generalized_hits: usize,
-    pub generalized_rejected: usize,
+    #[serde(rename = "generalizedProbes")]
+    pub inferred_probes: usize,
+    #[serde(rename = "generalizedHits")]
+    pub inferred_hits: usize,
+    #[serde(rename = "generalizedRejected")]
+    pub inferred_rejected: usize,
     pub exact_candidates: usize,
-    pub generalized_candidates: usize,
+    #[serde(rename = "generalizedCandidates")]
+    pub inferred_candidates: usize,
     pub item_candidates: usize,
     pub reach_candidates: usize,
     pub file_candidates: usize,
-    pub census_candidates: usize,
     pub item_probes: usize,
     pub item_hits: usize,
     pub reach_probes: usize,
@@ -494,15 +512,8 @@ pub struct SweepPhase {
     pub item_rejected: usize,
     pub reach_rejected: usize,
     pub file_rejected: usize,
-    pub census_probes: usize,
-    pub census_hits: usize,
     pub whole_selections: usize,
-    pub case_selections: usize,
-    pub hinted_selections: usize,
-    pub hinted_fallbacks: usize,
     pub uncovered_selections: usize,
-    pub available_tests: usize,
-    pub selected_tests: usize,
     pub packages: Vec<PackageSweep>,
     pub launches_saved: usize,
     pub reach_launches_saved: usize,
@@ -603,13 +614,27 @@ pub struct Breakdown {
 
     pub mutants: usize,
     pub cpu_ms: u64,
+    #[serde(default)]
+    pub viable: usize,
+    #[serde(default)]
+    pub killed: usize,
     pub survivors: usize,
     pub unviable: usize,
+
+    /// Distinct killing tests observed only in this group.
+    ///
+    /// This is evidence that the group exercises behavior no other group made the same test
+    /// reject. It is deliberately a test count, not a claim that any mutant is semantically unique.
+    #[serde(default)]
+    pub unique_killers: usize,
 }
 
 /// Everything the bundle needs that is not on the plan or the session.
 #[derive(Debug, Clone)]
 pub struct Context<'a> {
+    /// The effective profile when the run did not produce a session.
+    pub cargo_profile: Option<&'a str>,
+
     /// The parallelism the host makes available to this process.
     pub cores: usize,
 
@@ -641,6 +666,26 @@ pub struct Context<'a> {
 /// still worth describing: a run that found no work is exactly the kind that wants explaining.
 #[must_use]
 pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> Bundle {
+    bundle_with_environment(
+        plan,
+        session,
+        context,
+        crate::discover::toolchain(),
+        crate::discover::rustflags().as_deref(),
+    )
+}
+
+/// Assembles a bundle without probing the toolchain or `RUSTFLAGS`. Missing supplied observations stay missing.
+///
+/// `toolchain` must use the report format from `discover::toolchain()`. Named compiler, Cargo, and
+/// wrapper fields follow the redaction policy, while version lines remain intact.
+pub(crate) fn bundle_with_environment(
+    plan: &Plan,
+    session: Option<&Session>,
+    context: &Context<'_>,
+    toolchain: Option<String>,
+    rustflags: Option<&str>,
+) -> Bundle {
     let summary = Summary::of(&plan.mutants);
     let fixed = session.map_or(Duration::ZERO, |session| session.build + session.baseline_wall);
     let testing = context.wall.saturating_sub(fixed);
@@ -648,6 +693,7 @@ pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> 
     let wall_ms = millis(context.wall);
     let fixed_ms = millis(fixed);
     let testing_ms = wall_ms.saturating_sub(fixed_ms);
+    let breakdowns = breakdowns(&plan.mutants, context.redaction);
 
     Bundle {
         schema_version: SCHEMA_VERSION.to_owned(),
@@ -665,10 +711,13 @@ pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> 
             os: consts::OS.to_owned(),
             arch: consts::ARCH.to_owned(),
             cores: context.cores,
-            toolchain: redact_toolchain(crate::discover::toolchain(), context.redaction),
-            rustflags_set: crate::discover::rustflags().is_some(),
+            toolchain: redact_toolchain(toolchain, context.redaction),
+            rustflags_set: rustflags.is_some(),
         },
         config: Config {
+            cargo_profile: session
+                .map_or(context.cargo_profile, |session| session.profile.as_deref())
+                .and_then(|profile| context.redaction.apply(profile)),
             mutators: context.mutators.iter().map(|name| (*name).to_owned()).collect(),
             jobs: context.jobs,
             stall_ms: session.and_then(|session| session.stall).map(millis),
@@ -709,8 +758,9 @@ pub fn bundle(plan: &Plan, session: Option<&Session>, context: &Context<'_>) -> 
         phases: session.map(|session| phases_of(session, context.redaction)),
         durations: durations_of(&plan.mutants),
         binaries: session.map(|session| binaries_of(session, context.redaction)).unwrap_or_default(),
-        mutators: breakdown(&plan.mutants, Redaction::Names, |mutant| mutant.mutator.to_string()),
-        packages: breakdown(&plan.mutants, context.redaction, |mutant| mutant.package.to_string()),
+        mutators: breakdowns.mutators,
+        confidence: breakdowns.confidence,
+        packages: breakdowns.packages,
     }
 }
 
@@ -724,7 +774,9 @@ fn redact_toolchain(toolchain: Option<String>, redaction: Redaction) -> Option<S
         toolchain
             .lines()
             .filter_map(|line| {
-                let (key, value) = ["rustc=", "cargo=", "rustc_wrapper=", "rustc_workspace_wrapper="]
+                let (key, value) =
+                // #[gamma::skip(collection.reverse_array, reason = "These toolchain prefixes are pairwise prefix-disjoint (equals versus underscore differentiates overlaps). Each line matches at most one, so reversing find_map order preserves selected key/value and output line order.", tag = "equivalent")]
+                ["rustc=", "cargo=", "rustc_wrapper=", "rustc_workspace_wrapper="]
                     .into_iter()
                     .find_map(|key| line.strip_prefix(key).map(|value| (key, value)))?;
 
@@ -738,7 +790,9 @@ fn redact_toolchain(toolchain: Option<String>, redaction: Redaction) -> Option<S
                 toolchain
                     .lines()
                     .filter(|line| {
-                        !["rustc=", "cargo=", "rustc_wrapper=", "rustc_workspace_wrapper="]
+                        !
+                        // #[gamma::skip(collection.reverse_array, reason = "This prefix array is consumed only by any(line.starts_with). Reversing predicate evaluation has no side effects and leaves the Boolean, filtered lines and output order identical.", tag = "equivalent")]
+                        ["rustc=", "cargo=", "rustc_wrapper=", "rustc_workspace_wrapper="]
                             .into_iter()
                             .any(|key| line.starts_with(key))
                     })
@@ -753,13 +807,9 @@ fn redact_toolchain(toolchain: Option<String>, redaction: Redaction) -> Option<S
 ///
 /// Pretty rather than compact because the first thing anyone should do with it is read it, and a
 /// file nobody can read before sending is a file nobody sends.
-///
-/// # Errors
-///
-/// Returns an error if the bundle cannot be serialized.
-pub fn to_json(bundle: &Bundle) -> crate::Result<String> {
-    serde_json::to_string_pretty(bundle)
-        .map_err(|cause| crate::error::error!("could not serialize the diagnostics bundle").caused_by(cause))
+#[must_use]
+pub fn to_json(bundle: &Bundle) -> String {
+    serde_json::to_string_pretty(bundle).expect("Bundle serializes concrete JSON-compatible diagnostic fields into memory")
 }
 
 /// What the instrumented build cost.
@@ -780,7 +830,7 @@ fn build_of(session: &Session, redaction: Redaction) -> Build {
                     .packages
                     .iter()
                     .map(|package| RoundPackage {
-                        name: redaction.apply(&package.package),
+                        name: redact_package(&package.package, redaction),
                         mutants: package.mutants,
                     })
                     .collect(),
@@ -790,11 +840,16 @@ fn build_of(session: &Session, redaction: Redaction) -> Build {
             .census
             .iter()
             .map(|entry| Withdrawal {
+                package: redact_package(&entry.package, redaction),
                 code: entry.code.clone(),
+                category: redact_category(&entry.category, redaction),
+                replacement_site: Some(entry.replacement_site),
                 mutator: entry.mutator.clone(),
                 mutants: entry.mutants,
             })
             .collect(),
+        withdrawal_groups_omitted: 0,
+        withdrawal_mutants_omitted: 0,
         baseline_peak_bytes: session.peak,
 
         // A run with no hint at all reports nothing rather than three zeros: zeros would read as
@@ -804,6 +859,18 @@ fn build_of(session: &Session, redaction: Redaction) -> Build {
             confirmed: session.ordering.confirmed,
             rounds: session.ordering.rounds,
         }),
+    }
+}
+
+fn redact_package(package: &str, redaction: Redaction) -> Option<String> {
+    if package.is_empty() { None } else { redaction.apply(package) }
+}
+
+fn redact_category(category: &str, redaction: Redaction) -> String {
+    if category.is_empty() {
+        String::new()
+    } else {
+        redaction.apply(category).unwrap_or_default()
     }
 }
 
@@ -819,36 +886,21 @@ fn phases_of(session: &Session, redaction: Redaction) -> Phases {
         baseline: Phase {
             elapsed_ms: millis(session.baseline_wall),
         },
-        census_status: session.phases.census_status.as_str().to_owned(),
-        census: session.phases.census.as_ref().map(|census| CensusPhase {
-            elapsed_ms: millis(census.elapsed),
-            walked: census.walked,
-            binaries: census.binaries,
-            candidate_binaries: census.candidate_binaries,
-            candidate_sites: census.candidate_sites,
-            listing_launches: census.listing_launches,
-            listed_binaries: census.listed_binaries,
-            estimated_cost_ms: millis(census.estimated_cost),
-            walk_admitted: census.walk_admitted,
-            maximum_savings_ms: millis(census.maximum_savings),
-            complete_binaries: census.complete_binaries,
-            incomplete_binaries: census.incomplete_binaries,
-        }),
         sweep: session.phases.sweep.as_ref().map(|sweep| SweepPhase {
+            accounting: sweep.accounting.clone(),
             elapsed_ms: millis(sweep.elapsed),
             launches: sweep.launches,
             probes: sweep.probes,
             exact_probes: sweep.exact_probes,
             exact_hits: sweep.exact_hits,
-            generalized_probes: sweep.generalized_probes,
-            generalized_hits: sweep.generalized_hits,
-            generalized_rejected: sweep.generalized_rejected,
+            inferred_probes: sweep.inferred_probes,
+            inferred_hits: sweep.inferred_hits,
+            inferred_rejected: sweep.inferred_rejected,
             exact_candidates: sweep.exact_candidates,
-            generalized_candidates: sweep.generalized_candidates,
+            inferred_candidates: sweep.inferred_candidates,
             item_candidates: sweep.item_candidates,
             reach_candidates: sweep.reach_candidates,
             file_candidates: sweep.file_candidates,
-            census_candidates: sweep.census_candidates,
             item_probes: sweep.item_probes,
             item_hits: sweep.item_hits,
             reach_probes: sweep.reach_probes,
@@ -858,15 +910,8 @@ fn phases_of(session: &Session, redaction: Redaction) -> Phases {
             item_rejected: sweep.item_rejected,
             reach_rejected: sweep.reach_rejected,
             file_rejected: sweep.file_rejected,
-            census_probes: sweep.census_probes,
-            census_hits: sweep.census_hits,
             whole_selections: sweep.whole_selections,
-            case_selections: sweep.case_selections,
-            hinted_selections: sweep.hinted_selections,
-            hinted_fallbacks: sweep.hinted_fallbacks,
             uncovered_selections: sweep.uncovered_selections,
-            available_tests: sweep.available_tests,
-            selected_tests: sweep.selected_tests,
             packages: sweep
                 .packages
                 .iter()
@@ -885,7 +930,6 @@ fn phases_of(session: &Session, redaction: Redaction) -> Phases {
 }
 
 /// The test binaries, most expensive baseline first.
-// #[gamma::skip(all, reason = "diagnostic ranking and truncation are covered by exact serialized-bundle tests; mutations here duplicate that artifact contract")]
 fn binaries_of(session: &Session, redaction: Redaction) -> Vec<Binary> {
     let mut binaries: Vec<&crate::exec::TestBinary> = session.binaries.iter().collect();
 
@@ -930,41 +974,134 @@ fn durations_of(mutants: &[Mutant]) -> Option<Durations> {
     })
 }
 
-/// One ranked breakdown of the population, most expensive first.
-// #[gamma::skip(all, reason = "breakdown counts, ranking, and redaction are asserted as one deterministic artifact contract")]
-fn breakdown(mutants: &[Mutant], redaction: Redaction, key: impl Fn(&Mutant) -> String) -> Vec<Breakdown> {
-    let mut buckets: crate::HashMap<String, Breakdown> = crate::HashMap::default();
+struct BreakdownDimensions {
+    mutators: Vec<Breakdown>,
+    confidence: Vec<Breakdown>,
+    packages: Vec<Breakdown>,
+}
 
-    for mutant in mutants {
-        let entry = buckets.entry(key(mutant)).or_insert_with(|| Breakdown {
+#[derive(Default)]
+struct BreakdownAccumulator<'a> {
+    buckets: crate::HashMap<&'a str, Breakdown>,
+    killer_groups: crate::HashMap<KillerKey<'a>, crate::HashSet<&'a str>>,
+    // Full and legacy identities with the same test name may identify one test. Track both forms
+    // so their separate keys cannot falsely establish independent exclusive killers.
+    killer_forms: crate::HashMap<&'a str, u8>,
+}
+
+impl<'a> BreakdownAccumulator<'a> {
+    fn add(&mut self, mutant: &'a Mutant, group: &'a str) {
+        if let Some(killer) = KillerKey::of(mutant) {
+            const FULL: u8 = 1;
+            const LEGACY: u8 = 2;
+            let form = if
+            // #[gamma::skip(cond.negate, reason = "}))'. Swapping FULL1/LEGACY2 globally exchanges the two singleton killer_forms values. finish only compares the bitwise OR to MIXED3; either singleton stays nonmixed and the presence of both still ORs to3. Keys/groups/row counts are unchanged.", tag = "equivalent")]
+            matches!(killer, KillerKey::Full { .. }) { FULL } else { LEGACY };
+            *self.killer_forms.entry(killer.test()).or_default() |= form;
+            let _ = self.killer_groups.entry(killer).or_default().insert(group);
+        }
+        let entry = self.buckets.entry(group).or_insert_with(|| Breakdown {
             name: None,
             mutants: 0,
             cpu_ms: 0,
+            viable: 0,
+            killed: 0,
             survivors: 0,
             unviable: 0,
+            unique_killers: 0,
         });
 
         entry.mutants += 1;
         entry.cpu_ms = entry.cpu_ms.saturating_add(mutant.elapsed_ms);
+        if !matches!(
+            mutant.outcome,
+            Outcome::CompileError | Outcome::Ignored | Outcome::NotBuilt | Outcome::Pending
+        ) {
+            entry.viable += 1;
+        }
 
         match mutant.outcome {
+            Outcome::Killed => entry.killed += 1,
             Outcome::Survived => entry.survivors += 1,
             Outcome::CompileError => entry.unviable += 1,
             _other => {}
         }
     }
 
-    let mut rows: Vec<(String, Breakdown)> = buckets.into_iter().collect();
+    fn finish(mut self, redaction: Redaction) -> Vec<Breakdown> {
+        const MIXED: u8 = 3;
+        for groups in self
+            .killer_groups
+            .iter()
+            .filter_map(|(killer, groups)| (groups.len() == 1 && self.killer_forms.get(killer.test()) != Some(&MIXED)).then_some(groups))
+        {
+            let group = groups.iter().next().expect("the filter admits only singleton killer groups");
+            let entry = self
+                .buckets
+                .get_mut(group)
+                .expect("add creates a bucket for every recorded killer group");
+            entry.unique_killers += 1;
+        }
 
-    rows.sort_by(|(left_name, left), (right_name, right)| right.cpu_ms.cmp(&left.cpu_ms).then_with(|| left_name.cmp(right_name)));
+        let mut rows: Vec<(&str, Breakdown)> = self.buckets.into_iter().collect();
 
-    rows.into_iter()
-        .take(TOP)
-        .map(|(name, row)| Breakdown {
-            name: redaction.apply(&name),
-            ..row
-        })
-        .collect()
+        rows.sort_by(|(left_name, left), (right_name, right)| right.cpu_ms.cmp(&left.cpu_ms).then_with(|| left_name.cmp(right_name)));
+
+        rows.into_iter()
+            .take(TOP)
+            .map(|(name, row)| Breakdown {
+                name: redaction.apply(name),
+                ..row
+            })
+            .collect()
+    }
+}
+
+/// All ranked population breakdowns, accumulated in one population pass.
+// #[gamma::skip(all, reason = "breakdown counts, ranking, and redaction are asserted as one deterministic artifact contract")]
+fn breakdowns(mutants: &[Mutant], package_redaction: Redaction) -> BreakdownDimensions {
+    let mut mutators = BreakdownAccumulator::default();
+    let mut confidence = BreakdownAccumulator::default();
+    let mut packages = BreakdownAccumulator::default();
+
+    for mutant in mutants {
+        mutators.add(mutant, &mutant.mutator);
+        confidence.add(mutant, mutant.confidence.as_str());
+        packages.add(mutant, &mutant.package);
+    }
+
+    BreakdownDimensions {
+        mutators: mutators.finish(Redaction::Names),
+        confidence: confidence.finish(Redaction::Names),
+        packages: packages.finish(package_redaction),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum KillerKey<'a> {
+    Full { package: &'a str, target: &'a str, test: &'a str },
+    Legacy(&'a str),
+}
+
+impl<'a> KillerKey<'a> {
+    fn of(mutant: &'a Mutant) -> Option<Self> {
+        mutant.killer.as_ref().map_or_else(
+            || mutant.killed_by.as_deref().map(Self::Legacy),
+            |killer| {
+                Some(Self::Full {
+                    package: &killer.package,
+                    target: &killer.target,
+                    test: &killer.test,
+                })
+            },
+        )
+    }
+
+    fn test(self) -> &'a str {
+        match self {
+            Self::Full { test, .. } | Self::Legacy(test) => test,
+        }
+    }
 }
 
 /// CPU over the testing window, to one decimal place.
@@ -978,7 +1115,9 @@ fn effective(cpu: Duration, testing: Duration) -> f64 {
 
 /// The value at a percentile of an ascending list.
 fn percentile(ascending: &[u64], fraction: f64) -> u64 {
-    if ascending.is_empty() {
+    if
+    // #[gamma::skip(cond.always_false, reason = "For empty ascending, removing the early return computes an index (float casts saturate, including NaN), then ascending.get(any index) is None and unwrap_or0 returns the identical0. No indexing panic or side effects occur.", tag = "equivalent")]
+    ascending.is_empty() {
         return 0;
     }
 
@@ -1000,13 +1139,237 @@ fn millis(duration: Duration) -> u64 {
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::fixtures;
 
+    #[test]
+    fn recovered_out_of_range_percentiles_use_the_zero_fallback() {
+        for fraction in [1.5, 2.0, f64::INFINITY] {
+            assert_eq!(percentile(&[2, 5, 9], fraction), 0, "{fraction}");
+        }
+    }
+
+    #[test]
+    fn survivor_package_accessors_preserve_redacted_names_counts_and_distinct_time_offsets() {
+        for name in [None, Some("private-package".to_owned())] {
+            let round = RoundPackage {
+                name: name.clone(),
+                mutants: 7,
+            };
+            assert_eq!(round.name(), name.as_deref());
+            assert_eq!(round.mutants(), 7);
+            let sweep = PackageSweep {
+                name: name.clone(),
+                mutants: 11,
+                first_started_ms: 13,
+                settled_ms: 41,
+                wall_span_ms: 28,
+            };
+            assert_eq!(sweep.name(), name.as_deref());
+            assert_eq!(
+                (sweep.mutants(), sweep.first_started_ms(), sweep.settled_ms(), sweep.wall_span_ms()),
+                (11, 13, 41, 28)
+            );
+        }
+    }
+
+    #[test]
+    fn survivor_bundle_preserves_shard_order_effective_work_and_survivor_breakdowns_under_each_policy() {
+        let mut plan = plan();
+        for (outcome, elapsed_ms) in [(Outcome::Killed, 5_000), (Outcome::Survived, 15_000)] {
+            let mut mutant = fixtures::mutant();
+            mutant.outcome = outcome;
+            mutant.elapsed_ms = elapsed_ms;
+            plan.mutants.push(mutant);
+        }
+        for (redaction, expected) in [
+            (Redaction::Hashed, "hashed"),
+            (Redaction::Names, "names"),
+            (Redaction::Omitted, "omitted"),
+        ] {
+            let context = Context {
+                redaction,
+                shard: Some((7, 2)),
+                wall: Duration::from_secs(10),
+                ..context()
+            };
+            let bundle = bundle_with_environment(&plan, None, &context, None, None);
+            assert_eq!(bundle.redaction, expected);
+            assert_eq!(bundle.config.shard, Some([2, 7]));
+            assert_eq!(
+                (bundle.run.wall_ms, bundle.run.cpu_ms, bundle.run.testing_ms),
+                (10_000, 20_000, 10_000)
+            );
+            assert!((bundle.run.effective_jobs - 2.0).abs() < f64::EPSILON);
+            let durations = bundle.durations.unwrap();
+            assert_eq!(
+                (durations.evaluated, durations.min_ms, durations.p50_ms, durations.max_ms),
+                (2, 5_000, 15_000, 15_000)
+            );
+            assert_eq!(
+                (bundle.mutators[0].mutants, bundle.mutators[0].killed, bundle.mutators[0].survivors),
+                (2, 1, 1)
+            );
+            assert_eq!(redact_package("", redaction), None);
+            assert_eq!(redact_category("", redaction), "");
+        }
+        assert_eq!(redact_package("subject", Redaction::Names).as_deref(), Some("subject"));
+        assert_eq!(redact_package("subject", Redaction::Omitted), None);
+        assert_eq!(redact_toolchain(None, Redaction::Names), None);
+        assert_eq!(percentile(&[], 0.0), 0);
+        assert_eq!(percentile(&[4], 1.0), 4);
+    }
+
+    #[test]
+    fn survivor_bundle_environment_snapshot_preserves_tool_versions_and_distinguishes_rustflags_presence() {
+        let toolchain = "rustc=/private/rustc\ncargo=/private/cargo\nrustc version=1.97.0";
+        for redaction in [Redaction::Names, Redaction::Hashed, Redaction::Omitted] {
+            for rustflags in [None, Some("-Ctarget-cpu=native".to_owned())] {
+                let expected_flags = rustflags.is_some();
+                let context = Context { redaction, ..context() };
+                let actual = bundle_with_environment(&plan(), None, &context, Some(toolchain.into()), rustflags.as_deref());
+                assert_eq!(actual.host.rustflags_set, expected_flags);
+                let retained = actual.host.toolchain.unwrap();
+                assert!(retained.ends_with("rustc version=1.97.0"));
+                match redaction {
+                    Redaction::Names => assert_eq!(retained, toolchain),
+                    Redaction::Hashed => {
+                        assert!(retained.starts_with("rustc="));
+                        assert!(retained.contains("\ncargo="));
+                        assert!(!retained.contains("/private/"));
+                    }
+                    Redaction::Omitted => assert_eq!(retained, "rustc version=1.97.0"),
+                }
+                let absent = bundle_with_environment(&plan(), None, &context, None, None);
+                assert_eq!(absent.host.toolchain, None);
+                assert!(!absent.host.rustflags_set);
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_built_bundle_retains_measurements_binary_rows_and_unredacted_package_dimensions() {
+        let mut session = session_with(crate::exec::Phases::default());
+        session.widened = true;
+        session.rounds_taken.push(crate::exec::Round {
+            elapsed: Duration::from_millis(250),
+            withdrew: 3,
+            packages: vec![crate::exec::PackageWithdrawal {
+                package: "private-package".into(),
+                mutants: 3,
+            }],
+        });
+        session.census.push(crate::exec::Withdrawal {
+            package: "private-package".into(),
+            code: "E0308".into(),
+            category: "mismatched types".into(),
+            replacement_site: true,
+            mutator: "literal.int_decrement".into(),
+            mutants: 3,
+        });
+        let mut binary = crate::testing::test_binary("target/private-tests");
+        binary.package = "private-package".into();
+        binary.target = "private-tests".into();
+        binary.baseline = Duration::from_millis(173);
+        binary.budget = Some(Duration::from_millis(521));
+        session.binaries.push(binary);
+        session.phases.sweep = Some(crate::exec::SweepCost {
+            packages: vec![crate::exec::PackageSweepCost {
+                package: "private-package".into(),
+                mutants: 3,
+                first_started_ms: 11,
+                settled_ms: 29,
+            }],
+            ..crate::exec::SweepCost::default()
+        });
+        let context = Context {
+            redaction: Redaction::Names,
+            ..context()
+        };
+        let actual = bundle_with_environment(&plan(), Some(&session), &context, None, None);
+        let build = actual.build.unwrap();
+        assert_eq!(build.elapsed_ms, 7_000);
+        assert!(build.widened);
+        assert_eq!(build.rounds[0].packages[0].name(), Some("private-package"));
+        assert_eq!(build.withdrawals[0].package.as_deref(), Some("private-package"));
+        assert_eq!(actual.binaries.len(), 1);
+        assert_eq!(actual.binaries[0].target.as_deref(), Some("private-tests"));
+        assert_eq!((actual.binaries[0].baseline_ms, actual.binaries[0].budget_ms), (173, Some(521)));
+        let sweep = actual.phases.unwrap().sweep.unwrap();
+        assert_eq!(sweep.packages[0].name(), Some("private-package"));
+        assert_eq!((sweep.packages[0].first_started_ms(), sweep.packages[0].settled_ms()), (11, 29));
+        session.widened = false;
+        assert!(!build_of(&session, Redaction::Names).widened);
+    }
+
+    #[test]
+    fn diagnostic_binary_rows_are_the_twenty_most_expensive_in_descending_order() {
+        let mut session = session_with(crate::exec::Phases::default());
+        for index in (0..27).map(|index| (index * 11) % 27) {
+            let mut binary = crate::testing::test_binary(&format!("target/binary-{index}"));
+            binary.target = format!("binary-{index}");
+            binary.baseline = Duration::from_millis(index + 1);
+            session.binaries.push(binary);
+        }
+        let actual = binaries_of(&session, Redaction::Names);
+        assert_eq!(
+            actual
+                .iter()
+                .map(|binary| (binary.target.as_deref().unwrap(), binary.baseline_ms))
+                .collect::<Vec<_>>(),
+            (7..27)
+                .rev()
+                .map(|index| (format!("binary-{index}"), index + 1))
+                .collect::<Vec<_>>()
+                .iter()
+                .map(|(name, duration)| (name.as_str(), *duration))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn withdrawals_missing_reason_dimensions_use_defaults() {
+        let withdrawal: Withdrawal = serde_json::from_str(r#"{"code":"E0308","mutator":"literal.int_decrement","mutants":3}"#)
+            .expect("a withdrawal without reason dimensions remains readable");
+
+        assert_eq!(withdrawal.code, "E0308");
+        assert!(withdrawal.package.is_none());
+        assert_eq!(withdrawal.category.len(), 0);
+        assert_eq!(withdrawal.replacement_site, None);
+        assert_eq!(withdrawal.mutants, 3);
+    }
+
+    #[test]
+    fn legacy_breakdown_fields_use_compatible_defaults() {
+        let mut value = serde_json::to_value(bundle(&plan(), None, &context())).expect("serialized bundle");
+        let document = value.as_object_mut().expect("bundle is an object");
+        let _confidence = document.remove("confidence");
+        for dimension in ["mutators", "packages"] {
+            for row in document
+                .get_mut(dimension)
+                .and_then(serde_json::Value::as_array_mut)
+                .expect("breakdown dimension is an array")
+            {
+                let row = row.as_object_mut().expect("breakdown row is an object");
+                let _viable = row.remove("viable");
+                let _killed = row.remove("killed");
+                let _unique_killers = row.remove("uniqueKillers");
+            }
+        }
+
+        let legacy: Bundle = serde_json::from_value(value).expect("legacy schema-5 bundle remains readable");
+
+        assert!(legacy.confidence.is_empty());
+        for row in legacy.mutators.iter().chain(&legacy.packages) {
+            assert_eq!((row.viable, row.killed, row.unique_killers), (0, 0, 0));
+        }
+    }
+
     fn context() -> Context<'static> {
         Context {
+            cargo_profile: None,
             cores: 3,
             jobs: 4,
             wall: Duration::from_secs(100),
@@ -1038,6 +1401,8 @@ mod tests {
     /// caller supplies the phase profile so a test can say what did and did not run.
     fn session_with(phases: crate::exec::Phases) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             baseline: Duration::from_millis(1500),
             baseline_wall: Duration::from_millis(500),
             tests: Some(12),
@@ -1060,30 +1425,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn effective_cargo_profile_obeys_diagnostic_redaction() {
+        let mut session = session_with(crate::exec::Phases::default());
+        session.profile = Some("private-profile".to_owned());
+        for policy in [Redaction::Names, Redaction::Hashed, Redaction::Omitted] {
+            let mut context = context();
+            context.cargo_profile = Some("requested-profile");
+            context.redaction = policy;
+            let built = bundle_with_environment(&plan(), Some(&session), &context, None, None);
+            assert_eq!(built.config.cargo_profile, policy.apply("private-profile"));
+            let unbuilt = bundle_with_environment(&plan(), None, &context, None, None);
+            assert_eq!(unbuilt.config.cargo_profile, policy.apply("requested-profile"));
+            let legacy = session_with(crate::exec::Phases::default());
+            let resumed = bundle_with_environment(&plan(), Some(&legacy), &context, None, None);
+            assert_eq!(resumed.config.cargo_profile, None);
+        }
+    }
+
     /// A phase that ran is timed; one that did not is absent rather than zero, because a zero would
     /// read as a phase that happened instantly, and the whole question is whether it happened.
     #[test]
     fn a_run_that_built_something_carries_its_phase_timings() {
         let phases = crate::exec::Phases {
+            initial_hints: None,
             copy: Duration::from_millis(12),
             preflight: Duration::from_millis(340),
-            census_status: crate::exec::CensusStatus::Declined,
-            census: None,
             sweep: Some(crate::exec::SweepCost {
+                accounting: None,
+                confirmed_initial_killers: std::collections::BTreeSet::new(),
                 elapsed: Duration::from_secs(42),
                 launches: 47,
                 probes: 12,
                 exact_probes: 5,
                 exact_hits: 4,
-                generalized_probes: 7,
-                generalized_hits: 3,
-                generalized_rejected: 0,
+                inferred_probes: 7,
+                inferred_hits: 3,
+                inferred_rejected: 0,
                 exact_candidates: 8,
-                generalized_candidates: 21,
+                inferred_candidates: 21,
                 item_candidates: 9,
                 reach_candidates: 7,
                 file_candidates: 5,
-                census_candidates: 6,
                 item_probes: 4,
                 item_hits: 2,
                 reach_probes: 2,
@@ -1093,15 +1476,8 @@ mod tests {
                 item_rejected: 0,
                 reach_rejected: 0,
                 file_rejected: 0,
-                census_probes: 5,
-                census_hits: 2,
                 whole_selections: 31,
-                case_selections: 10,
-                hinted_selections: 5,
-                hinted_fallbacks: 3,
                 uncovered_selections: 6,
-                available_tests: 1_000,
-                selected_tests: 120,
                 packages: vec![crate::exec::PackageSweepCost {
                     package: "private-package".into(),
                     mutants: 7,
@@ -1119,23 +1495,13 @@ mod tests {
         assert_eq!(phases.copy.elapsed_ms, 12);
         assert_eq!(phases.preflight.elapsed_ms, 340);
         assert_eq!(phases.baseline.elapsed_ms, 500);
-        assert!(phases.census.is_none(), "no census ran, so the census phase is absent");
 
         let sweep = phases.sweep.expect("the sweep ran");
 
         assert_eq!(sweep.elapsed_ms, 42_000);
         assert_eq!(sweep.launches, 47);
         assert_eq!(sweep.probes, 12);
-        assert_eq!(
-            (
-                sweep.whole_selections,
-                sweep.case_selections,
-                sweep.hinted_selections,
-                sweep.hinted_fallbacks
-            ),
-            (31, 10, 5, 3)
-        );
-        assert_eq!((sweep.available_tests, sweep.selected_tests), (1_000, 120));
+        assert_eq!((sweep.whole_selections, sweep.uncovered_selections), (31, 6));
         assert_eq!((sweep.item_candidates, sweep.item_probes, sweep.item_hits), (9, 4, 2));
         assert_eq!((sweep.reach_candidates, sweep.reach_probes, sweep.reach_hits), (7, 2, 1));
         let package = &sweep.packages[0];
@@ -1157,52 +1523,37 @@ mod tests {
         assert!(bundle(&plan(), None, &context()).phases.is_none());
     }
 
-    /// The census is the whole subject here, and its figures must appear exactly when it ran.
     #[test]
-    fn the_census_phase_is_present_only_when_a_census_ran() {
-        let without = bundle(&plan(), Some(&session_with(crate::exec::Phases::default())), &context());
-
-        assert!(without.phases.expect("phases").census.is_none(), "no census means no census phase");
-
-        let phases = crate::exec::Phases {
-            census: Some(crate::exec::CensusCost {
-                elapsed: Duration::from_secs(8),
-                walked: 1_681,
-                binaries: 30,
-                candidate_binaries: 30,
-                candidate_sites: 420,
-                listing_launches: 30,
-                listed_binaries: 29,
-                estimated_cost: Duration::from_secs(12),
-                walk_admitted: true,
-                maximum_savings: Duration::from_secs(90),
-                complete_binaries: 27,
-                incomplete_binaries: 3,
-            }),
-            ..crate::exec::Phases::default()
-        };
-
-        let census = bundle(&plan(), Some(&session_with(phases)), &context())
-            .phases
-            .expect("phases")
-            .census
-            .expect("a census ran");
-
-        assert_eq!(census.elapsed_ms, 8_000);
-        assert_eq!(census.walked, 1_681);
-        assert_eq!(census.binaries, 30);
-        assert_eq!(census.candidate_sites, 420);
-        assert_eq!(census.listing_launches, 30);
-        assert_eq!(census.listed_binaries, 29);
-        assert_eq!(census.estimated_cost_ms, 12_000);
-        assert!(census.walk_admitted);
-        assert_eq!(census.maximum_savings_ms, 90_000);
-        assert_eq!((census.complete_binaries, census.incomplete_binaries), (27, 3));
+    fn failed_baseline_diagnostics_preserve_already_unviable_outcomes_without_a_session() {
+        let mut plan = plan();
+        for outcome in [Outcome::CompileError, Outcome::Pending] {
+            let mut mutant = fixtures::mutant();
+            mutant.outcome = outcome;
+            plan.mutants.push(mutant);
+        }
+        let diagnostics = bundle(&plan, None, &context());
+        let document: serde_json::Value = serde_json::from_str(&crate::diag::to_json(&diagnostics)).unwrap();
+        assert_eq!(document["population"]["mutants"], 2);
+        assert_eq!(
+            document["outcomes"],
+            serde_json::json!({
+                "killed": 0,
+                "survived": 0,
+                "timeout": 0,
+                "outOfMemory": 0,
+                "flaky": 0,
+                "unviable": 1,
+                "ignored": 0,
+                "uncovered": 0,
+                "notBuilt": 0,
+                "pending": 1
+            })
+        );
     }
 
     /// The one relationship the bundle guarantees by construction: the baseline restated in the
     /// phase profile is the very figure the build reports, because both read `session.baseline_wall`.
-    /// The copy and preflight are subsets of the build and the census and sweep of the testing
+    /// The copy and preflight are subsets of the build and the sweep of the testing
     /// window, but those are guaranteed by where the clocks sit in a real run, not by this code, so
     /// they are not asserted here.
     #[test]
@@ -1226,12 +1577,106 @@ mod tests {
                 mutants: 3,
             }],
         });
+        session.census.push(crate::exec::Withdrawal {
+            package: "private-package".into(),
+            code: "E0308".into(),
+            category: "mismatched types".into(),
+            replacement_site: true,
+            mutator: "literal.int_decrement".into(),
+            mutants: 3,
+        });
 
-        let round = bundle(&plan(), Some(&session), &context()).build.expect("build").rounds.remove(0);
+        let mut build = bundle(&plan(), Some(&session), &context()).build.expect("build");
+        let round = build.rounds.remove(0);
 
         assert_eq!((round.elapsed_ms, round.withdrew), (250, 3));
         assert_eq!(round.packages[0].mutants(), 3);
         assert_ne!(round.packages[0].name(), Some("private-package"));
+        let withdrawal = &build.withdrawals[0];
+        assert_ne!(withdrawal.package.as_deref(), Some("private-package"));
+        assert_eq!(withdrawal.code, "E0308");
+        assert_ne!(withdrawal.category, "mismatched types");
+        assert_eq!(withdrawal.replacement_site, Some(true));
+        assert_eq!(withdrawal.mutator, "literal.int_decrement");
+        assert_eq!(withdrawal.mutants, 3);
+    }
+
+    #[test]
+    fn build_withdrawals_retain_the_complete_census() {
+        let mut session = session_with(crate::exec::Phases::default());
+        session.census = (0..TOP + 2)
+            .map(|index| crate::exec::Withdrawal {
+                package: format!("package-{index}"),
+                code: format!("E{index:04}"),
+                category: format!("category-{index}"),
+                replacement_site: index % 2 == 0,
+                mutator: format!("mutator-{index}"),
+                mutants: TOP + 2 - index,
+            })
+            .collect();
+
+        let build = bundle(&plan(), Some(&session), &context()).build.expect("build");
+
+        assert_eq!(build.withdrawals.len(), TOP + 2);
+        assert_eq!(build.withdrawal_groups_omitted, 0);
+        assert_eq!(build.withdrawal_mutants_omitted, 0);
+    }
+
+    #[test]
+    fn build_rounds_preserve_the_unknown_package_sentinel() {
+        let mut session = session_with(crate::exec::Phases::default());
+        session.rounds_taken.push(crate::exec::Round {
+            elapsed: Duration::from_millis(1),
+            withdrew: 1,
+            packages: vec![crate::exec::PackageWithdrawal {
+                package: String::new().into(),
+                mutants: 1,
+            }],
+        });
+        session.census.push(crate::exec::Withdrawal {
+            package: String::new(),
+            code: "E0308".into(),
+            category: "mismatched types".into(),
+            replacement_site: true,
+            mutator: "literal.int_decrement".into(),
+            mutants: 1,
+        });
+
+        for redaction in [Redaction::Hashed, Redaction::Names, Redaction::Omitted] {
+            let context = Context { redaction, ..context() };
+            let build = bundle(&plan(), Some(&session), &context).build.expect("build");
+
+            assert_eq!(build.rounds[0].packages[0].name(), None, "{redaction:?}");
+            assert_eq!(build.withdrawals[0].package, None, "{redaction:?}");
+        }
+    }
+
+    #[test]
+    fn redacted_build_withdrawals_do_not_retain_source_authored_messages() {
+        const PRIVATE: &str = "ProjectCodename cannot satisfy InternalProtocol";
+        let mut session = session_with(crate::exec::Phases::default());
+        session.census.push(crate::exec::Withdrawal {
+            package: "subject".into(),
+            code: String::new(),
+            category: PRIVATE.into(),
+            replacement_site: true,
+            mutator: "literal.int_decrement".into(),
+            mutants: 1,
+        });
+
+        for redaction in [Redaction::Hashed, Redaction::Omitted] {
+            let context = Context { redaction, ..context() };
+            let build = bundle(&plan(), Some(&session), &context).build.expect("build");
+
+            assert!(!build.withdrawals[0].category.contains(PRIVATE), "{redaction:?}");
+        }
+
+        let context = Context {
+            redaction: Redaction::Names,
+            ..context()
+        };
+        let build = bundle(&plan(), Some(&session), &context).build.expect("build");
+        assert_eq!(build.withdrawals[0].category, PRIVATE);
     }
 
     /// The document is read by a stranger, so the shape has to be exactly what old consumers expect:
@@ -1239,25 +1684,24 @@ mod tests {
     #[test]
     fn the_serialized_phases_use_camel_case_and_omit_the_phases_that_did_not_run() {
         let phases = crate::exec::Phases {
+            initial_hints: None,
             copy: Duration::from_millis(1),
             preflight: Duration::from_millis(2),
-            census_status: crate::exec::CensusStatus::Disabled,
-            census: None,
             sweep: Some(crate::exec::SweepCost {
                 elapsed: Duration::from_millis(3),
                 launches: 4,
                 probes: 5,
                 exact_probes: 2,
                 exact_hits: 1,
-                generalized_probes: 3,
-                generalized_hits: 2,
+                inferred_probes: 3,
+                inferred_hits: 2,
                 launches_saved: 1,
                 reach_launches_saved: 1,
                 ..crate::exec::SweepCost::default()
             }),
         };
 
-        let json = to_json(&bundle(&plan(), Some(&session_with(phases)), &context())).expect("json");
+        let json = to_json(&bundle(&plan(), Some(&session_with(phases)), &context()));
 
         assert!(json.contains("\"phases\""), "{json}");
         assert!(json.contains("\"elapsedMs\""), "{json}");
@@ -1265,16 +1709,116 @@ mod tests {
         assert!(json.contains("\"probes\""), "{json}");
         assert!(json.contains("\"reachLaunchesSaved\": 1"), "{json}");
 
-        // The census did not run, so it must not appear as a key at all.
-        assert!(!json.contains("\"census\""), "an absent census must be omitted, not null: {json}");
-        assert!(!json.contains("\"walked\""), "{json}");
+        let without_sweep = to_json(&bundle(&plan(), Some(&session_with(crate::exec::Phases::default())), &context()));
+
+        assert!(!without_sweep.contains("\"sweep\""), "{without_sweep}");
+    }
+
+    #[test]
+    fn telemetry_reports_separate_population_attempts_and_concurrent_costs_without_frozen_identities() {
+        use crate::exec::{AttemptCost, InitialHints, Phases, SweepAccounting, SweepCost};
+
+        let killer = crate::discover::Killer {
+            package: "private-initial-package".into(),
+            target: "private-initial-target".into(),
+            test: "private-initial-killer".into(),
+        };
+        let accounting = SweepAccounting {
+            complete: true,
+            initial_population: Some(43_164),
+            initial_exact_hints: Some(34_603),
+            initial_killer_confirmed: Some(245),
+            exact: AttemptCost {
+                launches: 50,
+                execution_ms: 2_000,
+                inconclusive: 3,
+                ..AttemptCost::default()
+            },
+            inferred: AttemptCost {
+                launches: 20,
+                execution_ms: 1_000,
+                misses: 7,
+                ..AttemptCost::default()
+            },
+            fallback: AttemptCost {
+                launches: 10,
+                execution_ms: 3_000,
+                ..AttemptCost::default()
+            },
+            confirmation: AttemptCost {
+                launches: 5,
+                execution_ms: 500,
+                ..AttemptCost::default()
+            },
+            duplicate_launches_avoided: 12,
+            live_refresh_failures: 2,
+        };
+        let sweep = SweepCost {
+            elapsed: Duration::from_millis(1_500),
+            accounting: Some(accounting.clone()),
+            confirmed_initial_killers: std::iter::once("private-initial-confirmed-mutant".into()).collect(),
+            ..SweepCost::default()
+        };
+        let session = session_with(Phases {
+            initial_hints: Some(InitialHints {
+                population: 43_164,
+                killers: std::iter::once(("private-initial-mutant".into(), killer)).collect(),
+            }),
+            sweep: Some(sweep.clone()),
+            ..Phases::default()
+        });
+        for redaction in [Redaction::Names, Redaction::Hashed, Redaction::Omitted] {
+            let mut context = context();
+            context.redaction = redaction;
+            let document = to_json(&bundle(&plan(), Some(&session), &context));
+            let json: serde_json::Value = serde_json::from_str(&document).unwrap();
+            let reported = &json["phases"]["sweep"];
+            assert_eq!(reported["elapsedMs"], 1_500);
+            assert_eq!(reported["accounting"], serde_json::to_value(&accounting).unwrap());
+            assert_eq!(reported["accounting"]["initialExactHints"], 34_603);
+            assert_eq!(reported["accounting"]["exact"]["launchAttempts"], 50);
+            assert_eq!(reported["accounting"]["confirmation"]["executionMs"], 500);
+            assert!(
+                !document.contains("private-initial-"),
+                "frozen identities belong only in local prepared state"
+            );
+        }
+        let live = sweep.live_json().unwrap();
+        assert!(
+            !live.contains("private-initial-"),
+            "live reports contain no frozen hint or confirmation identities"
+        );
+        let live: serde_json::Value = serde_json::from_str(&live).unwrap();
+        assert_eq!(live["schemaVersion"], 1);
+        assert_eq!(live["sweepWallMs"], 1_500);
+        assert_eq!(live["accounting"]["fallback"]["executionMs"], 3_000);
+        assert_eq!(live["accounting"], serde_json::to_value(accounting).unwrap());
+    }
+
+    #[test]
+    fn inferred_test_counters_preserve_diagnostic_field_names() {
+        let mut legacy = serde_json::to_value(SweepPhase::default()).unwrap();
+        for (field, count) in [
+            ("generalizedProbes", 7),
+            ("generalizedHits", 3),
+            ("generalizedRejected", 5),
+            ("generalizedCandidates", 11),
+        ] {
+            legacy[field] = serde_json::json!(count);
+        }
+        let restored: SweepPhase = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(restored.inferred_probes, 7);
+        assert_eq!(restored.inferred_hits, 3);
+        assert_eq!(restored.inferred_rejected, 5);
+        assert_eq!(restored.inferred_candidates, 11);
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
     }
 
     /// The whole point of the file. Anything a reader has to take on trust before attaching it to a
     /// public issue is a reason not to attach it.
     #[test]
     fn the_bundle_carries_no_absolute_path_and_no_source_text() {
-        let json = to_json(&bundle(&plan(), None, &context())).expect("json");
+        let json = to_json(&bundle(&plan(), None, &context()));
 
         assert!(!json.contains("/work/subject"), "{json}");
         assert!(!json.contains("projectRoot"), "{json}");
@@ -1305,7 +1849,7 @@ mod tests {
 
     #[test]
     fn the_bundle_says_which_schema_it_is() {
-        assert_eq!(bundle(&plan(), None, &context()).schema_version, "3");
+        assert_eq!(bundle(&plan(), None, &context()).schema_version, "7");
     }
 
     #[test]
@@ -1315,7 +1859,7 @@ mod tests {
         measured.elapsed_ms = 41;
         plan.mutants = vec![measured];
 
-        let json = to_json(&bundle(&plan, None, &context())).expect("serialized bundle");
+        let json = to_json(&bundle(&plan, None, &context()));
         let value: serde_json::Value = serde_json::from_str(&json).expect("valid bundle");
 
         assert_eq!(value["tool"]["name"], "cargo-gamma");
@@ -1370,6 +1914,10 @@ mod tests {
     }
 
     #[test]
+    // This test owns a process environment marker and relaunches the test binary so the serialized
+    // child process observes the real environment-redaction boundary.
+    #[cfg(not(miri))]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn serialized_redacted_bundles_hide_workspace_wrapper_environment_paths() {
         const CHILD: &str = "CARGO_GAMMA_DIAG_REDACTION_CHILD";
         const PRIVATE: &str = "/opt/acme/private-wrapper";
@@ -1377,7 +1925,7 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             for redaction in [Redaction::Hashed, Redaction::Omitted] {
                 let context = Context { redaction, ..context() };
-                let json = to_json(&bundle(&plan(), None, &context)).expect("serialized bundle");
+                let json = to_json(&bundle(&plan(), None, &context));
 
                 assert!(!json.contains(PRIVATE), "{redaction:?}: {json}");
             }
@@ -1523,7 +2071,7 @@ mod tests {
             })
             .collect();
 
-        let rows = breakdown(&mutants, Redaction::Names, |mutant| mutant.package.to_string());
+        let rows = breakdowns(&mutants, Redaction::Names).packages;
         assert_eq!(rows.len(), TOP);
         assert_eq!(rows.first().and_then(|row| row.name.as_deref()), Some("package-21"));
         assert_eq!(rows.last().and_then(|row| row.name.as_deref()), Some("package-2"));
@@ -1558,6 +2106,122 @@ mod tests {
 
         assert_eq!(built.mutators[0].name.as_deref(), Some("relational.lt_to_le"));
         assert_eq!(built.mutators[0].cpu_ms, 900);
+    }
+
+    #[test]
+    fn confidence_breakdown_reconciles_outcomes_and_counts_exclusive_killers() {
+        let mut plan = plan();
+        let mut proven_unique = mutant("subject", "arith.add_to_sub");
+        proven_unique.confidence = cargo_gamma_engine::ops::collect::Confidence::Proven;
+        proven_unique.outcome = Outcome::Killed;
+        proven_unique.killed_by = Some("same_name".to_owned());
+        proven_unique.killer = Some(crate::model::KillerIdentity {
+            package: "subject".to_owned(),
+            target: "lib:shared".to_owned(),
+            test: "same_name".to_owned(),
+        });
+
+        let mut proven_shared = mutant("subject", "arith.add_to_sub");
+        proven_shared.confidence = cargo_gamma_engine::ops::collect::Confidence::Proven;
+        proven_shared.outcome = Outcome::Killed;
+        proven_shared.killed_by = Some("shared".to_owned());
+
+        let mut optimistic_shared = mutant("subject", "literal.int_decrement");
+        optimistic_shared.confidence = cargo_gamma_engine::ops::collect::Confidence::Optimistic;
+        optimistic_shared.outcome = Outcome::Killed;
+        optimistic_shared.killed_by = Some("shared".to_owned());
+
+        let mut optimistic_unique = mutant("subject", "literal.int_decrement");
+        optimistic_unique.confidence = cargo_gamma_engine::ops::collect::Confidence::Optimistic;
+        optimistic_unique.outcome = Outcome::Killed;
+        optimistic_unique.killed_by = Some("same_name".to_owned());
+        optimistic_unique.killer = Some(crate::model::KillerIdentity {
+            package: "subject".to_owned(),
+            target: "bin:shared".to_owned(),
+            test: "same_name".to_owned(),
+        });
+
+        let mut explicit_unique = mutant("subject", "fn_value.stated");
+        explicit_unique.confidence = cargo_gamma_engine::ops::collect::Confidence::Explicit;
+        explicit_unique.outcome = Outcome::Killed;
+        explicit_unique.killed_by = Some("explicit".to_owned());
+
+        let mut optimistic_unviable = mutant("subject", "literal.int_decrement");
+        optimistic_unviable.confidence = cargo_gamma_engine::ops::collect::Confidence::Optimistic;
+        optimistic_unviable.outcome = Outcome::CompileError;
+        plan.mutants = vec![
+            proven_unique,
+            proven_shared,
+            optimistic_shared,
+            optimistic_unique,
+            optimistic_unviable,
+            explicit_unique,
+        ];
+
+        let built = bundle(&plan, None, &context());
+        let proven = built
+            .confidence
+            .iter()
+            .find(|row| row.name.as_deref() == Some("proven"))
+            .expect("proven confidence row");
+        let optimistic = built
+            .confidence
+            .iter()
+            .find(|row| row.name.as_deref() == Some("optimistic"))
+            .expect("optimistic confidence row");
+        let explicit = built
+            .confidence
+            .iter()
+            .find(|row| row.name.as_deref() == Some("explicit"))
+            .expect("explicit confidence row");
+
+        assert_eq!((proven.mutants, proven.viable, proven.killed, proven.unviable), (2, 2, 2, 0));
+        assert_eq!(proven.unique_killers, 1);
+        assert_eq!(
+            (optimistic.mutants, optimistic.viable, optimistic.killed, optimistic.unviable),
+            (3, 2, 2, 1)
+        );
+        assert_eq!(optimistic.unique_killers, 1);
+        assert_eq!((explicit.mutants, explicit.viable, explicit.killed), (1, 1, 1));
+        assert_eq!(explicit.unique_killers, 1);
+    }
+
+    #[test]
+    fn flaky_mutants_are_viable_but_remain_outside_scoring() {
+        let mut flaky = mutant("subject", "arith.add_to_sub");
+        flaky.outcome = Outcome::Flaky;
+        assert!(!flaky.outcome.is_valid());
+
+        let mut accumulator = BreakdownAccumulator::default();
+        accumulator.add(&flaky, "group");
+        let rows = accumulator.finish(Redaction::Names);
+
+        assert_eq!(rows[0].viable, 1);
+        assert_eq!(rows[0].killed, 0);
+        assert_eq!(rows[0].survivors, 0);
+        assert_eq!(rows[0].unviable, 0);
+    }
+
+    #[test]
+    fn mixed_legacy_and_full_killers_are_not_claimed_as_exclusive() {
+        let mut full = mutant("subject", "arith.add_to_sub");
+        full.outcome = Outcome::Killed;
+        full.killed_by = Some("tests::caught".to_owned());
+        full.killer = Some(crate::model::KillerIdentity {
+            package: "subject".to_owned(),
+            target: "lib:subject".to_owned(),
+            test: "tests::caught".to_owned(),
+        });
+        let mut legacy = mutant("subject", "literal.int_decrement");
+        legacy.outcome = Outcome::Killed;
+        legacy.killed_by = Some("tests::caught".to_owned());
+
+        let mut accumulator = BreakdownAccumulator::default();
+        accumulator.add(&full, "full");
+        accumulator.add(&legacy, "legacy");
+        let rows = accumulator.finish(Redaction::Names);
+
+        assert!(rows.iter().all(|row| row.unique_killers == 0), "{rows:?}");
     }
 
     fn mutant(package: &str, mutator: &str) -> Mutant {

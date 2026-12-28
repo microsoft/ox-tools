@@ -1,0 +1,6 @@
+default:
+    @just --list
+
+# >>> anvil-managed: anvil-imports
+import '.anvil/anvil.just'
+# <<< anvil-managed: anvil-imports

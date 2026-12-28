@@ -7,7 +7,7 @@ use core::fmt;
 
 use crate::expr::{Appraisal, ExpressionDisposition, ExpressionOutcome, Risk};
 use crate::metrics::{Metric, MetricCategory, MetricValue};
-use crate::{HashMap, HashSet};
+use crate::{HashMap, HashSet, hash_map_with_capacity};
 
 /// Format a metric value as a string using consistent formatting rules.
 ///
@@ -34,7 +34,8 @@ pub fn write_metric_value(buf: &mut String, value: &MetricValue) {
         }
         MetricValue::String(s) => buf.push_str(s),
         MetricValue::DateTime(dt) => {
-            let _ = write!(buf, "{}", dt.format("%Y-%m-%d"));
+            let date = dt.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+            let _ = write!(buf, "{date}");
         }
         MetricValue::List(values) => {
             for (i, value) in values.iter().enumerate() {
@@ -116,7 +117,7 @@ pub const fn format_risk_status(risk: Risk) -> &'static str {
 /// Return policy-failure and inconclusive counts when weighted scoring was skipped.
 fn required_check_counts(appraisal: &Appraisal) -> (usize, usize) {
     if !appraisal.is_required_check_failure() {
-        return (0, 0);
+        return Default::default();
     }
 
     appraisal
@@ -224,7 +225,8 @@ impl fmt::Display for IconName<'_> {
 ///
 /// Returns a `HashMap` mapping each category to a vector of metric names.
 pub fn group_metrics_by_category<'a>(metrics: &'a [Metric]) -> HashMap<MetricCategory, Vec<&'a str>> {
-    let mut metrics_by_category: HashMap<MetricCategory, Vec<&'a str>> = crate::hash_map_with_capacity(metrics.len().min(16));
+    // #[gamma::skip(expr.increment, tag = "equivalent", reason = "one extra map slot changes allocation only; grouping keys and values are unchanged")]
+    let mut metrics_by_category: HashMap<MetricCategory, Vec<&'a str>> = hash_map_with_capacity(metrics.len());
 
     for metric in metrics {
         metrics_by_category.entry(metric.category()).or_default().push(metric.name());
@@ -261,8 +263,8 @@ impl<'a> ReportContext<'a> {
 pub fn group_all_metrics_by_category<'a>(
     crate_metrics: impl IntoIterator<Item = &'a [Metric]>,
 ) -> HashMap<MetricCategory, Vec<&'static str>> {
-    let mut seen: HashSet<&'static str> = crate::hash_set_with_capacity(128);
-    let mut metrics_by_category: HashMap<MetricCategory, Vec<&'static str>> = crate::hash_map_with_capacity(16);
+    let mut seen: HashSet<&'static str> = HashSet::default();
+    let mut metrics_by_category: HashMap<MetricCategory, Vec<&'static str>> = HashMap::default();
 
     for metrics in crate_metrics {
         for metric in metrics {
@@ -277,13 +279,22 @@ pub fn group_all_metrics_by_category<'a>(
 
 /// Build per-crate metric lookup maps for O(1) access by metric name.
 pub fn build_metric_lookup_maps(crates: &[super::ReportableCrate]) -> Vec<HashMap<&str, &Metric>> {
-    crates.iter().map(|c| c.metrics.iter().map(|m| (m.name(), m)).collect()).collect()
+    crates
+        .iter()
+        .map(|c| {
+            let mut metrics = hash_map_with_capacity(c.metrics.len());
+            metrics.extend(c.metrics.iter().map(|m| (m.name(), m)));
+            metrics
+        })
+        .collect()
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use chrono::{DateTime, Utc};
+    use core::fmt::Write as _;
+
+    use jiff::Timestamp;
 
     use super::*;
     use crate::metrics::MetricDef;
@@ -347,11 +358,8 @@ mod tests {
 
     #[test]
     fn test_format_metric_value_datetime() {
-        let dt = DateTime::parse_from_rfc3339("2024-01-15T10:30:00Z").unwrap();
-        let dt_utc: DateTime<Utc> = dt.into();
-
         // All datetime values show only the date
-        let formatted = format_metric_value(&MetricValue::DateTime(dt_utc));
+        let formatted = format_metric_value(&MetricValue::DateTime("2024-01-15T10:30:00Z".parse::<Timestamp>().unwrap()));
         assert_eq!(formatted, "2024-01-15");
     }
 
@@ -477,6 +485,7 @@ mod tests {
     #[test]
     fn test_format_appraisal_details_explains_total_weighted_evaluation_failure() {
         let appraisal = Appraisal::weighted_evaluation_failure(vec![
+            ExpressionOutcome::new("Passing".into(), "Passed.".into(), ExpressionDisposition::True),
             ExpressionOutcome::new(
                 "Weighted 1".into(),
                 "Weighted policy 1".into(),
@@ -486,6 +495,11 @@ mod tests {
                 "Weighted 2".into(),
                 "Weighted policy 2".into(),
                 ExpressionDisposition::Failed("unavailable".into()),
+            ),
+            ExpressionOutcome::new(
+                "Failing".into(),
+                "Failed without an evaluation error.".into(),
+                ExpressionDisposition::False,
             ),
         ]);
 
@@ -612,8 +626,6 @@ mod tests {
 
     #[test]
     fn test_outcome_icon_name_propagates_writer_errors() {
-        use core::fmt::Write as _;
-
         let outcome = ExpressionOutcome::new(
             "Error".into(),
             "Cannot evaluate.".into(),
@@ -636,6 +648,38 @@ mod tests {
                 "the writer failed on write {budget}, so formatting must fail too"
             );
         }
+    }
+
+    #[test]
+    fn policy_failure_description_write_failure_is_returned() {
+        struct FailOnDescription {
+            reached_description: bool,
+        }
+
+        impl core::fmt::Write for FailOnDescription {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                if s.contains("The policy was not satisfied.") {
+                    self.reached_description = true;
+                    return Err(core::fmt::Error);
+                }
+                Ok(())
+            }
+        }
+
+        let outcome = ExpressionOutcome::new(
+            "Denied".into(),
+            "The policy was not satisfied.".into(),
+            ExpressionDisposition::False,
+        );
+        let mut writer = FailOnDescription {
+            reached_description: false,
+        };
+
+        assert!(write!(writer, "{}", outcome_icon_name(&outcome)).is_err());
+        assert!(
+            writer.reached_description,
+            "the injected failure must target the policy description"
+        );
     }
 
     #[test]

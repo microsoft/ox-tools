@@ -1,0 +1,7 @@
+// line comment
+/* block
+   comment */
+# hash comment
+-- dash comment
+let s = "string
+";

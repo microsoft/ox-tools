@@ -10,8 +10,8 @@
 //!
 //! Two things the tool does have no safe expression in `std`: killing a whole process subtree (a
 //! process group on Unix, a job object on Windows) and bounding what that subtree allocates (a
-//! cgroup leaf on Linux, the same job object on Windows). Neither is a case of reaching for
-//! `unsafe` to go faster — there is no safe version to prefer.
+//! cgroup leaf on Linux, the same job object on Windows, physical-footprint readings on macOS).
+//! Neither is a case of reaching for `unsafe` to go faster — there is no safe version to prefer.
 //!
 //! Concentrating those calls here is what lets every other crate in the workspace carry
 //! `#![forbid(unsafe_code)]`, which turns "we reviewed the unsafe code" into a property the
@@ -26,6 +26,8 @@
 
 #[cfg(target_os = "linux")]
 pub mod cgroup;
+#[cfg(target_os = "macos")]
+pub mod footprint;
 #[cfg(unix)]
 pub mod group;
 #[cfg(unix)]
@@ -36,6 +38,7 @@ pub mod interrupt;
 pub mod job;
 
 #[cfg(all(windows, test))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod native_faults;
 mod platform_error;
 mod situation;
@@ -48,14 +51,25 @@ pub use situation::Situation;
 #[doc(inline)]
 pub use support::support;
 
-/// Runs the deterministic concurrency models selected by the dedicated Loom test target.
-#[cfg(all(loom, unix))]
+/// Deterministic concurrency models selected by the dedicated Loom test target.
+#[cfg(loom)]
 #[doc(hidden)]
-pub fn run_loom_models() {
-    interrupt::run_loom_models();
-
+pub mod loom_models {
     #[cfg(target_os = "linux")]
-    cgroup::loom_models::run();
+    #[doc(hidden)]
+    pub use crate::cgroup::loom_models::{
+        a_reaper_claim_handed_back_can_be_taken_again, concurrent_leaf_creations_never_share_a_name, only_one_caller_ever_starts_the_reaper,
+    };
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    pub use crate::interrupt::loom_models::extracted_cgroup_writes_finish_before_descriptor_close_and_reuse;
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub use crate::interrupt::loom_models::{
+        a_spawn_window_never_leaves_an_unwatched_child, a_terminal_signal_always_has_a_reraise_owner,
+        claim_versus_sweep_never_orphans_the_claimed_group, extracted_kills_finish_before_release_reap_and_reuse,
+        only_the_final_cleanup_owner_can_take_fatal_responsibility,
+    };
 }
 
 /// There are no Unix signal-registry models on non-Unix targets.
@@ -64,6 +78,7 @@ pub fn run_loom_models() {
 pub const fn run_loom_models() {}
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod unwind_contracts {
     use core::panic::{RefUnwindSafe, UnwindSafe};
 

@@ -11,6 +11,8 @@
 # secret never lands in a layer, but anything the install *writes* with it is
 # ordinary content, and the `chmod` below would publish it world-readable. A
 # later `RUN` cannot undo that, because the earlier layer keeps them.
+# Cargo install metadata can retain registry URL userinfo; strip it before the
+# chmod makes the metadata world-readable.
 #
 # `HOME` is not set by this image and `docker build` does not set it either, so
 # `${HOME}/.netrc` would expand to `/.netrc` and leave the file root actually
@@ -20,39 +22,56 @@
 # volume over each, and an engine seeds a new volume from the image path it
 # covers; a path that does not exist seeds as root-owned 0755, which the
 # `--user` mapping cannot write, so the first cargo fetch fails with EACCES.
-# The root manifest is admitted for the MSRV, the one version `anvil-setup`
-# installs that is declared in repository source rather than pinned in
-# `versions.just`. `/opt/anvil` is the root the recipes already resolve against,
-# so the resolver reads it there with no container-specific path. The workspace
-# members it names are not admitted and are not needed: the one path that reads
-# them is workspace MSRV validation, which only
-# `anvil-tool-rustc-validate-prereqs` invokes, and nothing `anvil-setup`
-# reaches depends on it.
-#
-# It is deleted once the setup has read it, so it does not survive into the
-# finished image. The tag hashes the declared MSRV rather than the file, so an
-# unrelated dependency edit computes the same tag; a manifest left in place
-# would make that tag name two different filesystems, and a reused or published
-# image would carry a manifest that does not match any checkout.
-#
-# `rustup` was initialized with `--default-toolchain none`, so the image has no
-# default until something names one. Rustup sets it as a side effect of the
-# first `rustup toolchain install` that finds none set, which today is the
-# MSRV; that is an accident of the order `anvil-setup` reaches the install
-# recipes in, not something either side states. A checkout with a root
-# toolchain file never notices, because that file overrides the default. One
-# without has nothing else to select a compiler, so plain `cargo` in the
-# container would follow whichever toolchain the setup graph happened to
-# install first. The default is named here instead, from the same declared MSRV
-# the setup installs, while the manifest it is read from is still present.
+# The driver passes the declared root MSRV as ANVIL_ROOT_MSRV. Installing and
+# selecting it before setup preserves the repository toolchain for components
+# and the separate MSRV validation. Cargo tools install with current stable so
+# their source fallbacks are not constrained by an older workspace MSRV.
+# A copied root toolchain file remains responsible for selection when no MSRV
+# is declared. If neither declaration exists, stable is the explicit bootstrap.
 WORKDIR /opt/anvil
 COPY . ./
-RUN printf "import 'justfiles/anvil/mod.just'\n" > Justfile \
-    && just anvil-setup binstall \
-    && msrv="$(just _anvil-resolve-stable root-msrv)" \
-    && if [ "${msrv}" != "none" ]; then rustup default "${msrv}"; fi \
-    && rm -f Cargo.toml \
-    && rm -rf "${CARGO_HOME}/registry/cache" "${CARGO_HOME}/registry/src" \
+ARG ANVIL_ROOT_MSRV
+# The host Cargo configuration stays outside CARGO_HOME so recursive chmod
+# cannot hit its read-only EROFS mount. Its temporary copy is restored or
+# removed before chmod and the layer commit, keeping it out of the image.
+RUN --mount=type=secret,id=anvil_cargo_config,target=/run/secrets/anvil_cargo_config,required=false \
+    : "${ANVIL_ROOT_MSRV:?pass --build-arg ANVIL_ROOT_MSRV=<declared-rust-version>}" \
+    && rustup toolchain install stable --profile minimal \
+    && setup_toolchain="${ANVIL_ROOT_MSRV}" \
+    && if [ "${setup_toolchain}" = "none" ] \
+        && [ ! -f rust-toolchain.toml ] \
+        && [ ! -f rust-toolchain ]; then \
+        setup_toolchain=stable; \
+    fi \
+    && if [ "${setup_toolchain}" != "none" ]; then \
+        rustup toolchain install "${setup_toolchain}" --profile minimal \
+        && rustup default "${setup_toolchain}"; \
+    fi \
+    && printf "import '.anvil/anvil.just'\n" > Justfile \
+    && had_cargo_config=0 \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ -f "${CARGO_HOME}/config.toml" ]; then \
+            cp "${CARGO_HOME}/config.toml" /tmp/anvil-prior-cargo-config.toml \
+            && had_cargo_config=1; \
+        fi \
+        && cp /run/secrets/anvil_cargo_config "${CARGO_HOME}/config.toml"; \
+    fi \
+    && ANVIL_CARGO_BINSTALL="${CARGO_HOME}/bin/cargo-binstall" \
+        ANVIL_CARGO_INSTALL_TOOLCHAIN=stable just anvil-setup binstall \
+    && if [ -f /run/secrets/anvil_cargo_config ]; then \
+        if [ "${had_cargo_config}" -eq 1 ]; then \
+            cp /tmp/anvil-prior-cargo-config.toml "${CARGO_HOME}/config.toml" \
+            && rm -f /tmp/anvil-prior-cargo-config.toml; \
+        else \
+            rm -f "${CARGO_HOME}/config.toml"; \
+        fi; \
+    fi \
+    && rm -rf "${CARGO_HOME}/registry" "${CARGO_HOME}/git" "${CARGO_HOME}/.global-cache" \
     && rm -f "${CARGO_HOME}/credentials" "${CARGO_HOME}/credentials.toml" "${HOME:-/root}/.netrc" /root/.netrc \
+    && for f in "${CARGO_HOME}/.crates.toml" "${CARGO_HOME}/.crates2.json" "${CARGO_HOME}/binstall/crates-v1.json"; do \
+        if [ -f "${f}" ]; then \
+            sed -i -E 's#([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@?#[:space:]"\\]+@#\1#g' "${f}" || exit 1; \
+        fi; \
+    done \
     && mkdir -p "${CARGO_HOME}/registry" "${CARGO_HOME}/git" \
     && chmod -R a+rwX "${CARGO_HOME}" "${RUSTUP_HOME}"

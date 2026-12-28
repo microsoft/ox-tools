@@ -8,8 +8,6 @@
 //! `gamma.toml` should be a diagnostic, not a crash report, so the checks live here and are
 //! applied at both entry points rather than at the point of use.
 
-use core::time::Duration;
-
 /// The largest multiplier worth accepting.
 ///
 /// The bound exists so that scaling a baseline by it cannot overflow a `Duration`; the exact value
@@ -36,9 +34,7 @@ pub fn seconds(text: &str, value: f64) -> Result<f64, String> {
         return Err(format!("`{text}` is unreasonably large; the most is {MOST_SECONDS} seconds"));
     }
 
-    Duration::try_from_secs_f64(value)
-        .map(|_duration| value)
-        .map_err(|_cause| format!("`{text}` is too large to be a duration"))
+    Ok(value)
 }
 
 /// Checks a multiplier, bounded so that scaling a baseline by it cannot overflow a `Duration`.
@@ -128,6 +124,7 @@ pub fn size(text: &str) -> Result<u64, String> {
 /// rather than passed through: it compares false against every score, so a gate set to it would
 /// silently never fire.
 pub fn percentage(text: &str, value: f64) -> Result<f64, String> {
+    // #[gamma::skip(logical.or_remove_left, reason = "the closed finite range already excludes NaN and both infinities, so the explicit finite check is redundant")]
     if !value.is_finite() || !(0.0..=100.0).contains(&value) {
         return Err(format!("`{text}` is not a percentage between 0 and 100"));
     }
@@ -145,6 +142,7 @@ fn positive(text: &str, value: f64) -> Result<f64, String> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -214,5 +212,33 @@ mod tests {
         _ = percentage("-1", -1.0).expect_err("out of range");
         _ = percentage("0", 0.0).expect("in range");
         _ = percentage("100", 100.0).expect("in range");
+    }
+
+    #[test]
+    fn accepted_numeric_bounds_preserve_the_exact_value() {
+        for value in [0.125, 1.5, 17.25, 99.5] {
+            assert_eq!(percentage("input", value), Ok(value));
+            assert_eq!(factor("input", value), Ok(value));
+            assert_eq!(seconds("input", value), Ok(value));
+        }
+        for value in [0.0, 100.0] {
+            assert_eq!(percentage("input", value), Ok(value));
+        }
+        for (text, expected) in [("1.25", 1), ("1.75KiB", 1792), ("2.5MB", 2_621_440)] {
+            assert_eq!(size(text), Ok(expected), "{text}");
+        }
+        assert_eq!(size("!"), Err("`!` is not a number of bytes".to_owned()));
+        for value in [f64::NAN, f64::NEG_INFINITY, f64::INFINITY, -0.25, 100.25] {
+            assert_eq!(
+                percentage("input", value),
+                Err("`input` is not a percentage between 0 and 100".to_owned())
+            );
+        }
+    }
+    #[test]
+    fn survivor_zero_and_negative_sizes_keep_the_positive_number_diagnostic() {
+        for text in ["0", "0MiB", "-0.5", "-0.5KiB"] {
+            assert_eq!(size(text).unwrap_err(), format!("`{text}` must be a number greater than zero"));
+        }
     }
 }

@@ -64,6 +64,10 @@ impl Expression {
     }
 }
 
+fn serialized_field_count(has_description: bool, has_points: bool) -> usize {
+    2 + usize::from(has_description) + usize::from(has_points)
+}
+
 impl Serialize for Expression {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -71,7 +75,8 @@ impl Serialize for Expression {
     {
         use serde::ser::SerializeStruct;
 
-        let mut state = serializer.serialize_struct("Expression", 3)?;
+        let field_count = serialized_field_count(self.description.is_some(), self.points.is_some());
+        let mut state = serializer.serialize_struct("Expression", field_count)?;
         state.serialize_field("name", &*self.name)?;
         if let Some(ref desc) = self.description {
             state.serialize_field("description", &**desc)?;
@@ -80,6 +85,7 @@ impl Serialize for Expression {
         if let Some(points) = self.points {
             state.serialize_field("points", &points)?;
         }
+
         state.end()
     }
 }
@@ -133,8 +139,188 @@ impl Expression {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
+
+    type Shape = (&'static str, usize, Vec<&'static str>);
+
+    struct ShapeSerializer;
+
+    struct ShapeFields {
+        name: &'static str,
+        declared: usize,
+        keys: Vec<&'static str>,
+    }
+
+    impl serde::ser::SerializeStruct for ShapeFields {
+        type Ok = Shape;
+        type Error = serde_json::Error;
+
+        fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, _value: &T) -> Result<(), Self::Error> {
+            self.keys.push(key);
+            Ok(())
+        }
+
+        fn end(self) -> Result<Self::Ok, Self::Error> {
+            Ok((self.name, self.declared, self.keys))
+        }
+    }
+
+    macro_rules! reject_shapes {
+        ($($method:ident($($arg:ident: $ty:ty),*)),* $(,)?) => {
+            $(
+                fn $method(self, $($arg: $ty),*) -> Result<Self::Ok, Self::Error> {
+                    Err(serde::ser::Error::custom("expected a struct"))
+                }
+            )*
+        };
+    }
+
+    impl Serializer for ShapeSerializer {
+        type Ok = Shape;
+        type Error = serde_json::Error;
+        type SerializeSeq = serde::ser::Impossible<Shape, Self::Error>;
+        type SerializeTuple = serde::ser::Impossible<Shape, Self::Error>;
+        type SerializeTupleStruct = serde::ser::Impossible<Shape, Self::Error>;
+        type SerializeTupleVariant = serde::ser::Impossible<Shape, Self::Error>;
+        type SerializeMap = serde::ser::Impossible<Shape, Self::Error>;
+        type SerializeStruct = ShapeFields;
+        type SerializeStructVariant = serde::ser::Impossible<Shape, Self::Error>;
+
+        reject_shapes!(
+            serialize_bool(_value: bool),
+            serialize_i8(_value: i8),
+            serialize_i16(_value: i16),
+            serialize_i32(_value: i32),
+            serialize_i64(_value: i64),
+            serialize_u8(_value: u8),
+            serialize_u16(_value: u16),
+            serialize_u32(_value: u32),
+            serialize_u64(_value: u64),
+            serialize_f32(_value: f32),
+            serialize_f64(_value: f64),
+            serialize_char(_value: char),
+            serialize_str(_value: &str),
+            serialize_bytes(_value: &[u8]),
+            serialize_none(),
+            serialize_unit(),
+            serialize_unit_struct(_name: &'static str),
+            serialize_unit_variant(_name: &'static str, _index: u32, _variant: &'static str),
+        );
+
+        fn serialize_some<T: ?Sized + Serialize>(self, _value: &T) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _name: &'static str, _value: &T) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_newtype_variant<T: ?Sized + Serialize>(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            _value: &T,
+        ) -> Result<Self::Ok, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_tuple(self, _len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> Result<Self::SerializeTupleStruct, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_tuple_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+
+        fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, Self::Error> {
+            Ok(ShapeFields {
+                name,
+                declared: len,
+                keys: Vec::new(),
+            })
+        }
+
+        fn serialize_struct_variant(
+            self,
+            _name: &'static str,
+            _index: u32,
+            _variant: &'static str,
+            _len: usize,
+        ) -> Result<Self::SerializeStructVariant, Self::Error> {
+            Err(serde::ser::Error::custom("expected a struct"))
+        }
+    }
+
+    #[test]
+    fn serialization_declares_the_exact_struct_shape_for_every_optional_field_combination() {
+        for description in [None, Some("a description")] {
+            for points in [None, Some(0), Some(7)] {
+                let expression = Expression::new("check", description, "true", points).unwrap();
+                let (name, declared, keys) = expression.serialize(ShapeSerializer).unwrap();
+                let mut expected = vec!["name"];
+                if description.is_some() {
+                    expected.push("description");
+                }
+                expected.push("expression");
+                if points.is_some() {
+                    expected.push("points");
+                }
+                assert_eq!(name, "Expression");
+                assert_eq!(declared, expected.len());
+                assert_eq!(keys, expected);
+                let bytes = rmp_serde::to_vec_named(&expression).unwrap();
+                let decoded: Expression = rmp_serde::from_slice(&bytes).unwrap();
+                assert_eq!(decoded.name(), "check");
+                assert_eq!(decoded.description(), description);
+                assert_eq!(decoded.points(), points);
+                assert_eq!(decoded.expression(), "true");
+            }
+        }
+    }
+
+    struct FailAfter {
+        budget: usize,
+        writes: usize,
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl io::Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.writes >= self.budget {
+                return Err(io::Error::other("injected serialization failure"));
+            }
+            self.writes += 1;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "compiles CEL programs, which is prohibitively slow under Miri")]
@@ -206,6 +392,47 @@ mod tests {
         assert_eq!(json["expression"], "x > 5");
         assert!(!json.as_object().unwrap().contains_key("description"));
         assert_eq!(json.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn serialized_field_count_matches_each_optional_field_combination() {
+        assert_eq!(serialized_field_count(false, false), 2);
+        assert_eq!(serialized_field_count(true, false), 3);
+        assert_eq!(serialized_field_count(false, true), 3);
+        assert_eq!(serialized_field_count(true, true), 4);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "compiles CEL programs, which is prohibitively slow under Miri")]
+    fn serialization_reports_every_writer_failure_without_panicking() {
+        let expr = Expression::new("test", Some("description"), "x > 5", Some(7)).unwrap();
+        let mut counter = FailAfter {
+            budget: usize::MAX,
+            writes: 0,
+        };
+        serde_json::to_writer(&mut counter, &expr).expect("an unlimited writer must serialize");
+
+        for budget in 0..counter.writes {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                serde_json::to_writer(&mut FailAfter { budget, writes: 0 }, &expr)
+            }));
+            assert!(result.is_ok(), "serialization panicked for writer budget {budget}");
+            assert!(
+                result.expect("checked above").is_err(),
+                "writer budget {budget} must produce an error"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "compiles CEL programs, which is prohibitively slow under Miri")]
+    fn serialization_uses_the_points_field_name() {
+        let expr = Expression::new("test", None, "x > 5", Some(7)).unwrap();
+        let json = serde_json::to_value(&expr).unwrap();
+
+        assert_eq!(json["points"], 7);
+        assert!(json.get("").is_none());
+        assert!(json.get("xyzzy").is_none());
     }
 
     #[test]

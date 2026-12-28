@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use chrono::NaiveDate;
+use jiff::civil::Date;
 
-use super::{VersionId, define_rows, define_table};
+use super::{VersionId, decode_epoch_day, define_rows, define_table};
 
 define_rows! {
     VersionDownloadRow {
@@ -13,19 +13,20 @@ define_rows! {
         ///
         /// This is by far the largest table (on the order of `10^8` rows) and a full scan of it
         /// rejects nearly every row, so the day count is left encoded rather than converted to a
-        /// [`NaiveDate`] while reading. The conversion runs a proleptic-calendar computation that
+        /// [`Date`] while reading. The conversion runs a proleptic-calendar computation that
         /// is wasted on a row that is about to be discarded, so callers filter on this raw count
-        /// and call [`VersionDownloadRow::date_naive`] only for the rows they keep.
+        /// and call [`VersionDownloadRow::date`] only for the rows they keep.
         pub date: u64,
     }
 }
 
 impl VersionDownloadRow {
     /// Converts the row's raw day count into a calendar date.
+    ///
+    /// Returns `None` when cached data contains a day count the table writer cannot produce.
     #[must_use]
-    pub fn date_naive(&self) -> NaiveDate {
-        let days = i32::try_from(self.date).unwrap_or(0);
-        NaiveDate::from_epoch_days(days).unwrap_or_default()
+    pub fn date(&self) -> Option<Date> {
+        decode_epoch_day(self.date)
     }
 }
 
@@ -49,7 +50,6 @@ define_table! {
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::super::{RowReader, RowWriter, Table};
@@ -74,6 +74,19 @@ mod tests {
 
         assert_eq!(row.version_id, VersionId(123));
         assert_eq!(row.downloads, 4567);
-        assert_eq!(row.date_naive(), NaiveDate::from_ymd_opt(2024, 7, 8).expect("valid date literal"));
+        assert_eq!(row.date(), Some(Date::constant(2024, 7, 8)));
+    }
+
+    #[test]
+    fn out_of_range_day_counts_are_rejected() {
+        for date in [u64::MAX, i32::MAX as u64] {
+            let row = VersionDownloadRow {
+                version_id: VersionId(1),
+                downloads: 2,
+                date,
+            };
+
+            assert_eq!(row.date(), None, "day count {date} cannot be emitted by the table writer");
+        }
     }
 }

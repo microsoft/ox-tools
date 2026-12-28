@@ -72,11 +72,11 @@ impl FromStr for CrateRef {
 
 impl Display for CrateRef {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "{}", self.name())?;
         if let Some(version) = self.version() {
-            write!(f, "@{version}")?;
+            write!(f, "{}@{version}", self.name())
+        } else {
+            f.write_str(self.name())
         }
-        Ok(())
     }
 }
 

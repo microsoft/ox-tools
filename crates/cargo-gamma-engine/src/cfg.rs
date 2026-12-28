@@ -3,28 +3,51 @@
 
 //! The configuration predicates that hold for one build, and what they say about an attribute.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use syn::punctuated::Punctuated;
 use syn::{Attribute, Expr, Lit, Meta, Token};
 
 use crate::HashSet;
 
+/// Returns the attributes written on an expression, shared by discovery and collection.
+#[doc(hidden)]
+#[must_use]
+pub fn expression_attributes(expression: &Expr) -> &[Attribute] {
+    macro_rules! attrs_of {
+        ($($variant:ident),+ $(,)?) => {
+            match expression {
+                $(Expr::$variant(node) => &node.attrs,)+
+                _ => &[],
+            }
+        };
+    }
+
+    attrs_of!(
+        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue, Field, ForLoop, Group, If, Index, Infer,
+        Let, Lit, Loop, Macro, Match, MethodCall, Paren, Path, Range, RawAddr, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple,
+        Unary, Unsafe, While, Yield,
+    )
+}
+
 /// The configuration predicates that hold for a build.
 ///
 /// Construct one with [`CfgSet::parse`] from captured `rustc` output or
 /// [`CfgSet::unconditional`] for a context where nothing should be stripped.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CfgSet {
     /// Bare names, such as `unix` or a `--cfg loom` the build passes.
-    names: HashSet<String>,
+    names: Arc<HashSet<String>>,
 
     /// Key/value pairs, such as `target_arch="x86_64"` or `feature="std"`.
-    pairs: HashSet<(String, String)>,
+    pairs: Arc<HashSet<(String, String)>>,
 
     /// Names that are in force under a condition this cannot evaluate.
     ///
     /// Answering one of these either way would settle a predicate on a guess, so they are
     /// unanswerable and the code they gate stays mutable.
-    undecided: HashSet<String>,
+    undecided: Arc<HashSet<String>>,
 
     /// Whether predicates are checked at all.
     ///
@@ -80,10 +103,10 @@ impl CfgSet {
                 // undecided either, so the lookup would answer `No` to something the compiler
                 // says is true and take the code it gates out of the population.
                 if !key.is_empty() && !quoted.is_empty() {
-                    let _added = set.pairs.insert((key.to_owned(), quoted.trim_matches('"').to_owned()));
+                    let _added = Arc::make_mut(&mut set.pairs).insert((key.to_owned(), quoted.trim_matches('"').to_owned()));
                 }
             } else {
-                let _added = set.names.insert(line.to_owned());
+                let _added = Arc::make_mut(&mut set.names).insert(line.to_owned());
             }
         }
 
@@ -96,7 +119,7 @@ impl CfgSet {
     #[must_use]
     pub fn with_features(mut self, features: impl IntoIterator<Item = String>) -> Self {
         for feature in features {
-            let _added = self.pairs.insert(("feature".to_owned(), feature));
+            let _added = Arc::make_mut(&mut self.pairs).insert(("feature".to_owned(), feature));
         }
 
         self
@@ -111,7 +134,7 @@ impl CfgSet {
     #[must_use]
     pub fn with_undecided(mut self, names: impl IntoIterator<Item = String>) -> Self {
         for name in names {
-            let _added = self.undecided.insert(name);
+            let _added = Arc::make_mut(&mut self.undecided).insert(name);
         }
 
         self
@@ -137,7 +160,7 @@ impl CfgSet {
     /// ```
     #[must_use]
     pub fn with_test(mut self) -> Self {
-        let _added = self.names.insert("test".to_owned());
+        let _added = Arc::make_mut(&mut self.names).insert("test".to_owned());
 
         self
     }
@@ -149,7 +172,111 @@ impl CfgSet {
     /// might have appeared would be the same unsupported guess this module avoids elsewhere.
     #[must_use]
     pub fn holds_for(&self, attrs: &[Attribute]) -> bool {
+        if
+        // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "Without cfg or cfg_attr, effective metadata has no cfg predicates and holds_effective still returns true.")]
+        !attrs.iter().any(|attribute| configuration_meta(&attribute.meta)) {
+            return true;
+        }
         self.holds_effective(&self.effective(attrs))
+    }
+
+    /// Returns whether any represented context does not prove a definition absent, including test-only definitions.
+    pub(crate) fn may_be_present(&self, attrs: &[Attribute]) -> bool {
+        self.present_in(attrs, false)
+            || (
+                // #[gamma::skip(logical.and_remove_left, tag = "performance-only", reason = "Outside a test build, decide ignores its test argument, so the right-hand presence check repeats the same answer as the left-hand check.")]
+                self.is_test_build() && self.present_in(attrs, true)
+            )
+    }
+
+    fn present_in(&self, attrs: &[Attribute], test: bool) -> bool {
+        let mut pending = attrs.iter().map(|attribute| Cow::Borrowed(&attribute.meta)).collect::<Vec<_>>();
+        while let Some(attribute) = pending.pop() {
+            if let Some(predicate) = cfg_predicate(&attribute) {
+                if self.decide(&predicate, test) == Verdict::No {
+                    return false;
+                }
+            } else if let Some((condition, nested)) = cfg_attr(&attribute)
+                && self.decide(&condition, test) == Verdict::Yes
+            {
+                pending.extend(nested.into_iter().map(Cow::Owned));
+            }
+        }
+        true
+    }
+
+    /// Returns whether attributes keep an item in every represented compilation context.
+    ///
+    /// Unlike `holds_for`, uncertainty cannot establish a required match fallback.
+    ///
+    /// ```rust
+    /// use cargo_gamma_engine::cfg::CfgSet;
+    /// use syn::parse_quote;
+    ///
+    /// let cfg = CfgSet::parse("unix\n");
+    /// assert!(cfg.guaranteed_for(&[parse_quote!(#[cfg(unix)])]));
+    /// assert!(!cfg.guaranteed_for(&[parse_quote!(#[cfg(windows)])]));
+    /// ```
+    #[must_use]
+    pub fn guaranteed_for(&self, attrs: &[Attribute]) -> bool {
+        let mut pending =
+        // #[gamma::skip(iter.remove_filter, tag = "performance-only", reason = "The worklist independently ignores every entry whose path is neither cfg nor cfg_attr.")]
+        attrs
+            .iter()
+            .filter(|attribute| configuration_meta(&attribute.meta))
+            .map(|attribute| Cow::Borrowed(&attribute.meta))
+            .collect::<Vec<_>>();
+        while let Some(attribute) = pending.pop() {
+            if attribute.path().is_ident("cfg") {
+                if cfg_predicate(&attribute).is_none_or(|predicate| self.verdict(&predicate) != Verdict::Yes) {
+                    return false;
+                }
+            } else if attribute.path().is_ident("cfg_attr") {
+                let Some((condition, nested)) = cfg_attr(&attribute) else {
+                    return false;
+                };
+                match self.verdict(&condition) {
+                    Verdict::Yes | Verdict::Unknown => pending.extend(nested.into_iter().map(Cow::Owned)),
+                    Verdict::No => {}
+                }
+            }
+        }
+        true
+    }
+
+    /// Returns whether an item is present whenever another item's identical cfg restrictions hold.
+    ///
+    /// `attrs` are the candidate item's attributes. `required` are the reference item's
+    /// attributes, whose restrictions the caller already requires to hold. Identical `cfg` and
+    /// `cfg_attr` attributes in both slices need no additional proof; every remaining restriction
+    /// on the candidate must hold in every represented context.
+    ///
+    /// ```rust
+    /// use cargo_gamma_engine::cfg::CfgSet;
+    /// use syn::{Attribute, parse_quote};
+    ///
+    /// let cfg = CfgSet::parse("");
+    /// let shared: Attribute = parse_quote!(#[cfg(feature = "optional")]);
+    /// assert!(!cfg.guaranteed_for(&[shared.clone()]));
+    /// assert!(cfg.guaranteed_when(&[shared.clone()], &[shared]));
+    /// ```
+    #[must_use]
+    pub fn guaranteed_when(&self, attrs: &[Attribute], required: &[Attribute]) -> bool {
+        if
+        // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "Without cfg or cfg_attr, remaining is empty and guaranteed_for still returns true.")]
+        !attrs.iter().any(|attribute| configuration_meta(&attribute.meta)) {
+            return true;
+        }
+        let remaining = (
+            // Only this configuration prefilter is redundant; shared restrictions below affect the verdict.
+            attrs // #[gamma::skip(iter.remove_filter, tag = "performance-only", reason = "guaranteed_for independently filters ordinary attributes before its proof loop.")]
+                .iter()
+                .filter(|attribute| configuration_meta(&attribute.meta))
+        )
+        .filter(|attribute| !required.iter().any(|required| required.meta == attribute.meta))
+        .cloned()
+        .collect::<Vec<_>>();
+        self.guaranteed_for(&remaining)
     }
 
     /// Returns whether effective attributes confine an item to test code.
@@ -160,6 +287,11 @@ impl CfgSet {
     #[doc(hidden)]
     #[must_use]
     pub fn test_gated(&self, attrs: &[Attribute]) -> bool {
+        if
+        // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "Without cfg_attr, effective metadata is unchanged and test_gated_effective reduces to the same is_test_meta check.")]
+        !attrs.iter().any(|attribute| attribute.path().is_ident("cfg_attr")) {
+            return attrs.iter().any(|attribute| is_test_meta(&attribute.meta));
+        }
         self.test_gated_effective(attrs, &self.effective(attrs))
     }
 
@@ -167,18 +299,22 @@ impl CfgSet {
     /// is behind a configuration predicate that does not hold for this build.
     ///
     /// Every call site that asks this asks both [`Self::test_gated`] and [`Self::holds_for`]
-    /// together, and each independently expands `cfg_attr` metadata — cloning every attribute and
-    /// shifting a vector — to answer its one question. This shares that expansion between both.
+    /// together. This shares their `cfg_attr` expansion and borrows ordinary metadata.
     #[doc(hidden)]
     #[must_use]
     pub fn skip_gate(&self, attrs: &[Attribute]) -> bool {
+        if
+        // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "Without cfg or cfg_attr, holds_effective is true and test_gated_effective reduces to is_test_attribute.")]
+        !attrs.iter().any(|attribute| configuration_meta(&attribute.meta)) {
+            return attrs.iter().any(|attribute| is_test_attribute(&attribute.meta));
+        }
         let effective = self.effective(attrs);
 
         self.test_gated_effective(attrs, &effective) || !self.holds_effective(&effective)
     }
 
     /// The [`Self::holds_for`] answer, given an already-expanded attribute list.
-    fn holds_effective(&self, effective: &[Meta]) -> bool {
+    fn holds_effective(&self, effective: &[Cow<'_, Meta>]) -> bool {
         // #[gamma::skip(cond.always_false, reason = "`decide` also returns `Unknown` whenever enforcement is off, so this is only an early return and removing it cannot change an answer")]
         if !self.enforced {
             return true;
@@ -192,8 +328,8 @@ impl CfgSet {
     }
 
     /// The [`Self::test_gated`] answer, given an already-expanded attribute list.
-    fn test_gated_effective(&self, attrs: &[Attribute], effective: &[Meta]) -> bool {
-        effective.iter().any(is_test_meta)
+    fn test_gated_effective(&self, attrs: &[Attribute], effective: &[Cow<'_, Meta>]) -> bool {
+        effective.iter().any(|attribute| is_test_meta(attribute))
             || attrs.iter().any(|attribute| {
                 cfg_attr(&attribute.meta)
                     .is_some_and(|(condition, nested)| self.decide(&condition, true) == Verdict::Yes && nested.iter().any(is_test_meta))
@@ -246,14 +382,14 @@ impl CfgSet {
     ///
     /// The worklist rather than recursion matters for nested `cfg_attr`s: source is input, and
     /// the expansion must not add another unbounded walk beside the parser's nesting guard.
-    fn effective(&self, attrs: &[Attribute]) -> Vec<Meta> {
-        let mut pending: Vec<Meta> = attrs.iter().rev().map(|attribute| attribute.meta.clone()).collect();
+    fn effective<'a>(&self, attrs: &'a [Attribute]) -> Vec<Cow<'a, Meta>> {
+        let mut pending: Vec<_> = attrs.iter().rev().map(|attribute| Cow::Borrowed(&attribute.meta)).collect();
         let mut effective = Vec::with_capacity(attrs.len());
 
         while let Some(attribute) = pending.pop() {
             if let Some((condition, nested)) = cfg_attr(&attribute) {
                 if self.verdict(&condition) == Verdict::Yes {
-                    pending.extend(nested.into_iter().rev());
+                    pending.extend(nested.into_iter().rev().map(Cow::Owned));
                 }
             } else {
                 effective.push(attribute);
@@ -353,7 +489,7 @@ impl CfgSet {
         };
 
         // `version(..)`, and whatever the language adds next, is not modelled here, and an
-        // unmodelled predicate must not remove code from the population.
+        // unmodeled predicate must not remove code from the population.
         if !matches!(name.as_str(), "all" | "any" | "not") {
             return Verdict::Unknown;
         }
@@ -373,7 +509,7 @@ impl CfgSet {
             "any" => combine(&mut answers, Verdict::Yes, Verdict::No),
 
             // `not` takes exactly one predicate. Anything else is malformed, and a malformed
-            // predicate is as unanswerable as an unmodelled one.
+            // predicate is as unanswerable as an unmodeled one.
             // #[gamma::skip(iter.first_to_last, reason = "this branch accepts exactly one operand, for which `first` and `last` are the same; with any other length the guard rejects it")]
             _ => match inner.first() {
                 Some(only) if inner.len() == 1 => self.decide(only, test).negated(),
@@ -439,9 +575,19 @@ fn is_test_meta(attribute: &Meta) -> bool {
 /// `cfg(test)` controls whether a separately declared module file is test scaffolding.
 #[must_use]
 pub fn test_gated_for(cfg: &CfgSet, attrs: &[Attribute]) -> bool {
+    if
+    // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "Without cfg or cfg_attr, every effective attribute lacks a cfg predicate and the final any still returns false.")]
+    !attrs.iter().any(|attribute| configuration_meta(&attribute.meta)) {
+        return false;
+    }
     cfg.effective(attrs)
         .iter()
         .any(|attribute| cfg_predicate(attribute).is_some_and(|predicate| is_test_only(&predicate)))
+}
+
+// #[gamma::skip(fn_value.bool_true, tag = "performance-only", reason = "This predicate only prefilters metadata; every consumer independently checks exact cfg and cfg_attr paths.")]
+fn configuration_meta(meta: &Meta) -> bool {
+    meta.path().is_ident("cfg") || meta.path().is_ident("cfg_attr")
 }
 
 /// Returns whether a predicate can only hold in a unit-test target.
@@ -517,12 +663,159 @@ fn combine(answers: &mut dyn Iterator<Item = Verdict>, settles: Verdict, otherwi
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_attributes_preserve_configuration_and_module_test_gates() {
+        let cfg = CfgSet::parse("unix").with_test();
+        assert!(!cfg.holds_for(&attribute("#[doc = \"ordinary\"] #[cfg(windows)]")));
+        assert!(test_gated_for(&cfg, &attribute("#[doc = \"ordinary\"] #[cfg(test)]")));
+        assert!(cfg.test_gated(&attribute("#[doc = \"ordinary\"] #[cfg_attr(unix, test)]")));
+    }
+
+    #[test]
+    fn conditional_unit_test_attributes_are_detected_among_ordinary_attributes() {
+        let cfg = CfgSet::parse("unix").with_test();
+        let attrs = attribute("#[doc = \"ordinary\"] #[cfg_attr(test, test)]");
+        assert!(cfg.test_gated(&attrs));
+        assert!(cfg.skip_gate(&attrs));
+        assert!(!cfg.holds_for(&attribute("#[doc = \"ordinary\"] #[cfg_attr(unix, cfg(windows))]")));
+    }
+
+    #[test]
+    fn ordinary_attribute_lists_are_not_cfg_attr_expansions() {
+        let attrs = attribute("#[allow(dead_code, test)] #[cfg(unix)]");
+        let cfg = CfgSet::parse("unix\ndead_code");
+        assert!(cfg_attr(&attrs[0].meta).is_none());
+        assert!(cfg.holds_for(&attrs));
+        assert!(!cfg.test_gated(&attrs));
+        assert!(!cfg.skip_gate(&attrs));
+    }
+
+    #[test]
+    fn guaranteed_presence_requires_every_compilation_context() {
+        let ordinary = CfgSet::parse("unix");
+        let testing = ordinary.clone().with_test();
+        for (text, ordinary_expected, testing_expected) in [
+            ("", true, true),
+            ("#[cfg(unix)]", true, true),
+            ("#[cfg(windows)]", false, false),
+            ("#[cfg(not(test))]", true, false),
+            ("#[cfg(test)]", false, false),
+            ("#[cfg(version(\"1.95\"))]", false, false),
+            ("#[cfg_attr(windows, cfg(windows))]", true, true),
+            ("#[cfg_attr(unix, cfg(unix))]", true, true),
+            ("#[cfg_attr(version(\"1.95\"), cfg(unix))]", true, true),
+            ("#[cfg_attr(version(\"1.95\"), cfg(windows))]", false, false),
+            ("#[cfg_attr(unix, cfg_attr(unix, cfg(not(test))))]", true, false),
+            ("#[cfg_attr(version(\"1.95\"), doc = \"explanation\")]", true, true),
+            ("#[cfg_attr()]", false, false),
+        ] {
+            let attrs = attribute(text);
+            assert_eq!(ordinary.guaranteed_for(&attrs), ordinary_expected, "{text}");
+            assert_eq!(testing.guaranteed_for(&attrs), testing_expected, "{text}");
+        }
+        assert!(testing.guaranteed_when(&attribute("#[cfg(not(test))]"), &attribute("#[cfg(not(test))]")));
+        assert!(testing.guaranteed_when(&attribute("#[cfg(version(\"1.95\"))]"), &attribute("#[cfg(version(\"1.95\"))]")));
+        assert!(!testing.guaranteed_when(&attribute("#[cfg(not(test))]"), &attribute("#[cfg(unix)]")));
+    }
+
+    #[test]
+    fn possible_presence_includes_the_ordinary_library_context() {
+        let ordinary = CfgSet::parse("unix");
+        let testing = ordinary.clone().with_test();
+        for (text, ordinary_expected, testing_expected) in [
+            ("#[cfg(not(test))]", true, true),
+            ("#[cfg(test)]", false, true),
+            ("#[cfg(test)] #[cfg(not(test))]", false, false),
+            ("#[cfg_attr(test, cfg(windows))]", true, true),
+        ] {
+            let attrs = attribute(text);
+            assert_eq!(ordinary.may_be_present(&attrs), ordinary_expected, "ordinary: {text}");
+            assert_eq!(testing.may_be_present(&attrs), testing_expected, "testing: {text}");
+        }
+    }
+
+    #[test]
+    fn guaranteed_when_exempts_only_identical_shared_restrictions() {
+        let cfg = CfgSet::parse("unix");
+        for (candidate, required, expected) in [
+            ("#[cfg_attr(unix, cfg(windows))]", "#[cfg_attr(unix, cfg(windows))]", true),
+            ("#[cfg_attr(unix, cfg(windows))]", "#[cfg_attr(windows, cfg(windows))]", false),
+            (
+                "#[cfg_attr(unix, cfg(windows))] #[cfg(windows)]",
+                "#[cfg_attr(unix, cfg(windows))]",
+                false,
+            ),
+            (
+                "#[cfg_attr(unix, cfg(windows))] #[cfg(unix)]",
+                "#[cfg_attr(unix, cfg(windows))]",
+                true,
+            ),
+            (
+                "#[cfg_attr(version(\"1.95\"), cfg(windows))]",
+                "#[cfg_attr(version(\"1.95\"), cfg(windows))]",
+                true,
+            ),
+            ("#[doc = \"shared\"] #[cfg(windows)]", "#[doc = \"shared\"]", false),
+            ("#[doc = \"shared\"] #[cfg(unix)]", "#[doc = \"shared\"]", true),
+        ] {
+            assert_eq!(
+                cfg.guaranteed_when(&attribute(candidate), &attribute(required)),
+                expected,
+                "{candidate}; required={required}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_build_test_predicates_use_declared_cfg_not_hypothetical_unit_target() {
+        let predicate: Meta = syn::parse_quote!(test);
+        let ordinary = CfgSet::parse("unix");
+        assert_eq!(ordinary.decide(&predicate, true), Verdict::No);
+        assert_eq!(ordinary.decide(&predicate, false), Verdict::No);
+        let testing = ordinary.with_test();
+        assert_eq!(testing.decide(&predicate, true), Verdict::Yes);
+        assert_eq!(testing.decide(&predicate, false), Verdict::No);
+        assert_eq!(testing.decide(&syn::parse_quote!(unix), false), Verdict::Yes);
+    }
+
+    #[test]
+    fn malformed_cfg_attrs_and_printed_pairs_are_not_invented() {
+        let set = CfgSet::parse("=\"value\"\nvalid=\"\"\nnonsense=\n");
+        assert_eq!(set.pairs.len(), 1);
+        assert!(set.pairs.contains(&("valid".to_owned(), String::new())));
+        assert!(CfgSet::parse("test").holds_str("test"));
+        assert!(!CfgSet::parse("").holds_str("test"));
+        for meta in [syn::parse_quote!(cfg_attr()), syn::parse_quote!(cfg_attr(unix, =))] {
+            assert!(cfg_attr(&meta).is_none(), "{meta:?}");
+        }
+    }
 
     fn set() -> CfgSet {
         CfgSet::parse("unix\ntarget_arch=\"x86_64\"\ntarget_os=\"linux\"\npanic=\"unwind\"\n")
             .with_features(["std".to_owned(), "serde".to_owned()])
+    }
+
+    #[test]
+    fn cfg_clones_share_package_evidence_but_builder_changes_are_isolated() {
+        let original = set();
+        let clone = original.clone();
+        assert!(Arc::ptr_eq(&original.names, &clone.names));
+        assert!(Arc::ptr_eq(&original.pairs, &clone.pairs));
+        assert!(Arc::ptr_eq(&original.undecided, &clone.undecided));
+        let changed = clone
+            .with_test()
+            .with_features(["extra".to_owned()])
+            .with_undecided(["unknown".to_owned()]);
+        assert!(!original.is_test_build());
+        assert!(changed.is_test_build());
+        assert!(!original.holds_str("feature = \"extra\""));
+        assert!(changed.holds_str("feature = \"extra\""));
+        assert_eq!(original.decide_str("unknown"), Verdict::No);
+        assert_eq!(changed.decide_str("unknown"), Verdict::Unknown);
     }
 
     fn attribute(text: &str) -> Vec<Attribute> {
@@ -861,6 +1154,8 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["first", "second", "third", "fourth", "fifth"]);
+        assert!(matches!(effective[0], Cow::Borrowed(_)));
+        assert!(matches!(effective[1], Cow::Owned(_)));
     }
 
     /// `skip_gate` shares one `cfg_attr` expansion between the two questions callers otherwise ask
@@ -952,7 +1247,7 @@ mod tests {
         "windows",                   // a name that is off
         "target_arch = \"x86_64\"",  // a pair that holds
         "target_arch = \"aarch64\"", // a pair that does not
-        "version(\"1.80\")",         // unmodelled, and so unanswerable
+        "version(\"1.80\")",         // unmodeled, and so unanswerable
         "all()",                     // vacuously true, and the identity of `all`
     ];
 

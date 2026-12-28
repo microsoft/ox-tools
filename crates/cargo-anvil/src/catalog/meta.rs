@@ -16,7 +16,7 @@ pub struct CliMeta {
     ///
     /// Used solely to strip the leading word cargo injects (`cargo myforge`
     /// → argv `myforge …`), to render `--help`, and as the `tool` identity
-    /// recorded in `.anvil.lock` for the single-tool guard.
+    /// recorded in `.anvil/manifest.toml` for the single-tool guard.
     pub subcommand: String,
     /// Binary name shown in help. Defaults to `cargo-{subcommand}`.
     pub bin_name: String,
@@ -39,5 +39,24 @@ impl CliMeta {
             about: String::new(),
             version: "0.0.0".to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_derives_the_complete_default_identity() {
+        assert_eq!(
+            CliMeta::new("forge"),
+            CliMeta {
+                subcommand: "forge".to_owned(),
+                bin_name: "cargo-forge".to_owned(),
+                about: String::new(),
+                version: "0.0.0".to_owned(),
+            }
+        );
     }
 }

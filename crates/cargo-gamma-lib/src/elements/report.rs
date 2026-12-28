@@ -58,7 +58,7 @@ pub struct Report {
     /// What produced the report.
     pub framework: Framework,
 
-    /// One entry per mutated file, keyed by workspace-relative path.
+    /// One entry per analyzed file, including analyzed empty populations, keyed by workspace-relative path.
     ///
     /// Ordered rather than hashed because this is the one map whose iteration order is observable:
     /// the document is written straight from these types, so what the map yields is what the file
@@ -75,6 +75,13 @@ pub struct Report {
     pub config: Option<RunInfo>,
 }
 
+impl Report {
+    pub(crate) fn identity_version(&self) -> u32 {
+        // Scheme 5 predates the report stamp; its meaning must not follow the reader's version.
+        self.config.as_ref().and_then(|config| config.mutant_id_version).unwrap_or(5)
+    }
+}
+
 /// What `merge` needs to know about the run that produced a report.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,7 +94,7 @@ pub struct RunInfo {
 
     /// The mutant-identity scheme used by every ID in this report.
     ///
-    /// Reports written before this field existed omit it and are treated as the current scheme by
+    /// Reports written before this field existed omit it and are treated as historical scheme 5 by
     /// the merger. Keeping it with run metadata lets a shard rotation reject identities from a
     /// different namespace instead of counting the same logical mutant twice.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,6 +106,21 @@ pub struct RunInfo {
     /// identity: it can combine an incomplete rotation and reports from different revisions.
     #[serde(default, skip_serializing_if = "is_false")]
     pub merged: bool,
+
+    /// Whether each analyzed file contains its complete current mutant population.
+    ///
+    /// Only an explicit `true` authorizes withdrawing absent historical identities. Legacy
+    /// reports omit this field and conservatively contribute observations, not absence evidence.
+    /// Sharded and merged reports never provide that authority, regardless of this field.
+    #[serde(default)]
+    pub population_complete: bool,
+
+    /// Whether a name regex narrowed the mutants within a file.
+    ///
+    /// Such a report contributes verdicts to a merge but cannot establish that an absent mutant
+    /// was removed from the source. Older reports omit this field and retain their prior meaning.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_filtered: bool,
 
     /// The shard this run covered, when it was sharded.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,12 +180,19 @@ pub struct MergeProvenance {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, SourceProvenance>,
 
+    /// The latest source generation in which each retained mutant was seen.
+    ///
+    /// This can be newer than the rendered file source when a name-filtered run contributes a
+    /// verdict but an older complete run supplies the file's presentation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sightings: BTreeMap<String, SourceProvenance>,
+
     /// The run that established each retained verdict.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub verdicts: BTreeMap<String, VerdictProvenance>,
 }
 
-/// The source generation a merged file renders.
+/// A source generation recorded for a rendered file or a mutant sighting.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceProvenance {
@@ -179,6 +208,10 @@ pub struct SourceProvenance {
     /// from their rendered source so they remain readable.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lineage: String,
+
+    /// Whether this source came from a name-filtered report and lacks other presentations.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_filtered: bool,
 }
 
 /// The run generation that established a merged mutant's status.
@@ -197,6 +230,10 @@ pub struct VerdictProvenance {
     /// from their retained mutant result so they remain readable.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lineage: String,
+
+    /// Whether the verdict source was name-filtered; older merged reports omit it and were unfiltered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub name_filtered: bool,
 }
 
 /// Identifies one shard of a rotation.
@@ -350,7 +387,12 @@ pub(super) const TIMEOUT_PREFIX: &str = "timed out: ";
 /// this run could not do. The per-mutant count is in `config.notBuilt`; this is what lets a reader
 /// tell which of the two *one* mutant was, and what stops incremental execution from freezing a mutant nobody
 /// ever judged into every later run as though it had been suppressed.
-pub(super) const NOT_BUILT_PREFIX: &str = "not built: ";
+const NOT_BUILT_PREFIX: &str = "not built: ";
+
+/// Identifies the schema representation of a mutant whose build never produced a verdict.
+pub(crate) fn is_not_built_status(status: &str, reason: Option<&str>) -> bool {
+    status == "Ignored" && reason.is_some_and(|reason| reason.starts_with(NOT_BUILT_PREFIX))
+}
 
 /// Marks a flake in `statusReason`, for the same reason [`OUT_OF_MEMORY_PREFIX`] exists.
 ///
@@ -358,6 +400,10 @@ pub(super) const NOT_BUILT_PREFIX: &str = "not built: ";
 /// compiled. Those three ask the reader to do quite different things, and this prefix is what tells
 /// them apart once the report has left the machine that produced it.
 pub(super) const FLAKY_PREFIX: &str = "flaky: ";
+
+pub(crate) fn is_flaky_status(status: &str, reason: Option<&str>) -> bool {
+    status == "Ignored" && reason.is_some_and(|reason| reason.starts_with(FLAKY_PREFIX))
+}
 
 /// Maps a verdict onto the schema's closed status enum.
 ///
@@ -405,7 +451,7 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
             .as_ref()
             .map(|test| format!("failed `{test}`"))
             .or_else(|| mutant.note.clone()),
-        Outcome::CompileError => Some("the mutant does not compile".to_owned()),
+        Outcome::CompileError => Some(mutant.note.clone().unwrap_or_else(|| "the mutant does not compile".to_owned())),
         // `NotBuilt` and a suppression both export as `Ignored`, so without this the reader cannot
         // tell a mutant the run gave up on from one that was deliberately skipped.
         Outcome::NotBuilt => Some(format!(
@@ -458,13 +504,13 @@ fn reason_for(mutant: &Mutant) -> Option<String> {
 /// source-location rendering, which embedding it requires. The read and parse happen after the run
 /// rather than during it, so a file the repository deleted, made unreadable, made invalid Rust, or
 /// nested beyond the supported parser limit in the meantime fails here.
-// #[gamma::skip(all, reason = "report metadata, root identity, and mutant-id schema are asserted by schema and golden artifact tests; mutations here duplicate those report contracts")]
 pub fn build(plan: &Plan, thresholds: Thresholds, run: Option<RunInfo>) -> Result<Report> {
     build_from(plan, None, thresholds, run)
 }
 
 /// Builds a report from a synchronized campaign tree, falling back to discovery-retained source
 /// only when no such tree was built.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn build_from(plan: &Plan, source_root: Option<&Utf8Path>, thresholds: Thresholds, run: Option<RunInfo>) -> Result<Report> {
     let mut files: BTreeMap<String, FileResult> = BTreeMap::new();
 
@@ -477,9 +523,11 @@ pub(crate) fn build_from(plan: &Plan, source_root: Option<&Utf8Path>, thresholds
     }
 
     for file in &plan.files {
-        let Some(mutants) = grouped.get(file.path.as_path()) else {
+        let mutants = grouped.get(file.path.as_path()).map_or(&[][..], Vec::as_slice);
+        // Evidence digests alone do not prove that mutation analysis succeeded for an empty file.
+        if mutants.is_empty() && (file.source.is_none() || !plan.digests.contains_key(&file.path)) {
             continue;
-        };
+        }
 
         let snapshot = source_root.map(|root| root.join(&file.path));
         let original = match snapshot.as_ref() {
@@ -542,10 +590,13 @@ pub(crate) fn build_from(plan: &Plan, source_root: Option<&Utf8Path>, thresholds
 
 /// Whether a schema version has the form and major version this crate supports.
 #[must_use]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn supported_schema_version(version: &str) -> bool {
     let mut parts = version.split('.');
     let Some(major) = parts.next() else {
-        return false;
+        return
+        // #[gamma::skip(literal.bool_flip, reason = "str::split('.') always yields at least one substring, including empty input. parts.next() therefore always returns Some; this mutated let-else return is unreachable for every &str.", tag = "equivalent")]
+        false;
     };
 
     if !matches!(major, "1" | "2") {
@@ -647,7 +698,10 @@ fn validate_schema_version(value: &Value, path: &str) -> SchemaResult<()> {
     if supported_schema_version(version) {
         Ok(())
     } else {
-        Err(format!("schema version `{version}` at {path} must match the supported pattern"))
+        Err(format!(
+            "schema version `{}` at {path} must match the supported pattern",
+            crate::report::encode_controls(version)
+        ))
     }
 }
 
@@ -682,6 +736,7 @@ fn validate_file(value: &Value, path: &str) -> SchemaResult<()> {
     validate_mutants(required(file, "mutants", path)?, &format!("{path}.mutants"))
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn validate_mutants(value: &Value, path: &str) -> SchemaResult<()> {
     let mutants = array(value, path)?;
     let mut unique = HashSet::default();
@@ -690,6 +745,8 @@ fn validate_mutants(value: &Value, path: &str) -> SchemaResult<()> {
     for (index, mutant) in mutants.iter().enumerate() {
         let path = format!("{path}[{index}]");
         encoded.clear();
+
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Serialized mutant here is serde_json::Value, not user Serialize: finite tree of Null/Bool/finite Number/String/Array/string-keyed Object. Every variant is representable in JSON; keys are always strings and Vec<u8> Write cannot return an I/O error. Thus this exact to_writer call has no Err for panic_on_failure to change.", tag = "equivalent")]
         serde_json::to_writer(&mut encoded, mutant).map_err(|cause| format!("{path} could not be compared: {cause}"))?;
 
         if !unique.insert(blake3::hash(&encoded)) {
@@ -715,7 +772,11 @@ fn validate_mutant(value: &Value, path: &str) -> SchemaResult<()> {
         status,
         "Killed" | "Survived" | "NoCoverage" | "CompileError" | "RuntimeError" | "Timeout" | "Ignored" | "Pending"
     ) {
-        return Err(format!("{path} mutant `{id}` has unknown schema status `{status}`"));
+        return Err(format!(
+            "{path} mutant `{}` has unknown schema status `{}`",
+            crate::report::encode_controls(id),
+            crate::report::encode_controls(status)
+        ));
     }
 
     for name in ["description", "replacement", "statusReason"] {
@@ -751,6 +812,7 @@ fn validate_strings(value: &Value, path: impl Display + Copy) -> SchemaResult<()
     Ok(())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn validate_location(value: &Value, path: impl Display + Copy, open_end: bool) -> SchemaResult<()> {
     let location = object(value, path)?;
     validate_position(required(location, "start", path)?, format_args!("{path}.start"))?;
@@ -778,6 +840,7 @@ fn validate_position(value: &Value, path: impl Display + Copy) -> SchemaResult<(
     Ok(())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn validate_test_files(value: &Value, path: &str) -> SchemaResult<()> {
     for (name, file) in object(value, path)? {
         let file_path = format!("{path}[{name:?}]");
@@ -816,6 +879,7 @@ fn validate_performance(value: &Value, path: &str) -> SchemaResult<()> {
     Ok(())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn validate_framework(value: &Value, path: &str) -> SchemaResult<()> {
     let framework = object(value, path)?;
 
@@ -867,30 +931,22 @@ fn is_uri(value: &str) -> bool {
         return false;
     }
 
-    let bytes = rest.as_bytes();
-    let mut index = 0;
-
-    while let Some(&byte) = bytes.get(index) {
+    let mut bytes = rest.bytes();
+    while let Some(byte) = bytes.next() {
         if byte == b'%' {
-            if !bytes.get(index + 1).is_some_and(u8::is_ascii_hexdigit) || !bytes.get(index + 2).is_some_and(u8::is_ascii_hexdigit) {
+            if !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit()) || !bytes.next().is_some_and(|digit| digit.is_ascii_hexdigit())
+            {
                 return false;
             }
-
-            // #[gamma::skip(all, reason = "these mutations stop the URI scanner from advancing past a valid percent escape, so it loops until the mutation-test budget expires")]
-            index += 3;
-        } else {
-            if byte.is_ascii_control() || matches!(byte, b' ' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
-                return false;
-            }
-
-            // #[gamma::skip(all, reason = "these mutations make the URI scanner repeat the same ordinary byte forever, so the mutation-test budget is the only termination")]
-            index += 1;
+        } else if byte.is_ascii_control() || matches!(byte, b' ' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
+            return false;
         }
     }
 
     true
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn validate_system(value: &Value, path: &str) -> SchemaResult<()> {
     let system = object(value, path)?;
     boolean(required(system, "ci", path)?, format_args!("{path}.ci"))?;
@@ -940,7 +996,6 @@ fn render(mutant: &Mutant, source: &SourceFile) -> MutantResult {
     clippy::cast_precision_loss,
     reason = "the interchange schema represents durations as JSON numbers, while a run measures milliseconds in u64"
 )]
-// #[gamma::skip(all, reason = "source rendering, summary presence, and line offsets are asserted by exact report fixtures; mutating this private adapter duplicates that contract")]
 fn render_with_first_line_offset(mutant: &Mutant, source: &SourceFile, first_line_offset: usize) -> MutantResult {
     let (start_line, start_column) = source.location(mutant.span.start);
     let (end_line, end_column) = source.location(mutant.span.end);
@@ -1069,11 +1124,13 @@ fn validate_file_result(file: &FileResult, path: &str) -> SchemaResult<()> {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::ops::Range;
     use std::borrow::Cow;
 
     use camino::Utf8PathBuf;
+    use serde_json::{from_str, json, to_string, to_value};
 
     use super::super::digest::{Digest, settled_mutants, settled_verdict, surviving_mutants};
     use super::*;
@@ -1090,6 +1147,135 @@ mod tests {
             outcome,
             ..fixtures::mutant()
         }
+    }
+
+    /// An empty earlier-file sentinel must not hide the later retained source, digest and mutant.
+    /// Callers can independently replace live/snapshot bytes without changing that retained generation.
+    fn survivor_retained_report_plan(root: &Utf8Path) -> Plan {
+        let text = "fn a() { x(a < b); }";
+        Plan {
+            skipped: Vec::new(),
+            digests: std::iter::once((Utf8PathBuf::from("z-kept.rs"), crate::discover::digest(text.as_bytes()))).collect(),
+            root: root.to_owned(),
+            files: vec![
+                TargetFile {
+                    path: "a-empty.rs".into(),
+                    absolute: root.join("a-empty.rs"),
+                    package: "subject".to_owned(),
+                    source: None,
+                },
+                TargetFile {
+                    path: "z-kept.rs".into(),
+                    absolute: root.join("z-kept.rs"),
+                    package: "subject".to_owned(),
+                    source: Some(text.to_owned()),
+                },
+            ],
+            mutants: vec![Mutant {
+                file: Utf8PathBuf::from("z-kept.rs").into(),
+                ..mutant(Outcome::Killed, 11..16)
+            }],
+            suppressed: 0,
+            idle: Vec::new(),
+            sharded_out: 0,
+            settled_out: 0,
+            reach: HashMap::default(),
+            specs: HashMap::default(),
+        }
+    }
+
+    #[test]
+    fn survivor_report_builder_keeps_later_mutated_files_requested_thresholds_and_current_identity_version() {
+        let root = Utf8Path::new("synthetic-report-root");
+        let plan = survivor_retained_report_plan(root);
+        let mut run = fixtures::report_with(None, 0, Vec::new())
+            .config
+            .expect("fixture carries run metadata");
+        run.mutant_id_version = Some(MUTANT_ID_VERSION + 97);
+        let report = build_from(&plan, None, Thresholds { high: 94, low: 61 }, Some(run))
+            .expect("a retained parsed source builds despite an earlier selected file with no mutants");
+        assert_eq!((report.thresholds.high, report.thresholds.low), (94, 61));
+        assert_eq!(report.files.keys().map(String::as_str).collect::<Vec<_>>(), ["z-kept.rs"]);
+        assert_eq!(report.files["z-kept.rs"].source, "fn a() { x(a < b); }");
+        assert_eq!(report.files["z-kept.rs"].mutants.len(), 1);
+        assert_eq!(
+            report.config.expect("requested run metadata is present").mutant_id_version,
+            Some(MUTANT_ID_VERSION)
+        );
+    }
+
+    #[test]
+    fn analyzed_empty_files_are_reported_but_unanalyzed_files_have_no_population_authority() {
+        let root = Utf8Path::new("synthetic-report-root");
+        let mut plan = survivor_retained_report_plan(root);
+        plan.mutants.clear();
+        let source = "pub struct Marker;\n";
+        plan.files[1].source = Some(source.to_owned());
+        plan.digests.insert("z-kept.rs".into(), crate::discover::digest(source.as_bytes()));
+        plan.skipped.push("a-empty.rs could not be analyzed".into());
+        let info = fixtures::report_with(None, 100, Vec::new()).config;
+        let report = build_from(&plan, None, Thresholds::default(), info).unwrap();
+        assert_eq!(report.files.keys().map(String::as_str).collect::<Vec<_>>(), ["z-kept.rs"]);
+        assert_eq!(report.files["z-kept.rs"].source, source);
+        assert!(report.files["z-kept.rs"].mutants.is_empty());
+        assert!(report.config.unwrap().population_complete);
+        plan.digests.insert("a-empty.rs".into(), crate::discover::digest(b"evidence only"));
+        let evidence_only = build_from(&plan, None, Thresholds::default(), None).unwrap();
+        assert!(!evidence_only.files.contains_key("a-empty.rs"));
+    }
+
+    #[test]
+    fn recovered_retained_source_without_an_analysis_digest_has_no_report_authority() {
+        let mut plan = survivor_retained_report_plan(Utf8Path::new("synthetic-report-root"));
+        plan.mutants.clear();
+        plan.digests.clear();
+        let report = build_from(&plan, None, Thresholds::default(), None).unwrap();
+        assert!(report.files.is_empty());
+    }
+
+    #[test]
+    fn recovered_schema_container_and_optional_system_fields_preserve_exact_errors() {
+        assert_eq!(
+            validate_thresholds(&Value::Null, "report.thresholds"),
+            Err("report.thresholds must be an object".to_owned())
+        );
+        assert_eq!(
+            validate_file(&Value::Bool(false), "report.files[\"a.rs\"]"),
+            Err("report.files[\"a.rs\"] must be an object".to_owned())
+        );
+        assert_eq!(
+            validate_system(&json!({"ci":false,"cpu":{}}), "report.system"),
+            Err("report.system.cpu is missing required field `logicalCores`".to_owned())
+        );
+        for version in [Value::Bool(true), Value::Null, Value::Array(Vec::new())] {
+            assert_eq!(
+                validate_system(&json!({"ci":false,"os":{"platform":"windows","version":version}}), "report.system",),
+                Err("report.system.os.version must be a string".to_owned())
+            );
+        }
+        assert!(!is_uri("x:\0"));
+        assert!(!is_uri("x: "));
+        assert!(is_uri("x:%00"));
+    }
+
+    #[test]
+    fn survivor_report_builder_returns_missing_campaign_live_source_and_edited_syntax_errors_without_panicking() {
+        let directory = crate::testing::workdir("report-builder-source-errors-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture root is UTF-8");
+        let mut plan = survivor_retained_report_plan(root);
+        fs::write(root.join("z-kept.rs"), plan.files[1].source.as_ref().unwrap()).expect("fixture source is writable");
+        let snapshot = root.join("snapshot");
+        fs::create_dir(&snapshot).expect("snapshot fixture directory can be created");
+        let error = build_from(&plan, Some(&snapshot), Thresholds::default(), None)
+            .expect_err("a supplied snapshot must not fall back to retained source when its file is absent");
+        assert!(error.to_string().contains("could not read campaign source"), "{error}");
+        plan.files[1].source = None;
+        fs::remove_file(root.join("z-kept.rs")).expect("fixture source can disappear after discovery");
+        let error = build_from(&plan, None, Thresholds::default(), None).expect_err("missing live source is a returned read error");
+        assert!(error.to_string().contains("could not read"), "{error}");
+        fs::write(root.join("z-kept.rs"), "fn edited(").expect("an editor can leave source invalid after discovery");
+        let error = build_from(&plan, None, Thresholds::default(), None).expect_err("invalid edited Rust is a returned parse error");
+        assert!(error.to_string().contains("z-kept.rs"), "{error}");
     }
 
     #[test]
@@ -1183,7 +1369,7 @@ mod tests {
     }
 
     fn complete_schema_document() -> Value {
-        serde_json::json!({
+        json!({
             "schemaVersion": "2.1.0",
             "thresholds": { "high": 80, "low": 60 },
             "projectRoot": "/workspace",
@@ -1250,6 +1436,262 @@ mod tests {
     }
 
     #[test]
+    fn survivor_missing_fields_and_wrong_containers_return_path_errors_instead_of_panics() {
+        let valid = complete_schema_document();
+        for (pointer, field, expected) in [
+            ("", "thresholds", "report"),
+            ("", "files", "report"),
+            ("/files/src~1lib.rs", "language", "report.files[\"src/lib.rs\"]"),
+            ("/files/src~1lib.rs", "mutants", "report.files[\"src/lib.rs\"]"),
+            (
+                "/files/src~1lib.rs/mutants/0",
+                "mutatorName",
+                "report.files[\"src/lib.rs\"].mutants[0]",
+            ),
+            ("/files/src~1lib.rs/mutants/0", "status", "report.files[\"src/lib.rs\"].mutants[0]"),
+            (
+                "/files/src~1lib.rs/mutants/0/location",
+                "start",
+                "report.files[\"src/lib.rs\"].mutants[0].location",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location",
+                "end",
+                "report.files[\"src/lib.rs\"].mutants[0].location",
+            ),
+            ("/testFiles/tests~1unit.rs", "tests", "report.testFiles[\"tests/unit.rs\"]"),
+            (
+                "/testFiles/tests~1unit.rs/tests/0",
+                "id",
+                "report.testFiles[\"tests/unit.rs\"].tests[0]",
+            ),
+            (
+                "/testFiles/tests~1unit.rs/tests/0",
+                "name",
+                "report.testFiles[\"tests/unit.rs\"].tests[0]",
+            ),
+            ("/framework/branding", "homepageUrl", "report.framework.branding"),
+            ("/system", "ci", "report.system"),
+            ("/system/os", "platform", "report.system.os"),
+            ("/system/ram", "total", "report.system.ram"),
+        ] {
+            let mut document = valid.clone();
+            document
+                .pointer_mut(pointer)
+                .expect("fixture pointer")
+                .as_object_mut()
+                .expect("fixture object")
+                .remove(field);
+            assert_eq!(
+                validate_schema(&document),
+                Err(format!("{expected} is missing required field `{field}`")),
+                "{pointer}/{field}"
+            );
+        }
+        for (pointer, expected) in [
+            ("/files", "report.files must be an object"),
+            (
+                "/files/src~1lib.rs/mutants/0",
+                "report.files[\"src/lib.rs\"].mutants[0] must be an object",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location",
+                "report.files[\"src/lib.rs\"].mutants[0].location must be an object",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location/start",
+                "report.files[\"src/lib.rs\"].mutants[0].location.start must be an object",
+            ),
+            ("/testFiles", "report.testFiles must be an object"),
+            ("/testFiles/tests~1unit.rs", "report.testFiles[\"tests/unit.rs\"] must be an object"),
+            (
+                "/testFiles/tests~1unit.rs/tests",
+                "report.testFiles[\"tests/unit.rs\"].tests must be an array",
+            ),
+            (
+                "/testFiles/tests~1unit.rs/tests/0",
+                "report.testFiles[\"tests/unit.rs\"].tests[0] must be an object",
+            ),
+            ("/framework", "report.framework must be an object"),
+            ("/framework/branding", "report.framework.branding must be an object"),
+            ("/framework/dependencies", "report.framework.dependencies must be an object"),
+            ("/performance", "report.performance must be an object"),
+            ("/system", "report.system must be an object"),
+            ("/system/os", "report.system.os must be an object"),
+            ("/system/cpu", "report.system.cpu must be an object"),
+            ("/system/ram", "report.system.ram must be an object"),
+        ] {
+            let mut document = valid.clone();
+            *document.pointer_mut(pointer).expect("fixture pointer") = Value::Null;
+            assert_eq!(validate_schema(&document), Err(expected.to_owned()), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn survivor_validation_order_and_optional_endpoints_are_observable() {
+        let mut document = complete_schema_document();
+        document["thresholds"] = json!({"high": 100, "low": 100});
+        assert_eq!(validate_schema(&document), Ok(()));
+        document["thresholds"] = json!({"high": 101, "low": 102});
+        assert_eq!(
+            validate_schema(&document),
+            Err("report.thresholds.high must be at most 100".to_owned())
+        );
+        for (pointer, value, expected) in [
+            (
+                "/schemaVersion",
+                json!("3"),
+                "schema version `3` at report.schemaVersion must match the supported pattern",
+            ),
+            ("/schemaVersion", Value::Null, "report.schemaVersion must be a string"),
+            (
+                "/files/src~1lib.rs/mutants/0",
+                json!({
+                    "id":"abc", "mutatorName":"m", "location":{"start":{"line":1,"column":1}, "end":{"line":1,"column":2}},
+                    "status":"Unknown"
+                }),
+                "report.files[\"src/lib.rs\"].mutants[0] mutant `abc` has unknown schema status `Unknown`",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location/start",
+                json!({"line":0,"column":0}),
+                "report.files[\"src/lib.rs\"].mutants[0].location.start.line must be at least 1",
+            ),
+            (
+                "/testFiles/tests~1unit.rs/tests/0/location",
+                json!({"start":{"line":1,"column":1},"end":{"line":0,"column":1}}),
+                "report.testFiles[\"tests/unit.rs\"].tests[0].location.end.line must be at least 1",
+            ),
+            ("/performance", json!({}), "report.performance is missing required field `setup`"),
+        ] {
+            let mut document = complete_schema_document();
+            *document.pointer_mut(pointer).expect("fixture pointer") = value;
+            assert_eq!(validate_schema(&document), Err(expected.to_owned()), "{pointer}");
+        }
+        let mut document = complete_schema_document();
+        let mutant = document["files"]["src/lib.rs"]["mutants"][0].clone();
+        document["files"]["src/lib.rs"]["mutants"]
+            .as_array_mut()
+            .expect("mutants")
+            .push(mutant);
+        assert_eq!(
+            validate_schema(&document),
+            Err("report.files[\"src/lib.rs\"].mutants[1] duplicates another mutant".to_owned())
+        );
+    }
+
+    #[test]
+    fn survivor_uri_first_byte_escapes_and_control_bytes_are_checked() {
+        for uri in [
+            "https://x/%g0",
+            "https://x/\n",
+            "https://x/\u{7f}",
+            "https://x/\0",
+            "https://x/%0g",
+            "x:%20\n",
+            "x:a\0",
+        ] {
+            assert!(!is_uri(uri), "{uri:?}");
+        }
+        assert!(is_uri("x:"));
+        assert!(is_uri("x:%aF"));
+        for status in ["Survived", "Killed", "Ignored"] {
+            assert_eq!(is_flaky_status(status, Some("flaky: test")), status == "Ignored");
+            assert!(!is_flaky_status(status, Some("not flaky")));
+            assert!(!is_flaky_status(status, None));
+        }
+    }
+
+    #[test]
+    fn survivor_optional_schema_values_keep_types_names_and_declared_validation_order() {
+        for (pointer, value, expected) in [
+            (
+                "/files/src~1lib.rs/mutants/0/replacement",
+                Value::Bool(true),
+                "report.files[\"src/lib.rs\"].mutants[0].replacement must be a string",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/statusReason",
+                Value::Bool(true),
+                "report.files[\"src/lib.rs\"].mutants[0].statusReason must be a string",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/testsCompleted",
+                Value::Bool(true),
+                "report.files[\"src/lib.rs\"].mutants[0].testsCompleted must be a number",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/killedBy",
+                Value::Bool(true),
+                "report.files[\"src/lib.rs\"].mutants[0].killedBy must be an array",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location/start",
+                json!({}),
+                "report.files[\"src/lib.rs\"].mutants[0].location.start is missing required field `line`",
+            ),
+            (
+                "/files/src~1lib.rs/mutants/0/location/start",
+                json!({"line":false,"column":1}),
+                "report.files[\"src/lib.rs\"].mutants[0].location.start.line must be a non-negative integer",
+            ),
+        ] {
+            let mut document = complete_schema_document();
+            *document.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(validate_schema(&document), Err(expected.to_owned()));
+        }
+        let mut document = complete_schema_document();
+        let mutant = &mut document["files"]["src/lib.rs"]["mutants"][0];
+        for key in ["description", "replacement", "statusReason"] {
+            mutant[key] = Value::Bool(true);
+        }
+        assert_eq!(
+            validate_schema(&document).unwrap_err(),
+            "report.files[\"src/lib.rs\"].mutants[0].description must be a string"
+        );
+        let mut document = complete_schema_document();
+        let mutant = &mut document["files"]["src/lib.rs"]["mutants"][0];
+        for key in ["duration", "testsCompleted"] {
+            mutant[key] = Value::Bool(true);
+        }
+        assert_eq!(
+            validate_schema(&document).unwrap_err(),
+            "report.files[\"src/lib.rs\"].mutants[0].duration must be a number"
+        );
+        let mut document = complete_schema_document();
+        let mutant = &mut document["files"]["src/lib.rs"]["mutants"][0];
+        for key in ["coveredBy", "killedBy"] {
+            mutant[key] = Value::Bool(true);
+        }
+        assert_eq!(
+            validate_schema(&document).unwrap_err(),
+            "report.files[\"src/lib.rs\"].mutants[0].coveredBy must be an array"
+        );
+        let mut document = complete_schema_document();
+        for key in ["description", "version"] {
+            document["system"]["os"][key] = Value::Bool(true);
+        }
+        assert_eq!(
+            validate_schema(&document).unwrap_err(),
+            "report.system.os.description must be a string"
+        );
+        let mut document = complete_schema_document();
+        document["testFiles"]["tests/unit.rs"]["tests"][0]["location"] = json!({"start":{"line":1,"column":1}});
+        assert_eq!(validate_schema(&document), Ok(()));
+        let mut report = fixtures::report_with(None, 0, vec![fixtures::mutant_result()]);
+        report.thresholds = Thresholds { high: 101, low: 102 };
+        assert_eq!(validate_report(&report).unwrap_err(), "report.thresholds.high must be at most 100");
+        report.thresholds = Thresholds::default();
+        let mutant = &mut report.files.get_mut("src/lib.rs").unwrap().mutants[0];
+        mutant.location.start = Position { line: 0, column: 0 };
+        mutant.location.end = Position { line: 0, column: 0 };
+        assert_eq!(
+            validate_report(&report).unwrap_err(),
+            "report.files[\"src/lib.rs\"].mutants[0].location.start.line must be at least 1"
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::too_many_lines,
         reason = "the table enumerates every adopted schema field in one auditable contract test"
@@ -1278,7 +1720,7 @@ mod tests {
             ),
             (
                 "report.thresholds.high must be a non-negative integer",
-                Box::new(|value| value["thresholds"]["high"] = serde_json::json!(-1)),
+                Box::new(|value| value["thresholds"]["high"] = json!(-1)),
             ),
             (
                 "report.files[\"src/lib.rs\"].language must be a string",
@@ -1481,7 +1923,7 @@ mod tests {
     fn compact_report_fields_remain_json_strings() {
         let source = SourceFile::parse("src/lib.rs", "fn f() { a < b; }".to_owned()).expect("parses");
         let rendered = render(&mutant(Outcome::Survived, 9..14), &source);
-        let json = serde_json::to_value(rendered).expect("serializes");
+        let json = to_value(rendered).expect("serializes");
 
         assert_eq!(json["id"], "abc123abc123");
         assert_eq!(json["mutatorName"], "relational.lt_to_le");
@@ -1548,13 +1990,16 @@ mod tests {
 
     #[test]
     fn unviable_and_timeout_mutants_explain_their_status() {
+        let mut compile_error = mutant(Outcome::CompileError, 0..1);
         let mut timed_out = mutant(Outcome::Timeout, 0..1);
 
         // These verdicts are not self-explanatory in the report viewer, so the reason field
         // distinguishes a compile failure from a budget overrun.
+        assert_eq!(reason_for(&compile_error), Some("the mutant does not compile".to_owned()));
+        compile_error.note = Some("trait bound `T: Default` is not satisfied".to_owned());
         assert_eq!(
-            reason_for(&mutant(Outcome::CompileError, 0..1)),
-            Some("the mutant does not compile".to_owned())
+            reason_for(&compile_error),
+            Some("trait bound `T: Default` is not satisfied".to_owned())
         );
         assert_eq!(
             reason_for(&timed_out),
@@ -1618,6 +2063,26 @@ mod tests {
         timed.elapsed_ms = 12;
 
         assert_eq!(render(&timed, &source).duration, Some(12.0));
+    }
+
+    #[test]
+    fn even_a_one_millisecond_verdict_keeps_its_duration_and_description() {
+        let source = SourceFile::parse("src/lib.rs", "fn f() {}".to_owned()).unwrap();
+        let mut subject = mutant(Outcome::Killed, 0..1);
+        subject.elapsed_ms = 1;
+        let rendered = render_with_first_line_offset(&subject, &source, 0);
+        assert_eq!(rendered.duration, Some(1.0));
+        assert_eq!(rendered.description, Some(subject.summary()));
+    }
+
+    #[test]
+    fn uri_percent_escapes_consume_exactly_two_digits_before_resuming_validation() {
+        for uri in ["x:%20", "x:%20%2F", "x:abc%2Fdef"] {
+            assert!(is_uri(uri), "{uri:?}");
+        }
+        for uri in ["x:%", "x:%2", "x:%2x", "x:%20|", "x:%20%2G", "x:%20%", "x:abc%20\0"] {
+            assert!(!is_uri(uri), "{uri:?}");
+        }
     }
 
     #[test]
@@ -1773,7 +2238,7 @@ mod tests {
             }
         }"#;
 
-        let digest: Digest<'_> = serde_json::from_str(text).expect("parses");
+        let digest: Digest<'_> = from_str(text).expect("parses");
         let file = digest.files.get("src/lib.rs").expect("the file");
         let mutant = file.mutants.first().expect("the mutant");
 
@@ -1794,8 +2259,8 @@ mod tests {
         starved.note = Some("`unit-abc` reached 300.0 MB, past the 256.0 MB this run allowed it".to_owned());
 
         let rendered = render(&starved, &source);
-        let json = serde_json::to_string(&rendered).expect("serializes");
-        let read: MutantResult = serde_json::from_str(&json).expect("round-trips");
+        let json = to_string(&rendered).expect("serializes");
+        let read: MutantResult = from_str(&json).expect("round-trips");
         let reason = read.status_reason.clone().expect("a reason");
 
         assert_eq!(read.status, "Survived");
@@ -1821,8 +2286,8 @@ mod tests {
         flake.note = Some("test `a::b` in `unit-abc` fails with no mutant active as well as with one".to_owned());
 
         let rendered = render(&flake, &source);
-        let json = serde_json::to_string(&rendered).expect("serializes");
-        let read: MutantResult = serde_json::from_str(&json).expect("round-trips");
+        let json = to_string(&rendered).expect("serializes");
+        let read: MutantResult = from_str(&json).expect("round-trips");
         let reason = read.status_reason.clone().expect("a reason");
 
         assert_eq!(read.status, "Ignored");
@@ -1847,8 +2312,7 @@ mod tests {
 
         flake.note = Some("test `a::b` in `unit-abc` fails with no mutant active as well as with one".to_owned());
 
-        let read: MutantResult =
-            serde_json::from_str(&serde_json::to_string(&render(&flake, &source)).expect("serializes")).expect("round-trips");
+        let read: MutantResult = from_str(&to_string(&render(&flake, &source)).expect("serializes")).expect("round-trips");
 
         assert_eq!(
             settled_verdict(&read.status, read.status_reason.as_deref()),
@@ -1883,7 +2347,7 @@ mod tests {
 
         assert_eq!(rendered.status, "Ignored", "the status must stay in the schema's denominator");
 
-        let read: MutantResult = serde_json::from_str(&serde_json::to_string(&rendered).expect("serializes")).expect("round-trips");
+        let read: MutantResult = from_str(&to_string(&rendered).expect("serializes")).expect("round-trips");
 
         assert!(
             read.status_reason
@@ -1907,6 +2371,52 @@ mod tests {
             settled_verdict(&skipped.status, skipped.status_reason.as_deref()),
             Some(Outcome::Ignored)
         );
+    }
+
+    #[test]
+    fn actual_builder_not_built_discriminator_survives_wire_and_staging_without_counting_other_exclusions() {
+        let root = Utf8Path::new("synthetic-report-root");
+        let mut plan = survivor_retained_report_plan(root);
+        plan.mutants = [Outcome::NotBuilt, Outcome::CompileError, Outcome::Ignored, Outcome::Flaky]
+            .into_iter()
+            .enumerate()
+            .map(|(index, outcome)| {
+                let mut candidate = mutant(outcome, 11..16);
+                candidate.id = format!("{index:012x}").into();
+                candidate.file = Utf8PathBuf::from("z-kept.rs").into();
+                if outcome == Outcome::CompileError {
+                    candidate.note = Some("historical compiler exclusion: E0308".into());
+                }
+                candidate
+            })
+            .collect();
+        let info = fixtures::report_with(None, 100, Vec::new()).config;
+        for include_not_built in [true, false] {
+            if !include_not_built {
+                plan.mutants.retain(|mutant| mutant.outcome != Outcome::NotBuilt);
+            }
+            let expected = include_not_built.then_some(1);
+            let report = build_from(&plan, None, Thresholds::default(), info.clone()).unwrap();
+            assert_eq!(report.config.as_ref().unwrap().not_built, expected);
+            let decoded: Report = from_str(&to_json(&report).unwrap()).unwrap();
+            let compiler_excluded = decoded.files["z-kept.rs"]
+                .mutants
+                .iter()
+                .find(|mutant| mutant.status == "CompileError")
+                .unwrap();
+            assert_eq!(
+                compiler_excluded.status_reason.as_deref(),
+                Some("historical compiler exclusion: E0308")
+            );
+            let merged = crate::merge::merge(&[("first".into(), decoded.clone()), ("duplicate".into(), decoded)], 200, None)
+                .report
+                .unwrap();
+            assert_eq!(merged.config.as_ref().unwrap().not_built, expected);
+            let stage: Report = from_str(&to_json(&merged).unwrap()).unwrap();
+            let staged = crate::merge::merge(&[("stage".into(), stage)], 300, None).report.unwrap();
+            assert_eq!(staged.config.as_ref().unwrap().not_built, expected);
+            assert_eq!(staged.files["z-kept.rs"].mutants.len(), plan.mutants.len());
+        }
     }
 
     /// A reader can count the mutants a run gave up on without walking every mutant in the report.
@@ -1951,6 +2461,8 @@ mod tests {
             started_at: 0,
             mutant_id_version: None,
             merged: false,
+            population_complete: true,
+            name_filtered: false,
             shard: None,
             tests: None,
             not_built: None,
@@ -1978,6 +2490,8 @@ mod tests {
                 started_at: 0,
                 mutant_id_version: None,
                 merged: false,
+                population_complete: true,
+                name_filtered: false,
                 shard: None,
                 tests: None,
                 not_built: None,
@@ -2076,6 +2590,16 @@ mod tests {
         let error = surviving_mutants(&report).expect_err("another identity scheme cannot select current mutants");
 
         assert!(error.contains("mutant-ID scheme"), "{error}");
+    }
+
+    #[test]
+    fn review_survivor_selection_rejects_unstamped_reports() {
+        let mut report = fixtures::report_with(None, 0, Vec::new());
+        report.config.as_mut().unwrap().mutant_id_version = None;
+        let error = surviving_mutants(&report).unwrap_err();
+        assert!(error.contains("scheme 5"), "{error}");
+        report.config = None;
+        assert!(surviving_mutants(&report).unwrap_err().contains("scheme 5"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 [![crates.io](https://img.shields.io/crates/v/cargo-gamma-rt.svg)](https://crates.io/crates/cargo-gamma-rt)
 [![docs.rs](https://docs.rs/cargo-gamma-rt/badge.svg)](https://docs.rs/cargo-gamma-rt)
 [![MSRV](https://img.shields.io/crates/msrv/cargo-gamma-rt)](https://crates.io/crates/cargo-gamma-rt)
-[![CI](https://github.com/microsoft/ox-tools/actions/workflows/anvil-pr.yml/badge.svg?event=pull_request)](https://github.com/microsoft/ox-tools/actions/workflows/anvil-pr.yml)
+[![CI](https://github.com/microsoft/ox-tools/actions/workflows/anvil-scheduled.yml/badge.svg)](https://github.com/microsoft/ox-tools/actions/workflows/anvil-scheduled.yml)
 [![Coverage](https://codecov.io/gh/microsoft/ox-tools/graph/badge.svg?token=FCUG0EL5TI)](https://codecov.io/gh/microsoft/ox-tools)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](../../LICENSE)
 <a href="../.."><img src="../../logo.svg" alt="This crate was developed as part of the Oxidizer project" width="20"></a>
@@ -27,8 +27,8 @@ of launching a process.
 
 ## What a guard looks like
 
-[`a`][__link0] is the only function the instrumented source calls. Guard shape follows what Rust accepts
-at the mutation site:
+[`a`][__link0] selects the active guard branch. Guard shape follows what Rust accepts at the mutation
+site:
 
 ```text
 // an expression, whose value the mutant replaces
@@ -113,12 +113,14 @@ being driven by a mutation run must behave exactly as it did before, and the ord
 acquire the startup environment is different: the runtime emits [`ENVIRONMENT_ERROR_MARKER`][__link5]
 and exits, so the parent cannot mistake a mutant that never activated for a survivor.
 
-That distinction covers [`CENSUS_VAR`][__link6] as well as [`ACTIVE_VAR`][__link7]. An unset census variable is an
-ordinary process, but a census variable this process could not *read* is a startup failure, not
-an absent one: treating it as absence would run the mutant named by [`ACTIVE_VAR`][__link8], produce no
-census file, and report a baseline failure the run would read as a verdict about that mutant. A
-read interrupted by a signal is retried rather than counted as a failure, since an interruption
-is not evidence of anything.
+That distinction covers [`REACH_VAR`][__link6] as well as [`ACTIVE_VAR`][__link7]. Alongside a positive active
+ordinal it records whether that active guard was reached without changing mutant selection.
+With no active mutant it records no guards. A variable this process could not *read*
+is a startup failure, not an absent one. A read interrupted by a signal is retried rather than
+counted as a failure, since an interruption is not evidence of anything.
+
+On Windows, the runtime installs its captured state before ordinary `.CRT$XCU` user
+constructors, so instrumented code in those constructors can use guards normally.
 
 Two further failure shapes exist because “captured, but wrong” is worse than either of the
 above:
@@ -130,35 +132,30 @@ above:
   outside a Miri execution, where that installation is expected. `NONE` would otherwise be
   ambiguous between “genuinely unmutated” and “asked too early to know”, and only the first may
   ever be reported as a passing mutant.
-* On a Unix with no immutable startup environment image, [`ACTIVE_VAR`][__link9] is read through
+* On a Unix with no immutable startup environment image, [`ACTIVE_VAR`][__link8] is read through
   `getenv` under the POSIX process-wide precondition that no native environment mutation runs
   concurrently. This capture happens before Rust `main`, so safe Rust has not had an opportunity
   to start a thread that violates the precondition; Rust environment mutation is unsafe for the
   same reason. A foreign native constructor that starts concurrent `setenv`, `putenv`,
   `unsetenv`, or equivalent mutation is outside this abstraction. The runtime still performs a
-  second independent read and rejects a disagreement through [`ENVIRONMENT_ERROR_MARKER`][__link10] and
+  second independent read and rejects a disagreement through [`ENVIRONMENT_ERROR_MARKER`][__link9] and
   immediate exit. That double-read is integrity detection for a visibly inconsistent result,
   not a proof of memory safety or proof that forbidden foreign mutation did not occur.
 
 ```rust
-use gamma_rt::{ACTIVE_VAR, CENSUS_VAR, NONE, a, active, any};
+use gamma_rt::{ACTIVE_VAR, NONE, a, active, any};
 
-// Stated for an ordinary process. A census is its own mode: it activates no mutant, so
-// `active` reports `NONE`, and every guard answers `false` while recording the site it stands
-// at — including the sites this example would walk past.
-if std::env::var_os(CENSUS_VAR).is_none_or(|path| path.is_empty()) {
-    // In an ordinary process nothing is selected, so every guard takes its original arm.
-    if active() == NONE {
-        assert!(!any());
-        assert!(!a(NONE));
-        assert!(!a(1));
-        assert!(!a(9_999));
-    }
+// With no mutant selected, every guard takes its original arm.
+if active() == NONE {
+    assert!(!any());
+    assert!(!a(NONE));
+    assert!(!a(1));
+    assert!(!a(9_999));
+}
 
-    // Only a positive ordinal can select a mutant.
-    if active() != NONE {
-        assert!(a(active()));
-    }
+// Only a positive ordinal can select a mutant.
+if active() != NONE {
+    assert!(a(active()));
 }
 
 assert_eq!(ACTIVE_VAR, "GAMMA_ACTIVE");
@@ -170,8 +167,9 @@ selection by launching a fresh process per mutant.
 
 ## Runtime entry points
 
-[`a`][__link11] is what the guards call, and the only runtime entry point instrumented source contains.
-[`active`][__link12] and [`any`][__link13] are there for the tool’s own diagnostics and for anyone inspecting a
+Guards call [`a`][__link10] to select a branch. Type-preserving replacements can additionally call
+[`default_after`][__link11], [`increment`][__link12], [`decrement`][__link13], or [`panic_on_failure`][__link14].
+[`active`][__link15] and [`any`][__link16] are there for the tool’s own diagnostics and for anyone inspecting a
 scratch tree by hand:
 
 ```rust
@@ -188,9 +186,9 @@ if any() {
 
 ## Making two iterators one type
 
-[`Either`][__link14] is the one other thing instrumented source mentions, and it exists because the guard
-is an `if`. A function returning `impl Iterator<Item = T>` returns a single concrete type that
-its body picks, so `if a(n) { core::iter::empty() } else { ..the real body.. }` has arms of two
+[`Either`][__link17] exists because the guard is an `if`. A function returning `impl Iterator<Item = T>`
+returns a single concrete type that its body picks, so
+`if a(n) { core::iter::empty() } else { ..the real body.. }` has arms of two
 different types and will not compile. Wrapping each arm in a variant makes them one type:
 
 ```text
@@ -198,7 +196,7 @@ different types and will not compile. Wrapping each arm in a variant makes them 
   else { ::gamma_rt::Either::R({ ..the real body.. }) } }
 ```
 
-See [`Either`][__link15] for why this is not a `Box<dyn Iterator>`.
+See [`Either`][__link18] for why this is not a `Box<dyn Iterator>`.
 
 ## `no_std`, and what it does not buy
 
@@ -223,20 +221,23 @@ how nearly every `no_std` library is tested anyway.
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-gamma-rt">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQbFhzZ8rzWNNYbuRaDSGWynFgbH4PMdoT7GNcbVwNPtPjAhvFhYvRhcoQbhFwoyicofFob0JM_5SGotNcb-qKodur5pWUbrijzXi7ixeFhZIGDbmNhcmdvLWdhbW1hLXJ0ZTAuMi4wbmNhcmdvX2dhbW1hX3J0
- [__link0]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=a
- [__link1]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=a
- [__link10]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ENVIRONMENT_ERROR_MARKER
- [__link11]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=a
- [__link12]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=active
- [__link13]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=any
- [__link14]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=Either
- [__link15]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=Either
- [__link2]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ACTIVE_VAR
- [__link3]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=NONE
- [__link4]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=NONE
- [__link5]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ENVIRONMENT_ERROR_MARKER
- [__link6]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=CENSUS_VAR
- [__link7]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ACTIVE_VAR
- [__link8]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ACTIVE_VAR
- [__link9]: https://docs.rs/cargo-gamma-rt/0.2.0/cargo_gamma_rt/?search=ACTIVE_VAR
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbTTxXy_yoWDwbrm4AvjVZJYsbg1C4Hd-RZs4bs4e-38V8CWRhZIGDbmNhcmdvLWdhbW1hLXJ0ZTAuOS4zbmNhcmdvX2dhbW1hX3J0
+ [__link0]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=a
+ [__link1]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=a
+ [__link10]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=a
+ [__link11]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=default_after
+ [__link12]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=increment
+ [__link13]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=decrement
+ [__link14]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=panic_on_failure
+ [__link15]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=active
+ [__link16]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=any
+ [__link17]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=Either
+ [__link18]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=Either
+ [__link2]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=ACTIVE_VAR
+ [__link3]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=NONE
+ [__link4]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=NONE
+ [__link5]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=ENVIRONMENT_ERROR_MARKER
+ [__link6]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=REACH_VAR
+ [__link7]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=ACTIVE_VAR
+ [__link8]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=ACTIVE_VAR
+ [__link9]: https://docs.rs/cargo-gamma-rt/0.9.3/cargo_gamma_rt/?search=ENVIRONMENT_ERROR_MARKER

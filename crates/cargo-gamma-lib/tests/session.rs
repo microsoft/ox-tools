@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 #![cfg(not(miri))]
 
 //! End-to-end mutation sessions against real crates.
@@ -10,13 +12,17 @@
 //! they are slower than the rest of the suite, but they are the only coverage that proves the
 //! encoding in `schema.rs` actually compiles and that a verdict means what it claims.
 
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
-use std::{fs, thread};
+use std::{env, fs, thread};
 
 use camino::Utf8PathBuf;
-use cargo_gamma_lib::testing::{Sink, gamma_base, run};
+use cargo_gamma_lib::testing::{Sink, gamma_base, run, write_fixture, write_project};
 use tempfile::TempDir;
+
+#[path = "support/child_test.rs"]
+mod child_test;
 
 /// Exit code for a run in which every gate passed.
 const EXIT_OK: i32 = 0;
@@ -73,20 +79,30 @@ mod tests {
 
 /// A crate whose only mutant cannot compile, so `suppress --eligible unviable` has something to write.
 ///
-/// A trait object is what makes the mutant unviable and keeps it so. It names a capability rather
-/// than a type, so there is no value to put inside the `Some`, and the family falls back on
-/// `Default::default()`, which cannot compile here. A reference to a concrete type would not do:
-/// those are served by leaking a box, and the mutant would build.
+/// The trait-provided `take` leaves counterpart evidence open, so the compiler oracle
+/// must reject the nonexistent `skip` rather than discovery filtering the candidate.
 const UNVIABLE: &str = "
-pub fn lookup() -> Option<&'static dyn core::fmt::Debug> {
-    None
+pub struct Value;
+
+trait Take {
+    fn take(self, count: usize) -> Self;
+}
+
+impl Take for Value {
+    fn take(self, _count: usize) -> Self {
+        self
+    }
+}
+
+pub fn lookup() -> Value {
+    Value.take(1)
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn it_builds() {
-        assert!(super::lookup().is_none());
+        assert!(matches!(super::lookup(), super::Value));
     }
 }
 ";
@@ -159,12 +175,16 @@ fn cargo_runtime_environment_is_present() {
     let profile = cargo_binary
         .parent()
         .expect("Cargo places a binary target inside its profile directory");
-    let dependencies = profile.join("deps");
+    let profiles = [
+        profile.to_path_buf(),
+        profile.canonicalize().expect("the built binary's parent directory exists"),
+    ];
+    let dependencies = profiles.each_ref().map(|profile| profile.join("deps"));
     #[cfg(windows)]
     {
         let search = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
-        assert!(search.iter().any(|path| path == &dependencies), "{dependencies:?} not in {search:?}");
-        assert!(search.iter().any(|path| path == profile), "{profile:?} not in {search:?}");
+        assert!(dependencies.iter().any(|path| search.contains(path)), "{dependencies:?} not in {search:?}");
+        assert!(profiles.iter().any(|path| search.contains(path)), "{profiles:?} not in {search:?}");
     }
     #[cfg(not(windows))]
     {
@@ -173,8 +193,8 @@ fn cargo_runtime_environment_is_present() {
         #[cfg(not(target_os = "macos"))]
         let loader = "LD_LIBRARY_PATH";
         let search = std::env::split_paths(&std::env::var_os(loader).unwrap()).collect::<Vec<_>>();
-        assert!(search.iter().any(|path| path == &dependencies), "{dependencies:?} not in {search:?}");
-        assert!(search.iter().any(|path| path == profile), "{profile:?} not in {search:?}");
+        assert!(dependencies.iter().any(|path| search.contains(path)), "{dependencies:?} not in {search:?}");
+        assert!(profiles.iter().any(|path| search.contains(path)), "{profiles:?} not in {search:?}");
     }
 
     if std::env::var_os("NEXTEST").is_some() {
@@ -199,82 +219,157 @@ fn cargo_runtime_environment_is_present() {
 /// Builds a throwaway crate containing `source`.
 fn workspace(source: &str) -> TempDir {
     let dir = TempDir::new().expect("could not create a temporary directory");
-    let root = dir.path();
-
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .expect("could not write the manifest");
-
-    fs::create_dir_all(root.join("src")).expect("could not create src");
-    fs::write(root.join("src/lib.rs"), source).expect("could not write the library");
+    write_project(dir.path(), &[("src/lib.rs", source)]);
 
     dir
+}
+
+/// Builds two dependency-free test targets carrying the pre-expanded resource marker protocol.
+///
+/// The real public macro consumer and checkout agreement tests separately verify macro expansion.
+fn resource_workspace() -> TempDir {
+    let dir = workspace(
+        "
+pub fn accepts(value: u32) -> bool {
+    value >= 1
+}
+",
+    );
+    let root = dir.path();
+    fs::create_dir_all(root.join("tests")).expect("could not create resource fixture tests");
+
+    let support = r#"
+fn hold_resource(scope: &str, peer: &str) {
+    use std::fs::{self, OpenOptions};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // Gamma runs the harnesses from its scratch copy; keep the evidence in the owning fixture.
+    let root = std::path::Path::new(env!("GAMMA_RESOURCE_FIXTURE_ROOT"));
+    let active = std::env::var("GAMMA_ACTIVE").unwrap_or_else(|_| "baseline".to_owned());
+    let ready = root.join(format!(".resource-ready-{scope}-{active}"));
+    let peer_ready = root.join(format!(".resource-ready-{peer}-{active}"));
+    fs::write(&ready, "").expect("could not publish resource readiness");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !peer_ready.exists() && Instant::now() < deadline {
+        thread::yield_now();
+    }
+
+    let owner = root.join(".resource-owner");
+    let ownership = OpenOptions::new().write(true).create_new(true).open(&owner);
+    if ownership.is_err() {
+        fs::write(root.join(".resource-overlap"), format!("{scope}:{active}")).expect("could not record overlap");
+        panic!("resource capacity one admitted overlapping test processes");
+    }
+    thread::sleep(Duration::from_millis(100));
+    fs::remove_file(owner).expect("could not release resource ownership");
+}
+"#;
+    let function = r#"
+#[test]
+fn function_scoped_resource() {
+    hold_resource("function", "module");
+    assert!(subject::accepts(1));
+}
+
+#[test]
+#[ignore = "cargo-gamma scheduling metadata"]
+fn __cargo_gamma_resource_6578636c7573697665_test_66756e6374696f6e5f73636f7065645f7265736f75726365() {}
+"#;
+    fs::write(root.join("tests/function.rs"), format!("{support}\n{function}")).expect("could not write the function-scoped resource test");
+    let module = r#"
+mod resource_tests {
+    #[test]
+    fn module_scoped_resource() {
+        super::hold_resource("module", "function");
+        assert!(subject::accepts(1));
+    }
+
+    #[test]
+    #[ignore = "cargo-gamma scheduling metadata"]
+    fn __cargo_gamma_resource_6578636c7573697665_binary() {}
+}
+"#;
+    fs::write(root.join("tests/module.rs"), format!("{support}\n{module}")).expect("could not write the module-scoped resource test");
+
+    dir
+}
+
+fn with_resource_workspace(test: &str, check: impl FnOnce(&Path)) {
+    const CHILD_ROOT: &str = "GAMMA_RESOURCE_FIXTURE_ROOT";
+    if let Some(root) = env::var_os(CHILD_ROOT) {
+        check(Path::new(&root));
+        return;
+    }
+
+    let directory = resource_workspace();
+    let root = directory.path();
+    let cargo_home = root.join("cargo-home");
+    fs::create_dir(&cargo_home).expect("could not create the resource fixture's empty Cargo home");
+    // Keep Cargo settings private without mutating the parent harness's environment.
+    let output = Command::new(env::current_exe().expect("the test harness has a current executable"))
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD_ROOT, root)
+        .env("CARGO_HOME", cargo_home)
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .expect("the resource test must be runnable in an isolated child process");
+    assert!(
+        output.status.success() && child_test::passed_exactly_one(&output.stdout),
+        "the child harness must execute and pass exactly one resource test:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Builds two workspace test targets, only one of which links the mutated package.
 fn compiler_linkage_workspace() -> TempDir {
     let dir = TempDir::new().expect("could not create a temporary directory");
-    let root = dir.path();
-
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"subject\", \"oracle\", \"independent\"]\nresolver = \"2\"\n",
-    )
-    .expect("could not write the workspace manifest");
-
-    fs::create_dir_all(root.join("subject/src")).expect("could not create subject sources");
-    fs::write(
-        root.join("subject/Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = false\n\n[dependencies]\n",
-    )
-    .expect("could not write the subject manifest");
-    fs::write(
-        root.join("subject/src/lib.rs"),
-        "pub fn is_adult(age: u32) -> bool {\n    age >= 18\n}\n",
-    )
-    .expect("could not write the mutated source");
-
-    fs::create_dir_all(root.join("oracle/src")).expect("could not create oracle sources");
-    fs::create_dir_all(root.join("oracle/tests")).expect("could not create oracle tests");
-    fs::write(
-        root.join("oracle/Cargo.toml"),
-        "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [lib]\ntest = false\n\n[dependencies]\nsubject = { path = \"../subject\" }\n",
-    )
-    .expect("could not write the oracle manifest");
-    fs::write(root.join("oracle/src/lib.rs"), "").expect("could not write the oracle library");
-    fs::write(
-        root.join("oracle/tests/linked.rs"),
-        r"
+    write_project(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"subject\", \"oracle\", \"independent\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "subject/Cargo.toml",
+                "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = false\n\n[dependencies]\n",
+            ),
+            ("subject/src/lib.rs", "pub fn is_adult(age: u32) -> bool {\n    age >= 18\n}\n"),
+            (
+                "oracle/Cargo.toml",
+                "[package]\nname = \"oracle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\ntest = false\n\n[dependencies]\nsubject = { path = \"../subject\" }\n",
+            ),
+            ("oracle/src/lib.rs", ""),
+            (
+                "oracle/tests/linked.rs",
+                r"
 #[test]
 fn reaches_the_subject_without_convicting_it() {
     let _unasserted = subject::is_adult(18);
 }
 ",
-    )
-    .expect("could not write the linked target");
-
-    fs::create_dir_all(root.join("independent/src")).expect("could not create independent sources");
-    fs::create_dir_all(root.join("independent/tests")).expect("could not create independent tests");
-    fs::write(
-        root.join("independent/Cargo.toml"),
-        "[package]\nname = \"independent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [lib]\ntest = false\n\n[dependencies]\n",
-    )
-    .expect("could not write the independent manifest");
-    fs::write(root.join("independent/src/lib.rs"), "").expect("could not write the independent library");
-    fs::write(
-        root.join("independent/tests/independent.rs"),
-        r#"
+            ),
+            (
+                "independent/Cargo.toml",
+                "[package]\nname = \"independent\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [lib]\ntest = false\n\n[dependencies]\n",
+            ),
+            ("independent/src/lib.rs", ""),
+            (
+                "independent/tests/independent.rs",
+                r#"
 #[test]
 fn objects_to_mutants_it_cannot_link() {
     assert!(std::env::var_os("GAMMA_ACTIVE").is_none(), "an unrelated mutant was active");
 }
 "#,
-    )
-    .expect("could not write the independent target");
+            ),
+        ],
+    );
 
     dir
 }
@@ -290,6 +385,7 @@ fn commit_fixture(dir: &TempDir) {
     };
 
     assert!(git(&["init", "--quiet"]).success());
+    assert!(git(&["config", "core.autocrlf", "false"]).success());
     assert!(git(&["add", "."]).success());
     assert!(
         git(&[
@@ -311,9 +407,12 @@ fn environment_workspace() -> TempDir {
     let dir = TempDir::new().expect("could not create a temporary directory");
     let root = dir.path();
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\n\
+    write_project(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\n\
          name = \"subject\"\n\
          version = \"1.2.3-alpha.1\"\n\
          edition = \"2021\"\n\
@@ -326,19 +425,17 @@ fn environment_workspace() -> TempDir {
          license-file = \"LICENSE\"\n\
          readme = \"README.md\"\n\n\
          [dependencies]\n",
-    )
-    .expect("could not write the manifest");
-    fs::write(root.join("LICENSE"), "fixture license").expect("could not write the license");
-    fs::write(root.join("README.md"), "fixture readme").expect("could not write the readme");
-    fs::write(
-        root.join("build.rs"),
-        "fn main() { println!(\"cargo::rustc-env=SUBJECT_BUILD_VALUE=ready\"); }\n",
-    )
-    .expect("could not write the build script");
-
-    fs::create_dir_all(root.join("src/bin")).expect("could not create src/bin");
-    fs::write(root.join("src/lib.rs"), SUBJECT).expect("could not write the library");
-    fs::write(root.join("src/bin/subject-cli.rs"), "fn main() {}\n").expect("could not write the binary");
+            ),
+            ("LICENSE", "fixture license"),
+            ("README.md", "fixture readme"),
+            (
+                "build.rs",
+                "fn main() { println!(\"cargo::rustc-env=SUBJECT_BUILD_VALUE=ready\"); }\n",
+            ),
+            ("src/lib.rs", SUBJECT),
+            ("src/bin/subject-cli.rs", "fn main() {}\n"),
+        ],
+    );
 
     let rustup_available = Command::new("rustup")
         .args(["show", "active-toolchain"])
@@ -447,22 +544,27 @@ fn archipelago() -> TempDir {
     let dir = TempDir::new().expect("could not create a temporary directory");
     let root = dir.path();
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"mainland\", \"island\"]\nresolver = \"2\"\n",
-    )
-    .expect("could not write the workspace manifest");
+    write_project(
+        root,
+        &[(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"mainland\", \"island\"]\nresolver = \"2\"\n",
+        )],
+    );
 
     for (name, extra) in [("mainland", ""), ("island", "\n[lib]\ntest = false\n")] {
         let package = root.join(name);
 
-        fs::create_dir_all(package.join("src")).expect("could not create src");
-        fs::write(
-            package.join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{extra}"),
-        )
-        .expect("could not write the manifest");
-        fs::write(package.join("src/lib.rs"), SUBJECT).expect("could not write the library");
+        write_fixture(
+            &package,
+            &[
+                (
+                    "Cargo.toml",
+                    &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{extra}"),
+                ),
+                ("src/lib.rs", SUBJECT),
+            ],
+        );
     }
 
     dir
@@ -543,33 +645,18 @@ fn session(dir: &TempDir, args: &[&str]) -> (i32, String) {
     (code, format!("{out}{err}"))
 }
 
-/// Runs a session with the experimental case-level reachability optimization enabled.
-///
-/// Kept separate because most tests in this file exercise unrelated behavior and run concurrently;
-/// making all fifty of them census at once creates a process storm no real invocation produces.
-fn censused_session(dir: &TempDir, args: &[&str]) -> (i32, String) {
-    let mut args = args.to_vec();
-    args.push("--optimize-test-execution");
-    let (code, out, err) = session_on_with(Sink::default(), dir, &args, false);
-
-    (code, format!("{out}{err}"))
-}
-
 /// Runs a session on a given host, keeping the two streams apart.
 fn session_on(host: Sink, dir: &TempDir, args: &[&str]) -> (i32, String, String) {
-    session_on_with(host, dir, args, true)
+    session_on_with(host, dir.path(), args, true)
 }
 
-fn session_on_with(mut host: Sink, dir: &TempDir, args: &[&str], whole_test_binaries: bool) -> (i32, String, String) {
-    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
-    let mut command = vec![
-        "cargo-gamma".to_owned(),
-        "gamma".to_owned(),
-        "run".to_owned(),
-        "--jobs".to_owned(),
-        "1".to_owned(),
-    ];
+fn session_on_with(mut host: Sink, root: &Path, args: &[&str], whole_test_binaries: bool) -> (i32, String, String) {
+    let path = Utf8PathBuf::from_path_buf(root.to_path_buf()).expect("path is not UTF-8");
+    let mut command = vec!["cargo-gamma".to_owned(), "gamma".to_owned(), "run".to_owned()];
 
+    if !args.contains(&"--jobs") {
+        command.extend(["--jobs".to_owned(), "1".to_owned()]);
+    }
     command.extend(args.iter().map(|arg| (*arg).to_owned()));
     if whole_test_binaries && !args.contains(&"--whole-test-binaries") {
         command.push("--whole-test-binaries".to_owned());
@@ -580,6 +667,197 @@ fn session_on_with(mut host: Sink, dir: &TempDir, args: &[&str], whole_test_bina
     let code = run(&mut host, command);
 
     (code, host.out(), host.err())
+}
+
+fn assert_island_not_built(dir: &TempDir) {
+    let text = fs::read_to_string(dir.path().join("target/cargo-gamma/gamma-report.json")).expect("the fixture report was written");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("the fixture report is valid JSON");
+    let mutants = report["files"]["island/src/lib.rs"]["mutants"]
+        .as_array()
+        .expect("the unbuilt island remains represented in the report");
+    assert_eq!(mutants.len(), 2);
+    assert_eq!(report["config"]["notBuilt"], 2);
+    for mutant in mutants {
+        assert_eq!(mutant["status"], "Ignored");
+        assert!(
+            mutant["statusReason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("not built: ")),
+            "uncompiled source must not be confused with uncovered or deliberately suppressed code: {mutant}"
+        );
+    }
+}
+
+#[test]
+fn regex_selects_one_function_in_a_real_session() {
+    step_aside_if_nested!();
+    let dir = TempDir::new().unwrap_or_else(|error| panic!("could not create the regex fixture directory: {error}"));
+    write_project(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"regex-fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn accepts(value: i32) -> bool { value >= 1 }\n\
+                 pub fn rejects(value: i32) -> bool { value <= 0 }\n\
+                 #[cfg(test)] mod tests {\n\
+                     #[test] fn boundary() {\n\
+                         assert!(!super::accepts(0));\n\
+                         assert!(super::accepts(1));\n\
+                         assert!(super::rejects(0));\n\
+                         assert!(!super::rejects(1));\n\
+                     }\n\
+                 }\n",
+            ),
+        ],
+    );
+
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "relational",
+            "--re",
+            "^src/lib\\.rs:[0-9]+:[0-9]+: accepts:",
+            "--incremental",
+            "no",
+        ],
+    );
+
+    assert_eq!(code, EXIT_OK, "{output}");
+    let report = fs::read_to_string(dir.path().join("target/cargo-gamma/gamma-report.json"))
+        .unwrap_or_else(|error| panic!("could not read the regex fixture's report: {error}"));
+    let report: serde_json::Value =
+        serde_json::from_str(&report).unwrap_or_else(|error| panic!("the regex fixture's report is invalid JSON: {error}"));
+    let files = report["files"].as_object().expect("a completed report has a files object");
+    let mutants = files["src/lib.rs"]["mutants"]
+        .as_array()
+        .expect("the selected accepts function has mutants");
+
+    assert_eq!(files.len(), 1, "the regex included another file: {files:?}");
+    // These are the relational replacements of the selected function's sole `>=` site.
+    assert_eq!(
+        mutants.len(),
+        2,
+        "the regex included another function or omitted a variant: {mutants:?}"
+    );
+    for mutant in mutants {
+        assert_eq!(mutant["location"]["start"]["line"], 1, "the mutant must belong to accepts");
+    }
+    assert!(
+        mutants.iter().all(|mutant| mutant["status"] == "Killed"),
+        "the library tests did not judge both selected mutants: {mutants:?}"
+    );
+}
+
+#[test]
+fn a_binary_only_crate_converges_and_runs_its_unit_tests() {
+    step_aside_if_nested!();
+    let dir = TempDir::new().unwrap_or_else(|error| panic!("could not create the binary fixture directory: {error}"));
+    write_project(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"binary-only\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            (
+                "src/main.rs",
+                "fn boundary(value: i32) -> bool { value >= 1 }\n\
+                 fn main() { println!(\"{}\", boundary(1)); }\n\
+                 #[cfg(test)] mod tests {\n\
+                     #[test] fn checks_boundary() {\n\
+                         assert!(!super::boundary(0));\n\
+                         assert!(super::boundary(1));\n\
+                     }\n\
+                 }\n",
+            ),
+        ],
+    );
+
+    let (code, output) = session(&dir, &["--mutators", "relational"]);
+
+    assert_eq!(code, EXIT_OK, "{output}");
+
+    let report = fs::read_to_string(dir.path().join("target/cargo-gamma/gamma-report.json"))
+        .unwrap_or_else(|error| panic!("could not read the binary fixture's report: {error}"));
+    let document: serde_json::Value =
+        serde_json::from_str(&report).unwrap_or_else(|error| panic!("the binary fixture's report is invalid JSON: {error}"));
+    let Some(mutants) = document["files"]["src/main.rs"]["mutants"].as_array() else {
+        panic!("the binary's mutants are missing from the report");
+    };
+
+    assert!(
+        mutants.iter().any(|mutant| mutant["status"] == "Killed"),
+        "the binary's tests did not judge a mutant: {mutants:?}"
+    );
+}
+
+#[test]
+fn a_mixed_workspace_checks_libraries_under_the_test_feature_graph() {
+    step_aside_if_nested!();
+    let dir = TempDir::new().unwrap_or_else(|error| panic!("could not create the mixed fixture directory: {error}"));
+    write_project(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"core\", \"island\"]\nresolver = \"2\"\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"gamma-app\"\nversion = \"0.1.0\"\nedition = \"2024\"\nautolib = false\n\n\
+                 [dev-dependencies]\ngamma-core = { path = \"../core\", features = [\"enabled\"] }\n",
+            ),
+            (
+                "app/src/main.rs",
+                "fn accepts(value: i32) -> bool { value >= 1 }\n\
+                 fn main() { println!(\"{}\", accepts(1)); }\n\
+                 #[cfg(test)] mod tests {\n\
+                     #[test] fn boundary() {\n\
+                         assert!(!super::accepts(0));\n\
+                         assert!(super::accepts(1));\n\
+                     }\n\
+                 }\n",
+            ),
+            (
+                "core/Cargo.toml",
+                "[package]\nname = \"gamma-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [features]\nenabled = []\n\n[lib]\ntest = false\n",
+            ),
+            (
+                "core/src/lib.rs",
+                "#[cfg(not(feature = \"enabled\"))] compile_error!(\"feature required by app tests\");\n\
+                 pub fn accepts(value: i32) -> bool { value >= 1 }\n",
+            ),
+            (
+                "island/Cargo.toml",
+                "[package]\nname = \"gamma-island\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\ntest = false\n",
+            ),
+            ("island/src/lib.rs", "pub fn accepts(value: i32) -> bool { value >= 1 }\n"),
+        ],
+    );
+
+    let (code, output) = session(&dir, &["--workspace", "--mutators", "relational"]);
+
+    assert_eq!(code, EXIT_OK, "{output}");
+    assert!(
+        output.contains("4 mutants (2 killed, 0 survived, 0 timed out, 0 out of memory, 2 uncovered => 50.0%)"),
+        "the untested libraries were not compiled under the same feature graph: {output}"
+    );
+    assert_island_not_built(&dir);
+
+    // Selecting only the binary member of the same workspace must omit `--lib`, even though
+    // other, unselected members do have library targets.
+    let (code, output) = session(&dir, &["--package", "gamma-app", "--mutators", "relational", "--incremental", "no"]);
+    assert_eq!(code, EXIT_OK, "{output}");
+    assert!(
+        output.contains("2 mutants (2 killed"),
+        "the selected binary's tests did not run: {output}"
+    );
 }
 
 fn promote_hints(dir: &TempDir) -> (i32, String) {
@@ -674,12 +952,12 @@ mod tests {
     fs::remove_dir_all(scratch_base(&dir)).expect("the second campaign should not see the first run record");
     fs::write(dir.path().join("src/lib.rs"), second_source).expect("could not change the mutant identity");
 
-    let (second, out, err) = session_on_with(Sink::default(), &dir, &["--mutators", "relational", "--diag"], false);
+    let (second, out, err) = session_on_with(Sink::default(), dir.path(), &["--mutators", "relational", "--diag"], false);
     let second_output = format!("{out}{err}");
 
     assert_eq!(second, EXIT_OK, "{second_output}");
     assert!(second_output.contains("0 survived,"), "{second_output}");
-    assert!(second_output.contains("generalized 2/2"), "{second_output}");
+    assert!(second_output.contains("inferred tests 2/2"), "{second_output}");
     assert!(second_output.contains("2 probes"), "{second_output}");
 }
 
@@ -823,14 +1101,13 @@ fn a_red_baseline_is_reported_rather_than_measured() {
     step_aside_if_nested!();
     let source = format!(
         "{SUBJECT}\n\
-         pub fn lookup() -> Option<&'static dyn core::fmt::Debug> {{ None }}\n\
          #[test]\nfn always_fails() {{ panic!(\"nope\"); }}\n"
     );
     let dir = workspace(&source);
     let stale = dir.path().join("target/cargo-gamma/baseline-failures/stale/failure.json");
     fs::create_dir_all(stale.parent().expect("stale failure has a parent")).expect("stale directory");
     fs::write(&stale, "{}").expect("stale failure");
-    let (code, output) = session(&dir, &["--mutators", "relational,fn_value.some_default"]);
+    let (code, output) = session(&dir, &["--mutators", "relational"]);
 
     assert_ne!(code, EXIT_OK, "{output}");
     assert!(output.contains("baseline measurement failed due to 1 test failures"), "{output}");
@@ -853,14 +1130,10 @@ fn a_red_baseline_is_reported_rather_than_measured() {
 
     assert!(!stale.exists(), "the new build retained an old failure record");
     assert!(failure.contains("nope"), "{failure}");
-    assert!(diagnostics.contains("\"schemaVersion\": \"3\""), "{diagnostics}");
+    assert!(diagnostics.contains("\"schemaVersion\": \"7\""), "{diagnostics}");
     for document in [&parsed, &failure_diagnostics] {
         assert!(
             document["population"]["mutants"].as_u64().is_some_and(|count| count > 1),
-            "{document}"
-        );
-        assert!(
-            document["outcomes"]["unviable"].as_u64().is_some_and(|count| count >= 1),
             "{document}"
         );
         assert!(
@@ -888,6 +1161,84 @@ fn direct_test_launches_reproduce_cargos_runtime_environment() {
 }
 
 #[test]
+fn nextest_profile_applies_to_baseline_and_mutants() {
+    const CHILD_ROOT: &str = "GAMMA_NEXTEST_PROFILE_FIXTURE_ROOT";
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    if let Some(root) = env::var_os(CHILD_ROOT) {
+        let root = Path::new(&root);
+        let (code, out, err) = session_on_with(
+            Sink::default(),
+            root,
+            &["--nextest", "--mutators", "arith", "--min-score", "100"],
+            true,
+        );
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        let report = fs::read_to_string(root.join("target/cargo-gamma/gamma-report.json")).expect("the campaign writes its report");
+        let report: serde_json::Value = serde_json::from_str(&report).expect("the report is valid JSON");
+        let mutants = report["files"]["src/lib.rs"]["mutants"]
+            .as_array()
+            .expect("double has arithmetic mutants");
+        assert!(!mutants.is_empty(), "{report}");
+        for mutant in mutants {
+            assert_eq!(mutant["status"], "Killed", "{mutant}");
+            assert_eq!(mutant["killedBy"], serde_json::json!(["tests::slow_but_correct"]), "{mutant}");
+        }
+        return;
+    }
+
+    let dir = workspace(
+        r#"
+pub fn double(x: u32) -> u32 {
+    x * 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::double;
+
+    #[test]
+    fn slow_but_correct() {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        assert_eq!(std::env::var("NEXTEST_PROFILE").as_deref(), Ok("mutants"));
+        assert!(std::env::var_os("NEXTEST_CONTRACT_MARKER").is_none());
+        assert_ne!(std::env::var("NEXTEST_RUN_ID").expect("nextest sets its run identity"), "outer-run");
+        assert_eq!(std::env::var("NEXTEST_TEST_NAME").as_deref(), Ok("tests::slow_but_correct"));
+        assert_eq!(double(3), 6);
+    }
+}
+"#,
+    );
+    write_fixture(
+        dir.path(),
+        &[(
+            ".config/nextest.toml",
+            r#"[profile.default]
+slow-timeout = { period = "250ms", terminate-after = 2 }
+
+[profile.mutants]
+slow-timeout = { period = "2s", terminate-after = 3 }
+"#,
+        )],
+    );
+    let output = Command::new(env::current_exe().expect("the test harness has a current executable"))
+        .args(["--exact", "nextest_profile_applies_to_baseline_and_mutants", "--nocapture"])
+        .env(CHILD_ROOT, dir.path())
+        .env("NEXTEST_PROFILE", "mutants")
+        .env("NEXTEST_CONTRACT_MARKER", "outer")
+        .env("NEXTEST_RUN_ID", "outer-run")
+        .env("NEXTEST_TEST_NAME", "outer-test")
+        .output()
+        .expect("the profile regression must run in an isolated child process");
+    assert!(
+        output.status.success() && child_test::passed_exactly_one(&output.stdout),
+        "the child harness must execute and pass the profile regression:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn nextest_launches_reproduce_cargos_and_nextests_runtime_environment() {
     step_aside_if_nested!();
     step_aside_without_nextest!();
@@ -906,18 +1257,18 @@ fn nextest_launches_reproduce_cargos_and_nextests_runtime_environment() {
 #[test]
 fn a_file_whose_every_mutant_is_unviable_still_converges() {
     step_aside_if_nested!();
-    // `Some(Default::default())` cannot compile for a trait object, so the mutant has to be
-    // withdrawn. Withdrawing the only mutant in a file must not leave the previous round's
-    // instrumented copy in the tree, or the offending guard survives its own withdrawal and the
-    // build can never be made to succeed.
+    // The iterator-shaped replacement cannot compile for this non-iterator method, so the mutant
+    // has to be withdrawn. Withdrawing the only mutant in a file must not leave the previous
+    // round's instrumented copy in the tree, or the offending guard survives its own withdrawal
+    // and the build can never be made to succeed.
     let dir = workspace(UNVIABLE);
-    let (code, output) = session(&dir, &["--mutators", "fn_value.some_default", "--show-unviable"]);
+    let (code, output) = session(&dir, &["--mutators", "iter.take_to_skip", "--show-unviable"]);
 
     assert_eq!(code, EXIT_OK, "{output}");
 
     // The summary line no longer counts unviable mutants, so the listing `--show-unviable` opts
     // into is what proves the withdrawal happened rather than the build failing outright.
-    assert!(output.contains("[fn_value.some_default]"), "{output}");
+    assert!(output.contains("[iter.take_to_skip]"), "{output}");
     assert!(output.contains("none tested"), "{output}");
 }
 
@@ -989,6 +1340,88 @@ fn the_config_file_is_honoured_by_a_real_run() {
 }
 
 #[test]
+fn resource_fixture_builds_without_a_registry_cache() {
+    step_aside_if_nested!();
+    with_resource_workspace("resource_fixture_builds_without_a_registry_cache", |root| {
+        let home = root.join("cargo-home");
+        assert!(fs::read_dir(&home).expect("open fixture Cargo home").next().is_none());
+        let built = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["test", "--offline", "--no-run", "--target-dir"])
+            .arg(root.join("target"))
+            .output()
+            .expect("Cargo must be installed to build this test suite");
+
+        assert!(
+            built.status.success(),
+            "the resource fixture must build offline with an empty Cargo home:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+
+        let listed = Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args([
+                "test",
+                "--offline",
+                "--test",
+                "function",
+                "--test",
+                "module",
+                "--",
+                "--list",
+                "--ignored",
+                "--format",
+                "terse",
+            ])
+            .output()
+            .expect("Cargo can list the compiled fixture markers");
+        assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+        let listing = String::from_utf8(listed.stdout).expect("libtest lists UTF-8 test names");
+        let mut markers: Vec<_> = listing.lines().filter(|line| line.ends_with(": test")).collect();
+        markers.sort_unstable();
+        assert_eq!(
+            markers,
+            [
+                "__cargo_gamma_resource_6578636c7573697665_test_66756e6374696f6e5f73636f7065645f7265736f75726365: test",
+                "resource_tests::__cargo_gamma_resource_6578636c7573697665_binary: test",
+            ]
+        );
+    });
+}
+
+#[test]
+fn resource_markers_serialize_function_and_module_scopes_end_to_end() {
+    step_aside_if_nested!();
+    with_resource_workspace("resource_markers_serialize_function_and_module_scopes_end_to_end", |root| {
+        let (code, out, err) = session_on_with(
+            Sink::default(),
+            root,
+            &[
+                "--mutators",
+                "relational",
+                "--jobs",
+                "4",
+                "--resource-concurrency",
+                "exclusive=1",
+                "--minimum-test-timeout",
+                "5",
+            ],
+            true,
+        );
+        let output = format!("{out}{err}");
+
+        assert_eq!(code, EXIT_OK, "{output}");
+        for scope in ["function", "module"] {
+            assert!(
+                root.join(format!(".resource-ready-{scope}-baseline")).is_file(),
+                "the {scope}-scoped test did not publish baseline readiness:\n{output}"
+            );
+        }
+        assert!(!root.join(".resource-overlap").exists(), "{output}");
+    });
+}
+
+#[test]
 fn a_misspelled_config_key_stops_the_run() {
     step_aside_if_nested!();
     let dir = workspace(SUBJECT);
@@ -1002,30 +1435,10 @@ fn a_misspelled_config_key_stops_the_run() {
 }
 
 #[test]
-fn a_foreign_config_is_reported_as_unread() {
-    step_aside_if_nested!();
-    let dir = workspace(SUBJECT);
-
-    fs::create_dir_all(dir.path().join(".cargo")).expect("could not create .cargo");
-    fs::write(dir.path().join(".cargo/mutants.toml"), "exclude_re = [\"impl Debug\"]\n").expect("could not write the foreign config");
-
-    let (code, output) = session(&dir, &["--dry-run", "--progress", "always"]);
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains(".cargo/mutants.toml is not supported or read"), "{output}");
-    let note = output
-        .find(".cargo/mutants.toml is not supported or read")
-        .expect("foreign-config note");
-    let analyzing = output.find("Analyzing the workspace").expect("analysis phase");
-
-    assert!(note < analyzing, "{output}");
-}
-
-#[test]
 fn suppressing_writes_a_directive_that_actually_suppresses_the_mutant() {
     step_aside_if_nested!();
     let dir = workspace(UNVIABLE);
-    let (campaign_code, campaign_output) = session(&dir, &["--mutators", "fn_value.some_default"]);
+    let (campaign_code, campaign_output) = session(&dir, &["--mutators", "iter.take_to_skip"]);
     assert_eq!(campaign_code, EXIT_OK, "{campaign_output}");
     let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
     let mut host = Sink::default();
@@ -1035,6 +1448,7 @@ fn suppressing_writes_a_directive_that_actually_suppresses_the_mutant() {
             "cargo-gamma".to_owned(),
             "gamma".to_owned(),
             "suppress".to_owned(),
+            "--apply".to_owned(),
             "--eligible".to_owned(),
             "unviable".to_owned(),
             "--dir".to_owned(),
@@ -1048,7 +1462,7 @@ fn suppressing_writes_a_directive_that_actually_suppresses_the_mutant() {
 
     let source = fs::read_to_string(dir.path().join("src/lib.rs")).expect("could not read the source");
 
-    assert!(source.contains("// #[gamma::skip(fn_value.some_default"), "{source}");
+    assert!(source.contains("// #[gamma::skip(iter.take_to_skip"), "{source}");
     assert!(
         source.contains("written by cargo gamma suppress"),
         "the directive must say who wrote it"
@@ -1056,17 +1470,17 @@ fn suppressing_writes_a_directive_that_actually_suppresses_the_mutant() {
 
     // The written directive has to be one the tool itself honours; verification inside `suppress`
     // asserts that, and this asserts the verification was not vacuous.
-    let (code, output) = session(&dir, &["--mutators", "fn_value.some_default", "--dry-run"]);
+    let (code, output) = session(&dir, &["--mutators", "iter.take_to_skip", "--dry-run"]);
 
     assert_eq!(code, EXIT_OK, "{output}");
     assert!(output.contains("none tested"), "{output}");
 }
 
 #[test]
-fn suppressing_a_dry_run_prints_a_diff_and_changes_nothing() {
+fn suppression_previews_a_diff_by_default_and_changes_nothing() {
     step_aside_if_nested!();
     let dir = workspace(UNVIABLE);
-    let (campaign_code, campaign_output) = session(&dir, &["--mutators", "fn_value.some_default"]);
+    let (campaign_code, campaign_output) = session(&dir, &["--mutators", "iter.take_to_skip"]);
     assert_eq!(campaign_code, EXIT_OK, "{campaign_output}");
     let before = fs::read_to_string(dir.path().join("src/lib.rs")).expect("could not read the source");
     let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
@@ -1077,7 +1491,6 @@ fn suppressing_a_dry_run_prints_a_diff_and_changes_nothing() {
             "cargo-gamma".to_owned(),
             "gamma".to_owned(),
             "suppress".to_owned(),
-            "--dry-run-suppress".to_owned(),
             "--eligible".to_owned(),
             "unviable".to_owned(),
             "--dir".to_owned(),
@@ -1091,7 +1504,7 @@ fn suppressing_a_dry_run_prints_a_diff_and_changes_nothing() {
 
     let after = fs::read_to_string(dir.path().join("src/lib.rs")).expect("could not read the source");
 
-    assert_eq!(before, after, "a dry run must not touch the source");
+    assert_eq!(before, after, "a preview must not touch the source");
 }
 
 #[test]
@@ -1228,108 +1641,6 @@ fn a_merged_score_gate_can_fail_the_build() {
     assert!(host.err().contains("merged mutation score"), "{}", host.err());
 }
 
-#[test]
-fn estimating_projects_the_rest_of_the_run_and_then_runs_it() {
-    step_aside_if_nested!();
-    let dir = workspace(SUBJECT);
-    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
-    let mut host = Sink::default();
-    let code = run(
-        &mut host,
-        vec![
-            "cargo-gamma".to_owned(),
-            "gamma".to_owned(),
-            "run".to_owned(),
-            "--estimate".to_owned(),
-            "--mutators".to_owned(),
-            "relational".to_owned(),
-            // Phase lines belong to the progress display, so asserting on them needs it on.
-            "--progress".to_owned(),
-            "always".to_owned(),
-            "--dir".to_owned(),
-            path.to_string(),
-        ],
-    );
-
-    let output = format!("{}{}", host.out(), host.err());
-
-    assert_eq!(code, EXIT_OK, "{output}");
-
-    // The projection rests on the fixed cost, so it cannot be printed before that is paid.
-    assert!(output.contains("Baseline"), "{output}");
-    assert!(output.contains("Estimate"), "{output}");
-    assert!(output.contains("worst case"), "{output}");
-
-    // One line, not a block: the build and baseline it would otherwise repeat are on the screen
-    // immediately above it.
-    let estimate = output
-        .lines()
-        .find(|line| line.contains("Estimate"))
-        .expect("the estimate line is missing");
-
-    assert!(estimate.contains("worst case"), "the estimate must fit one line: {estimate}");
-
-    // And unlike the subcommand it replaced, it carries on and actually tests the mutants.
-    assert!(output.contains("Summary"), "{output}");
-    assert!(output.contains("2 mutants ("), "{output}");
-}
-
-#[test]
-fn no_estimate_is_printed_unless_it_was_asked_for() {
-    step_aside_if_nested!();
-    let dir = workspace(SUBJECT);
-    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
-    let mut host = Sink::default();
-    let code = run(
-        &mut host,
-        vec![
-            "cargo-gamma".to_owned(),
-            "gamma".to_owned(),
-            "run".to_owned(),
-            "--mutators".to_owned(),
-            "relational".to_owned(),
-            "--dir".to_owned(),
-            path.to_string(),
-        ],
-    );
-
-    let output = format!("{}{}", host.out(), host.err());
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(!output.contains("Estimate"), "{output}");
-}
-
-#[test]
-fn the_estimate_survives_being_piped() {
-    // It is the one line the user explicitly asked for, so suppressing it along with the progress
-    // display when stdout is not a terminal would defeat the flag in exactly the setting — a CI
-    // log — where knowing the remaining cost matters most.
-    step_aside_if_nested!();
-    let dir = workspace(SUBJECT);
-    let path = Utf8PathBuf::from_path_buf(dir.path().to_path_buf()).expect("path is not UTF-8");
-    let mut host = Sink::default();
-    let code = run(
-        &mut host,
-        vec![
-            "cargo-gamma".to_owned(),
-            "gamma".to_owned(),
-            "run".to_owned(),
-            "--estimate".to_owned(),
-            "--mutators".to_owned(),
-            "relational".to_owned(),
-            "--progress".to_owned(),
-            "never".to_owned(),
-            "--dir".to_owned(),
-            path.to_string(),
-        ],
-    );
-
-    let output = format!("{}{}", host.out(), host.err());
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("Estimate"), "{output}");
-}
-
 /// Builds a crate whose only oracle for the boundary lives in a named integration target.
 ///
 /// The library carries no unit tests at all, so `tests/pinned.rs` is the one thing that can convict
@@ -1338,23 +1649,16 @@ fn the_estimate_survives_being_piped() {
 /// its own plumbing.
 fn split_oracle() -> TempDir {
     let dir = TempDir::new().expect("could not create a temporary directory");
-    let root = dir.path();
-
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .expect("could not write the manifest");
-
-    fs::create_dir_all(root.join("src")).expect("could not create src");
-    fs::write(root.join("src/lib.rs"), "pub fn is_adult(age: u32) -> bool {\n    age >= 18\n}\n").expect("could not write the library");
-
-    fs::create_dir_all(root.join("tests")).expect("could not create tests");
-    fs::write(
-        root.join("tests/pinned.rs"),
-        "#[test]\nfn the_boundary_is_pinned() {\n    assert!(!subject::is_adult(17));\n    assert!(subject::is_adult(18));\n}\n",
-    )
-    .expect("could not write the integration test");
+    write_project(
+        dir.path(),
+        &[
+            ("src/lib.rs", "pub fn is_adult(age: u32) -> bool {\n    age >= 18\n}\n"),
+            (
+                "tests/pinned.rs",
+                "#[test]\nfn the_boundary_is_pinned() {\n    assert!(!subject::is_adult(17));\n    assert!(subject::is_adult(18));\n}\n",
+            ),
+        ],
+    );
 
     dir
 }
@@ -1381,7 +1685,7 @@ fn excluding_a_test_target_takes_it_out_of_the_oracle() {
     // survivors: there is no test that missed them.
     assert!(output.contains("0 killed"), "{output}");
     assert!(output.contains("2 uncovered"), "{output}");
-    assert!(output.contains("1 test target not consulted"), "{output}");
+    assert!(!output.contains("not consulted"), "{output}");
 }
 
 #[test]
@@ -1725,30 +2029,24 @@ fn stall_detection_can_be_turned_off() {
 }
 
 #[test]
-fn a_mutant_no_test_can_reach_is_reported_uncovered() {
+fn a_library_omitted_from_all_test_builds_is_reported_not_built() {
     step_aside_if_nested!();
     let dir = archipelago();
     let (code, output) = session(&dir, &["--workspace", "--mutators", "relational"]);
 
     assert_eq!(code, EXIT_OK, "{output}");
 
-    // The same mutant exists in both packages. The one the mainland's tests compile is caught; the
-    // island's cannot be reached by any binary the build produced, which is a stronger statement
-    // than "survived" and must not be reported as one.
     assert!(
         output.contains("0 survived,"),
         "the mainland's own tests must still kill its mutants: {output}"
     );
 
-    // An uncovered mutant costs score without being a survivor, so it is counted on its own rather
-    // than folded into the missed total a reader would go looking for an assertion for.
+    // Unlike a compiled but unlinked library, the island is absent from the compiler's inputs.
     assert!(
-        output.contains("4 mutants (2 killed, 0 survived, 0 timed out, 0 out of memory, 2 uncovered => 50.0%)"),
+        output.contains("2 mutants (2 killed, 0 survived, 0 timed out, 0 out of memory, 0 uncovered => 100.0%)"),
         "{output}"
     );
-
-    // Uncovered is a stronger statement than survived, so the island's mutants must not be listed
-    // among the ones a test ran and failed to notice.
+    assert_island_not_built(&dir);
     assert!(!output.contains("SURVIVED"), "{output}");
 }
 
@@ -1955,170 +2253,8 @@ fn turning_the_feature_on_brings_the_same_code_back_into_the_run() {
 
     assert_eq!(code, EXIT_OK, "{output}");
     assert!(!output.contains("not built"), "{output}");
-}
-
-/// A crate whose two functions are reached by one test each, plus a third that reaches neither.
-///
-/// The shape is what makes a census observable end to end: without one, every mutant runs all three
-/// tests, and there is no way to tell a narrowed run from a full one by its verdicts. With one, the
-/// mutant in `orphan` is reached by nothing at all, and a run that reports it as *uncovered* rather
-/// than *surviving* can only have measured that.
-const CENSUSED: &str = "
-pub fn is_adult(age: u32) -> bool {
-    age >= 18
-}
-
-pub fn orphan(age: u32) -> bool {
-    age >= 21
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_boundary_is_pinned() {
-        // Make sampling economical under coverage without slowing samples or mutant runs.
-        if std::env::var_os(\"GAMMA_ACTIVE\").is_none() && std::env::var_os(\"GAMMA_CENSUS\").is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        assert!(!is_adult(17));
-        assert!(is_adult(18));
-    }
-
-    #[test]
-    fn something_unrelated() {
-        assert_eq!(1 + 1, 2);
-    }
-}
-";
-
-#[test]
-fn a_census_still_catches_every_mutant_the_full_sweep_caught() {
-    step_aside_if_nested!();
-    // The property that matters most: narrowing may only remove tests that cannot convict. A kill
-    // lost here would be a survivor invented out of nothing, which is the one direction this must
-    // never be wrong in.
-    let dir = workspace(CENSUSED);
-    let (code, output) = censused_session(&dir, &["--mutators", "relational", "--incremental", "no"]);
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(!output.contains("SURVIVED src/lib.rs:3:5"), "{output}");
-}
-
-#[test]
-fn a_site_reached_by_most_tests_runs_the_whole_binary_instead_of_becoming_uncovered() {
-    step_aside_if_nested!();
-    // Past half the tests, the census deliberately declines to name them because running the
-    // binary whole is cheaper. That "run whole" answer must not be collapsed into the distinct
-    // "no test reaches this site" answer.
-    let dir = workspace(
-        "
-pub fn answer() -> Result<u32, ()> {
-    Ok(42)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn checks_the_answer() {
-        assert_eq!(super::answer(), Ok(42));
-    }
-}
-",
+    assert!(
+        output.contains("src/extra.rs"),
+        "the enabled module produced no reported mutant: {output}"
     );
-    let (code, output) = censused_session(&dir, &["--mutators", "fn_value.ok", "--incremental", "no"]);
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("0 uncovered"), "{output}");
-    assert!(output.contains("2 killed"), "{output}");
-}
-
-#[test]
-fn a_census_reports_code_no_test_reaches_as_uncovered_rather_than_surviving() {
-    step_aside_if_nested!();
-    // `orphan` is linked by the test binary, so the run has no way to excuse it and calls its
-    // mutants survivors — which sends the reader to strengthen assertions that do not exist. A
-    // census establishes that no test executes the line, so they are reported as uncovered, and
-    // they are never run at all.
-    let dir = workspace(CENSUSED);
-    let (censused, output) = censused_session(&dir, &["--mutators", "relational", "--incremental", "no"]);
-
-    assert_eq!(censused, EXIT_OK, "{output}");
-    assert!(output.contains("2 uncovered"), "{output}");
-    assert!(!output.contains("2 survived"), "{output}");
-
-    // The same crate with case-level selection disabled, to prove the difference is the census and
-    // not the crate.
-    let plain = workspace(CENSUSED);
-    let (code, output) = session(
-        &plain,
-        &["--mutators", "relational", "--incremental", "no", "--whole-test-binaries"],
-    );
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("2 survived"), "{output}");
-    assert!(!output.contains("2 uncovered"), "{output}");
-}
-
-/// A crate with a test that convicts every mutant while reaching none of them.
-///
-/// `objects_to_any_mutant` executes no instrumented code, so a census puts it in no mutant's list
-/// and it never runs during the sweep. Run anyway, it fails whenever a mutant is active and credits
-/// the suite with catching one it never looked at — which makes it a precise oracle for whether the
-/// narrowing happened, rather than a timing measurement that would be flaky by construction.
-///
-/// `shout`'s value is reached by `the_boundary_is_pinned` but asserted by nothing, so it is a
-/// genuine survivor that only the poison test can hide.
-const POISONED: &str = "
-pub fn is_adult(age: u32) -> bool {
-    age >= 18
-}
-
-pub fn shout(name: &str) -> String {
-    format!(\"{name}!\")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_boundary_is_pinned() {
-        // Keep the baseline long enough that case-level sampling repays its launch cost even under
-        // coverage instrumentation, without slowing either the census samples or mutant runs.
-        if std::env::var_os(\"GAMMA_ACTIVE\").is_none() && std::env::var_os(\"GAMMA_CENSUS\").is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        assert!(!is_adult(17));
-        assert!(is_adult(18));
-
-        let _unasserted = shout(\"quiet\");
-    }
-
-    #[test]
-    fn objects_to_any_mutant() {
-        assert!(std::env::var(\"GAMMA_ACTIVE\").is_err(), \"a mutant was active\");
-    }
-}
-";
-
-#[test]
-fn a_census_leaves_out_the_tests_that_reach_none_of_a_mutant_s_code() {
-    step_aside_if_nested!();
-    // Without a census every mutant runs the whole binary, so the test that objects to any mutant
-    // at all convicts the survivor in `shout` and the run reports a clean sweep it never made.
-    let plain = workspace(POISONED);
-    let (code, output) = session(&plain, &["--mutators", "fn_value", "--incremental", "no", "--whole-test-binaries"]);
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("0 survived,"), "{output}");
-
-    // With one, only the tests that reach `shout` run, the objector never does, and the survivor it
-    // was hiding is reported.
-    let dir = workspace(POISONED);
-    let (code, output) = censused_session(&dir, &["--mutators", "fn_value", "--incremental", "no"]);
-
-    assert_eq!(code, EXIT_OK, "{output}");
-    assert!(output.contains("SURVIVED src/lib.rs"), "{output}");
 }

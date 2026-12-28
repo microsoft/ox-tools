@@ -91,6 +91,75 @@ fn a_directive_only_suppresses_the_mutators_it_names() {
 }
 
 #[test]
+fn condition_resource_directives_leave_nested_and_sibling_gaps_mutable() {
+    let source = r#"fn f(left: bool, right: bool, nested: bool) {
+    if
+    // #[gamma::skip(cond.always_false, cond.negate, logical.or_remove_right, logical.or_to_and, tag = "timeout", reason = "bounded campaign failure")]
+    !left ||
+        // #[gamma::skip(unary.remove_not, tag = "timeout", reason = "bounded campaign failure")]
+        !right
+    {
+        if !nested { sink(); }
+    }
+}"#;
+    let (parsed, mut mutants) = mutants_of(
+        source,
+        "cond.always_false,cond.negate,logical.or_remove_right,logical.or_to_and,unary.remove_not",
+    );
+    let found = directives(&parsed).expect("the two condition directives use supported selectors and tags");
+    assert_eq!(found.len(), 2);
+    let _ = suppress(&mut mutants, &found);
+    for mutant in &mutants {
+        let original = &*mutant.original;
+        let ignored = original.contains("||") || original == "!right";
+        assert_eq!(
+            mutant.outcome,
+            if ignored { Outcome::Ignored } else { Outcome::Pending },
+            "{}: {original}",
+            mutant.mutator
+        );
+    }
+    for (original, outcome) in [
+        ("!left", Outcome::Pending),
+        ("!right", Outcome::Ignored),
+        ("!nested", Outcome::Pending),
+    ] {
+        assert!(
+            mutants
+                .iter()
+                .any(|mutant| &*mutant.original == original && mutant.outcome == outcome),
+            "{original} must retain its independently scoped outcome"
+        );
+    }
+}
+
+#[test]
+fn a_grouped_equivalent_guard_leaves_the_enclosing_guard_mutable() {
+    let source = r#"fn f(missing: bool, absolute: bool, outside: bool) -> bool {
+    (
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "the inner guard is the reviewed policy boundary")]
+        missing && absolute
+    ) && outside
+}"#;
+    let (parsed, mut mutants) = mutants_of(source, "logical.and_remove_left");
+    let found = directives(&parsed).unwrap();
+    assert_eq!(suppress(&mut mutants, &found), 1);
+    assert_eq!(mutants.len(), 2);
+    for mutant in &mutants {
+        assert_eq!(
+            mutant.outcome,
+            if &*mutant.original == "missing && absolute" {
+                Outcome::Ignored
+            } else {
+                Outcome::Pending
+            },
+            "{}",
+            mutant.original
+        );
+    }
+}
+
+#[test]
 fn the_reason_reaches_the_suppressed_mutant() {
     let source = "// #[gamma::skip(arith, reason = \"why not\")]\nfn f(a: i32) -> i32 { a + 1 }";
     let (parsed, mut mutants) = mutants_of(source, "arith");
@@ -312,7 +381,7 @@ fn comment_directives_without_argument_lists_select_everything() {
     let found = directives(&file(source)).unwrap();
 
     assert!(found[0].selection.contains("arith.add_to_sub"));
-    assert!(found[0].selectors.is_empty());
+    assert_eq!(found[0].selectors.len(), 0);
 }
 
 #[test]
@@ -457,7 +526,7 @@ fn a_skip_that_governs_a_mutant_is_not_named() {
     let _ = suppress(&mut mutants, &found);
     let selection = Selection::parse("arith").unwrap();
 
-    assert!(idle("src/f.rs".into(), &mutants, &found, &selection).is_empty());
+    assert_eq!(idle("src/f.rs".into(), &mutants, &found, &selection).len(), 0);
 }
 
 /// The distinction the feature turns on. `--mutators relational` never offers an `arith` mutant to
@@ -494,7 +563,7 @@ fn an_expectation_that_governs_nothing_is_not_named() {
     let found = directives(&parsed).unwrap();
     let selection = Selection::parse("arith,relational").unwrap();
 
-    assert!(idle("src/f.rs".into(), &mutants, &found, &selection).is_empty());
+    assert_eq!(idle("src/f.rs".into(), &mutants, &found, &selection).len(), 0);
 }
 
 #[test]
@@ -505,7 +574,7 @@ fn a_file_whose_skips_all_still_apply_names_nothing() {
     let _ = suppress(&mut mutants, &found);
     let selection = Selection::parse("arith,relational").unwrap();
 
-    assert!(idle("src/f.rs".into(), &mutants, &found, &selection).is_empty());
+    assert_eq!(idle("src/f.rs".into(), &mutants, &found, &selection).len(), 0);
 }
 
 #[test]
@@ -661,7 +730,7 @@ fn a_second_timeout_multiplier_is_refused_in_every_spelling_and_order() {
 /// one written before them, and the proc-macro validator accepts exactly the same lists.
 #[test]
 fn a_positional_multiplier_is_read_wherever_in_the_argument_list_it_sits() {
-    for arguments in ["2.5, arith", "arith, 2.5", "arith, 2.5,", "reason = \"slow\", 2.5"] {
+    for arguments in ["2.5, arith", "arith, 2.5", "reason = \"slow\", 2.5"] {
         let source = format!("#[gamma::test_timeout_multiplier({arguments})]\nfn f(a: i32) -> i32 {{ a + 1 }}");
         let found = directives(&file(&source)).expect("a bounded multiplier is accepted");
 

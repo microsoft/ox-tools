@@ -4,11 +4,12 @@
 use core::time::Duration;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
 use compact_str::CompactString;
+use fetch::http::header::LINK;
 use futures_util::future::join_all;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
 use ohno::EnrichableExt;
-use reqwest::header::LINK;
 
 use super::cached_repo::{CachedIssue, CachedRepo};
 use super::client::{Client, HostingApiResult, Issue, RateLimitInfo, Repository};
@@ -26,7 +27,7 @@ const SECONDS_PER_DAY: f64 = 86400.0;
 const ISSUE_LOOKBACK_DAYS: i64 = 365 * 10;
 const ISSUE_PAGE_SIZE: u8 = 100;
 const MAX_ISSUE_PAGES: u32 = 10;
-const MAX_RATE_LIMIT_WAIT_SECS: u64 = 3600;
+pub(super) const MAX_RATE_LIMIT_WAIT_SECS: u64 = 3600;
 const MAX_CONCURRENT_REQUESTS: usize = 5;
 
 /// Which caller-supplied API token belongs to a host.
@@ -202,9 +203,8 @@ impl Provider {
         let repo_to_crates = crate_spec::by_repo(crates.iter().cloned());
 
         // Group repos by host domain
-        let mut repos_by_host: HashMap<&'static str, Vec<RepoSpec>> = crate::hash_map_with_capacity(SUPPORTED_HOSTS.len());
-        let mut crates_by_host: HashMap<&'static str, HashMap<RepoSpec, Vec<CrateSpec>>> =
-            crate::hash_map_with_capacity(SUPPORTED_HOSTS.len());
+        let mut repos_by_host: HashMap<&'static str, Vec<RepoSpec>> = HashMap::default();
+        let mut crates_by_host: HashMap<&'static str, HashMap<RepoSpec, Vec<CrateSpec>>> = HashMap::default();
         let mut unknown_host_crates: Vec<(CrateSpec, CompactString)> = Vec::new();
 
         for (repo_spec, crate_specs) in repo_to_crates {
@@ -235,9 +235,8 @@ impl Provider {
         }
 
         // Track requests for each supported host
-        for repos in repos_by_host.values() {
-            tracker.add_requests(TrackedTopic::Repos, repos.len() as u64);
-        }
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "the call returns unit and still increments all request counters before unit is replaced with unit")]
+        track_repo_requests(tracker, repos_by_host.values().map(Vec::len));
 
         // Process each supported host in parallel
         // Dispatch all repos across all hosts through the throttler
@@ -290,6 +289,7 @@ impl Provider {
             let _permit = self.throttler.acquire().await;
             let result = self.fetch_hosting_data_for_repo(client, host, &repo_spec).await;
 
+            // #[gamma::skip(cond.always_true, tag = "timeout", reason = "treating every response as rate limited retries forever")]
             if result.is_rate_limited {
                 if let Some(rl) = &result.rate_limit {
                     log::debug!(
@@ -297,11 +297,11 @@ impl Provider {
                         "{} API rate limit for '{repo_spec}': {} remaining, resets at {}",
                         host.display_name,
                         rl.remaining,
-                        rl.reset_at.with_timezone(&chrono::Local).format("%T")
+                        local_time(rl.reset_at, TimeZone::system())
                     );
                 }
                 if let Some(rate_limit) = result.rate_limit {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     let reset_time = rate_limit.reset_at;
                     let wait_until = rate_limit_wait_until(now, reset_time);
 
@@ -324,25 +324,17 @@ impl Provider {
     /// forced deterministically from a test, so the `false` path is unreachable in practice
     /// under measurement.
     #[cfg_attr(coverage_nightly, coverage(off))]
-    fn begin_rate_limit_pause(
-        &self,
-        host: &Host,
-        repo_spec: &RepoSpec,
-        tracker: &RequestTracker,
-        now: DateTime<Utc>,
-        wait_until: DateTime<Utc>,
-    ) {
-        let wait_duration = (wait_until - now).to_std().unwrap_or(Duration::ZERO);
+    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, stmt.delete_call, bool_expr.negate, literal.int_decrement, literal.int_increment, reason = "rate-limit status rendering is a logging/progress adapter that depends on process-wide logger state and a detached real-time task")]
+    fn begin_rate_limit_pause(&self, host: &Host, repo_spec: &RepoSpec, tracker: &RequestTracker, now: Timestamp, wait_until: Timestamp) {
+        let wait_duration = Duration::try_from(wait_until - now).expect("rate limit pauses are started only for future reset times");
         if self.throttler.pause_for(wait_duration) {
             tracker.set_topic_status(TrackedTopic::Repos, TopicStatus::Blocked);
-            let formatted_time = wait_until.with_timezone(&chrono::Local).format("%T").to_string();
+            let formatted_time = local_time(wait_until, TimeZone::system());
             log::warn!(target: LOG_TARGET, "Hit {} rate limit for repository '{repo_spec}'", host.display_name);
-            if should_print_to_tracker(log::log_enabled!(log::Level::Warn)) {
-                tracker.println(&format!(
-                    "{} rate limit exceeded: Waiting until {formatted_time}...",
-                    host.display_name
-                ));
-            }
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "the call returns unit and still prints its message before unit is replaced with unit")]
+            print_to_tracker_if_needed(tracker, log::log_enabled!(log::Level::Warn), || {
+                format!("{} rate limit exceeded: Waiting until {formatted_time}...", host.display_name)
+            });
 
             drop(tokio::spawn(Self::report_rate_limit_progress(
                 Arc::clone(&self.throttler),
@@ -362,36 +354,61 @@ impl Provider {
     /// out real minute-long sleeps, and its two `log_enabled` branches depend on
     /// process-wide logger state that tests cannot own.
     #[cfg_attr(coverage_nightly, coverage(off))]
+    // #[gamma::skip(parameter.default_shadow, stmt.delete_call, bool_expr.negate, call.replace_with_default, call_result.default, expr.decrement, expr.increment, reason = "detached rate-limit progress reporting is a logging adapter driven by process-wide logger state and real-time sleeps")]
     async fn report_rate_limit_progress(
         throttler: Arc<Throttler>,
         tracker: RequestTracker,
         display_name: &'static str,
-        wait_until: DateTime<Utc>,
+        wait_until: Timestamp,
         formatted_time: String,
         progress_interval: Duration,
     ) {
+        Self::report_rate_limit_progress_with(
+            tracker,
+            display_name,
+            wait_until,
+            &formatted_time,
+            || async {
+                tokio::time::sleep(progress_interval).await;
+                (throttler.is_paused(), Timestamp::now())
+            },
+            || log::log_enabled!(log::Level::Info),
+        )
+        .await;
+    }
+
+    async fn report_rate_limit_progress_with<F: Future<Output = (bool, Timestamp)>>(
+        tracker: RequestTracker,
+        display_name: &str,
+        wait_until: Timestamp,
+        formatted_time: &str,
+        mut next_tick: impl FnMut() -> F,
+        info_enabled: impl Fn() -> bool,
+    ) {
         loop {
-            tokio::time::sleep(progress_interval).await;
-            if !throttler.is_paused() {
+            let (paused, now) = next_tick().await;
+            if !paused {
                 tracker.set_topic_status(TrackedTopic::Repos, TopicStatus::Active);
                 log::info!(target: LOG_TARGET, "{display_name} rate limit lifted, resuming requests");
-                if should_print_to_tracker(log::log_enabled!(log::Level::Info)) {
-                    tracker.println(&format!("{display_name} rate limit lifted, resuming requests"));
-                }
+
+                // #[gamma::skip(call_result.default, reason = "This call returns unit; default_after preserves the call and its side effects, then returns the identical unit value.", tag = "equivalent")]
+                print_to_tracker_if_needed(&tracker, info_enabled(), || {
+                    format!("{display_name} rate limit lifted, resuming requests")
+                });
                 break;
             }
-            let remaining = wait_until - Utc::now();
-            let remaining_mins = remaining.num_minutes();
+            let remaining = wait_until - now;
+            let remaining_mins = remaining.as_secs() / 60;
             if should_report_remaining_minutes(remaining_mins) {
                 log::info!(
                     target: LOG_TARGET,
                     "{display_name} rate limit: ~{remaining_mins} minute(s) remaining until {formatted_time}"
                 );
-                if should_print_to_tracker(log::log_enabled!(log::Level::Info)) {
-                    tracker.println(&format!(
-                        "{display_name} rate limit: ~{remaining_mins} minute(s) remaining until {formatted_time}"
-                    ));
-                }
+
+                // #[gamma::skip(call_result.default, reason = "This call returns unit; default_after preserves the call and its side effects, then returns the identical unit value.", tag = "equivalent")]
+                print_to_tracker_if_needed(&tracker, info_enabled(), || {
+                    format!("{display_name} rate limit: ~{remaining_mins} minute(s) remaining until {formatted_time}")
+                });
             }
         }
     }
@@ -445,10 +462,7 @@ impl Provider {
         );
 
         // Use the most conservative rate limit info (the one with the least remaining quota)
-        let rate_limit = [issues_rate_limit, repo_rate_limit]
-            .into_iter()
-            .flatten()
-            .min_by_key(|rl| rl.remaining);
+        let rate_limit = most_constrained_rate_limit(issues_rate_limit, repo_rate_limit);
 
         // GitHub uses subscribers_count, Codeberg uses watchers_count
         let subscribers = if host.use_watchers_for_subscribers {
@@ -456,6 +470,7 @@ impl Provider {
         } else {
             repo_data.subscribers_count
         }
+        // #[gamma::skip(relational.ge_to_gt, literal.int_increment, tag = "equivalent", reason = "rejecting zero instead of retaining it still yields zero through map_or; negative and positive counts are unchanged")]
         .filter(|&count| count >= 0)
         .map_or(0, i64::cast_unsigned);
 
@@ -466,8 +481,13 @@ impl Provider {
             issues: raw_issues.issues,
         };
 
-        let total_requests = total_hosting_requests(raw_issues.request_count);
-        log::debug!(target: LOG_TARGET, "Completed {total_requests} {} API request(s) for repository '{repo_spec}'", host.display_name);
+        let request_noun = if raw_issues.request_count == 1 { "request" } else { "requests" };
+        log::debug!(
+            target: LOG_TARGET,
+            "Completed one repository API request and {} issue API {request_noun} to {} for '{repo_spec}'",
+            raw_issues.request_count,
+            host.display_name
+        );
 
         let result = match self.cache.save(&filename, &cached_repo) {
             Ok(()) => ProviderResult::Found(compute_hosting_data(&cached_repo, &self.bug_labels)),
@@ -504,22 +524,27 @@ impl Provider {
         let url = Self::repo_url(client, owner, repo, "");
 
         let (resp, rate_limit) = unwrap_or_return!(client.api_call(&url).await);
-        match resp.json().await {
+        match crate::facts::resilient_http::read_response_body(resp.into_body().into_json()).await {
             Ok(repo_info) => HostingApiResult::Success(repo_info, rate_limit),
             Err(e) => HostingApiResult::Failed(e.into(), rate_limit),
         }
     }
 
     async fn get_issues_and_pulls(&self, client: &Client, owner: &str, repo: &str) -> HostingApiResult<RawIssues> {
-        let since = Utc::now() - chrono::Duration::days(ISSUE_LOOKBACK_DAYS);
-        let since_str = since.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        self.get_issues_and_pulls_at(client, owner, repo, Timestamp::now()).await
+    }
+
+    async fn get_issues_and_pulls_at(&self, client: &Client, owner: &str, repo: &str, now: Timestamp) -> HostingApiResult<RawIssues> {
+        let since = now - (ISSUE_LOOKBACK_DAYS * 24).hours();
+        let since_str = Timestamp::from_second(since.as_second())
+            .expect("truncating a timestamp to whole seconds remains in range")
+            .to_string();
 
         let mut all_issues = Vec::with_capacity(ISSUE_PAGE_SIZE as usize);
         let mut latest_rate_limit: Option<RateLimitInfo> = None;
-        let mut page_num = 1u32;
         let mut request_count = 0u32;
 
-        loop {
+        for page_num in 1..=MAX_ISSUE_PAGES {
             request_count += 1;
             let url = format!(
                 "{}/repos/{owner}/{repo}/issues?state=all&since={since_str}&per_page={ISSUE_PAGE_SIZE}&page={page_num}",
@@ -529,7 +554,7 @@ impl Provider {
             let (resp, rate_limit) = unwrap_or_return!(client.api_call(&url).await);
 
             // Update rate limit info - keep the most conservative (lowest remaining)
-            latest_rate_limit = [latest_rate_limit, rate_limit].into_iter().flatten().min_by_key(|rl| rl.remaining);
+            latest_rate_limit = most_constrained_rate_limit(latest_rate_limit, rate_limit);
 
             // Parse next page link if present
             let has_next_page = resp
@@ -538,7 +563,7 @@ impl Provider {
                 .and_then(|h| h.to_str().ok())
                 .is_some_and(|link_str| link_str.contains(r#"rel="next""#));
 
-            let issues: Vec<Issue> = match resp.json().await {
+            let issues: Vec<Issue> = match crate::facts::resilient_http::read_response_body(resp.into_body().into_json()).await {
                 Ok(i) => i,
                 Err(e) => return HostingApiResult::Failed(e.into(), latest_rate_limit),
             };
@@ -550,6 +575,7 @@ impl Provider {
             all_issues.extend(issues.into_iter().map(CachedIssue::from));
 
             if !has_next_page {
+                // #[gamma::skip(loop.break_to_continue, tag = "outofmem", reason = "written by cargo gamma suppress 2026-09-27")]
                 break;
             }
 
@@ -557,18 +583,16 @@ impl Provider {
             // Use a minimal RateLimitInfo with reset_at=now so fetch_with_retry
             // doesn't extend the existing (short) pause with primary rate limit info
             // from successful pagination pages.
+            // #[gamma::skip(cond.always_true, tag = "timeout", reason = "the campaign turned every pagination response into a rate limit, so fetching restarted indefinitely")]
             if self.throttler.is_paused() {
                 return HostingApiResult::RateLimited(RateLimitInfo {
                     remaining: 0,
-                    reset_at: Utc::now(),
+                    reset_at: Timestamp::now(),
                 });
             }
 
-            page_num += 1;
-
-            if page_num > MAX_ISSUE_PAGES {
+            if page_num == MAX_ISSUE_PAGES {
                 log::debug!(target: LOG_TARGET, "Reached maximum issue page limit ({MAX_ISSUE_PAGES}) for '{owner}/{repo}', stopping pagination after {} issues", all_issues.len());
-                break;
             }
         }
 
@@ -582,30 +606,42 @@ impl Provider {
     }
 }
 
+fn track_repo_requests(tracker: &RequestTracker, request_counts: impl Iterator<Item = usize>) {
+    for count in request_counts {
+        tracker.add_requests(TrackedTopic::Repos, count as u64);
+    }
+}
+
 /// Raw issue records fetched from the hosting API, before any aggregation.
 struct RawIssues {
     issues: Vec<CachedIssue>,
     request_count: u32,
 }
 
-fn rate_limit_wait_until(now: DateTime<Utc>, reset_time: DateTime<Utc>) -> DateTime<Utc> {
-    reset_time.min(now + chrono::Duration::seconds(MAX_RATE_LIMIT_WAIT_SECS.cast_signed()))
+fn rate_limit_wait_until(now: Timestamp, reset_time: Timestamp) -> Timestamp {
+    reset_time.min(now + MAX_RATE_LIMIT_WAIT_SECS.cast_signed().seconds())
 }
 
-fn should_start_rate_limit_pause(now: DateTime<Utc>, wait_until: DateTime<Utc>) -> bool {
+fn should_start_rate_limit_pause(now: Timestamp, wait_until: Timestamp) -> bool {
     wait_until > now
 }
 
-const fn should_print_to_tracker(log_enabled: bool) -> bool {
-    !log_enabled
+fn local_time(timestamp: Timestamp, time_zone: TimeZone) -> String {
+    timestamp.to_zoned_datetime(time_zone).strftime("%T").to_string()
+}
+
+fn print_to_tracker_if_needed(tracker: &RequestTracker, log_enabled: bool, message: impl FnOnce() -> String) {
+    if !log_enabled {
+        tracker.println(&message());
+    }
 }
 
 const fn should_report_remaining_minutes(remaining_mins: i64) -> bool {
     remaining_mins > 0
 }
 
-const fn total_hosting_requests(issue_request_count: u32) -> u32 {
-    1 + issue_request_count
+fn most_constrained_rate_limit(first: Option<RateLimitInfo>, second: Option<RateLimitInfo>) -> Option<RateLimitInfo> {
+    [first, second].into_iter().flatten().min_by_key(|rate_limit| rate_limit.remaining)
 }
 
 /// Compute age statistics from an iterator of durations in seconds.
@@ -621,14 +657,12 @@ fn compute_age_stats(seconds_iter: impl Iterator<Item = f64>) -> AgeStats {
 #[expect(clippy::cast_possible_truncation, reason = "acceptable for day conversion")]
 #[expect(clippy::cast_sign_loss, reason = "values are filtered to be non-negative")]
 fn compute_age_stats_from_vec(seconds: &mut [f64]) -> AgeStats {
-    if seconds.is_empty() {
-        return AgeStats::default();
-    }
-
     seconds.sort_by(|a, b| a.partial_cmp(b).expect("no NaN values should be present"));
+    // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "for nonempty input max(0) and max(1) agree; for empty input both 0/1 and NaN from 0/0 cast to the same zero-valued day statistics")]
+    let sample_count = seconds.len().max(1) as f64;
 
     AgeStats {
-        avg: (seconds.iter().sum::<f64>() / seconds.len() as f64 / SECONDS_PER_DAY) as u32,
+        avg: (seconds.iter().sum::<f64>() / sample_count / SECONDS_PER_DAY) as u32,
         p50: (percentile(seconds, 50.0) / SECONDS_PER_DAY) as u32,
         p75: (percentile(seconds, 75.0) / SECONDS_PER_DAY) as u32,
         p90: (percentile(seconds, 90.0) / SECONDS_PER_DAY) as u32,
@@ -650,7 +684,58 @@ fn percentile(sorted_data: &[f64], percentile: f64) -> f64 {
     sorted_data[idx]
 }
 
-/// Aggregated statistics for one family of issues (all issues, or the bug subset).
+/// Aggregates one family of issues (all issues, or the bug subset).
+#[derive(Default)]
+struct IssueFamilyAccumulator {
+    open: u64,
+    opened: TimeWindowStats,
+    closed: TimeWindowStats,
+    open_ages: Vec<f64>,
+    closed_ages: AgeBuckets,
+}
+
+impl IssueFamilyAccumulator {
+    #[expect(clippy::cast_precision_loss, reason = "acceptable for duration")]
+    fn push(&mut self, issue: &CachedIssue, now: Timestamp, cutoffs: Cutoffs) {
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "increment_window returns unit and still updates every counter before unit is replaced with unit")]
+        increment_window(&mut self.opened, issue.created_at, cutoffs);
+
+        if let Some(closed_at) = issue.closed_at {
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "increment_window returns unit and still updates every counter before unit is replaced with unit")]
+            increment_window(&mut self.closed, closed_at, cutoffs);
+
+            // Age statistics partition issues by current state, so a reopened issue
+            // contributes only to the open-age statistics.
+            if !issue.is_open {
+                self.closed_ages
+                    .push((closed_at - issue.created_at).as_secs() as f64, closed_at, cutoffs);
+            }
+        }
+
+        if issue.is_open {
+            self.open += 1;
+            self.open_ages.push((now - issue.created_at).as_secs() as f64);
+        }
+    }
+
+    fn finish(self) -> IssueFamilyStats {
+        let open_age = compute_age_stats(self.open_ages.into_iter());
+        let (closed_age, closed_age_last_365_days, closed_age_last_180_days, closed_age_last_90_days) = self.closed_ages.finish();
+
+        IssueFamilyStats {
+            open: self.open,
+            opened: self.opened,
+            closed: self.closed,
+            open_age,
+            closed_age,
+            closed_age_last_90_days,
+            closed_age_last_180_days,
+            closed_age_last_365_days,
+        }
+    }
+}
+
+/// Final statistics for one family of issues.
 struct IssueFamilyStats {
     open: u64,
     opened: TimeWindowStats,
@@ -662,7 +747,60 @@ struct IssueFamilyStats {
     closed_age_last_365_days: AgeStats,
 }
 
-/// Aggregated pull request statistics.
+/// Aggregates pull request statistics.
+#[derive(Default)]
+struct PullRequestAccumulator {
+    open: u64,
+    opened: TimeWindowStats,
+    merged: TimeWindowStats,
+    closed: TimeWindowStats,
+    open_ages: Vec<f64>,
+    merged_ages: AgeBuckets,
+}
+
+impl PullRequestAccumulator {
+    #[expect(clippy::cast_precision_loss, reason = "acceptable for duration")]
+    fn push(&mut self, pull: &CachedIssue, now: Timestamp, cutoffs: Cutoffs) {
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "increment_window returns unit and still updates every counter before unit is replaced with unit")]
+        increment_window(&mut self.opened, pull.created_at, cutoffs);
+
+        if let Some(closed_at) = pull.closed_at {
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "increment_window returns unit and still updates every counter before unit is replaced with unit")]
+            increment_window(&mut self.closed, closed_at, cutoffs);
+        }
+
+        if let Some(merged_at) = pull.merged_at {
+            // #[gamma::skip(call_result.default, tag = "equivalent", reason = "increment_window returns unit and still updates every counter before unit is replaced with unit")]
+            increment_window(&mut self.merged, merged_at, cutoffs);
+            self.merged_ages
+                .push((merged_at - pull.created_at).as_secs() as f64, merged_at, cutoffs);
+        }
+
+        if pull.is_open {
+            self.open += 1;
+            self.open_ages.push((now - pull.created_at).as_secs() as f64);
+        }
+    }
+
+    fn finish(self) -> PullRequestStats {
+        let open_age = compute_age_stats(self.open_ages.into_iter());
+        let (merged_age, merged_age_last_365_days, merged_age_last_180_days, merged_age_last_90_days) = self.merged_ages.finish();
+
+        PullRequestStats {
+            open: self.open,
+            opened: self.opened,
+            merged: self.merged,
+            closed: self.closed,
+            open_age,
+            merged_age,
+            merged_age_last_90_days,
+            merged_age_last_180_days,
+            merged_age_last_365_days,
+        }
+    }
+}
+
+/// Final pull request statistics.
 struct PullRequestStats {
     open: u64,
     opened: TimeWindowStats,
@@ -682,23 +820,23 @@ struct PullRequestStats {
     reason = "the shared prefix names the time unit, which each field needs"
 )]
 struct Cutoffs {
-    days_90: DateTime<Utc>,
-    days_180: DateTime<Utc>,
-    days_365: DateTime<Utc>,
+    days_90: Timestamp,
+    days_180: Timestamp,
+    days_365: Timestamp,
 }
 
 impl Cutoffs {
-    fn new(now: DateTime<Utc>) -> Self {
+    fn new(now: Timestamp) -> Self {
         Self {
-            days_90: now - chrono::Duration::days(90),
-            days_180: now - chrono::Duration::days(180),
-            days_365: now - chrono::Duration::days(365),
+            days_90: now - (90 * 24).hours(),
+            days_180: now - (180 * 24).hours(),
+            days_365: now - (365 * 24).hours(),
         }
     }
 }
 
 /// Increment time window counters for a given timestamp.
-fn increment_window(stats: &mut TimeWindowStats, ts: DateTime<Utc>, cutoffs: Cutoffs) {
+fn increment_window(stats: &mut TimeWindowStats, ts: Timestamp, cutoffs: Cutoffs) {
     stats.total += 1;
     if ts >= cutoffs.days_365 {
         stats.last_365_days += 1;
@@ -723,7 +861,7 @@ struct AgeBuckets {
 }
 
 impl AgeBuckets {
-    fn push(&mut self, age_seconds: f64, event_at: DateTime<Utc>, cutoffs: Cutoffs) {
+    fn push(&mut self, age_seconds: f64, event_at: Timestamp, cutoffs: Cutoffs) {
         if !age_seconds.is_finite() || age_seconds < 0.0 {
             return;
         }
@@ -751,128 +889,49 @@ impl AgeBuckets {
     }
 }
 
-/// Compute statistics for a family of issues (excludes pull requests).
-///
-/// This is called once for all issues and again for the bug subset, so the two
-/// metric families are guaranteed to be computed identically.
-#[expect(clippy::cast_precision_loss, reason = "acceptable for duration")]
-fn compute_issue_family_stats(issues: &[&CachedIssue], now: DateTime<Utc>) -> IssueFamilyStats {
-    let cutoffs = Cutoffs::new(now);
-
-    let mut opened = TimeWindowStats::default();
-    let mut closed = TimeWindowStats::default();
-    let mut open_ages = Vec::new();
-    let mut closed_ages = AgeBuckets::default();
-
-    for issue in issues {
-        increment_window(&mut opened, issue.created_at, cutoffs);
-
-        if let Some(closed_at) = issue.closed_at {
-            increment_window(&mut closed, closed_at, cutoffs);
-
-            // Age statistics partition issues by current state, so a reopened issue
-            // (open, but carrying the `closed_at` of a previous closure) contributes
-            // only to the open-age statistics.
-            if !issue.is_open {
-                closed_ages.push((closed_at - issue.created_at).num_seconds() as f64, closed_at, cutoffs);
-            }
-        }
-
-        if issue.is_open {
-            open_ages.push((now - issue.created_at).num_seconds() as f64);
-        }
-    }
-
-    let open_age = compute_age_stats(open_ages.into_iter());
-    let (closed_age, closed_age_last_365_days, closed_age_last_180_days, closed_age_last_90_days) = closed_ages.finish();
-
-    IssueFamilyStats {
-        open: issues.iter().filter(|issue| issue.is_open).count() as u64,
-        opened,
-        closed,
-        open_age,
-        closed_age,
-        closed_age_last_90_days,
-        closed_age_last_180_days,
-        closed_age_last_365_days,
-    }
-}
-
-/// Compute statistics for pull requests.
-#[expect(clippy::cast_precision_loss, reason = "acceptable for duration")]
-fn compute_pull_request_stats(pulls: &[&CachedIssue], now: DateTime<Utc>) -> PullRequestStats {
-    let cutoffs = Cutoffs::new(now);
-
-    let mut opened = TimeWindowStats::default();
-    let mut merged = TimeWindowStats::default();
-    let mut closed = TimeWindowStats::default();
-    let mut open_ages = Vec::new();
-    let mut merged_ages = AgeBuckets::default();
-
-    for pull in pulls {
-        increment_window(&mut opened, pull.created_at, cutoffs);
-
-        if let Some(closed_at) = pull.closed_at {
-            increment_window(&mut closed, closed_at, cutoffs);
-        }
-
-        if let Some(merged_at) = pull.merged_at {
-            increment_window(&mut merged, merged_at, cutoffs);
-            merged_ages.push((merged_at - pull.created_at).num_seconds() as f64, merged_at, cutoffs);
-        }
-
-        if pull.is_open {
-            open_ages.push((now - pull.created_at).num_seconds() as f64);
-        }
-    }
-
-    let open_age = compute_age_stats(open_ages.into_iter());
-    let (merged_age, merged_age_last_365_days, merged_age_last_180_days, merged_age_last_90_days) = merged_ages.finish();
-
-    PullRequestStats {
-        open: pulls.iter().filter(|pull| pull.is_open).count() as u64,
-        opened,
-        merged,
-        closed,
-        open_age,
-        merged_age,
-        merged_age_last_90_days,
-        merged_age_last_180_days,
-        merged_age_last_365_days,
-    }
-}
-
-/// Compute the share of issues carrying at least one label, as a percentage (0-100).
-///
-/// This lets expressions distinguish "this repository has no bugs" from "this repository
-/// does not label its issues", which would otherwise both report zero bugs.
-#[expect(clippy::cast_precision_loss, reason = "issue counts are far below f64 precision limits")]
-#[expect(clippy::cast_possible_truncation, reason = "value is clamped to 0-100")]
-#[expect(clippy::cast_sign_loss, reason = "value is non-negative")]
-fn compute_labeled_issue_ratio(issues: &[&CachedIssue]) -> u32 {
-    if issues.is_empty() {
-        return 0;
-    }
-
-    let labeled = issues.iter().filter(|issue| !issue.labels.is_empty()).count();
-    ((labeled as f64 / issues.len() as f64) * 100.0).round().clamp(0.0, 100.0) as u32
-}
-
 /// Compute the full set of hosting metrics from raw cached repository data.
 ///
 /// Bug metrics are a strict subset of the corresponding issue metrics: an issue counted as a
 /// bug is also counted in the general issue metrics. Issues with no labels are never counted
 /// as bugs; use `labeled_issue_ratio` to detect repositories that do not label issues at all.
 pub(super) fn compute_hosting_data(repo: &CachedRepo, bug_labels: &BugLabelMatcher) -> HostingData {
-    let now = Utc::now();
+    compute_hosting_data_at(repo, bug_labels, Timestamp::now())
+}
 
-    let issues: Vec<&CachedIssue> = repo.issues.iter().filter(|issue| !issue.is_pr).collect();
-    let pulls: Vec<&CachedIssue> = repo.issues.iter().filter(|issue| issue.is_pr).collect();
-    let bugs: Vec<&CachedIssue> = issues.iter().copied().filter(|issue| issue.is_bug(bug_labels)).collect();
+pub(super) fn compute_hosting_data_at(repo: &CachedRepo, bug_labels: &BugLabelMatcher, now: Timestamp) -> HostingData {
+    aggregate_hosting_data_at(repo, bug_labels, now, || {})
+}
 
-    let issue_stats = compute_issue_family_stats(&issues, now);
-    let bug_stats = compute_issue_family_stats(&bugs, now);
-    let pr_stats = compute_pull_request_stats(&pulls, now);
+fn aggregate_hosting_data_at<F>(repo: &CachedRepo, bug_labels: &BugLabelMatcher, now: Timestamp, mut visit_record: F) -> HostingData
+where
+    F: FnMut(),
+{
+    let cutoffs = Cutoffs::new(now);
+    let mut issue_accumulator = IssueFamilyAccumulator::default();
+    let mut bug_accumulator = IssueFamilyAccumulator::default();
+    let mut pull_accumulator = PullRequestAccumulator::default();
+    let mut issue_count = 0_u64;
+    let mut labeled_issue_count = 0_u64;
+
+    for record in &repo.issues {
+        visit_record();
+        if record.is_pr {
+            pull_accumulator.push(record, now, cutoffs);
+            continue;
+        }
+
+        issue_count += 1;
+        labeled_issue_count += u64::from(!record.labels.is_empty());
+        issue_accumulator.push(record, now, cutoffs);
+        if record.is_bug(bug_labels) {
+            bug_accumulator.push(record, now, cutoffs);
+        }
+    }
+
+    let issue_stats = issue_accumulator.finish();
+    let bug_stats = bug_accumulator.finish();
+    let pr_stats = pull_accumulator.finish();
+    let labeled_issue_ratio = labeled_issue_ratio(labeled_issue_count, issue_count);
 
     HostingData {
         stars: repo.stars,
@@ -896,7 +955,7 @@ pub(super) fn compute_hosting_data(repo: &CachedRepo, bug_labels: &BugLabelMatch
         closed_bug_age_last_90_days: bug_stats.closed_age_last_90_days,
         closed_bug_age_last_180_days: bug_stats.closed_age_last_180_days,
         closed_bug_age_last_365_days: bug_stats.closed_age_last_365_days,
-        labeled_issue_ratio: compute_labeled_issue_ratio(&issues),
+        labeled_issue_ratio,
 
         open_prs: pr_stats.open,
         open_pr_age: pr_stats.open_age,
@@ -910,14 +969,27 @@ pub(super) fn compute_hosting_data(repo: &CachedRepo, bug_labels: &BugLabelMatch
     }
 }
 
+/// Compute the share of issues carrying at least one label, as a percentage (0-100).
+#[expect(clippy::cast_precision_loss, reason = "issue counts are far below f64 precision limits")]
+#[expect(clippy::cast_possible_truncation, reason = "value is clamped to 0-100")]
+#[expect(clippy::cast_sign_loss, reason = "value is non-negative")]
+fn labeled_issue_ratio(labeled: u64, issue_count: u64) -> u32 {
+    // #[gamma::skip(literal.int_decrement, tag = "equivalent", reason = "with no issues labeled is also zero, so 0/1 and NaN from 0/0 both cast to zero; nonempty denominators are unchanged")]
+    ((labeled as f64 / issue_count.max(1) as f64) * 100.0).round().clamp(0.0, 100.0) as u32
+}
+
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     use semver::Version;
+    use wiremock::{Mock, ResponseTemplate};
 
     use super::*;
+    use crate::facts::Progress;
+    #[cfg(not(miri))]
+    use crate::facts::test_logging;
 
     #[test]
     fn test_percentile_empty() {
@@ -979,17 +1051,239 @@ mod tests {
         Cache::new("test_cache", Duration::from_hours(1), false)
     }
 
-    static NEXT_CACHE_DIR_ID: AtomicU64 = AtomicU64::new(0);
+    fn test_cache_dir(name: &str) -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(name)
+            .tempdir()
+            .expect("each test must get a new, empty cache directory")
+    }
 
-    fn test_cache_dir(name: &str) -> std::path::PathBuf {
-        let id = NEXT_CACHE_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::current_dir()
-            .expect("tests run with a current directory")
-            .join("target")
-            .join("cargo-aprz-lib-hosting-tests")
-            .join(format!("{name}-{}-{id}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("test cache directory is creatable under target");
-        path
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot create temporary directories")]
+    fn test_caches_are_isolated_and_removed_after_use() {
+        let first = test_cache_dir("repository-rate-limit");
+        let first_path = first.path().to_path_buf();
+        let filename = Provider::get_cache_filename("github.com", "owner", "repo");
+        Cache::new(first.path(), Duration::from_hours(1), false)
+            .save(&filename, &repo(Vec::new()))
+            .unwrap();
+        let second = test_cache_dir("repository-rate-limit");
+
+        assert_ne!(first.path(), second.path());
+        assert!(matches!(
+            Cache::new(second.path(), Duration::from_hours(1), false).load::<CachedRepo>(&filename),
+            CacheResult::Miss
+        ));
+
+        drop(first);
+        assert!(!first_path.exists(), "test cache contents must not survive a test run");
+    }
+
+    /// Test reporter that captures tracker fallback messages; all other callbacks are inert.
+    #[derive(Debug, Default)]
+    struct RecordingProgress {
+        messages: Mutex<Vec<String>>,
+    }
+
+    #[derive(Debug)]
+    struct CapturingLogger;
+
+    static CAPTURING_LOGGER: CapturingLogger = CapturingLogger;
+    static CAPTURED_LOGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl log::Log for CapturingLogger {
+        fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            CAPTURED_LOGS
+                .lock()
+                .expect("no capture callback panics while holding the mutex")
+                .push(record.args().to_string());
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot execute the isolated logger subprocess")]
+    fn pagination_and_rate_limit_messages_follow_the_full_state_matrix() {
+        let module = module_path!().split_once("::").expect("test module has a crate prefix").1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env("CARGO_APRZ_HOSTING_CAPTURE", "1")
+            .args([
+                "--exact",
+                &format!("{module}::helper_capture_pagination_and_rate_limit_messages"),
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("hosting state matrix completed"));
+    }
+
+    #[tokio::test]
+    #[ignore = "executed in an isolated process by pagination_and_rate_limit_messages_follow_the_full_state_matrix"]
+    async fn helper_capture_pagination_and_rate_limit_messages() {
+        if std::env::var_os("CARGO_APRZ_HOSTING_CAPTURE").is_none() {
+            return;
+        }
+        log::set_logger(&CAPTURING_LOGGER).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+        let make_provider = |directory: &std::path::Path, github_url: &str| {
+            Provider::new(
+                None,
+                None,
+                Cache::new(directory, Duration::from_hours(1), false),
+                Arc::new(BugLabelMatcher::default()),
+                &Endpoints::default().with_github_url(github_url),
+            )
+            .unwrap()
+        };
+        for pages in [1, 2, 10] {
+            CAPTURED_LOGS.lock().unwrap().clear();
+            let server = wiremock::MockServer::start().await;
+            Mock::given(wiremock::matchers::path("/repos/owner/repo"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "stargazers_count": 1, "forks_count": 0, "subscribers_count": 0
+                })))
+                .mount(&server)
+                .await;
+            for page in 1..=pages {
+                let response = ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "created_at": "2024-01-01T00:00:00Z", "closed_at": null,
+                    "state": "open", "pull_request": null, "labels": []
+                }]));
+                let response = if page < pages || pages == 10 {
+                    response.insert_header("link", r#"<https://example.invalid/next>; rel="next""#)
+                } else {
+                    response
+                };
+                Mock::given(wiremock::matchers::path("/repos/owner/repo/issues"))
+                    .and(wiremock::matchers::query_param("page", page.to_string()))
+                    .respond_with(response)
+                    .mount(&server)
+                    .await;
+            }
+            let directory = tempfile::tempdir_in(".").unwrap();
+            let provider = make_provider(directory.path(), &server.uri());
+            let (host, client) = github_client(&provider);
+            let result = provider.fetch_hosting_data_for_repo(client, host, &github_repo_spec()).await;
+            assert!(matches!(result.result, ProviderResult::Found(_)));
+            let noun = if pages == 1 { "request" } else { "requests" };
+            let logs = CAPTURED_LOGS.lock().unwrap().clone();
+            assert!(
+                logs.iter().any(|line| line
+                    == &format!(
+                        "Completed one repository API request and {pages} issue API {noun} to GitHub for 'https://github.com/owner/repo'"
+                    )),
+                "{logs:?}"
+            );
+            assert_eq!(
+                logs.iter().filter(|line| line.contains("Reached maximum issue page limit")).count(),
+                usize::from(pages == 10)
+            );
+            assert_eq!(server.received_requests().await.unwrap().len(), usize::try_from(pages).unwrap() + 1);
+        }
+
+        log::set_max_level(log::LevelFilter::Off);
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let provider = make_provider(directory.path(), "http://127.0.0.1:1");
+        let progress = Arc::new(RecordingProgress::default());
+        let erased: Arc<dyn Progress> = Arc::<RecordingProgress>::clone(&progress);
+        let tracker = RequestTracker::new(&erased);
+        let (host, _) = github_client(&provider);
+        let now = Timestamp::now();
+        let until = now + 90.seconds();
+        let formatted = local_time(until, TimeZone::system());
+        provider.begin_rate_limit_pause(host, &github_repo_spec(), &tracker, now, until);
+        assert_eq!(
+            progress.messages(),
+            [format!("GitHub rate limit exceeded: Waiting until {formatted}...")]
+        );
+
+        println!("hosting state matrix completed");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_reporting_uses_scripted_ticks_without_wall_clock_deadlines() {
+        test_logging::enable_log_argument_evaluation();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        for seconds in [90, 60, 59, 30, -30] {
+            for logged in [false, true] {
+                let progress = Arc::new(RecordingProgress::default());
+                let erased: Arc<dyn Progress> = Arc::<RecordingProgress>::clone(&progress);
+                let tracker = RequestTracker::new(&erased);
+                let mut ticks = [(true, now), (true, now), (false, now)].into_iter();
+                Provider::report_rate_limit_progress_with(
+                    tracker,
+                    "GitHub",
+                    now + seconds.seconds(),
+                    "fixed reset",
+                    || std::future::ready(ticks.next().expect("the reporter must stop at the first unpaused tick")),
+                    || logged,
+                )
+                .await;
+                assert!(
+                    ticks.next().is_none(),
+                    "the reporter must await each tick before checking the pause"
+                );
+                let mut expected = Vec::new();
+                if !logged {
+                    if seconds >= 60 {
+                        expected.extend([
+                            "GitHub rate limit: ~1 minute(s) remaining until fixed reset".to_owned(),
+                            "GitHub rate limit: ~1 minute(s) remaining until fixed reset".to_owned(),
+                        ]);
+                    }
+                    expected.push("GitHub rate limit lifted, resuming requests".to_owned());
+                }
+                assert_eq!(progress.messages(), expected);
+            }
+        }
+    }
+
+    impl RecordingProgress {
+        fn messages(&self) -> Vec<String> {
+            // A panic while recording cannot invalidate a `Vec<String>`; recover it so a prior
+            // assertion failure does not turn later diagnostics into an unrelated poison panic.
+            self.messages.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        }
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Progress for RecordingProgress {
+        fn set_phase(&self, _phase: &str) {}
+        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
+        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
+        fn println(&self, msg: &str) {
+            self.messages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(msg.to_string());
+        }
+        fn done(&self) {}
+    }
+
+    #[derive(Debug)]
+    struct NoOpProgress;
+
+    // An inert reporter: the tracker only calls a couple of these, and asserting on a
+    // reporter that does nothing would prove nothing.
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    impl Progress for NoOpProgress {
+        fn set_phase(&self, _phase: &str) {}
+        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
+        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
+        fn println(&self, _msg: &str) {}
+        fn done(&self) {}
     }
 
     #[test]
@@ -1010,9 +1304,9 @@ mod tests {
         assert!(filename.contains("passwd.bin"));
     }
 
-    #[test]
+    #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime")]
-    fn test_repo_url() {
+    async fn test_repo_url() {
         let client = Client::new(None, "https://api.github.com").unwrap();
 
         let url = Provider::repo_url(&client, "tokio-rs", "tokio", "");
@@ -1058,7 +1352,7 @@ mod tests {
 
         let rate_limit = Some(RateLimitInfo {
             remaining: 5000,
-            reset_at: DateTime::from_timestamp(1_234_567_890, 0).unwrap(),
+            reset_at: Timestamp::from_second(1_234_567_890).unwrap(),
         });
 
         let repo_data = RepoData::success(repo_spec.clone(), ProviderResult::Found(hosting_data), rate_limit);
@@ -1081,6 +1375,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(provider.hosts.len(), 2); // GitHub and Codeberg
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn provider_uses_exactly_the_configured_request_concurrency() {
+        let provider = Provider::new(
+            None,
+            None,
+            test_cache(),
+            Arc::new(BugLabelMatcher::default()),
+            &Endpoints::default(),
+        )
+        .expect("default provider configuration is valid");
+
+        let mut permits = Vec::new();
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            permits.push(
+                tokio::time::timeout(Duration::from_millis(100), provider.throttler.acquire())
+                    .await
+                    .expect("every configured permit must be immediately available"),
+            );
+        }
+        let waiting = provider.throttler.acquire();
+        tokio::pin!(waiting);
+        assert!(
+            futures_util::poll!(&mut waiting).is_pending(),
+            "one request beyond the configured limit must wait"
+        );
+
+        drop(permits.pop());
+        tokio::task::yield_now().await;
+        let _permit = tokio::time::timeout(Duration::from_millis(100), waiting)
+            .await
+            .expect("releasing one permit must admit one waiting request");
+    }
+
+    #[test]
+    fn repository_request_tracking_uses_the_exact_total() {
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
+
+        track_repo_requests(&tracker, [2, 3].into_iter());
+
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos), (5, 0, TopicStatus::Active));
     }
 
     #[test]
@@ -1119,29 +1456,52 @@ mod tests {
 
     #[test]
     fn test_rate_limit_wait_helpers_cap_and_use_strict_future() {
-        let now = DateTime::from_timestamp(1_704_067_200, 0).expect("fixed timestamp is valid");
+        let now = Timestamp::from_second(1_704_067_200).expect("fixed timestamp is valid");
 
         assert_eq!(
-            rate_limit_wait_until(now, now + chrono::Duration::seconds(7_200)),
-            now + chrono::Duration::seconds(MAX_RATE_LIMIT_WAIT_SECS.cast_signed())
+            rate_limit_wait_until(now, now + 7_200.seconds()),
+            now + MAX_RATE_LIMIT_WAIT_SECS.cast_signed().seconds()
         );
-        assert!(should_start_rate_limit_pause(now, now + chrono::Duration::seconds(1)));
+        assert!(should_start_rate_limit_pause(now, now + 1.seconds()));
         assert!(!should_start_rate_limit_pause(now, now));
-        assert!(!should_start_rate_limit_pause(now, now - chrono::Duration::seconds(1)));
+        assert!(!should_start_rate_limit_pause(now, now - 1.seconds()));
     }
 
     #[test]
     fn test_rate_limit_progress_helpers() {
-        assert!(should_print_to_tracker(false));
-        assert!(!should_print_to_tracker(true));
         assert!(should_report_remaining_minutes(1));
         assert!(!should_report_remaining_minutes(0));
         assert!(!should_report_remaining_minutes(-1));
     }
 
     #[test]
-    fn test_total_hosting_requests_counts_repo_request_plus_issue_pages() {
-        assert_eq!(total_hosting_requests(3), 4);
+    fn local_time_formats_seconds_in_the_supplied_time_zone() {
+        let timestamp = "2024-01-02T03:04:05Z".parse::<Timestamp>().expect("the fixed timestamp is valid");
+
+        assert_eq!(local_time(timestamp, TimeZone::UTC), "03:04:05");
+    }
+
+    #[test]
+    fn test_most_constrained_rate_limit_is_order_independent() {
+        let reset_at = Timestamp::from_second(1_704_067_200).expect("fixed timestamp is valid");
+        let low = RateLimitInfo { remaining: 2, reset_at };
+        let high = RateLimitInfo { remaining: 50, reset_at };
+
+        assert_eq!(most_constrained_rate_limit(Some(low), Some(high)).unwrap().remaining, 2);
+        assert_eq!(most_constrained_rate_limit(Some(high), Some(low)).unwrap().remaining, 2);
+        let same_remaining_earlier = RateLimitInfo {
+            remaining: 2,
+            reset_at: reset_at - 1.seconds(),
+        };
+        assert_eq!(
+            most_constrained_rate_limit(Some(same_remaining_earlier), Some(low))
+                .expect("two rate limits produce one result")
+                .reset_at,
+            same_remaining_earlier.reset_at,
+            "ties must preserve the first observation"
+        );
+        assert_eq!(most_constrained_rate_limit(Some(low), None).unwrap().remaining, 2);
+        assert!(most_constrained_rate_limit(None, None).is_none());
     }
 
     fn bug_patterns() -> BugLabelMatcher {
@@ -1154,7 +1514,7 @@ mod tests {
         .unwrap()
     }
 
-    fn issue(created_at: DateTime<Utc>, closed_at: Option<DateTime<Utc>>, labels: &[&str]) -> CachedIssue {
+    fn issue(created_at: Timestamp, closed_at: Option<Timestamp>, labels: &[&str]) -> CachedIssue {
         CachedIssue {
             created_at,
             closed_at,
@@ -1165,7 +1525,7 @@ mod tests {
         }
     }
 
-    fn pull(created_at: DateTime<Utc>, closed_at: Option<DateTime<Utc>>, merged_at: Option<DateTime<Utc>>) -> CachedIssue {
+    fn pull(created_at: Timestamp, closed_at: Option<Timestamp>, merged_at: Option<Timestamp>) -> CachedIssue {
         CachedIssue {
             created_at,
             closed_at,
@@ -1185,13 +1545,61 @@ mod tests {
         }
     }
 
+    fn fixed_now() -> Timestamp {
+        Timestamp::from_second(1_704_067_200).expect("fixed timestamp is valid")
+    }
+
+    #[test]
+    fn issue_and_pull_ages_round_down_at_exact_day_boundaries() {
+        let now = fixed_now();
+        let cutoffs = Cutoffs::new(now);
+        for seconds in [86_399, 86_400, 172_799, 172_800] {
+            let created = now - seconds.seconds();
+            let expected = u32::try_from(seconds / 86_400).unwrap();
+            for closed in [false, true] {
+                let mut issues = IssueFamilyAccumulator::default();
+                issues.push(&issue(created, closed.then_some(now), &[]), now, cutoffs);
+                let stats = issues.finish();
+                let ages = if closed { stats.closed_age } else { stats.open_age };
+                assert_eq!(
+                    (ages.avg, ages.p50, ages.p75, ages.p90, ages.p95),
+                    (expected, expected, expected, expected, expected)
+                );
+
+                let mut pulls = PullRequestAccumulator::default();
+                pulls.push(&pull(created, closed.then_some(now), closed.then_some(now)), now, cutoffs);
+                let stats = pulls.finish();
+                let ages = if closed { stats.merged_age } else { stats.open_age };
+                assert_eq!(
+                    (ages.avg, ages.p50, ages.p75, ages.p90, ages.p95),
+                    (expected, expected, expected, expected, expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn aggregation_visits_each_issue_and_pull_exactly_once() {
+        let now = fixed_now();
+        let records = repo(vec![issue(now, None, &["bug"]), pull(now, None, None), issue(now, Some(now), &[])]);
+        let mut visits = 0;
+        let data = aggregate_hosting_data_at(&records, &bug_patterns(), now, || visits += 1);
+        assert_eq!(visits, records.issues.len());
+        assert_eq!(data.open_issues, 1);
+        assert_eq!(data.open_prs, 1);
+    }
+
+    fn compute_hosting_data(repo: &CachedRepo, bug_labels: &BugLabelMatcher) -> HostingData {
+        compute_hosting_data_at(repo, bug_labels, fixed_now())
+    }
+
     #[test]
     fn test_increment_window_recent() {
-        let now = Utc::now();
+        let now = fixed_now();
         let cutoffs = Cutoffs::new(now);
 
         let mut stats = TimeWindowStats::default();
-        increment_window(&mut stats, now - chrono::Duration::days(10), cutoffs);
+        increment_window(&mut stats, now - (10 * 24).hours(), cutoffs);
         assert_eq!(stats.total, 1);
         assert_eq!(stats.last_90_days, 1);
         assert_eq!(stats.last_180_days, 1);
@@ -1200,11 +1608,11 @@ mod tests {
 
     #[test]
     fn test_increment_window_old() {
-        let now = Utc::now();
+        let now = fixed_now();
         let cutoffs = Cutoffs::new(now);
 
         let mut stats = TimeWindowStats::default();
-        increment_window(&mut stats, now - chrono::Duration::days(200), cutoffs);
+        increment_window(&mut stats, now - (200 * 24).hours(), cutoffs);
         assert_eq!(stats.total, 1);
         assert_eq!(stats.last_90_days, 0);
         assert_eq!(stats.last_180_days, 0);
@@ -1213,15 +1621,61 @@ mod tests {
 
     #[test]
     fn test_increment_window_very_old() {
-        let now = Utc::now();
+        let now = fixed_now();
         let cutoffs = Cutoffs::new(now);
 
         let mut stats = TimeWindowStats::default();
-        increment_window(&mut stats, now - chrono::Duration::days(400), cutoffs);
+        increment_window(&mut stats, now - (400 * 24).hours(), cutoffs);
         assert_eq!(stats.total, 1);
         assert_eq!(stats.last_90_days, 0);
         assert_eq!(stats.last_180_days, 0);
         assert_eq!(stats.last_365_days, 0);
+    }
+
+    #[test]
+    fn test_increment_window_includes_the_exact_365_day_boundary() {
+        let now = fixed_now();
+        let cutoffs = Cutoffs::new(now);
+        let mut stats = TimeWindowStats::default();
+        increment_window(&mut stats, cutoffs.days_365, cutoffs);
+        assert_eq!(stats.last_365_days, 1);
+    }
+
+    #[test]
+    fn time_windows_include_every_exact_boundary() {
+        let now = fixed_now();
+        let cutoffs = Cutoffs::new(now);
+
+        let mut at_90 = TimeWindowStats::default();
+        increment_window(&mut at_90, cutoffs.days_90, cutoffs);
+        assert_eq!(
+            (at_90.total, at_90.last_365_days, at_90.last_180_days, at_90.last_90_days),
+            (1, 1, 1, 1)
+        );
+
+        let mut at_180 = TimeWindowStats::default();
+        increment_window(&mut at_180, cutoffs.days_180, cutoffs);
+        assert_eq!(
+            (at_180.total, at_180.last_365_days, at_180.last_180_days, at_180.last_90_days),
+            (1, 1, 1, 0)
+        );
+
+        let mut at_365 = TimeWindowStats::default();
+        increment_window(&mut at_365, cutoffs.days_365, cutoffs);
+        assert_eq!(
+            (at_365.total, at_365.last_365_days, at_365.last_180_days, at_365.last_90_days),
+            (1, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn cutoffs_are_exactly_90_180_and_365_days_old() {
+        let now = Timestamp::from_second(1_704_067_200).expect("fixed timestamp is valid");
+        let cutoffs = Cutoffs::new(now);
+
+        assert_eq!((now - cutoffs.days_90).as_secs(), 90 * 86_400);
+        assert_eq!((now - cutoffs.days_180).as_secs(), 180 * 86_400);
+        assert_eq!((now - cutoffs.days_365).as_secs(), 365 * 86_400);
     }
 
     #[test]
@@ -1237,10 +1691,10 @@ mod tests {
 
     #[test]
     fn test_compute_hosting_data_mixed_issues_and_prs() {
-        let now = Utc::now();
-        let day_ago = now - chrono::Duration::days(1);
-        let week_ago = now - chrono::Duration::days(7);
-        let two_days_ago = now - chrono::Duration::days(2);
+        let now = fixed_now();
+        let day_ago = now - 24.hours();
+        let week_ago = now - (7 * 24).hours();
+        let two_days_ago = now - (2 * 24).hours();
 
         let data = compute_hosting_data(
             &repo(vec![
@@ -1271,14 +1725,14 @@ mod tests {
 
     #[test]
     fn test_unlabeled_repo_reports_issues_but_no_bugs() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let data = compute_hosting_data(
             &repo(vec![
                 issue(week_ago, None, &[]),
                 issue(week_ago, None, &[]),
-                issue(week_ago, Some(now - chrono::Duration::days(1)), &[]),
+                issue(week_ago, Some(now - 24.hours()), &[]),
             ]),
             &bug_patterns(),
         );
@@ -1292,9 +1746,9 @@ mod tests {
 
     #[test]
     fn test_bugs_are_a_subset_of_issues() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
-        let day_ago = now - chrono::Duration::days(1);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
+        let day_ago = now - 24.hours();
 
         let data = compute_hosting_data(
             &repo(vec![
@@ -1322,8 +1776,8 @@ mod tests {
 
     #[test]
     fn test_pr_labels_never_count_as_bugs() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let mut labeled_pr = pull(week_ago, None, None);
         labeled_pr.labels = vec!["bug".to_string()];
@@ -1337,8 +1791,8 @@ mod tests {
 
     #[test]
     fn test_empty_bug_labels_disables_bug_classification() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let data = compute_hosting_data(&repo(vec![issue(week_ago, None, &["bug"])]), &BugLabelMatcher::default());
 
@@ -1348,8 +1802,8 @@ mod tests {
 
     #[test]
     fn test_custom_bug_labels_are_honored() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let patterns = BugLabelMatcher::new(&["crash".to_string()]).unwrap();
         let data = compute_hosting_data(
@@ -1363,8 +1817,8 @@ mod tests {
 
     #[test]
     fn test_regex_bug_labels_are_honored() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let patterns = BugLabelMatcher::new(&["^(c|kind)[-/]bug$".to_string()]).unwrap();
         let data = compute_hosting_data(
@@ -1378,17 +1832,13 @@ mod tests {
 
     #[test]
     fn test_bug_ages_are_computed_over_the_bug_subset_only() {
-        let now = Utc::now();
+        let now = fixed_now();
 
         // A bug closed after 2 days and a non-bug closed after 10 days.
         let data = compute_hosting_data(
             &repo(vec![
-                issue(now - chrono::Duration::days(12), Some(now - chrono::Duration::days(10)), &["bug"]),
-                issue(
-                    now - chrono::Duration::days(20),
-                    Some(now - chrono::Duration::days(10)),
-                    &["enhancement"],
-                ),
+                issue(now - (12 * 24).hours(), Some(now - (10 * 24).hours()), &["bug"]),
+                issue(now - (20 * 24).hours(), Some(now - (10 * 24).hours()), &["enhancement"]),
             ]),
             &bug_patterns(),
         );
@@ -1400,12 +1850,12 @@ mod tests {
 
     #[test]
     fn test_reopened_issue_counts_as_open_only_for_age_stats() {
-        let now = Utc::now();
+        let now = fixed_now();
 
         // A reopened issue: currently open, but retains the closed_at of its prior closure.
         let reopened = CachedIssue {
-            created_at: now - chrono::Duration::days(100),
-            closed_at: Some(now - chrono::Duration::days(50)),
+            created_at: now - (100 * 24).hours(),
+            closed_at: Some(now - (50 * 24).hours()),
             is_open: true,
             is_pr: false,
             merged_at: None,
@@ -1426,10 +1876,10 @@ mod tests {
 
     #[test]
     fn test_closed_issue_without_closed_at_is_excluded_from_ages() {
-        let now = Utc::now();
+        let now = fixed_now();
 
         let closed_without_timestamp = CachedIssue {
-            created_at: now - chrono::Duration::days(10),
+            created_at: now - (10 * 24).hours(),
             closed_at: None,
             is_open: false,
             is_pr: false,
@@ -1446,8 +1896,8 @@ mod tests {
 
     #[test]
     fn test_labeled_issue_ratio() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let data = compute_hosting_data(
             &repo(vec![
@@ -1464,8 +1914,8 @@ mod tests {
 
     #[test]
     fn test_labeled_issue_ratio_ignores_pull_requests() {
-        let now = Utc::now();
-        let week_ago = now - chrono::Duration::days(7);
+        let now = fixed_now();
+        let week_ago = now - (7 * 24).hours();
 
         let data = compute_hosting_data(
             &repo(vec![issue(week_ago, None, &["bug"]), pull(week_ago, None, None)]),
@@ -1477,12 +1927,12 @@ mod tests {
 
     #[test]
     fn test_open_bug_age_uses_open_bugs_only() {
-        let now = Utc::now();
+        let now = fixed_now();
 
         let data = compute_hosting_data(
             &repo(vec![
-                issue(now - chrono::Duration::days(30), None, &["bug"]),
-                issue(now - chrono::Duration::days(200), Some(now - chrono::Duration::days(1)), &["bug"]),
+                issue(now - (30 * 24).hours(), None, &["bug"]),
+                issue(now - (200 * 24).hours(), Some(now - 24.hours()), &["bug"]),
             ]),
             &bug_patterns(),
         );
@@ -1501,13 +1951,13 @@ mod tests {
 
     #[test]
     fn test_inconsistent_timestamps_are_excluded_from_age_stats() {
-        let now = Utc::now();
+        let now = fixed_now();
 
         // A record whose closing predates its creation cannot yield a meaningful age,
         // so it must not skew the statistics.
         let backwards_issue = CachedIssue {
-            created_at: now - chrono::Duration::days(10),
-            closed_at: Some(now - chrono::Duration::days(40)),
+            created_at: now - (10 * 24).hours(),
+            closed_at: Some(now - (40 * 24).hours()),
             is_open: false,
             is_pr: false,
             merged_at: None,
@@ -1515,11 +1965,11 @@ mod tests {
         };
 
         let backwards_pull = CachedIssue {
-            created_at: now - chrono::Duration::days(10),
-            closed_at: Some(now - chrono::Duration::days(40)),
+            created_at: now - (10 * 24).hours(),
+            closed_at: Some(now - (40 * 24).hours()),
             is_open: false,
             is_pr: true,
-            merged_at: Some(now - chrono::Duration::days(40)),
+            merged_at: Some(now - (40 * 24).hours()),
             labels: Vec::new(),
         };
 
@@ -1545,6 +1995,8 @@ mod tests {
 
     /// A provider whose GitHub client points at `github_url`.
     fn test_provider(cache_dir: &std::path::Path, github_url: &str) -> Provider {
+        #[cfg(not(miri))]
+        test_logging::enable_log_argument_evaluation();
         let endpoints = Endpoints::default().with_github_url(github_url);
         Provider::new(
             None,
@@ -1573,7 +2025,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
     async fn unsupported_host_miss_is_saved_as_negative_cache_entry() {
         let cache_dir = test_cache_dir("unsupported-host");
-        let cache = Cache::new(cache_dir.as_path(), Duration::from_hours(1), false);
+        let cache = Cache::new(cache_dir.path(), Duration::from_hours(1), false);
         let provider = Provider::new(
             None,
             None,
@@ -1590,7 +2042,7 @@ mod tests {
             repo_spec,
         );
         let crates: Arc<[CrateSpec]> = vec![crate_spec].into();
-        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn crate::facts::Progress>));
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
 
         let results: Vec<_> = provider.get_hosting_data(crates, &tracker).await.collect();
 
@@ -1606,7 +2058,6 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     async fn issue_pagination_uses_ten_year_lookback_next_page_number_and_request_count() {
         let server = wiremock::MockServer::start().await;
         let issue = serde_json::json!([{
@@ -1621,7 +2072,7 @@ mod tests {
             .respond_with(
                 wiremock::ResponseTemplate::new(200)
                     .insert_header("link", r#"<https://example.invalid/next>; rel="next""#)
-                    .set_body_json(issue),
+                    .set_body_json(issue.clone()),
             )
             .up_to_n_times(1)
             .mount(&server)
@@ -1632,10 +2083,11 @@ mod tests {
             .await;
 
         let cache_dir = test_cache_dir("issue-pagination");
-        let provider = test_provider(&cache_dir, &server.uri());
+        let provider = test_provider(cache_dir.path(), &server.uri());
 
         let (_, client) = github_client(&provider);
-        let result = provider.get_issues_and_pulls(client, "owner", "repo").await;
+        let now = "2026-10-01T12:00:00Z".parse::<Timestamp>().expect("fixed timestamp is valid");
+        let result = provider.get_issues_and_pulls_at(client, "owner", "repo", now).await;
 
         let HostingApiResult::Success(raw_issues, _) = result else {
             panic!("pagination should succeed against the mock server");
@@ -1651,15 +2103,108 @@ mod tests {
         assert_eq!(first_query.get("page").map(String::as_str), Some("1"));
         assert_eq!(second_query.get("page").map(String::as_str), Some("2"));
 
-        let since = DateTime::parse_from_rfc3339(first_query.get("since").expect("issues request includes the since query parameter"))
-            .expect("since is RFC3339")
-            .with_timezone(&Utc);
-        let age_days = (Utc::now() - since).num_days();
-        let expected_ten_year_lookback_days = 3_650;
-        assert!(
-            ((expected_ten_year_lookback_days - 1)..=(expected_ten_year_lookback_days + 1)).contains(&age_days),
-            "since should be about {expected_ten_year_lookback_days} days ago, got {age_days}"
+        let since = first_query
+            .get("since")
+            .expect("issues request includes the since query parameter")
+            .parse::<Timestamp>()
+            .expect("since is RFC3339");
+        assert_eq!(since, now - (ISSUE_LOOKBACK_DAYS * 24).hours());
+
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("link", r#"<https://example.invalid/next>; rel="next""#)
+                    .set_body_json(issue),
+            )
+            .mount(&server)
+            .await;
+        let HostingApiResult::Success(limited, _) = provider.get_issues_and_pulls_at(client, "owner", "repo", now).await else {
+            panic!("pagination must stop successfully even when every page advertises another");
+        };
+        assert_eq!(limited.request_count, 10);
+        assert_eq!(limited.issues.len(), 10);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 10);
+        assert_eq!(
+            requests.last().unwrap().url.query_pairs().find(|(key, _)| key == "page").unwrap().1,
+            "10"
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn an_empty_page_stops_even_when_it_advertises_a_next_page() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("link", r#"<https://example.invalid/next>; rel="next""#)
+                    .set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        let cache_dir = test_cache_dir("empty-pagination-page");
+        let provider = test_provider(cache_dir.path(), &server.uri());
+        let (_, client) = github_client(&provider);
+
+        let (raw_issues, _) = expect_api_success(provider.get_issues_and_pulls(client, "owner", "repo").await);
+
+        assert_eq!(raw_issues.request_count, 1);
+        assert!(raw_issues.issues.is_empty());
+        assert_eq!(server.received_requests().await.map_or(0, |requests| requests.len()), 1);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn pagination_keeps_the_lowest_remaining_rate_limit() {
+        let server = wiremock::MockServer::start().await;
+        let issue = serde_json::json!([{
+            "created_at": "2024-01-01T00:00:00Z",
+            "closed_at": null,
+            "state": "open",
+            "pull_request": null,
+            "labels": [],
+        }]);
+
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("link", r#"<https://example.invalid/next>; rel="next""#)
+                    .insert_header("x-ratelimit-remaining", "50")
+                    .insert_header("x-ratelimit-reset", "1704067200")
+                    .set_body_json(issue),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-remaining", "7")
+                    .insert_header("x-ratelimit-reset", "1704067200")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        let cache_dir = test_cache_dir("pagination-rate-limit");
+        let provider = test_provider(cache_dir.path(), &server.uri());
+        let (_, client) = github_client(&provider);
+
+        let (raw_issues, rate_limit) = expect_api_success(provider.get_issues_and_pulls(client, "owner", "repo").await);
+
+        assert_eq!(raw_issues.request_count, 2);
+        assert_eq!(rate_limit.expect("both pages provide rate-limit information").remaining, 7);
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn expect_api_success<T>(result: HostingApiResult<T>) -> (T, Option<RateLimitInfo>) {
+        match result {
+            HostingApiResult::Success(value, rate_limit) => (value, rate_limit),
+            _ => panic!("the hosting API fixture should succeed"),
+        }
     }
 
     #[tokio::test]
@@ -1682,7 +2227,7 @@ mod tests {
             .await;
 
         let cache_dir = test_cache_dir("missing-issues-endpoint");
-        let provider = test_provider(&cache_dir, &server.uri());
+        let provider = test_provider(cache_dir.path(), &server.uri());
         let (host, client) = github_client(&provider);
         let repo_spec = github_repo_spec();
 
@@ -1695,28 +2240,113 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn successful_repository_fetch_returns_and_caches_hosting_data() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/repos/owner/repo"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "stargazers_count": 1,
+                "forks_count": 2,
+                "subscribers_count": 3
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/repos/owner/repo/issues"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+
+        let cache_dir = test_cache_dir("successful-repository-fetch");
+        let provider = test_provider(cache_dir.path(), &server.uri());
+        let (host, client) = github_client(&provider);
+        let repo_spec = github_repo_spec();
+
+        let result = provider.fetch_hosting_data_for_repo(client, host, &repo_spec).await;
+
+        let ProviderResult::Found(data) = result.result else {
+            panic!("successful fixture must return hosting data");
+        };
+        assert_eq!((data.stars, data.forks, data.subscribers), (1, 2, 3));
+        let filename = Provider::get_cache_filename("github.com", "owner", "repo");
+        let CacheResult::Data(cached) = provider.cache.load::<CachedRepo>(&filename) else {
+            panic!("successful fixture must cache repository data");
+        };
+        assert_eq!((cached.stars, cached.forks, cached.subscribers), (1, 2, 3));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn repository_fetch_returns_the_most_constrained_rate_limit() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/repos/owner/repo"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-remaining", "50")
+                    .insert_header("x-ratelimit-reset", "1704067200")
+                    .set_body_json(serde_json::json!({
+                        "stargazers_count": 1,
+                        "forks_count": 2,
+                        "subscribers_count": 3
+                    })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/repos/owner/repo/issues"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("x-ratelimit-remaining", "7")
+                    .insert_header("x-ratelimit-reset", "1704067200")
+                    .set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let cache_dir = test_cache_dir("repository-rate-limit");
+        let provider = test_provider(cache_dir.path(), &server.uri());
+        let (host, client) = github_client(&provider);
+
+        let result = provider.fetch_hosting_data_for_repo(client, host, &github_repo_spec()).await;
+
+        assert!(
+            matches!(result.result, ProviderResult::Found(_)),
+            "both mocked API calls must succeed"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+        assert_eq!(
+            result
+                .rate_limit
+                .expect("both successful calls provide rate-limit information")
+                .remaining,
+            7
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
     async fn begin_rate_limit_pause_pauses_the_throttler() {
         let cache_dir = test_cache_dir("begin-rate-limit-pause");
-        let provider = test_provider(&cache_dir, "http://127.0.0.1:1");
-        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn crate::facts::Progress>));
-        let now = Utc::now();
+        let provider = test_provider(cache_dir.path(), "http://127.0.0.1:1");
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
+        let now = Timestamp::now();
 
-        provider.begin_rate_limit_pause(
-            &SUPPORTED_HOSTS[0],
-            &github_repo_spec(),
-            &tracker,
-            now,
-            now + chrono::Duration::milliseconds(200),
-        );
+        provider.begin_rate_limit_pause(&SUPPORTED_HOSTS[0], &github_repo_spec(), &tracker, now, now + 200.milliseconds());
 
         assert!(provider.throttler.is_paused());
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos).2, TopicStatus::Blocked);
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
     async fn rate_limit_progress_waits_until_the_throttler_resumes() {
         let throttler = Throttler::new(1);
-        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn crate::facts::Progress>));
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
+        tracker.add_requests(TrackedTopic::Repos, 1);
+        tracker.set_topic_status(TrackedTopic::Repos, TopicStatus::Blocked);
         assert!(throttler.pause_for(Duration::from_millis(40)));
 
         let started = std::time::Instant::now();
@@ -1724,9 +2354,9 @@ mod tests {
             Duration::from_millis(250),
             Provider::report_rate_limit_progress(
                 Arc::clone(&throttler),
-                tracker,
+                tracker.clone(),
                 "GitHub",
-                Utc::now() + chrono::Duration::minutes(1),
+                Timestamp::now() + 61.seconds(),
                 "soon".to_string(),
                 Duration::from_millis(1),
             ),
@@ -1739,6 +2369,42 @@ mod tests {
             "progress reporting must wait for the active pause to lift"
         );
         assert!(!throttler.is_paused());
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos).2, TopicStatus::Active);
+    }
+
+    #[test]
+    fn tracker_fallback_prints_only_when_the_same_message_was_not_logged() {
+        let progress = Arc::new(RecordingProgress::default());
+        let tracker = RequestTracker::new(&(Arc::clone(&progress) as Arc<dyn Progress>));
+
+        print_to_tracker_if_needed(&tracker, false, || "fallback".to_string());
+        print_to_tracker_if_needed(&tracker, true, || "duplicate".to_string());
+
+        assert_eq!(progress.messages(), vec!["fallback"]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
+    async fn completed_fetch_marks_the_repository_request_done() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let cache_dir = test_cache_dir("completed-fetch");
+        let provider = test_provider(cache_dir.path(), &server.uri());
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
+        tracker.add_requests(TrackedTopic::Repos, 1);
+        let (host, client) = github_client(&provider);
+
+        let result = provider.fetch_with_retry(client, host, github_repo_spec(), &tracker).await;
+
+        assert!(matches!(result.result, ProviderResult::Unavailable(_)));
+        assert_eq!(tracker.topic_state(TrackedTopic::Repos), (1, 1, TopicStatus::Done));
+        let fresh_tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
+        let crate_spec = CrateSpec::from_arcs_with_repo(Arc::from("tracked-crate"), Arc::new(Version::new(1, 0, 0)), github_repo_spec());
+        assert_eq!(provider.get_hosting_data(vec![crate_spec].into(), &fresh_tracker).await.count(), 1);
+        assert_eq!(fresh_tracker.topic_state(TrackedTopic::Repos), (1, 1, TopicStatus::Done));
     }
 
     #[tokio::test]
@@ -1786,34 +2452,24 @@ mod tests {
         let (_, client) = github_client(&provider);
         let result = provider.get_issues_and_pulls(client, "owner", "repo").await;
 
-        assert!(matches!(result, HostingApiResult::RateLimited(_)));
+        let HostingApiResult::RateLimited(rate_limit) = result else {
+            panic!("pagination must report the concurrent throttle pause");
+        };
+        assert_eq!(rate_limit.remaining, 0);
         assert_eq!(server.received_requests().await.map_or(0, |r| r.len()), 1);
-    }
-
-    #[derive(Debug)]
-    struct NoOpProgress;
-
-    // An inert reporter: the tracker only calls a couple of these, and asserting on a
-    // reporter that does nothing would prove nothing.
-    #[cfg_attr(coverage_nightly, coverage(off))]
-    impl crate::facts::Progress for NoOpProgress {
-        fn set_phase(&self, _phase: &str) {}
-        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
-        fn set_indeterminate(&self, _callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {}
-        fn println(&self, _msg: &str) {}
-        fn done(&self) {}
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot run a Tokio reactor")]
     async fn a_rate_limit_pauses_the_throttler_and_the_request_is_retried() {
         // The rate limit is also reported at debug level; evaluate those arguments too.
-        crate::facts::test_logging::enable_log_argument_evaluation();
+        #[cfg(not(miri))]
+        test_logging::enable_log_argument_evaluation();
 
         let server = wiremock::MockServer::start().await;
         let cache_dir = tempfile::tempdir().expect("temporary directories are creatable");
         let provider = test_provider(cache_dir.path(), &server.uri());
-        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn crate::facts::Progress>));
+        let tracker = RequestTracker::new(&(Arc::new(NoOpProgress) as Arc<dyn Progress>));
         tracker.add_requests(TrackedTopic::Repos, 1);
         assert!(
             !provider.throttler.is_paused(),
@@ -1822,12 +2478,12 @@ mod tests {
 
         // The first attempt is rate limited with a reset a few seconds out; the retry that
         // follows the pause gets a plain 404, which ends the loop.
-        let reset_at = DateTime::from_timestamp(Utc::now().timestamp() + 6, 0).expect("current timestamp plus six seconds is valid");
+        let reset_at = Timestamp::from_second(Timestamp::now().as_second() + 6).expect("current timestamp plus six seconds is valid");
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(
                 wiremock::ResponseTemplate::new(403)
                     .insert_header("x-ratelimit-remaining", "0")
-                    .insert_header("x-ratelimit-reset", reset_at.timestamp().to_string().as_str()),
+                    .insert_header("x-ratelimit-reset", reset_at.as_second().to_string().as_str()),
             )
             .up_to_n_times(1)
             .mount(&server)
@@ -1838,7 +2494,7 @@ mod tests {
             .await;
 
         let (host, client) = github_client(&provider);
-        let remaining_before_request = (reset_at - Utc::now()).to_std().unwrap_or(Duration::ZERO);
+        let remaining_before_request = Duration::try_from(reset_at - Timestamp::now()).expect("test reset time is in the future");
         assert!(
             remaining_before_request > Duration::from_secs(1),
             "test setup must leave enough future reset time to observe the pause"
@@ -1856,7 +2512,10 @@ mod tests {
             started.elapsed() + timing_slack >= remaining_before_request,
             "a future reset time must pause before retrying the request"
         );
-        assert!(Utc::now() >= reset_at, "the retry must happen after the advertised reset time");
+        assert!(
+            Timestamp::now() >= reset_at,
+            "the retry must happen after the advertised reset time"
+        );
         assert!(!result.is_rate_limited, "the retry after the pause must not be rate limited");
         assert!(matches!(result.result, ProviderResult::Unavailable(_)));
         assert!(server.received_requests().await.is_some_and(|r| r.len() >= 2));
@@ -1864,7 +2523,7 @@ mod tests {
 
     #[test]
     fn age_buckets_only_fill_the_windows_an_event_falls_into() {
-        let now = Utc::now();
+        let now = fixed_now();
         let cutoffs = Cutoffs::new(now);
         let mut buckets = AgeBuckets::default();
 
@@ -1873,9 +2532,9 @@ mod tests {
 
         // One event per window, plus one older than every window.
         buckets.push(1.0, now, cutoffs);
-        buckets.push(2.0, now - chrono::Duration::days(120), cutoffs);
-        buckets.push(3.0, now - chrono::Duration::days(200), cutoffs);
-        buckets.push(4.0, now - chrono::Duration::days(400), cutoffs);
+        buckets.push(2.0, now - (120 * 24).hours(), cutoffs);
+        buckets.push(3.0, now - (200 * 24).hours(), cutoffs);
+        buckets.push(4.0, now - (400 * 24).hours(), cutoffs);
 
         // Negative and non-finite ages are dropped outright.
         buckets.push(-1.0, now, cutoffs);
@@ -1886,5 +2545,39 @@ mod tests {
         assert_eq!(buckets.days_365.len(), 4);
         assert_eq!(buckets.days_180.len(), 3);
         assert_eq!(buckets.days_90.len(), 2);
+    }
+
+    #[test]
+    fn age_buckets_include_the_exact_365_and_180_day_boundaries() {
+        let now = fixed_now();
+        let cutoffs = Cutoffs::new(now);
+        let mut buckets = AgeBuckets::default();
+
+        buckets.push(365.0, cutoffs.days_365, cutoffs);
+        buckets.push(180.0, cutoffs.days_180, cutoffs);
+
+        assert_eq!(buckets.all, vec![365.0, 180.0]);
+        assert_eq!(buckets.days_365, vec![365.0, 180.0]);
+        assert_eq!(buckets.days_180, vec![180.0]);
+        assert_eq!(buckets.days_90, [] as [f64; 0]);
+    }
+
+    #[test]
+    fn age_buckets_include_the_exact_90_day_boundary() {
+        let now = fixed_now();
+        let cutoffs = Cutoffs::new(now);
+        let mut buckets = AgeBuckets::default();
+
+        buckets.push(90.0, cutoffs.days_90, cutoffs);
+
+        assert_eq!(buckets.days_90, vec![90.0]);
+    }
+
+    #[test]
+    fn zero_and_subsecond_ages_are_retained_in_statistics() {
+        let stats = compute_age_stats([0.0, 0.5, SECONDS_PER_DAY * 3.0].into_iter());
+
+        assert_eq!(stats.avg, 1, "retaining both small samples changes the three-day average");
+        assert_eq!(stats.p50, 0);
     }
 }

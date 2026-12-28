@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
 //! Integration tests for the `crates` command.
 //!
 //! These exercise the full end-to-end `crates` workflow — collect facts, flatten to metrics,
@@ -11,6 +14,9 @@
 #![cfg(not(miri))]
 
 mod support;
+
+#[gamma::resource("cargo-aprz-cargo-subprocess")]
+mod cargo_subprocess_resource {}
 
 use support::{MockWorld, run_cli};
 

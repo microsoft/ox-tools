@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use compact_str::CompactString;
+use jiff::Timestamp;
 use ohno::IntoAppError;
 use semver::Version;
 use url::Url;
@@ -25,8 +25,8 @@ define_rows! {
         pub num: Version,
         pub downloads: u64,
         edition: Option<u64>,
-        pub created_at: DateTime<Utc>,
-        pub updated_at: DateTime<Utc>,
+        pub created_at: Timestamp,
+        pub updated_at: Timestamp,
         pub description: &'a str,
         features: &'a str,
         pub license: &'a str,
@@ -184,7 +184,7 @@ fn read_row_lean(reader: &mut super::RowReader<'_>) -> VersionRowLean {
 #[derive(Debug, Clone)]
 pub struct VersionRowQuery {
     pub num: Version,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub yanked: bool,
 }
 
@@ -232,9 +232,47 @@ impl VersionsTable {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use chrono::TimeZone as _;
-
+    use super::super::{RowReader, RowWriter, Table};
     use super::*;
+
+    #[test]
+    fn malformed_urls_are_logged_and_omitted_without_corrupting_the_version_row() {
+        let input = CsvVersionRow {
+            id: "1",
+            crate_id: "2",
+            num: "1.2.3",
+            downloads: "3",
+            edition: "2021",
+            created_at: "2020-01-01 00:00:00+00",
+            updated_at: "2020-01-02 00:00:00+00",
+            description: "kept description",
+            features: "{}",
+            license: "MIT",
+            rust_version: "1.70",
+            yanked: "t",
+            documentation: "[invalid",
+            homepage: "[invalid",
+        };
+        let mut bytes = Vec::new();
+        let logs = crate::facts::test_logging::capture_logs(|| {
+            let mut writer = RowWriter::new(&mut bytes);
+            VersionsTable::write_row(&input, &mut writer).unwrap();
+            writer.row_done().unwrap();
+        });
+        bytes.extend_from_slice(&[0; 10]);
+        let row = VersionsTable::read_row(&mut RowReader::new(&bytes));
+        assert_eq!(row.documentation(), None);
+        assert_eq!(row.homepage(), None);
+        assert_eq!(row.description, "kept description");
+        assert!(row.yanked);
+        assert_eq!(
+            logs.into_iter().map(|(_, _, message)| message).collect::<Vec<_>>(),
+            [
+                "invalid documentation URL in versions table for version 1.2.3 (crate '2'): unable to parse URL from '[invalid'",
+                "invalid homepage URL in versions table for version 1.2.3 (crate '2'): unable to parse URL from '[invalid'",
+            ]
+        );
+    }
 
     #[test]
     fn edition_maps_rust_2021_explicitly() {
@@ -244,8 +282,8 @@ mod tests {
             num: semver::Version::parse("1.2.3").expect("valid version literal"),
             downloads: 3,
             edition: Some(2021),
-            created_at: Utc.timestamp_opt(1, 0).single().expect("valid timestamp"),
-            updated_at: Utc.timestamp_opt(2, 0).single().expect("valid timestamp"),
+            created_at: Timestamp::from_second(1).expect("valid timestamp"),
+            updated_at: Timestamp::from_second(2).expect("valid timestamp"),
             description: "description",
             features: "{}",
             license: "MIT",

@@ -11,7 +11,7 @@ use crate::suppress::Idle;
 use crate::{HashMap, HashSet};
 
 /// Everything a run needs, worked out before any building happens.
-#[derive(Debug)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Plan {
     /// Absolute path of the workspace root.
     pub root: Utf8PathBuf,
@@ -164,6 +164,7 @@ impl Plan {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::fixtures;
@@ -218,7 +219,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_windows_package_spec_is_a_file_url() {
         // Cargo package IDs are URLs even on Windows. Passing a native `D:\...` path makes Cargo

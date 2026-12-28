@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: Geeknoid.Spellotron
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Martin Taillefer
+PublisherUrl: https://github.com/geeknoid
+PublisherSupportUrl: https://github.com/microsoft/ox-tools/issues
+PackageName: spellotron
+PackageUrl: https://github.com/microsoft/ox-tools
+License: MIT
+LicenseUrl: https://github.com/microsoft/ox-tools/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Martin Taillefer
+ShortDescription: Spell checking for source code and prose.
+Description: |-
+  spellotron checks the spelling of comments, documentation comments, string literals and prose
+  across around three dozen languages. It is pure Rust with no C toolchain and no unsafe code, it
+  reports where every setting came from, and it speaks the Language Server Protocol.
+
+  An en_US dictionary comes with it, so it works as installed. A larger Hunspell word list gives
+  better answers on technical prose: run `spellotron dict --paths` to see where one can be put.
+Moniker: spellotron
+Tags:
+  - cli
+  - developer-tools
+  - linter
+  - rust
+  - spell-checker
+  - spelling
+ReleaseNotesUrl: https://github.com/microsoft/ox-tools/blob/main/CHANGELOG.md
+Documentations:
+  - DocumentLabel: Command line
+    DocumentUrl: https://github.com/microsoft/ox-tools/blob/main/crates/cargo-spellotron/docs/CMDLINE.md
+  - DocumentLabel: Configuration
+    DocumentUrl: https://github.com/microsoft/ox-tools/blob/main/crates/cargo-spellotron/docs/CONFIG.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

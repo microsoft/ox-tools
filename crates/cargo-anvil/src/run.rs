@@ -6,29 +6,31 @@
 //! Orchestrates: workspace discovery, manifest load, backend resolution,
 //! emitter invocation, plan accumulation, and final apply/summarize.
 
-use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
+use std::{env, io};
 
-use ohno::{AppError, bail};
+use ohno::{AppError, IntoAppError as _, app_err, bail};
 use tracing::info;
 
 use crate::anvil::artifacts;
-use crate::anvil::artifacts::region::DELTA_REGION_ID;
+use crate::anvil::artifacts::region::{DELTA_REGION_ID, SPELLOTRON_REGION_ID, WORKSPACE_SPELLOTRON_REGION_ID};
 use crate::backend::{self, Backend};
 use crate::catalog::Catalog;
 use crate::catalog::artifact::{Artifact, ComposedHost, HostSelector, RegionSpec};
 use crate::checksum::{checksum_str, normalize_line_endings};
 use crate::cli::Cli;
 use crate::decision::{Decision, RemovalDecision, decide_removal};
-use crate::emit::{ManagedRegionRequest, RefusalRemedy, plan_managed_region, plan_owned_file, toml_introduction_refusal};
+use crate::emit::managed_region::plan_managed_region_with_scanner;
+use crate::emit::{ManagedRegionRequest, RefusalRemedy, plan_owned_file, toml_introduction_refusal};
 use crate::io::{read_file_if_present, resolve_existing_case_insensitive};
 use crate::manifest::Manifest;
 use crate::plan::{Plan, PlanItem, Target};
 #[cfg(test)]
 use crate::region::upsert_region;
 use crate::region::{
-    CommentSyntax, MarkerRepair, RegionPlacement, find_region, legacy_lint_region_id, lint_region_placement, managed_region_ids,
-    remove_region, repair_markers,
+    CommentSyntax, HostScanner, MarkerRepair, RegionPlacement, find_region, legacy_lint_region_id, lint_region_placement,
+    metadata_region_placement, raw_marker_line_present, remove_region, xml_comment_scan_failed, xml_document_root,
 };
 use crate::workspace::{self, Workspace};
 
@@ -52,39 +54,157 @@ pub struct RunOutcome {
 /// # Errors
 ///
 /// Returns an error when the underlying update flow fails.
-#[cfg_attr(coverage_nightly, coverage(off))]
-#[mutants::skip] // Thin process-boundary glue (cwd lookup, stdout print, `std::process::exit`); behavior covered by `run_update` tests which exercise every dispatch path.
-pub fn run(catalog: &Catalog, cli: &Cli) -> Result<(), AppError> {
-    let outcome = run_update(catalog, cli, &std::env::current_dir()?)?;
-    print!("{}", outcome.plan.summary(Some(&outcome.previous_manifest)));
-    if cli.dry_run {
-        let exit_code = outcome.plan.dry_run_exit_code();
-        if exit_code != 0 {
-            std::process::exit(exit_code);
-        }
-    }
-    Ok(())
+pub fn run(catalog: &Catalog, cli: &Cli) -> Result<i32, AppError> {
+    run_with_current_dir(catalog, cli, env::current_dir())
 }
 
-/// Run the update flow against the workspace containing `start_dir`.
+fn run_with_current_dir(catalog: &Catalog, cli: &Cli, current_dir: io::Result<PathBuf>) -> Result<i32, AppError> {
+    let outcome = run_update(catalog, cli, &current_dir?)?;
+    print!("{}", outcome.plan.summary(Some(&outcome.previous_manifest)));
+    Ok(if cli.dry_run { outcome.plan.dry_run_exit_code() } else { 0 })
+}
+
+/// Run the update flow at the Git root containing `start_dir`, discovering
+/// its Cargo workspace separately.
 ///
-/// Exposed for integration tests that want to drive the algorithm
-/// without `std::process::exit`.
+/// Without Git, uses the enclosing Cargo root. Returns the CLI outcome without
+/// exiting the process.
 ///
 /// # Errors
 ///
 /// Propagates errors from any subsystem (workspace discovery, manifest
 /// I/O, emitter, plan application).
 pub fn run_update(catalog: &Catalog, args: &Cli, start_dir: &Path) -> Result<RunOutcome, AppError> {
-    let repo_root = workspace::find_workspace_root(start_dir)?;
-    let manifest = Manifest::load(&repo_root)?;
+    let root = workspace::find_repository_root(start_dir)?;
+    let mut io = crate::io::RepositoryIo::new(&root);
+    update_with_backend_resolution(catalog, args, &mut io, || {
+        let backends = backend::resolve(&args.backends, args.no_backends, &root)?;
+        info!(
+            repo_root = %root.display(),
+            backends = ?backends.iter().map(|b| b.name()).collect::<Vec<_>>(),
+            dry_run = args.dry_run,
+            "anvil"
+        );
+        Ok(backends)
+    })
+    .into_app_err_with(|| format!("in repository {}", root.display()))
+}
+
+pub(crate) fn update_with_io(
+    catalog: &Catalog,
+    options: &crate::UpdateOptions,
+    io: &mut dyn crate::UpdateIo,
+) -> Result<RunOutcome, AppError> {
+    let mut backends = options.backends.clone();
+    backends.sort_unstable();
+    backends.dedup();
+    let args = Cli {
+        dry_run: options.dry_run,
+        force: options.force,
+        ..Cli::default()
+    };
+    update_with_backend_resolution(catalog, &args, io, || Ok(backends))
+}
+
+fn update_with_backend_resolution(
+    catalog: &Catalog,
+    args: &Cli,
+    io: &mut dyn crate::UpdateIo,
+    backends: impl FnOnce() -> Result<Vec<Backend>, AppError>,
+) -> Result<RunOutcome, AppError> {
+    let shared = std::cell::RefCell::new(io);
+    let root = PathBuf::new();
+    run_update_with(
+        catalog,
+        args,
+        &root,
+        |_| {
+            let current = shared.borrow().read_file(Path::new(crate::manifest::MANIFEST_FILE_NAME))?;
+            let legacy = shared.borrow().read_file(Path::new(crate::manifest::LEGACY_MANIFEST_FILE_NAME))?;
+            let legacy_present = legacy.is_some();
+            let manifest = Manifest::from_sources(
+                current,
+                legacy,
+                crate::manifest::MANIFEST_FILE_NAME,
+                crate::manifest::LEGACY_MANIFEST_FILE_NAME,
+            )?;
+            Ok((root.clone(), manifest, legacy_present))
+        },
+        |root, manifest| {
+            let io = shared.borrow();
+            let io = &**io;
+            let workspace = workspace::load_workspace_with_io(io)?;
+            if let Some(directory) = Path::new(&workspace.manifest_relpath)
+                .parent()
+                .filter(|directory| !directory.as_os_str().is_empty())
+            {
+                for name in [crate::manifest::MANIFEST_FILE_NAME, crate::manifest::LEGACY_MANIFEST_FILE_NAME] {
+                    let path = directory.join(name);
+                    if io.read_file(&path)?.is_some() {
+                        bail!(
+                            "existing workspace-local Anvil ownership at {}; \
+                             refusing to create a second generated tree at the Git repository root. \
+                             Preserve user edits and retire the workspace-local generated files and \
+                             managed regions recorded by that manifest. Then remove the workspace-local \
+                             .anvil/manifest.toml and .anvil.lock if present before rerunning. No files were changed.",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            let backends = backends()?;
+            let mut hosts = HostTextCache {
+                io: Some(io),
+                ..HostTextCache::default()
+            };
+            let plan = build_plan_with_hosts(root, &workspace, manifest, &backends, catalog, &mut hosts)?;
+            Ok((plan, backends))
+        },
+        |path| shared.borrow().read_file(path),
+        |root, plan, next| {
+            plan.apply_files_with(
+                root,
+                (
+                    |root, path| crate::io::resolve_with_io(&**shared.borrow(), root, path),
+                    |root, path| Ok(root.join(path)),
+                    |path, text| shared.borrow_mut().write_file(path, text),
+                    |path| shared.borrow_mut().remove_file(path),
+                ),
+            )?;
+            shared
+                .borrow_mut()
+                .write_file(Path::new(crate::manifest::MANIFEST_FILE_NAME), &next.to_toml())?;
+            match shared
+                .borrow_mut()
+                .remove_file(Path::new(crate::manifest::LEGACY_MANIFEST_FILE_NAME))
+            {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error).into_app_err("failed to retire legacy manifest"),
+            }
+        },
+    )
+}
+
+// The comparison read is distinct from initial manifest discovery: a late read failure must
+// stop publication even after planning has succeeded. Injecting both boundaries pins that order.
+fn run_update_with(
+    catalog: &Catalog,
+    args: &Cli,
+    start_dir: &Path,
+    discover: impl FnOnce(&Path) -> Result<(PathBuf, Manifest, bool), AppError>,
+    plan_update: impl FnOnce(&Path, &Manifest) -> Result<(Plan, Vec<Backend>), AppError>,
+    read_manifest: impl FnOnce(&Path) -> Result<Option<String>, AppError>,
+    publish: impl FnOnce(&Path, &Plan, &Manifest) -> Result<(), AppError>,
+) -> Result<RunOutcome, AppError> {
+    let (repo_root, manifest, legacy_manifest_present) = discover(start_dir)?;
 
     // The single-tool guard: a repository is managed by exactly one
     // anvil-family tool. If the lock records a *different* tool, refuse
     // before doing any other work — content-free, and honored even under
     // --dry-run — unless --force is passed to switch ownership to this tool.
     // A lock with no `tool` field (first run, or a legacy pre-split lock) is
-    // never blocked. See updates.md §1 "The single-tool guard".
+    // never blocked.
     //
     // This runs immediately after loading the lock and before
     // `load_workspace`, so a mismatched lock reliably refuses regardless of
@@ -92,33 +212,19 @@ pub fn run_update(catalog: &Catalog, args: &Cli, start_dir: &Path) -> Result<Run
     // parsing, which could otherwise surface unrelated errors first.
     enforce_single_tool_guard(catalog, args, &manifest)?;
 
-    let ws = workspace::load_workspace(&repo_root)?;
-
-    let backends = backend::resolve(&args.backends, args.no_backends, &repo_root)?;
-    info!(
-        repo_root = %repo_root.display(),
-        backends = ?backends.iter().map(|b| b.name()).collect::<Vec<_>>(),
-        dry_run = args.dry_run,
-        "anvil"
-    );
-
-    let mut plan = build_plan(&repo_root, &ws, &manifest, &backends, catalog)?;
+    let (mut plan, backends) = plan_update(&repo_root, &manifest)?;
     let mut next = plan.projected_manifest(&manifest);
     next.tool = Some(catalog.cli().subcommand.clone());
     next.tool_version = Some(catalog.cli().version.clone());
     next.catalog_checksum = Some(catalog.checksum());
 
     let expected_manifest = next.to_toml();
-    let current_manifest = read_file_if_present(&Manifest::path_for(&repo_root))?;
-    let manifest_is_current = current_manifest
-        .as_deref()
-        .is_some_and(|current| normalize_line_endings(current.as_bytes()) == normalize_line_endings(expected_manifest.as_bytes()));
-    plan.set_manifest_update_required(!manifest_is_current);
+    let manifest_is_current = manifest_matches(read_manifest(&Manifest::path_for(&repo_root)), &expected_manifest)?;
+    plan.set_manifest_update_required(!manifest_is_current || legacy_manifest_present);
 
     let applied = !args.dry_run;
     if applied {
-        plan.apply_files(&repo_root)?;
-        next.save(&repo_root)?;
+        publish(&repo_root, &plan, &next)?;
     }
 
     Ok(RunOutcome {
@@ -127,6 +233,13 @@ pub fn run_update(catalog: &Catalog, args: &Cli, start_dir: &Path) -> Result<Run
         applied,
         backends,
     })
+}
+
+fn manifest_matches(current: Result<Option<String>, AppError>, expected: &str) -> Result<bool, AppError> {
+    let current = current?;
+    Ok(current
+        .as_deref()
+        .is_some_and(|current| normalize_line_endings(current.as_bytes()) == normalize_line_endings(expected.as_bytes())))
 }
 
 /// Enforce the single-tool guard: refuse if the lock names a different tool
@@ -143,7 +256,7 @@ fn enforce_single_tool_guard(catalog: &Catalog, args: &Cli, manifest: &Manifest)
         && !args.force
     {
         bail!(
-            "this repository is managed by '{owner}' (per .anvil.lock); refusing to run '{current}'. \
+            "this repository is managed by '{owner}' (per .anvil/manifest.toml); refusing to run '{current}'. \
              A repository must be managed by a single anvil-family tool. Run '{owner}' instead, \
              or re-run with --force to switch this repository to '{current}'."
         );
@@ -165,22 +278,34 @@ fn enforce_single_tool_guard(catalog: &Catalog, args: &Cli, manifest: &Manifest)
 /// Computed before anything is planned, because the validity check each region
 /// runs has to know which of the regions already in its host are on their way
 /// out — and removals are not planned until every region has been visited.
-fn live_region_keys(repo_root: &Path, workspace: &Workspace, catalog: &Catalog) -> BTreeSet<(String, String)> {
-    catalog
-        .artifacts()
-        .iter()
-        .filter_map(|artifact| match artifact {
-            Artifact::Region(spec) => Some(spec),
-            Artifact::OwnedFile(_) => None,
-        })
-        .flat_map(|spec| {
-            region_host_paths(workspace, spec)
-                .into_iter()
-                .map(|host| (resolve_existing_case_insensitive(repo_root, host), spec.id.as_str().to_owned()))
-        })
-        .collect()
+fn live_region_keys(
+    repo_root: &Path,
+    workspace: &Workspace,
+    catalog: &Catalog,
+    hosts: &HostTextCache,
+) -> Result<BTreeSet<(String, String)>, AppError> {
+    let mut keys = BTreeSet::new();
+    let mut identities = BTreeSet::new();
+    for artifact in catalog.artifacts() {
+        let Artifact::Region(spec) = artifact else {
+            continue;
+        };
+        for host in region_host_paths(workspace, spec) {
+            let host = hosts.resolve_path(repo_root, host)?;
+            if !identities.insert((
+                // #[gamma::skip(string.lower_to_upper, reason = "ASCII lower- and uppercase induce identical equality classes for this private case-insensitive deduplication key.", tag = "equivalent")]
+                host.to_ascii_lowercase(),
+                spec.id.as_str().to_owned(),
+            )) {
+                bail!("duplicate resolved region identity: {host} [{}]", spec.id);
+            }
+            keys.insert((host, spec.id.as_str().to_owned()));
+        }
+    }
+    Ok(keys)
 }
 
+#[cfg(test)]
 fn build_plan(
     repo_root: &Path,
     workspace: &Workspace,
@@ -188,47 +313,835 @@ fn build_plan(
     backends: &[Backend],
     catalog: &Catalog,
 ) -> Result<Plan, AppError> {
-    let mut plan = Plan::default();
     let mut hosts = HostTextCache::default();
+    build_plan_with_hosts(repo_root, workspace, manifest, backends, catalog, &mut hosts)
+}
+
+fn build_plan_with_hosts(
+    repo_root: &Path,
+    workspace: &Workspace,
+    manifest: &Manifest,
+    backends: &[Backend],
+    catalog: &Catalog,
+    hosts: &mut HostTextCache,
+) -> Result<Plan, AppError> {
+    let rendered_catalog = catalog.for_workspace(workspace);
+    let catalog = &rendered_catalog;
+    validate_expanded_section_ownership(workspace, backends, catalog)?;
+    let mut plan = Plan::default();
     // Hosts already reported as unsafe to compose. Every region targeting one
     // hits the same fault, and four copies of one message is noise.
     let mut composed = ComposedHosts {
-        live: live_region_keys(repo_root, workspace, catalog),
+        live: live_region_keys(repo_root, workspace, catalog, hosts)?,
         ..ComposedHosts::default()
     };
+    repair_structural_json_markers(repo_root, workspace, manifest, catalog, hosts, &mut plan)?;
+    let recorded_json_scanner_hosts = recorded_json_scanner_hosts(repo_root, manifest, hosts)?;
+    let (array_hosts, mut original_hosts) = array_host_inputs(repo_root, workspace, manifest, catalog, hosts)?;
+    let json_scanner_hosts = json_scanner_hosts(&recorded_json_scanner_hosts, &array_hosts);
+    for (host, array_host) in &array_hosts {
+        for other in composed
+            .live
+            .iter()
+            .map(|(host, _)| host)
+            .chain(manifest.regions.keys().map(|key| &key.host))
+        {
+            let other = hosts.resolve_path(repo_root, other)?;
+            if host != &other && host.eq_ignore_ascii_case(&other) {
+                bail!("ambiguous casing for {} array host: {host} and {other}", array_host.format.name());
+            }
+        }
+    }
     // Adoption, validation, and retirement must see the same repaired text.
     // Extra complete pairs retain their bodies as unmanaged settings.
     //
     // Only regions on their way out are repaired here. A live one is repaired
-    // by `push_region_at` when it plans the region, with that region's own
-    // comment syntax rather than the `Hash` assumed below.
-    for key in manifest.regions.keys() {
-        let host = resolve_existing_case_insensitive(repo_root, &key.host);
+    // by `push_region_at` when it plans the region, with that region's declared
+    // comment syntax.
+    for (key, recorded_checksum) in &manifest.regions {
+        let host = hosts.resolve_path(repo_root, &key.host)?;
         if !composed.live.contains(&(host.clone(), key.id.clone())) {
             // An unpaired result is left for the path that plans the region:
             // it refuses there, where the region's own id is being handled.
-            let _ = repair_host_markers(repo_root, &mut plan, &mut hosts, &host, &key.id, CommentSyntax::Hash)?;
+            let scanner = if manifest.json_array_paths.contains_key(key) || recorded_json_scanner_hosts.contains(&host) {
+                HostScanner::Json
+            } else {
+                HostScanner::for_path(&host)
+            };
+            if scanner == HostScanner::Json
+                && let Some(text) = hosts.get_or_read(repo_root, &host)?
+                && let Err(error) = scanner.validate_marker_scan(&text)
+            {
+                let reason = error.to_string();
+                refuse_region(&mut plan, host.clone(), &key.id, &reason, RefusalRemedy::IncompleteJsonScan);
+                composed.states.insert(host, ComposedHostState::Unsafe(reason));
+                continue;
+            }
+            let Some(syntax) = retirement_syntax_or_refuse(repo_root, &mut plan, hosts, &host, &key.id, recorded_checksum, scanner)? else {
+                continue;
+            };
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "The host is already cached, so repair performs no fallible IO at this call.", tag = "equivalent")]
+            let _ = repair_host_markers(repo_root, &mut plan, hosts, &host, &key.id, syntax, scanner)?;
         }
     }
 
     for artifact in catalog.artifacts() {
-        match artifact {
-            Artifact::OwnedFile(spec) => {
-                let selected = spec.gate.is_none_or(|gate| backends.contains(&gate));
-                if selected {
-                    let path = resolve_existing_case_insensitive(repo_root, spec.path);
-                    plan.push(plan_owned_file(repo_root, manifest, &path, &spec.body)?);
+        plan_catalog_artifact(
+            repo_root,
+            workspace,
+            manifest,
+            backends,
+            catalog,
+            artifact,
+            &mut plan,
+            hosts,
+            &mut composed,
+            &json_scanner_hosts,
+        )?;
+    }
+
+    for file in compose_owned_file_sections(catalog, backends) {
+        let path = hosts.resolve_path(repo_root, file.path)?;
+        plan.push(plan_owned_file(repo_root, manifest, &path, &file.body, |path| {
+            hosts.read_file(path)
+        })?);
+    }
+
+    plan_removals_with_array_hosts(repo_root, manifest, &mut plan, hosts, &composed, &recorded_json_scanner_hosts)?;
+
+    let mut retained_scanner_hosts: BTreeSet<String> = composed
+        .live
+        .iter()
+        .map(|(host, _)| host)
+        .filter(|host| json_scanner_hosts.contains(*host))
+        .cloned()
+        .collect();
+    for key in manifest.regions.keys() {
+        let resolved = hosts.resolve_path(repo_root, &key.host)?;
+        if json_scanner_hosts.contains(&resolved) && !plan.region_tracking_removed(&key.host, &key.id) {
+            retained_scanner_hosts.insert(key.host.clone());
+        }
+    }
+    plan.set_json_scanner_hosts(retained_scanner_hosts);
+
+    validate_array_plan(repo_root, &plan, hosts, &array_hosts, &mut original_hosts)?;
+    validate_projected_json_placements(repo_root, manifest, &plan, hosts)?;
+    plan_dependabot_exclusions(repo_root, backends, catalog, &mut plan, hosts)?;
+    if composed
+        .live
+        .iter()
+        .any(|(_, id)| id == WORKSPACE_SPELLOTRON_REGION_ID || id == SPELLOTRON_REGION_ID)
+    {
+        note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
+    }
+
+    Ok(plan)
+}
+
+/// Reports cargo-spellcheck configuration that the Spellotron check no longer reads.
+///
+/// The files are repository-owned, so Anvil only explains what is left to migrate rather than
+/// deleting them.
+fn note_spelling_migration_leftovers(
+    repo_root: &Path,
+    workspace_manifest: &str,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+) -> Result<(), AppError> {
+    if hosts.get_or_read(repo_root, "spellcheck.toml")?.is_some() {
+        plan.note(
+            "spellcheck.toml configures cargo-spellcheck, which anvil-spellcheck no longer runs. \
+             Move any settings you still need into spellotron.toml, then delete spellcheck.toml.",
+        );
+    }
+    if hosts.get_or_read(repo_root, ".spelling")?.is_some() {
+        let spellotron = hosts.get_or_read(repo_root, "spellotron.toml")?;
+        let manifest = hosts.get_or_read(repo_root, "Cargo.toml")?;
+        let mut referenced = reads_word_file(spellotron.as_deref(), manifest.as_deref(), repo_root, ".spelling");
+        for directory in Path::new(workspace_manifest)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .filter(|directory| !directory.as_os_str().is_empty())
+        {
+            let config = hosts.get_or_read(repo_root, &directory.join("spellotron.toml").to_string_lossy())?;
+            let manifest = hosts.get_or_read(repo_root, &directory.join("Cargo.toml").to_string_lossy())?;
+            let word_file = format!("{}.spelling", "../".repeat(directory.components().count()));
+            referenced |= reads_word_file(config.as_deref(), manifest.as_deref(), &repo_root.join(directory), &word_file);
+        }
+        if !referenced {
+            plan.note(
+                ".spelling is a cargo-spellcheck word list that no Spellotron configuration reads. \
+                 Move its words into a word list named by `word-files` in spellotron.toml, then delete .spelling.",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Whether the `spellotron.toml` text or the `[workspace.metadata.spellotron]` and
+/// `[package.metadata.spellotron]` tables of the root manifest text, both read from `repo_root`,
+/// list `file` in a `vocabulary.word-files` setting, at the top level or in an override.
+///
+/// Entries resolve against `repo_root` the way Spellotron resolves them, so `./.spelling`,
+/// `../<repo>/.spelling`, and the absolute path all name the same file, while an entry whose `..`
+/// climbs out of the file system names nothing. A document that does not parse counts as listing
+/// `file`, so a broken configuration is never told to drop a word list it might still use.
+fn reads_word_file(spellotron: Option<&str>, manifest: Option<&str>, repo_root: &Path, file: &str) -> bool {
+    fn lists(config: &dyn toml_edit::TableLike, names: &dyn Fn(&str) -> bool) -> bool {
+        let vocabulary_lists = |table: &dyn toml_edit::TableLike| {
+            table
+                .get("vocabulary")
+                .and_then(|vocabulary| vocabulary.get("word-files"))
+                .and_then(toml_edit::Item::as_array)
+                .is_some_and(|list| list.iter().filter_map(toml_edit::Value::as_str).any(names))
+        };
+        let overrides = config.get("overrides");
+        vocabulary_lists(config)
+            || overrides
+                .and_then(toml_edit::Item::as_array_of_tables)
+                .is_some_and(|tables| tables.iter().any(|table| vocabulary_lists(table)))
+            || overrides.and_then(toml_edit::Item::as_array).is_some_and(|values| {
+                values
+                    .iter()
+                    .filter_map(toml_edit::Value::as_inline_table)
+                    .any(|table| vocabulary_lists(table))
+            })
+    }
+    fn metadata_lists(document: &toml_edit::DocumentMut, section: &str, names: &dyn Fn(&str) -> bool) -> bool {
+        document
+            .get(section)
+            .and_then(|section| section.get("metadata"))
+            .and_then(|metadata| metadata.get("spellotron"))
+            .and_then(toml_edit::Item::as_table_like)
+            .is_some_and(|config| lists(config, names))
+    }
+    fn parsed(text: Option<&str>, lists: impl Fn(&toml_edit::DocumentMut) -> bool) -> bool {
+        text.is_some_and(|text| text.parse::<toml_edit::DocumentMut>().map_or(true, |document| lists(&document)))
+    }
+    let wanted = resolved_path(repo_root, file);
+    let names = |entry: &str| resolved_path(repo_root, entry) == wanted;
+    parsed(spellotron, |document| lists(document.as_table(), &names))
+        || parsed(manifest, |document| {
+            metadata_lists(document, "workspace", &names) || metadata_lists(document, "package", &names)
+        })
+}
+
+/// `entry` joined onto `base` and resolved lexically, the way Spellotron resolves configured
+/// paths: `\` separates components on every platform, `\\?\C:` and `C:` name the same drive, and
+/// the result is `None` when a `..` climbs above the root.
+fn resolved_path(base: &Path, entry: &str) -> Option<PathBuf> {
+    let base = base.to_string_lossy();
+    let base = Path::new(base.strip_prefix(r"\\?\").unwrap_or(&base));
+    let mut resolved = PathBuf::new();
+    // #[gamma::skip(literal.char_to_nul, tag = "equivalent", reason = "Windows already separates components at `\\`, so the conversion is observable only on Unix, whose runs kill this mutant.")]
+    for component in base.join(entry.replace('\\', "/")).components() {
+        match component {
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
                 }
             }
-            Artifact::Region(spec) => {
-                push_region(repo_root, workspace, manifest, &mut plan, &mut hosts, &mut composed, spec)?;
+            other => resolved.push(other),
+        }
+    }
+    Some(resolved)
+}
+
+fn plan_dependabot_exclusions(
+    repo_root: &Path,
+    backends: &[Backend],
+    catalog: &Catalog,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+) -> Result<(), AppError> {
+    let paths = crate::dependabot::generated_action_paths(catalog, backends);
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut retired_files = BTreeSet::new();
+    let mut refused_region_hosts = BTreeSet::new();
+    for item in plan.items() {
+        match (&item.target, item.decision) {
+            (Target::File { path }, Decision::Remove) => {
+                retired_files.insert(hosts.resolve_path(repo_root, path)?);
+            }
+            (Target::Region { host, .. }, Decision::LeaveAlone) => {
+                refused_region_hosts.insert(hosts.resolve_path(repo_root, host)?);
+            }
+            _ => {}
+        }
+    }
+    let mut configurations = Vec::new();
+    for path in [".github/dependabot.yml", ".github/dependabot.yaml"] {
+        let path = hosts.resolve_path(repo_root, path)?;
+        if retired_files.contains(&path) {
+            continue;
+        }
+        if let Some(text) = hosts.get_or_read(repo_root, &path)? {
+            configurations.push((path, text));
+        }
+    }
+    if configurations.len() > 1 {
+        plan.refusal(
+            "Refused to add Dependabot exclusions: both .github/dependabot.yml and .github/dependabot.yaml exist. \
+             Keep one configuration file and rerun cargo anvil; both files were left unchanged.",
+        );
+        return Ok(());
+    }
+    let Some((path, text)) = configurations.pop() else {
+        return Ok(());
+    };
+    if refused_region_hosts.contains(&path) {
+        return Ok(());
+    }
+    let resolved_paths = paths
+        .iter()
+        .map(|path| hosts.resolve_path(repo_root, path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let paths: Vec<_> = resolved_paths.iter().map(String::as_str).collect();
+    match crate::dependabot::update(&text, &paths) {
+        Ok(Some(updated)) => {
+            if catalog.artifacts().iter().any(|artifact| match artifact {
+                Artifact::OwnedFile(spec) => spec.path.eq_ignore_ascii_case(&path),
+                Artifact::OwnedFileSection(spec) => spec.path.eq_ignore_ascii_case(&path),
+                Artifact::Region(spec) => matches!(&spec.host, HostSelector::Path(host) if host.eq_ignore_ascii_case(&path)),
+            }) {
+                plan.refusal(format!(
+                    "Refused to patch {path}: the catalog already manages this Dependabot configuration. \
+                     Add generated-file exclusions to its catalog source instead; the automatic patch was not applied."
+                ));
+                return Ok(());
+            }
+            hosts.set(&path, updated.clone());
+            plan.push(PlanItem::patch_file(path, updated));
+        }
+        Ok(None) => {}
+        Err(error) => plan.refusal(format!(
+            "Refused to add generated-file exclusions to {path}: {error}. \
+             Repair the configuration and rerun cargo anvil. The Dependabot file was left unchanged."
+        )),
+    }
+    Ok(())
+}
+
+fn validate_projected_json_placements(
+    repo_root: &Path,
+    manifest: &Manifest,
+    plan: &Plan,
+    hosts: &mut HostTextCache,
+) -> Result<(), AppError> {
+    let projected = plan.projected_manifest(manifest);
+    for (key, path) in &projected.json_array_paths {
+        let host = hosts.resolve_path(repo_root, &key.host)?;
+        let text = hosts.get_or_read(repo_root, &host)?.unwrap_or_default();
+        crate::emit::json_array_region::validate_recorded_placement(&text, &key.id, path)
+            .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?;
+    }
+    Ok(())
+}
+
+fn repair_structural_json_markers(
+    repo_root: &Path,
+    workspace: &Workspace,
+    manifest: &Manifest,
+    catalog: &Catalog,
+    hosts: &mut HostTextCache,
+    plan: &mut Plan,
+) -> Result<(), AppError> {
+    let mut regions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for artifact in catalog.artifacts() {
+        if let Artifact::Region(spec) = artifact
+            && catalog.json_array_path(spec).is_some()
+        {
+            for host in region_host_paths(workspace, spec) {
+                regions
+                    .entry(hosts.resolve_path(repo_root, host)?)
+                    .or_default()
+                    .insert(spec.id.as_str().to_owned());
             }
         }
     }
+    for key in manifest.json_array_paths.keys() {
+        regions
+            .entry(hosts.resolve_path(repo_root, &key.host)?)
+            .or_default()
+            .insert(key.id.clone());
+    }
+    for (host, ids) in regions {
+        let Some(mut text) = hosts.get_or_read(repo_root, &host)? else {
+            continue;
+        };
+        let mut repaired_id = None;
+        for id in ids {
+            if let MarkerRepair::Repaired(repaired) = HostScanner::Json.repair(&text, &id, CommentSyntax::SlashSlash)
+                && repaired != text
+            {
+                text = repaired;
+                repaired_id.get_or_insert(id);
+            }
+        }
+        if let Some(id) = repaired_id {
+            hosts.set(&host, text.clone());
+            plan.push(PlanItem::repair_region(host, id, text));
+        }
+    }
+    Ok(())
+}
 
-    plan_removals(repo_root, manifest, &mut plan, &mut hosts, &composed)?;
+fn validate_array_plan(
+    repo_root: &Path,
+    plan: &Plan,
+    hosts: &mut HostTextCache,
+    array_hosts: &ArrayHosts,
+    original_hosts: &mut HashMap<String, String>,
+) -> Result<(), AppError> {
+    let mut active_json_region_ids: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for item in plan.items() {
+        let Target::Region { host, id } = &item.target else {
+            continue;
+        };
+        let host = hosts.resolve_path(repo_root, host)?;
+        let Some(array_host) = array_hosts.get(&host) else {
+            continue;
+        };
+        let current_json_spec = array_host.json_specs.get(id);
+        let Some(after) = &item.spliced_host else {
+            // #[gamma::skip(cond.always_true, reason = "an ordinary ID has no json_specs entry, so inserting it into the active set cannot cause any spec to be validated")]
+            if current_json_spec.is_some() {
+                active_json_region_ids.entry(host).or_default().insert(id.clone());
+            }
+            continue;
+        };
+        let before = original_hosts.get(&host).expect("array hosts were captured before planning");
+        let adopted = (array_host.format == ArrayFormat::Toml)
+            .then(|| {
+                item.rendered.as_deref().and_then(|body| {
+                    match crate::region::adopt_unmanaged_toml_tables_with_deletions(before, body, CommentSyntax::Hash) {
+                        (crate::region::TomlAdoption::Adopted { text, .. }, deletions) => Some((text, deletions)),
+                        _ => None,
+                    }
+                })
+            })
+            .flatten();
+        if let Some((adopted, deletions)) = &adopted {
+            #[cfg(test)]
+            tests::ADOPTION_CHECKS.set(tests::ADOPTION_CHECKS.get() + 1);
+            crate::emit::toml_array_region::validate_neighbor_deletions(before, adopted, &array_host.paths, deletions)
+                .map_err(|refusal| toml_array_plan_refusal(&host, &refusal))?;
+        }
+        match array_host.format {
+            ArrayFormat::Toml => {
+                crate::emit::toml_array_region::validate_neighbor_splice(
+                    adopted.as_ref().map_or(before.as_str(), |(text, _)| text),
+                    after,
+                    &array_host.paths,
+                )
+                .map_err(|refusal| toml_array_plan_refusal(&host, &refusal))?;
+            }
+            ArrayFormat::Json => {
+                crate::emit::json_array_region::validate_neighbor_splice(before, after, &array_host.paths)
+                    .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?;
+                if is_active_json_write(current_json_spec.is_some(), item.rendered.is_some()) {
+                    active_json_region_ids.entry(host.clone()).or_default().insert(id.clone());
+                }
+                if let Some(active) = active_json_region_ids.get(&host) {
+                    for spec in array_host
+                        .json_specs
+                        .values()
+                        .filter(|spec| active.contains(spec.region.id.as_str()))
+                    {
+                        crate::emit::json_array_region::validate_required_entries(after, spec)
+                            .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?;
+                    }
+                }
+            }
+        }
+        original_hosts.insert(host, after.clone());
+    }
+    for (host, array_host) in array_hosts {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "array_host_inputs cached every array host before planning, so this lookup cannot perform new IO")]
+        let final_text = hosts.get_or_read(repo_root, host)?.unwrap_or_default();
+        for spec in array_host.json_specs.values() {
+            crate::emit::json_array_region::validate_required_entries(&final_text, spec)
+                .map_err(|refusal| json_array_plan_refusal(host, &refusal))?;
+        }
+    }
+    Ok(())
+}
 
-    Ok(plan)
+fn is_active_json_write(has_json_spec: bool, has_rendered_body: bool) -> bool {
+    has_json_spec && has_rendered_body
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads the complete planner state through one artifact dispatch"
+)]
+fn plan_catalog_artifact(
+    repo_root: &Path,
+    workspace: &Workspace,
+    manifest: &Manifest,
+    backends: &[Backend],
+    catalog: &Catalog,
+    artifact: &Artifact,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+    composed: &mut ComposedHosts,
+    json_scanner_hosts: &BTreeSet<String>,
+) -> Result<(), AppError> {
+    match artifact {
+        Artifact::OwnedFile(spec) => {
+            if spec.gate.is_none_or(|gate| backends.contains(&gate)) {
+                let path = hosts.resolve_path(repo_root, spec.path)?;
+                plan.push(plan_owned_file(repo_root, manifest, &path, &spec.body, |path| {
+                    hosts.read_file(path)
+                })?);
+            }
+        }
+        Artifact::Region(spec) => {
+            if let Some(path) = catalog.json_array_path(spec) {
+                let array = crate::JsonArrayRegionSpec {
+                    region: spec.clone(),
+                    path: path.to_vec(),
+                };
+                for host in region_host_paths(workspace, spec) {
+                    let host = hosts.resolve_path(repo_root, host)?;
+                    let current = hosts.get_or_read(repo_root, &host)?;
+                    let item = crate::emit::json_array_region::plan_json_array_region(manifest, current.as_deref(), &host, &array)
+                        .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?;
+                    if let Some(text) = &item.spliced_host {
+                        hosts.set(&host, text.clone());
+                    }
+                    plan.push(item);
+                }
+            } else if let Some(path) = catalog.toml_array_path(spec) {
+                let array = crate::catalog::TomlArrayRegionSpec {
+                    region: spec.clone(),
+                    path: path.to_vec(),
+                };
+                for host in region_host_paths(workspace, spec) {
+                    let host = hosts.resolve_path(repo_root, host)?;
+                    // #[gamma::skip(try.propagate_to_unwrap, reason = "array_host_inputs already cached this exact host; this lookup cannot perform new IO.", tag = "equivalent")]
+                    let current = hosts.get_or_read(repo_root, &host)?;
+                    let item = crate::emit::toml_array_region::plan_toml_array_region(manifest, current.as_deref(), &host, &array)
+                        .map_err(|refusal| toml_array_plan_refusal(&host, &refusal))?;
+                    if let Some(text) = &item.spliced_host {
+                        hosts.set(&host, text.clone());
+                    }
+                    plan.push(item);
+                }
+            } else {
+                push_region(repo_root, workspace, manifest, plan, hosts, composed, json_scanner_hosts, spec)?;
+            }
+        }
+        Artifact::OwnedFileSection(_) => {}
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArrayFormat {
+    Toml,
+    Json,
+}
+
+impl ArrayFormat {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Toml => "TOML",
+            Self::Json => "JSON",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// One resolved host participating in structural array ownership checks.
+///
+/// `paths` combines selectors from live catalog declarations with selectors
+/// recovered from historical on-disk regions, so retirement receives the same
+/// delimiter and rebinding protection as introduction and updates. `format`
+/// selects the parser and compatible marker syntax for the host.
+struct ArrayHost {
+    format: ArrayFormat,
+    paths: Vec<Vec<String>>,
+    json_specs: BTreeMap<String, crate::JsonArrayRegionSpec>,
+}
+
+/// Resolved repository paths mapped to their live-and-historical array state.
+type ArrayHosts = std::collections::BTreeMap<String, ArrayHost>;
+
+fn array_host_inputs(
+    repo_root: &Path,
+    workspace: &Workspace,
+    manifest: &Manifest,
+    catalog: &Catalog,
+    hosts: &mut HostTextCache,
+) -> Result<(ArrayHosts, HashMap<String, String>), AppError> {
+    let mut paths = ArrayHosts::new();
+    for artifact in catalog.artifacts() {
+        if let Artifact::Region(spec) = artifact {
+            for (format, path) in
+                // #[gamma::skip(collection.reverse_array, reason = "a region can have at most one structural format, so at most one of these alternatives is processed")]
+                [
+                    (ArrayFormat::Toml, catalog.toml_array_path(spec)),
+                    (ArrayFormat::Json, catalog.json_array_path(spec)),
+                ]
+            {
+                if let Some(path) = path {
+                    for host in region_host_paths(workspace, spec) {
+                        let host = hosts.resolve_path(repo_root, host)?;
+                        let entry = paths.entry(host).or_insert_with(|| ArrayHost {
+                            format,
+                            paths: Vec::new(),
+                            json_specs: BTreeMap::new(),
+                        });
+                        debug_assert_eq!(entry.format, format, "validated array specs for one host always share a format");
+                        entry.paths.push(path.to_vec());
+                        if format == ArrayFormat::Json {
+                            entry.json_specs.insert(
+                                spec.id.as_str().to_owned(),
+                                crate::JsonArrayRegionSpec {
+                                    region: spec.clone(),
+                                    path: path.to_vec(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates: std::collections::BTreeMap<String, ArrayFormat> =
+        paths.iter().map(|(host, array)| (host.clone(), array.format)).collect();
+    add_historical_array_inputs(repo_root, manifest, hosts, &mut paths, &mut candidates)?;
+    let mut originals = HashMap::new();
+    let live = live_region_keys(repo_root, workspace, catalog, hosts)?;
+    let mut retiring = BTreeSet::new();
+    for key in manifest.regions.keys() {
+        let host = hosts.resolve_path(repo_root, &key.host)?;
+        if !live.contains(&(host.clone(), key.id.clone())) {
+            retiring.insert((host, key.id.clone()));
+        }
+    }
+    for (host, format) in candidates {
+        let text = hosts.get_or_read(repo_root, &host)?.unwrap_or_default();
+        let discovered = match format {
+            ArrayFormat::Toml => crate::emit::toml_array_region::existing_array_paths(&text),
+            ArrayFormat::Json => crate::emit::json_array_region::existing_array_paths(&text),
+        };
+        match discovered {
+            Ok(existing) if !existing.is_empty() || paths.contains_key(&host) => {
+                match format {
+                    ArrayFormat::Toml => crate::emit::toml_array_region::validated_regions(&text)
+                        .map(|_| ())
+                        .map_err(|refusal| toml_array_plan_refusal(&host, &refusal))?,
+                    ArrayFormat::Json => crate::emit::json_array_region::validated_regions(&text)
+                        .map(|_| ())
+                        .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?,
+                }
+                if format == ArrayFormat::Json {
+                    for (key, path) in &manifest.json_array_paths {
+                        let recorded_host = hosts.resolve_path(repo_root, &key.host)?;
+                        if recorded_host.eq_ignore_ascii_case(&host) {
+                            crate::emit::json_array_region::validate_recorded_placement(&text, &key.id, path)
+                                .map_err(|refusal| json_array_plan_refusal(&host, &refusal))?;
+                        }
+                    }
+                }
+                paths
+                    .entry(host.clone())
+                    .or_insert_with(|| ArrayHost {
+                        format,
+                        paths: Vec::new(),
+                        json_specs: BTreeMap::new(),
+                    })
+                    .paths
+                    .extend(existing);
+                originals.insert(host, text);
+            }
+            Err(refusal)
+                if paths.contains_key(&host) || retiring.iter().any(|(retiring_host, _)| retiring_host.eq_ignore_ascii_case(&host)) =>
+            {
+                return Err(match format {
+                    ArrayFormat::Toml => toml_array_plan_refusal(&host, &refusal),
+                    ArrayFormat::Json => json_array_plan_refusal(&host, &refusal),
+                });
+            }
+            _ => {}
+        }
+    }
+    validate_array_host_overlaps(repo_root, workspace, manifest, catalog, hosts, &paths)?;
+    Ok((paths, originals))
+}
+
+fn add_historical_array_inputs(
+    repo_root: &Path,
+    manifest: &Manifest,
+    hosts: &HostTextCache,
+    paths: &mut ArrayHosts,
+    candidates: &mut std::collections::BTreeMap<String, ArrayFormat>,
+) -> Result<(), AppError> {
+    for key in manifest.regions.keys() {
+        let format = if HostScanner::for_path(&key.host) == HostScanner::Toml {
+            Some(ArrayFormat::Toml)
+        } else if crate::emit::json_array_region::is_json_host(&key.host) && manifest.json_array_paths.contains_key(key) {
+            Some(ArrayFormat::Json)
+        } else {
+            None
+        };
+        if let Some(format) = format {
+            let host = hosts.resolve_path(repo_root, &key.host)?;
+            candidates.insert(host.clone(), format);
+            if let Some(path) = manifest.json_array_paths.get(key) {
+                paths
+                    .entry(host)
+                    .or_insert_with(|| ArrayHost {
+                        format,
+                        paths: Vec::new(),
+                        json_specs: BTreeMap::new(),
+                    })
+                    .paths
+                    .push(path.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn recorded_json_scanner_hosts(repo_root: &Path, manifest: &Manifest, hosts: &HostTextCache) -> Result<BTreeSet<String>, AppError> {
+    let mut scanner_hosts = BTreeSet::new();
+    for host in &manifest.json_scanner_hosts {
+        if crate::emit::json_array_region::is_json_host(host) {
+            scanner_hosts.insert(hosts.resolve_path(repo_root, host)?);
+        }
+    }
+    Ok(scanner_hosts)
+}
+
+fn json_scanner_hosts(recorded: &BTreeSet<String>, array_hosts: &ArrayHosts) -> BTreeSet<String> {
+    recorded
+        .iter()
+        .cloned()
+        .chain(
+            array_hosts
+                .iter()
+                .filter(|(_, array_host)| array_host.format == ArrayFormat::Json)
+                .map(|(host, _)| host.clone()),
+        )
+        .collect()
+}
+
+fn validate_array_host_overlaps(
+    repo_root: &Path,
+    workspace: &Workspace,
+    manifest: &Manifest,
+    catalog: &Catalog,
+    hosts: &HostTextCache,
+    paths: &ArrayHosts,
+) -> Result<(), AppError> {
+    for artifact in catalog.artifacts() {
+        if let Artifact::Region(spec) = artifact {
+            for host in region_host_paths(workspace, spec) {
+                let host = hosts.resolve_path(repo_root, host)?;
+                if let Some(array_host) = paths.get(&host)
+                    && spec.syntax
+                        != match array_host.format {
+                            ArrayFormat::Toml => CommentSyntax::Hash,
+                            ArrayFormat::Json => CommentSyntax::SlashSlash,
+                        }
+                {
+                    bail!(
+                        "region '{}' has comment syntax incompatible with its {} array host: {host}",
+                        spec.id,
+                        array_host.format.name()
+                    );
+                }
+            }
+        }
+        if let Artifact::OwnedFile(spec) = artifact {
+            let path = hosts.resolve_path(repo_root, spec.path)?;
+            if let Some((_, array_host)) = paths.iter().find(|(host, _)| host.eq_ignore_ascii_case(&path)) {
+                bail!(
+                    "a {} array host cannot also be an owned file: {}",
+                    array_host.format.name(),
+                    spec.path
+                );
+            }
+        }
+    }
+    for file in manifest.files.keys() {
+        let path = hosts.resolve_path(repo_root, file)?;
+        if let Some((_, array_host)) = paths.iter().find(|(host, _)| host.eq_ignore_ascii_case(&path)) {
+            bail!(
+                "retire whole-file ownership separately before managing {} array entries: {file}",
+                array_host.format.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_expanded_section_ownership(workspace: &Workspace, backends: &[Backend], catalog: &Catalog) -> Result<(), AppError> {
+    let section_paths = catalog
+        .artifacts()
+        .iter()
+        .filter_map(|artifact| match artifact {
+            Artifact::OwnedFileSection(spec) if spec.gate.is_none_or(|gate| backends.contains(&gate)) => Some(spec.path),
+            Artifact::OwnedFile(_) | Artifact::OwnedFileSection(_) | Artifact::Region(_) => None,
+        })
+        .collect::<BTreeSet<_>>();
+
+    for artifact in catalog.artifacts() {
+        let Artifact::Region(spec) = artifact else {
+            continue;
+        };
+        for host in region_host_paths(workspace, spec) {
+            if let Some(section_path) = section_paths.iter().find(|path| path.eq_ignore_ascii_case(host)) {
+                bail!(
+                    "owned-file sections composing '{section_path}' conflict with managed-region host '{host}' after workspace expansion"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+struct ComposedOwnedFile {
+    path: &'static str,
+    body: String,
+}
+
+fn compose_owned_file_sections(catalog: &Catalog, backends: &[Backend]) -> Vec<ComposedOwnedFile> {
+    let mut positions = HashMap::<&'static str, usize>::new();
+    let mut files = Vec::<ComposedOwnedFile>::new();
+
+    for artifact in catalog.artifacts() {
+        let Artifact::OwnedFileSection(spec) = artifact else {
+            continue;
+        };
+        if spec.gate.is_some_and(|gate| !backends.contains(&gate)) {
+            continue;
+        }
+        let index = *positions.entry(spec.path).or_insert_with(|| {
+            files.push(ComposedOwnedFile {
+                path: spec.path,
+                body: String::new(),
+            });
+            files.len() - 1
+        });
+        // #[gamma::skip(collection.reverse_array, reason = "trim_matches treats this character array as a set; reversing CR and LF cannot change the trimmed body.", tag = "equivalent")]
+        let body = spec.body.trim_matches(['\r', '\n']);
+        if !files[index].body.is_empty() {
+            files[index].body.push_str("\n\n");
+        }
+        files[index].body.push_str(body);
+    }
+
+    for file in &mut files {
+        file.body.push('\n');
+    }
+    files
 }
 
 /// In-memory accumulator of host-file text, shared across every region
@@ -243,14 +1156,42 @@ fn build_plan(
 /// but the last). Instead, the first region to touch a host seeds the
 /// cache from disk; every subsequent region splices against — and, when it
 /// writes, updates — the accumulated in-memory text, so the composed
-/// result preserves every region. See `updates.md §4`.
-#[derive(Default)]
-struct HostTextCache {
+/// result preserves every region.
+struct HostTextCache<'a> {
     texts: HashMap<String, Option<String>>,
     newlines: HashMap<String, &'static str>,
+    resolve: fn(&Path, &str) -> Result<String, AppError>,
+    read: fn(&Path) -> Result<Option<String>, AppError>,
+    io: Option<&'a dyn crate::UpdateIo>,
 }
 
-impl HostTextCache {
+impl Default for HostTextCache<'_> {
+    fn default() -> Self {
+        Self {
+            texts: HashMap::new(),
+            newlines: HashMap::new(),
+            resolve: resolve_existing_case_insensitive,
+            read: read_file_if_present,
+            io: None,
+        }
+    }
+}
+
+impl HostTextCache<'_> {
+    fn resolve_path(&self, root: &Path, path: &str) -> Result<String, AppError> {
+        match self.io {
+            Some(io) => crate::io::resolve_with_io(io, root, path),
+            None => (self.resolve)(root, path),
+        }
+    }
+
+    fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+        match self.io {
+            Some(io) => io.read_file(path),
+            None => (self.read)(path),
+        }
+    }
+
     /// The current in-memory text for `host`, reading from disk on first
     /// access. `None` means the host file does not (yet) exist on disk and
     /// no in-memory write has created it.
@@ -258,9 +1199,14 @@ impl HostTextCache {
         if let Some(text) = self.texts.get(host) {
             return Ok(text.clone());
         }
-        let text = read_file_if_present(&repo_root.join(host))?;
-        self.newlines
-            .insert(host.to_owned(), crate::region::text_newline(text.as_deref().unwrap_or("")));
+        let text = self.read_file(&repo_root.join(host))?;
+        self.newlines.insert(
+            host.to_owned(),
+            crate::region::text_newline(text.as_deref().unwrap_or(
+                // #[gamma::skip(literal.str_to_xyzzy, tag = "timeout", reason = "timed out after 56 minutes in the 2026-09-26 campaign")]
+                "",
+            )),
+        );
         self.texts.insert(host.to_owned(), text.clone());
         Ok(text)
     }
@@ -271,6 +1217,13 @@ impl HostTextCache {
     /// region `Remove`) update the cache; refusals leave its content untouched.
     fn set(&mut self, host: &str, text: String) {
         self.texts.insert(host.to_owned(), Some(text));
+    }
+
+    fn cached(&self, host: &str) -> Option<String> {
+        self.texts
+            .get(host)
+            .expect("the host was read and cached by marker repair before reuse")
+            .clone()
     }
 }
 
@@ -292,7 +1245,7 @@ fn region_host_paths<'a>(workspace: &'a Workspace, spec: &'a RegionSpec) -> Vec<
         HostSelector::Path(path) => vec![path.as_str()],
         HostSelector::WorkspaceCargoToml => {
             if workspace.has_workspace_table {
-                vec!["Cargo.toml"]
+                vec![workspace.manifest_relpath.as_str()]
             } else {
                 Vec::new()
             }
@@ -301,7 +1254,7 @@ fn region_host_paths<'a>(workspace: &'a Workspace, spec: &'a RegionSpec) -> Vec<
             if workspace.has_workspace_table {
                 Vec::new()
             } else {
-                vec!["Cargo.toml"]
+                vec![workspace.manifest_relpath.as_str()]
             }
         }
         HostSelector::EachMemberManifest => workspace.members.iter().map(|member| member.manifest_relpath.as_str()).collect(),
@@ -310,6 +1263,7 @@ fn region_host_paths<'a>(workspace: &'a Workspace, spec: &'a RegionSpec) -> Vec<
 
 /// Dispatch one managed-region artifact into the plan, expanding its host
 /// selector against the discovered workspace.
+#[expect(clippy::too_many_arguments, reason = "threads planner state plus structural host classification")]
 fn push_region(
     repo_root: &Path,
     workspace: &Workspace,
@@ -317,10 +1271,27 @@ fn push_region(
     plan: &mut Plan,
     hosts: &mut HostTextCache,
     composed: &mut ComposedHosts,
+    json_scanner_hosts: &BTreeSet<String>,
     spec: &RegionSpec,
 ) -> Result<(), AppError> {
     for host in region_host_paths(workspace, spec) {
-        push_region_at(repo_root, manifest, plan, hosts, composed, host, spec)?;
+        let resolved = hosts.resolve_path(repo_root, host)?;
+        let scanner = if json_scanner_hosts.contains(&resolved) {
+            HostScanner::Json
+        } else {
+            HostScanner::for_path(&resolved)
+        };
+        if scanner == HostScanner::Json && spec.syntax != CommentSyntax::SlashSlash {
+            refuse_region(
+                plan,
+                resolved,
+                spec.id.as_str(),
+                "this host retains JSON-aware marker scanning, so regions in it must use slash-slash comment markers",
+                RefusalRemedy::SyntaxChange,
+            );
+        } else {
+            push_region_at_with_scanner(repo_root, manifest, plan, hosts, composed, host, spec, scanner)?;
+        }
     }
     Ok(())
 }
@@ -334,6 +1305,7 @@ fn push_region(
 /// writes, the spliced result is fed back into the cache so the next
 /// region targeting this host builds on it instead of re-reading the
 /// original disk state.
+#[cfg(test)]
 fn push_region_at(
     repo_root: &Path,
     manifest: &Manifest,
@@ -343,44 +1315,77 @@ fn push_region_at(
     host: &str,
     spec: &RegionSpec,
 ) -> Result<(), AppError> {
-    let host = resolve_existing_case_insensitive(repo_root, host);
-    if !repair_or_refuse(repo_root, plan, hosts, &host, spec.id.as_str(), spec.syntax, false)? {
+    push_region_at_with_scanner(repo_root, manifest, plan, hosts, composed, host, spec, HostScanner::for_path(host))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "threads explicit host scanning through the complete ordinary-region planning transaction"
+)]
+fn push_region_at_with_scanner(
+    repo_root: &Path,
+    manifest: &Manifest,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+    composed: &mut ComposedHosts,
+    host: &str,
+    spec: &RegionSpec,
+    scanner: HostScanner,
+) -> Result<(), AppError> {
+    let host = hosts.resolve_path(repo_root, host)?;
+    let current = hosts.get_or_read(repo_root, &host)?;
+    if let Some(text) = current.as_deref()
+        && let Err(error) = scanner.validate_marker_scan(text)
+    {
+        if let Some(repaired) = repair_tracked_json_body_for_scan(manifest, &host, spec, scanner, text) {
+            hosts.set(&host, repaired.clone());
+            plan.push(PlanItem::repair_region(host.clone(), spec.id.as_str(), repaired));
+        } else {
+            refuse_region(plan, host, spec.id.as_str(), &error.to_string(), RefusalRemedy::IncompleteJsonScan);
+            return Ok(());
+        }
+    }
+    if refuse_region_syntax_change(
+        plan,
+        manifest,
+        &host,
+        spec,
+        hosts.texts.get(&host).and_then(Option::as_deref),
+        scanner,
+    ) {
+        return Ok(());
+    }
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "The host is already cached, so repair performs no fallible IO at this call.", tag = "equivalent")]
+    if !repair_or_refuse_with_scanner(repo_root, plan, hosts, &host, spec.id.as_str(), spec.syntax, false, scanner)? {
         return Ok(());
     }
     let composed_host = composed_host_spec(&host);
-    if !settle_composed_host(repo_root, manifest, plan, hosts, composed, &host, spec)? {
+    if !settle_composed_host(repo_root, manifest, plan, hosts, composed, &host, spec)
+        .expect("marker repair above cached the same host, so composed settlement cannot fail to read it")
+    {
         return Ok(());
     }
-    let current = hosts.get_or_read(repo_root, &host)?;
-    if let Some(declared) = composed_host
-        && !declared.order.contains(&spec.id.as_str())
-    {
-        // End-of-file is the default placement everywhere else, and it is wrong
-        // here by construction: it lands below the region that closes the file.
-        // A built-in region reaching this is caught by the registry test in
-        // `artifacts::mod`, but a downstream catalog can add one at run time,
-        // and appending it below `CMD` would be silent and would classify the
-        // host as composable on every later run.
-        bail!(
-            "region '{}' targets the composed host '{host}', whose region order is semantic, \
-             but is not declared in that order. Add it to the host's `ComposedHost::order` \
-             at the position it must occupy.",
-            spec.id.as_str()
-        );
-    }
-    let placement = composed_host.map_or_else(
-        || region_placement(spec.id.as_str(), current.as_deref()),
-        |declared| composed_placement(declared.order, declared.scaffold, spec.id.as_str(), current.as_deref()),
-    );
-    let body = match delta_region_body(current.as_deref(), spec) {
-        DeltaRegionBody::Managed => spec.body.as_str(),
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "successful marker repair already cached this exact host, including absent files; the repeated lookup cannot perform I/O or return Err")]
+    let cached = hosts.get_or_read(repo_root, &host)?;
+    let current = seed_justfile_scaffold_if_absent(hosts, &host, spec, cached);
+    validate_composed_host_region(&host, spec, composed_host)?;
+    let Some(placement) = region_placement_or_refuse(plan, &host, spec, composed_host, current.as_deref()) else {
+        return Ok(());
+    };
+    let body = match if spec.syntax == CommentSyntax::Hash {
+        delta_region_body(current.as_deref(), spec)
+    } else {
+        DeltaRegionBody::Managed
+    } {
+        DeltaRegionBody::Managed => spec.body.clone(),
         DeltaRegionBody::PreserveRepositoryKey => {
             plan.note(
                 "The repository's .delta.toml already defines top-level `trip_wire_patterns`; \
                  the managed anvil-delta region was left empty. Remove the repository key to \
                  adopt the managed trip-wire list.",
             );
-            ""
+            String::new()
         }
         DeltaRegionBody::Malformed(reason) => {
             plan.refusal(format!(
@@ -400,12 +1405,12 @@ fn push_region_at(
     let request = ManagedRegionRequest {
         host_relpath: &host,
         region_id: spec.id.as_str(),
-        rendered_body: body,
+        rendered_body: &body,
         syntax: spec.syntax,
         placement,
         newline: hosts.newlines.get(&host).copied(),
     };
-    let item = match plan_managed_region(manifest, current.as_deref(), request) {
+    let item = match plan_managed_region_with_scanner(manifest, current.as_deref(), request, scanner) {
         Ok(item) => item,
         Err(refusal) => {
             let reason = refusal.reason.to_string();
@@ -417,9 +1422,15 @@ fn push_region_at(
                 composed.states.insert(host.clone(), ComposedHostState::Unsafe(reason.clone()));
                 composed.reported.insert(host.clone());
             }
-            refuse_region(plan, host, spec.id.as_str(), &reason, refusal.remedy);
+            let id = spec.id.as_str();
+            refuse_region(plan, host, id, &reason, refusal.remedy);
             return Ok(());
         }
+    };
+    let item = if scanner == HostScanner::Json {
+        item.with_json_scanner()
+    } else {
+        item
     };
     let retiring = current
         .as_deref()
@@ -428,7 +1439,8 @@ fn push_region_at(
     if item.decision == Decision::Write
         && let Some(refusal) = toml_introduction_refusal(current.as_deref(), request, &retiring)
     {
-        refuse_region(plan, host, spec.id.as_str(), &refusal.reason, refusal.remedy);
+        let id = spec.id.as_str();
+        refuse_region(plan, host, id, &refusal.reason, refusal.remedy);
         return Ok(());
     }
     // Fold actual writes into the accumulator so later regions compose.
@@ -439,6 +1451,142 @@ fn push_region_at(
     }
     plan.push(item);
     Ok(())
+}
+
+fn seed_justfile_scaffold_if_absent(hosts: &mut HostTextCache, host: &str, spec: &RegionSpec, current: Option<String>) -> Option<String> {
+    if current.is_some()
+        || !host.eq_ignore_ascii_case(artifacts::justfile::JUSTFILE_PATH)
+        || spec.id.as_str() != artifacts::justfile::JUSTFILE_REGION_ID
+    {
+        return current;
+    }
+    let scaffold = artifacts::justfile::scaffold().to_owned();
+    hosts.set(host, scaffold.clone());
+    Some(scaffold)
+}
+
+fn validate_composed_host_region(host: &str, spec: &RegionSpec, composed_host: Option<ComposedHost>) -> Result<(), AppError> {
+    if let Some(declared) = composed_host
+        && !declared.order.contains(&spec.id.as_str())
+    {
+        bail!(
+            "region '{}' targets the composed host '{host}', whose region order is semantic, \
+             but is not declared in that order. Add it to the host's `ComposedHost::order` \
+             at the position it must occupy.",
+            spec.id.as_str()
+        );
+    }
+    Ok(())
+}
+
+fn repair_tracked_json_body_for_scan(
+    manifest: &Manifest,
+    host: &str,
+    spec: &RegionSpec,
+    scanner: HostScanner,
+    text: &str,
+) -> Option<String> {
+    if scanner != HostScanner::Json {
+        return None;
+    }
+    manifest.region_checksum(host, spec.id.as_str())?;
+    crate::region::find_region(text, spec.id.as_str(), spec.syntax).ok().flatten()?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "find_region above proved an intact pair; upsert_region repeats that same lookup and then performs an infallible splice")]
+    let repaired = crate::region::upsert_region(text, spec.id.as_str(), &spec.body, spec.syntax).ok()?;
+    if repaired == text {
+        return None;
+    }
+    scanner.find(&repaired, spec.id.as_str(), spec.syntax).ok().flatten()?;
+    Some(repaired)
+}
+
+fn region_placement_or_refuse(
+    plan: &mut Plan,
+    host: &str,
+    spec: &RegionSpec,
+    composed_host: Option<ComposedHost>,
+    current: Option<&str>,
+) -> Option<RegionPlacement> {
+    if let Some(declared) = composed_host {
+        return Some(composed_placement(declared.order, declared.scaffold, spec.id.as_str(), current));
+    }
+    match region_placement(spec.id.as_str(), spec.syntax, current) {
+        Ok(placement) => Some(placement),
+        Err(reason) => {
+            refuse_region(plan, host.to_owned(), spec.id.as_str(), &reason, RefusalRemedy::XmlPlacement);
+            None
+        }
+    }
+}
+
+fn refuse_region_syntax_change(
+    plan: &mut Plan,
+    manifest: &Manifest,
+    host: &str,
+    spec: &RegionSpec,
+    current: Option<&str>,
+    scanner: HostScanner,
+) -> bool {
+    let Some(text) = current else {
+        return false;
+    };
+    let current_checksum = checksum_str(&spec.body);
+    let recorded_checksum = manifest.region_checksum(host, spec.id.as_str()).unwrap_or(&current_checksum);
+    let other_syntaxes = match spec.syntax {
+        CommentSyntax::Hash =>
+        // #[gamma::skip(collection.reverse_array, reason = "These pure scanner alternatives are combined with any; their order cannot change the result.", tag = "equivalent")]
+        {
+            [CommentSyntax::SlashSlash, CommentSyntax::Xml]
+        }
+        CommentSyntax::SlashSlash =>
+        // #[gamma::skip(collection.reverse_array, reason = "These pure scanner alternatives are combined with any; their order cannot change the result.", tag = "equivalent")]
+        {
+            [CommentSyntax::Hash, CommentSyntax::Xml]
+        }
+        CommentSyntax::Xml =>
+        // #[gamma::skip(collection.reverse_array, reason = "These pure scanner alternatives are combined with any; their order cannot change the result.", tag = "equivalent")]
+        {
+            [CommentSyntax::Hash, CommentSyntax::SlashSlash]
+        }
+    };
+    let has_conflicting_evidence = other_syntaxes.into_iter().any(|syntax| {
+        // #[gamma::skip(logical.and_remove_left, reason = "For line scanners a raw marker already makes find return Some or Err, so this XML predicate is redundant in the surrounding disjunction.", tag = "equivalent")]
+        let xml_line_scanner = syntax == CommentSyntax::Xml && scanner == HostScanner::Lines;
+        !matches!(scanner.find(text, spec.id.as_str(), syntax), Ok(None))
+            || (xml_line_scanner && xml_comment_scan_failed(text) && raw_marker_line_present(text, spec.id.as_str(), syntax))
+    });
+    if !has_conflicting_evidence {
+        return false;
+    }
+    let existing = match infer_recorded_region_syntax(Some(text), scanner, host, spec.id.as_str(), recorded_checksum) {
+        Ok(existing) => existing,
+        Err(reason) => {
+            refuse_region(
+                plan,
+                host.to_owned(),
+                spec.id.as_str(),
+                &reason.to_string(),
+                RefusalRemedy::SyntaxChange,
+            );
+            return true;
+        }
+    };
+    if existing == spec.syntax {
+        return false;
+    }
+    let name = |syntax| match syntax {
+        CommentSyntax::Hash => "hash",
+        CommentSyntax::SlashSlash => "slash-slash",
+        CommentSyntax::Xml => "XML",
+    };
+    let reason = format!(
+        "existing marker lines use {} comments, but the catalog now declares {} comments. \
+         Changing marker syntax in place is not supported because the manifest does not record the previous syntax",
+        name(existing),
+        name(spec.syntax)
+    );
+    refuse_region(plan, host.to_owned(), spec.id.as_str(), &reason, RefusalRemedy::SyntaxChange);
+    true
 }
 
 /// Repair markers and classify a composed host once, before updating its bodies.
@@ -459,7 +1607,7 @@ fn prepare_composed_host(
     for id in declared.order {
         // Each region of a composed host refuses for itself when it is planned;
         // this pre-pass only performs the repairs that are safe.
-        let _ = repair_host_markers(repo_root, plan, hosts, host, id, CommentSyntax::Hash)?;
+        let _ = repair_host_markers(repo_root, plan, hosts, host, id, CommentSyntax::Hash, HostScanner::Toml)?;
     }
     let state = match hosts.get_or_read(repo_root, host)? {
         Some(text) => composed_host_state(declared.order, host, &text, manifest),
@@ -507,8 +1655,55 @@ fn refuse_region(plan: &mut Plan, host: String, id: &str, reason: &str, remedy: 
     // the sentence break is supplied only when the reason has not already
     // written one.
     let stop = if reason.trim_end().ends_with('.') { "" } else { "." };
-    let remedy = match remedy {
+    let remedy = refusal_guidance(remedy);
+    plan.refusal(format!(
+        "Refused to manage {host} [{id}]: {reason}{stop} This region was left unchanged; other regions in the same \
+         file and other artifacts may still be updated. {remedy}"
+    ));
+    plan.push(PlanItem::noop(Target::Region { host, id: id.to_owned() }, Decision::LeaveAlone));
+}
+
+fn toml_array_plan_refusal(host: &str, refusal: &crate::emit::managed_region::ManagedRegionRefusal) -> AppError {
+    structural_array_plan_refusal(ArrayFormat::Toml, host, refusal)
+}
+
+fn json_array_plan_refusal(host: &str, refusal: &crate::emit::managed_region::ManagedRegionRefusal) -> AppError {
+    structural_array_plan_refusal(ArrayFormat::Json, host, refusal)
+}
+
+fn structural_array_plan_refusal(format: ArrayFormat, host: &str, refusal: &crate::emit::managed_region::ManagedRegionRefusal) -> AppError {
+    let guidance = if format == ArrayFormat::Json && refusal.remedy == RefusalRemedy::HostAlreadyUnparsable {
+        "This file does not parse as it stands, before this region is written, so no run can write it until the existing JSON is repaired."
+    } else if refusal.remedy == RefusalRemedy::BetweenManagedRegions {
+        "Reconcile the neighboring managed regions in the catalog before retrying; array hosts cannot depend on staged ownership migrations."
+    } else {
+        refusal_guidance(refusal.remedy)
+    };
+    let format = format.name();
+    app_err!(
+        "Refused {format} array host {host}: {}. No plan was produced; no files were changed. {guidance}",
+        refusal.reason
+    )
+}
+
+fn refusal_guidance(remedy: RefusalRemedy) -> &'static str {
+    match remedy {
+        RefusalRemedy::EnclosingOwnership
+        | RefusalRemedy::ArrayDependency
+        | RefusalRemedy::MisplacedArrayMarkers
+        | RefusalRemedy::ArrayShape
+        | RefusalRemedy::ArrayScaffold => {
+            "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported."
+        }
         RefusalRemedy::HandWrittenTable => "Reconcile the hand-written table with the managed one before retrying.",
+        RefusalRemedy::InvalidGeneratedToml => {
+            "The generated region is invalid TOML even without repository content. Repair the catalog template \
+             that renders this region before retrying."
+        }
+        RefusalRemedy::InvalidGeneratedJson => {
+            "The generated region is invalid JSON even without repository content. Repair the catalog template \
+             that renders this region before retrying."
+        }
         RefusalRemedy::HostAlreadyUnparsable => {
             "This file does not parse as it stands, before this region is written, so no run can write it \
              until the existing TOML is repaired."
@@ -550,12 +1745,25 @@ fn refuse_region(plan: &mut Plan, host: String, id: &str, reason: &str, remedy: 
              missing sentinel around the body anvil generated, or delete the stray one together with the \
              body it was meant to enclose."
         }
-    };
-    plan.refusal(format!(
-        "Refused to manage {host} [{id}]: {reason}{stop} This region was left unchanged; other regions in the same \
-         file and other artifacts may still be updated. {remedy}"
-    ));
-    plan.push(PlanItem::noop(Target::Region { host, id: id.to_owned() }, Decision::LeaveAlone));
+        RefusalRemedy::IncompleteJsonScan => {
+            "Anvil could not repair this lexical error by restoring a tracked body between intact sentinels. \
+             Close the unterminated string or block comment in repository-owned text, repair malformed markers, \
+             or correct the generated template, then retry."
+        }
+        RefusalRemedy::RetirementInference => {
+            "Identify the marker pair whose body matches the recorded generated content and remove only competing \
+             marker lines while preserving their bodies. If XML tokenization failed, repair the repository-owned \
+             XML first so anvil can inspect the complete host, then retry."
+        }
+        RefusalRemedy::SyntaxChange => {
+            "Restore the catalog's previous comment syntax, or deliberately remove the old marker lines and \
+             their generated body before retrying with the new syntax."
+        }
+        RefusalRemedy::XmlPlacement => {
+            "Create or restore a well-formed XML host with its closing document-root element on its own line \
+             so anvil can insert the managed region inside the root, then retry."
+        }
+    }
 }
 
 /// Bring a composed host's state up to date and report whether the region may
@@ -607,6 +1815,7 @@ fn settle_composed_host(
 /// with no provable end, and treating it as absent makes the writer append the
 /// template beside it — two copies of the same content, only one of them
 /// tracked.
+#[cfg(test)]
 fn repair_or_refuse(
     repo_root: &Path,
     plan: &mut Plan,
@@ -616,7 +1825,24 @@ fn repair_or_refuse(
     syntax: CommentSyntax,
     retiring: bool,
 ) -> Result<bool, AppError> {
-    if repair_host_markers(repo_root, plan, hosts, host, id, syntax)? != MarkerRepair::Unpaired {
+    repair_or_refuse_with_scanner(repo_root, plan, hosts, host, id, syntax, retiring, HostScanner::for_path(host))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps explicit marker-repair context at the retirement boundary"
+)]
+fn repair_or_refuse_with_scanner(
+    repo_root: &Path,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+    host: &str,
+    id: &str,
+    syntax: CommentSyntax,
+    retiring: bool,
+    scanner: HostScanner,
+) -> Result<bool, AppError> {
+    if repair_host_markers(repo_root, plan, hosts, host, id, syntax, scanner)? != MarkerRepair::Unpaired {
         return Ok(true);
     }
     let reason = if retiring {
@@ -624,7 +1850,8 @@ fn repair_or_refuse(
     } else {
         "this region's marker lines do not form a matching pair, so the boundary of any body anvil already generated cannot be established"
     };
-    refuse_region(plan, host.to_owned(), id, reason, RefusalRemedy::MalformedMarkers);
+    let host = host.to_owned();
+    refuse_region(plan, host, id, reason, RefusalRemedy::MalformedMarkers);
     Ok(false)
 }
 
@@ -640,11 +1867,12 @@ fn repair_host_markers(
     host: &str,
     id: &str,
     syntax: CommentSyntax,
+    scanner: HostScanner,
 ) -> Result<MarkerRepair, AppError> {
     let Some(text) = hosts.get_or_read(repo_root, host)? else {
         return Ok(MarkerRepair::Repaired(String::new()));
     };
-    let outcome = repair_markers(&text, id, syntax);
+    let outcome = scanner.repair(&text, id, syntax);
     if let MarkerRepair::Repaired(repaired) = &outcome
         && repaired != &text
     {
@@ -675,9 +1903,10 @@ fn composed_placement(order: &[&str], scaffold: &str, id: &str, text: Option<&st
     let Some(position) = order.iter().position(|candidate| *candidate == id) else {
         return RegionPlacement::End;
     };
+    let (predecessors, _) = order.split_at(position);
     // The nearest declared predecessor that is actually in the file. Anything
     // after it and before the next present region is the gap this region opens.
-    for earlier in order[..position].iter().rev() {
+    for earlier in predecessors.iter().rev() {
         if let Ok(Some(region)) = find_region(text, earlier, CommentSyntax::Hash) {
             return RegionPlacement::At(region.end_line.end);
         }
@@ -699,30 +1928,47 @@ fn composed_placement(order: &[&str], scaffold: &str, id: &str, text: Option<&st
     // an upgraded directive, and a bare prefix match would cut the file's own
     // line in half.
     let first_line_end = text.find('\n').unwrap_or(text.len());
+    // #[gamma::skip(literal.char_to_nul, tag = "timeout", reason = "a NUL line terminator prevents malformed marker recovery from reaching a stable boundary within the campaign budget")]
     let first_line = text[..first_line_end].trim_end_matches('\r');
     let key = opening.split_once('=').map(|(key, _)| key);
+    // #[gamma::skip(logical.and_remove_left, reason = "an empty opening can only match an empty first line, yielding offset zero either way; split_once proves opening starts with its returned key")]
     let carries_directive =
         !opening.is_empty() && (first_line == opening || key.is_some_and(|key| opening.starts_with(key) && first_line.starts_with(key)));
     RegionPlacement::At(if carries_directive { first_line.len() } else { 0 })
 }
 
-fn region_placement(region_id: &str, current: Option<&str>) -> RegionPlacement {
-    if matches!(region_id, DELTA_REGION_ID | "anvil-spellcheck-root") {
-        return RegionPlacement::Start;
+fn region_placement(region_id: &str, syntax: CommentSyntax, current: Option<&str>) -> Result<RegionPlacement, String> {
+    if syntax == CommentSyntax::Hash && region_id == DELTA_REGION_ID {
+        return Ok(RegionPlacement::Start);
     }
-    if matches!(region_id, "anvil-spellcheck-hunspell" | "anvil-spellcheck-quirks")
-        && let Some(old) = current.and_then(|text| find_region(text, "anvil-spellcheck", CommentSyntax::Hash).ok().flatten())
-        && crate::region::ends_in_toml_table(old.body_str(), &["Hunspell", "quirks"])
+    if syntax == CommentSyntax::Hash
+        && let Some(placement) = lint_region_placement(region_id, current).or_else(|| metadata_region_placement(region_id, current))
     {
-        // Install the replacement tables before retiring the combined block:
-        // its trailing user settings must still follow Hunspell.quirks. An
-        // empty block establishes no table context; append replacements instead.
-        return RegionPlacement::At(old.start_line.start);
+        return Ok(placement);
     }
-    if let Some(placement) = lint_region_placement(region_id, current) {
-        return placement;
+    if syntax == CommentSyntax::Xml {
+        let text = current.ok_or_else(|| {
+            "the XML host does not exist, so its document root and a safe insertion point cannot be established".to_owned()
+        })?;
+        let root = xml_document_root(text)?;
+        if let Some(region) = find_region(text, region_id, syntax).ok().flatten() {
+            let root = root.ok_or_else(|| "the XML document element is self-closing, so it cannot contain a managed region".to_owned())?;
+            if !region_is_inside_xml_root(region.start_line.start, region.end_line.end, root) {
+                return Err("the existing XML managed region is outside the document root".to_owned());
+            }
+            return Ok(RegionPlacement::End);
+        }
+        let root = root.ok_or_else(|| "the XML document element is self-closing, so it cannot contain a managed region".to_owned())?;
+        let offset = root.closing_line_start.ok_or_else(|| {
+            "the XML host has no complete-line closing root element, so a safe insertion point cannot be established".to_owned()
+        })?;
+        return Ok(RegionPlacement::At(offset));
     }
-    RegionPlacement::End
+    Ok(RegionPlacement::End)
+}
+
+fn region_is_inside_xml_root(start: usize, end: usize, root: crate::region::XmlRootBounds) -> bool {
+    start >= root.opening_end && end <= root.closing_start
 }
 
 /// The composed-host declaration for a host, when it has one.
@@ -784,7 +2030,8 @@ impl ComposedHosts {
     /// writes a duplicate header, and treating a removed one as staying refuses
     /// a migration that is about to become valid.
     fn retiring_regions(&self, manifest: &Manifest, host_relpath: &str, host_text: &str, syntax: CommentSyntax) -> BTreeSet<String> {
-        managed_region_ids(host_text, syntax)
+        HostScanner::for_path(host_relpath)
+            .ids(host_text, syntax)
             .into_iter()
             .filter(|id| !self.live.contains(&(host_relpath.to_owned(), id.clone())))
             .filter(|id| {
@@ -803,7 +2050,7 @@ impl ComposedHosts {
                     // a duplicate of a region that is on its way out.
                     return false;
                 };
-                let region = find_region(host_text, id, syntax).ok().flatten();
+                let region = HostScanner::for_path(host_relpath).find(host_text, id, syntax).ok().flatten();
                 region.is_some_and(|region| region.is_empty() || checksum_str(region.body_str()) == *last)
             })
             .collect()
@@ -946,21 +2193,16 @@ fn delta_region_body(host_text: Option<&str>, spec: &RegionSpec) -> DeltaRegionB
 /// This is what removes orphaned cloud-workflow artifacts, dropped catalog entries,
 /// disabled-backend files, and any other previously-tracked item that
 /// is no longer in scope.
-fn plan_removals(
+#[expect(clippy::too_many_lines, reason = "keeps file and region retirement decisions in one ordered pass")]
+fn plan_removals_with_array_hosts(
     repo_root: &Path,
     previous: &Manifest,
     plan: &mut Plan,
     hosts: &mut HostTextCache,
     composed: &ComposedHosts,
+    json_scanner_hosts: &BTreeSet<String>,
 ) -> Result<(), AppError> {
-    let live_files: BTreeSet<String> = plan
-        .items()
-        .iter()
-        .filter_map(|i| match &i.target {
-            Target::File { path } => Some(path.clone()),
-            Target::Region { .. } => None,
-        })
-        .collect();
+    let live_files = live_files(plan);
     let live_regions: BTreeSet<(String, String)> = plan
         .items()
         .iter()
@@ -979,7 +2221,7 @@ fn plan_removals(
         // the two are compared through the same resolution. Without it a
         // case-only rename makes anvil's own file look retired and the removal
         // below deletes the artifact this very pass just wrote.
-        let resolved = resolve_existing_case_insensitive(repo_root, path);
+        let resolved = hosts.resolve_path(repo_root, path)?;
         if live_files.contains(&resolved) {
             continue;
         }
@@ -1006,7 +2248,7 @@ fn plan_removals(
         // Read under the resolved casing: a lock entry recorded before a
         // case-only rename would otherwise find nothing on disk, classify a
         // file that is still present as `AlreadyGone`, and delete it.
-        let disk = read_file_if_present(&repo_root.join(&resolved))?;
+        let disk = hosts.read_file(&repo_root.join(&resolved))?;
         let disk_checksum = disk.as_deref().map(checksum_str);
         match decide_removal(last, disk_checksum.as_deref()) {
             // A file still matching its last render is safe to delete; an
@@ -1041,7 +2283,7 @@ fn plan_removals(
         // No `resolved_host != key.host` guard: the `continue` above has
         // already established that the recorded key is not live, so when the
         // resolution changes nothing this lookup repeats it and fails.
-        let resolved_host = resolve_existing_case_insensitive(repo_root, &key.host);
+        let resolved_host = hosts.resolve_path(repo_root, &key.host)?;
         // A refused host was not opened, and "nothing was written to it" has to
         // be true of the lock as well as the file -- the same invariant the
         // owned-file loop above keeps. A lock entry naming a region the catalog
@@ -1054,18 +2296,93 @@ fn plan_removals(
             continue;
         }
         if live_regions.contains(&(resolved_host.clone(), key.id.clone())) {
+            if !plan.region_has_checksum_update(&resolved_host, &key.id) {
+                let mut retained = PlanItem::insync(
+                    Target::Region {
+                        host: resolved_host.clone(),
+                        id: key.id.clone(),
+                    },
+                    last.clone(),
+                );
+                if let Some(path) = previous.json_array_paths.get(key) {
+                    retained = retained.with_json_array_path(path.clone());
+                } else if json_scanner_hosts.contains(&resolved_host) {
+                    retained = retained.with_json_scanner();
+                }
+                plan.push(retained);
+            }
+            if let Some(path) = previous.json_array_paths.get(key) {
+                plan.retain_json_array_path(resolved_host.clone(), key.id.clone(), path.clone());
+            }
             plan.push(PlanItem::orphaned_kept(Target::Region {
                 host: key.host.clone(),
                 id: key.id.clone(),
             }));
             continue;
         }
-        if !repair_or_refuse(repo_root, plan, hosts, &resolved_host, &key.id, CommentSyntax::Hash, true)? {
+        let scanner = if previous.json_array_paths.contains_key(key) || json_scanner_hosts.contains(&resolved_host) {
+            HostScanner::Json
+        } else {
+            HostScanner::for_path(&resolved_host)
+        };
+        let Some(syntax) = retirement_syntax_or_refuse(repo_root, plan, hosts, &resolved_host, &key.id, last, scanner)? else {
+            continue;
+        };
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "The host is already cached, so repair performs no fallible IO at this call.", tag = "equivalent")]
+        if !repair_or_refuse_with_scanner(repo_root, plan, hosts, &resolved_host, &key.id, syntax, true, scanner)? {
             // The lock entry survives with the region, so the next run still
             // knows it is anvil's to retire once the boundary is repaired.
             continue;
         }
-        let Some(host_text) = hosts.get_or_read(repo_root, &resolved_host)? else {
+        if let Some(host_text) = hosts.cached(&resolved_host) {
+            let region = scanner
+                .find(&host_text, &key.id, syntax)
+                .expect("repair_or_refuse above established that this host has well-formed region markers");
+            let body_checksum = region.as_ref().map(|r| checksum_str(r.body_str()));
+            let decision = if region.as_ref().is_some_and(crate::region::Region::is_empty) {
+                RemovalDecision::Remove
+            } else {
+                decide_removal(last, body_checksum.as_deref())
+            };
+            match decision {
+                RemovalDecision::Remove => {
+                    // Splice against — and update — the accumulated host text
+                    // so a removal composes with the writes already planned
+                    // for this host this pass instead of clobbering them
+                    // (their item is applied earlier; this one, later). The
+                    // cache is keyed by the resolved spelling, which is what
+                    // the writes used; reading under the recorded spelling
+                    // would miss it and splice into the pre-pass text.
+                    let spliced = scanner
+                        .remove(&host_text, &key.id, syntax)
+                        .expect("the region markers were validated by repair_or_refuse above");
+                    hosts.set(&resolved_host, spliced.clone());
+                    plan.push(PlanItem::remove_region(key.host.clone(), key.id.clone(), spliced));
+                }
+
+                RemovalDecision::OrphanedKept => {
+                    // Named by the spelling on disk, not the one the lock
+                    // recorded: this refusal says a file was left alone, so it has
+                    // to name the file that is actually there. A case-only rename
+                    // is exactly where the two diverge.
+                    let refusal_host = resolved_host.clone();
+                    refuse_region(
+                        plan,
+                        refusal_host,
+                        &key.id,
+                        // #[gamma::skip(literal.str_to_xyzzy, tag = "timeout", reason = "changes only the terminal refusal text after retirement has already stopped; the subprocess exhausts its budget before a distinct verdict")]
+                        "this retired managed region contains edits. Restore its last generated body, empty it, or remove it to complete retirement",
+                        RefusalRemedy::EditedRetirement,
+                    );
+                }
+                RemovalDecision::AlreadyGone => {
+                    plan.push(PlanItem::orphaned_kept(Target::Region {
+                        host: key.host.clone(),
+                        id: key.id.clone(),
+                    }));
+                }
+            }
+        } else {
             // Host file is gone entirely; just drop the manifest
             // entry. Emit OrphanedKept (no-op apply) so the plan
             // can record the transfer of ownership consistently.
@@ -1073,56 +2390,133 @@ fn plan_removals(
                 host: key.host.clone(),
                 id: key.id.clone(),
             }));
-            continue;
-        };
-
-        // CommentSyntax is currently always Hash for managed regions.
-        // When that assumption changes, the manifest will need to
-        // record the syntax used.
-        let syntax = CommentSyntax::Hash;
-        let region = find_region(&host_text, &key.id, syntax)?;
-        let body_checksum = region.as_ref().map(|r| checksum_str(r.body_str()));
-        let decision = if region.as_ref().is_some_and(crate::region::Region::is_empty) {
-            RemovalDecision::Remove
-        } else {
-            decide_removal(last, body_checksum.as_deref())
-        };
-        match decision {
-            RemovalDecision::Remove => {
-                // Splice against — and update — the accumulated host text
-                // so a removal composes with the writes already planned
-                // for this host this pass instead of clobbering them
-                // (their item is applied earlier; this one, later). The
-                // cache is keyed by the resolved spelling, which is what
-                // the writes used; reading under the recorded spelling
-                // would miss it and splice into the pre-pass text.
-                let spliced = remove_region(&host_text, &key.id, syntax)?;
-                hosts.set(&resolved_host, spliced.clone());
-                plan.push(PlanItem::remove_region(key.host.clone(), key.id.clone(), spliced));
-            }
-            RemovalDecision::OrphanedKept => {
-                // Named by the spelling on disk, not the one the lock
-                // recorded: this refusal says a file was left alone, so it has
-                // to name the file that is actually there. A case-only rename
-                // is exactly where the two diverge.
-                refuse_region(
-                    plan,
-                    resolved_host.clone(),
-                    &key.id,
-                    "this retired managed region contains edits. Restore its last generated body, empty it, or remove it to complete retirement",
-                    RefusalRemedy::EditedRetirement,
-                );
-            }
-            RemovalDecision::AlreadyGone => {
-                plan.push(PlanItem::orphaned_kept(Target::Region {
-                    host: key.host.clone(),
-                    id: key.id.clone(),
-                }));
-            }
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+fn plan_removals(
+    repo_root: &Path,
+    previous: &Manifest,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+    composed: &ComposedHosts,
+) -> Result<(), AppError> {
+    plan_removals_with_array_hosts(repo_root, previous, plan, hosts, composed, &BTreeSet::new())
+}
+
+/// Infer the marker syntax of a retired region from current host evidence.
+///
+/// Manifest schema 1 records the body checksum but not marker syntax. A unique
+/// checksum match proves ownership; otherwise all complete and malformed marker
+/// evidence must identify one syntax. Ambiguous or incomplete XML scans refuse
+/// rather than being treated as historical fact or proof that the region is
+/// absent.
+fn retirement_syntax_or_refuse(
+    repo_root: &Path,
+    plan: &mut Plan,
+    hosts: &mut HostTextCache,
+    host: &str,
+    id: &str,
+    recorded_checksum: &str,
+    scanner: HostScanner,
+) -> Result<Option<CommentSyntax>, AppError> {
+    let text = hosts.get_or_read(repo_root, host)?;
+    match infer_recorded_region_syntax(text.as_deref(), scanner, host, id, recorded_checksum) {
+        Ok(syntax) => Ok(Some(syntax)),
+        Err(reason) => {
+            refuse_region(plan, host.to_owned(), id, &reason.to_string(), RefusalRemedy::RetirementInference);
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+fn recorded_region_syntax(
+    repo_root: &Path,
+    hosts: &mut HostTextCache,
+    host: &str,
+    id: &str,
+    recorded_checksum: &str,
+) -> Result<CommentSyntax, AppError> {
+    let text = hosts.get_or_read(repo_root, host)?;
+    infer_recorded_region_syntax(text.as_deref(), HostScanner::for_path(host), host, id, recorded_checksum)
+}
+
+fn infer_recorded_region_syntax(
+    text: Option<&str>,
+    scanner: HostScanner,
+    host: &str,
+    id: &str,
+    recorded_checksum: &str,
+) -> Result<CommentSyntax, AppError> {
+    let Some(text) = text else {
+        return Ok(CommentSyntax::Hash);
+    };
+    let syntaxes =
+    // #[gamma::skip(collection.reverse_array, reason = "All syntax matches are counted; their order changes neither uniqueness nor the ambiguity error.", tag = "equivalent")]
+    [CommentSyntax::Hash, CommentSyntax::SlashSlash, CommentSyntax::Xml];
+    let xml_scan_failed = scanner == HostScanner::Lines && xml_comment_scan_failed(text);
+    if xml_scan_failed && raw_marker_line_present(text, id, CommentSyntax::Xml) {
+        bail!(
+            "managed region '{id}' in '{host}' has XML marker-shaped lines after an XML tokenization failure, so absence cannot be proven"
+        );
+    }
+    let mut checksum_match = None;
+    let mut checksum_matches = 0usize;
+    let mut evidence = None;
+    let mut evidence_count = 0;
+
+    for syntax in syntaxes {
+        let found = scanner.find(text, id, syntax);
+        if let Ok(Some(region)) = &found
+            && checksum_str(region.body_str()) == recorded_checksum
+        {
+            checksum_matches += 1;
+            checksum_match = Some(syntax);
+        }
+        let incomplete_xml_evidence = match syntax {
+            CommentSyntax::Xml => xml_scan_failed && raw_marker_line_present(text, id, syntax),
+            CommentSyntax::Hash | CommentSyntax::SlashSlash => false,
+        };
+        let has_evidence =
+        // #[gamma::skip(logical.or_remove_right, reason = "An XML scan failure with a raw marker returns before this loop, so this evidence flag is false here.", tag = "equivalent")]
+        !matches!(found, Ok(None)) || incomplete_xml_evidence;
+        if has_evidence {
+            evidence_count += 1;
+            evidence = Some(syntax);
+        }
+    }
+
+    match checksum_matches {
+        1 => {
+            return Ok(checksum_match.expect("checksum_matches == 1 guarantees one recorded syntax"));
+        }
+        2.. => {
+            bail!("managed region '{id}' in '{host}' has multiple marker syntaxes whose bodies match the recorded checksum");
+        }
+        0 => {}
+    }
+    if evidence_count == 1 {
+        return Ok(evidence.expect("one marker-evidence syntax was recorded"));
+    }
+    if evidence_count == 0 {
+        Ok(CommentSyntax::Hash)
+    } else {
+        bail!("managed region '{id}' in '{host}' has ambiguous marker lines in multiple comment syntaxes")
+    }
+}
+
+fn live_files(plan: &Plan) -> BTreeSet<String> {
+    plan.items()
+        .iter()
+        .filter_map(|item| match &item.target {
+            Target::File { path } => Some(path.clone()),
+            Target::Region { .. } => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1134,6 +2528,4663 @@ mod tests {
 
     use super::*;
     use crate::anvil::artifacts::region;
+    use crate::manifest::RegionKey;
+    use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
+
+    #[test]
+    fn array_preflight_returns_unpaired_json_marker_errors() {
+        let text = "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[\n// >>> anvil-managed: unmatched\n]}}\n";
+        let mut hosts = memory_hosts();
+        hosts.set("CloudBuild.json", text.to_owned());
+        let error = array_host_inputs(
+            Path::new("in-memory-markers"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &json_array_catalog(),
+            &mut hosts,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Refused JSON array host CloudBuild.json: opening sentinel without its matching close. No plan was produced; no files were changed. Without a matching pair of sentinels the boundary of the generated body cannot be established, so anvil will not write this region rather than risk appending a second copy of it. Restore the missing sentinel around the body anvil generated, or delete the stray one together with the body it was meant to enclose."
+        );
+    }
+
+    #[test]
+    fn toml_array_validation_does_not_resolve_json_placement_metadata() {
+        thread_local! {
+            static READING_TOML: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        let mut hosts = HostTextCache {
+            resolve: |_, path| {
+                if path == "unrelated.json" && READING_TOML.get() {
+                    return Err(app_err!("JSON placement lookup must not run while validating a TOML host"));
+                }
+                Ok(path.to_owned())
+            },
+            read: |path| {
+                if path.ends_with("config.toml") {
+                    READING_TOML.set(true);
+                    Ok(Some("[plugins]\ndefault = []\n".to_owned()))
+                } else {
+                    assert!(path.ends_with("unrelated.json"), "{path:?}");
+                    READING_TOML.set(false);
+                    Ok(Some("{\"old\": []}\n".to_owned()))
+                }
+            },
+            ..HostTextCache::default()
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("unrelated.json", "old", "checksum");
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "unrelated.json".to_owned(),
+                id: "old".to_owned(),
+            },
+            vec!["old".to_owned()],
+        );
+        let (arrays, originals) = array_host_inputs(
+            Path::new("in-memory-placement"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &array_catalog(None, true),
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(arrays["config.toml"].format, ArrayFormat::Toml);
+        assert_eq!(arrays["unrelated.json"].format, ArrayFormat::Json);
+        assert_eq!(
+            originals,
+            HashMap::from([
+                ("config.toml".to_owned(), "[plugins]\ndefault = []\n".to_owned()),
+                ("unrelated.json".to_owned(), "{\"old\": []}\n".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn active_json_validation_requires_both_a_spec_and_a_body() {
+        assert!(is_active_json_write(true, true));
+        assert!(!is_active_json_write(true, false));
+        assert!(!is_active_json_write(false, true));
+        assert!(!is_active_json_write(false, false));
+    }
+
+    #[test]
+    fn regression_projected_json_placement_returns_resolution_and_read_failures() {
+        let mut manifest = Manifest::default();
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = HostTextCache {
+            resolve: |_, _| Err(app_err!("projected resolution refused")),
+            read: |_| panic!("resolution failure must stop before reading"),
+            ..HostTextCache::default()
+        };
+        assert_eq!(
+            validate_projected_json_placements(Path::new("memory"), &manifest, &Plan::default(), &mut hosts)
+                .unwrap_err()
+                .to_string(),
+            "projected resolution refused"
+        );
+        hosts.resolve = |_, host| Ok(host.to_owned());
+        hosts.read = |_| Err(app_err!("projected read refused"));
+        assert_eq!(
+            validate_projected_json_placements(Path::new("memory"), &manifest, &Plan::default(), &mut hosts)
+                .unwrap_err()
+                .to_string(),
+            "projected read refused"
+        );
+    }
+
+    #[test]
+    fn regression_json_repair_skips_missing_hosts_but_publishes_all_later_repairs() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("ordinary.json".to_owned()),
+                id: RegionId::new("ordinary"),
+                body: "/* lexical only */".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("z.json".to_owned()),
+                    id: RegionId::new("entries"),
+                    body: "\"managed\",".to_owned(),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec!["entries".to_owned()],
+            })
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "a.json".to_owned(),
+                id: "missing".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = HostTextCache {
+            resolve: |_, host| Ok(host.to_owned()),
+            read: |path| {
+                assert!(path.ends_with("a.json"), "ordinary hosts must not be repaired: {path:?}");
+                Ok(None)
+            },
+            ..HostTextCache::default()
+        };
+        let before =
+            "{\"entries\":[\n// >>> anvil-managed: entries\n// >>> anvil-managed: entries\n\"managed\",\n// <<< anvil-managed: entries\n]}";
+        let after = "{\"entries\":[\n// >>> anvil-managed: entries\n\"managed\",\n// <<< anvil-managed: entries\n]}";
+        hosts.set("z.json", before.to_owned());
+        let mut plan = Plan::default();
+        repair_structural_json_markers(
+            Path::new("memory"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &catalog,
+            &mut hosts,
+            &mut plan,
+        )
+        .unwrap();
+        assert_eq!(hosts.cached("z.json").as_deref(), Some(after));
+        assert_eq!(plan.items().len(), 1);
+        assert_eq!(plan.items()[0].spliced_host.as_deref(), Some(after));
+        assert_eq!(
+            plan.items()[0].target,
+            Target::Region {
+                host: "z.json".to_owned(),
+                id: "entries".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the exhaustive resolver-error matrix; focused resolver and JSON planner tests remain interpreted"
+    )]
+    fn regression_json_plan_propagates_each_resolution_boundary() {
+        thread_local! {
+            static RESOLUTION: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+        }
+        fn resolve(_: &Path, host: &str) -> Result<String, AppError> {
+            let (fail_at, calls) = RESOLUTION.get();
+            RESOLUTION.set((fail_at, calls + 1));
+            if fail_at == calls {
+                Err(app_err!("JSON resolution refused at {calls}"))
+            } else {
+                Ok(host.to_owned())
+            }
+        }
+        let catalog = json_array_catalog();
+        let mut manifest = Manifest::default();
+        manifest.set_region(
+            "CloudBuild.json",
+            "anvil-source-root",
+            checksum_str("\"build\\\\Extensions\\\\Anvil\",\n"),
+        );
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "CloudBuild.json".to_owned(),
+                id: "anvil-source-root".to_owned(),
+            },
+            vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()],
+        );
+        let run = || {
+            let mut hosts = HostTextCache {
+                resolve,
+                read: |_| panic!("all JSON hosts must already be cached"),
+                ..HostTextCache::default()
+            };
+            hosts.set(
+                "CloudBuild.json",
+                "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[\n// >>> anvil-managed: anvil-source-root\n\"build\\\\Extensions\\\\Anvil\",\n// <<< anvil-managed: anvil-source-root\n]}}".to_owned(),
+            );
+            build_plan_with_hosts(
+                Path::new("memory"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &manifest,
+                &[],
+                &catalog,
+                &mut hosts,
+            )
+        };
+        RESOLUTION.set((usize::MAX, 0));
+        let plan = run().unwrap();
+        assert_eq!(plan.refusals().len(), 0);
+        let calls = RESOLUTION.get().1;
+        assert!(
+            calls > 0,
+            "the failure-injection loop must exercise at least one resolution boundary"
+        );
+        for fail_at in 0..calls {
+            RESOLUTION.set((fail_at, 0));
+            assert_eq!(run().unwrap_err().to_string(), format!("JSON resolution refused at {fail_at}"));
+            assert_eq!(RESOLUTION.get().1, fail_at + 1);
+        }
+    }
+
+    #[test]
+    fn regression_catalog_json_dispatch_returns_uncached_read_failures() {
+        let catalog = json_array_catalog();
+        let mut hosts = HostTextCache {
+            resolve: |_, host| Ok(host.to_owned()),
+            read: |_| Err(app_err!("JSON dispatch read refused")),
+            ..HostTextCache::default()
+        };
+        let mut plan = Plan::default();
+        let error = plan_catalog_artifact(
+            Path::new("memory"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &catalog.artifacts()[0],
+            &mut plan,
+            &mut hosts,
+            &mut ComposedHosts::default(),
+            &BTreeSet::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "JSON dispatch read refused");
+        assert!(plan.items().is_empty());
+    }
+
+    #[test]
+    fn regression_json_validation_checks_in_sync_requirements_after_ignored_plan_items() {
+        let spec = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"required\",".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let before = "{\"entries\":[\n// >>> anvil-managed: entries\n\"required\",\n// <<< anvil-managed: entries\n]}";
+        let after = "{\"entries\":[\n// >>> anvil-managed: entries\n// <<< anvil-managed: entries\n]}";
+        let arrays = BTreeMap::from([(
+            "config.json".to_owned(),
+            ArrayHost {
+                format: ArrayFormat::Json,
+                paths: vec![spec.path.clone()],
+                json_specs: BTreeMap::from([("entries".to_owned(), spec)]),
+            },
+        )]);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_file("ignored.txt", "ignored".to_owned(), "checksum".to_owned()));
+        plan.push(PlanItem::repair_region("ordinary.json", "ignored", "{}".to_owned()));
+        plan.push(PlanItem::noop(
+            Target::Region {
+                host: "config.json".to_owned(),
+                id: "ordinary".to_owned(),
+            },
+            Decision::InSync,
+        ));
+        plan.push(PlanItem::insync(
+            Target::Region {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            "checksum".to_owned(),
+        ));
+        plan.push(PlanItem::repair_region("config.json", "ordinary", after.to_owned()));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", before.to_owned());
+        let error = validate_array_plan(
+            Path::new("memory"),
+            &plan,
+            &mut hosts,
+            &arrays,
+            &mut HashMap::from([("config.json".to_owned(), before.to_owned())]),
+        )
+        .unwrap_err();
+        let expected = "Refused JSON array host config.json: required JSON array entry \"required\" occurs 0 times after composition. No plan was produced; no files were changed. Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(hosts.cached("config.json").as_deref(), Some(before));
+        let error = validate_array_plan(
+            Path::new("memory"),
+            &Plan::default(),
+            &mut {
+                let mut hosts = memory_hosts();
+                hosts.set("config.json", after.to_owned());
+                hosts
+            },
+            &arrays,
+            &mut HashMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn regression_json_declared_paths_and_marker_only_writes_keep_validation_order() {
+        let spec = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"required\",".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_json_array_region(spec).build().unwrap();
+        let before = "{\"entries\":[\n// >>> anvil-managed: entries\n// <<< anvil-managed: entries\n]}";
+        let after = "{\"entries\":[\n// >>> anvil-managed: entries\n\"required\",\n// <<< anvil-managed: entries\n]}";
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", "{\"entries\":[]}".to_owned());
+        let (arrays, _) = array_host_inputs(
+            Path::new("memory"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(arrays["config.json"].paths, [vec!["entries".to_owned()]]);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::repair_region("config.json", "entries", before.to_owned()));
+        plan.push(PlanItem::write_region(
+            "config.json",
+            "entries",
+            "\"required\",".to_owned(),
+            after.to_owned(),
+            "checksum".to_owned(),
+        ));
+        hosts.set("config.json", after.to_owned());
+        validate_array_plan(
+            Path::new("memory"),
+            &plan,
+            &mut hosts,
+            &arrays,
+            &mut HashMap::from([("config.json".to_owned(), before.to_owned())]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn regression_historical_json_inputs_require_a_json_host_even_for_in_memory_metadata() {
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.txt", "entries", "checksum");
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "config.txt".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut paths = BTreeMap::new();
+        let mut candidates = BTreeMap::new();
+        add_historical_array_inputs(Path::new("memory"), &manifest, &memory_hosts(), &mut paths, &mut candidates).unwrap();
+        assert!(paths.is_empty());
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn regression_tracked_json_repair_requires_intact_visible_markers_and_valid_replacement() {
+        let mut spec = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"valid\": true,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", "checksum");
+        for text in [
+            "{\n\"unterminated\n}",
+            "// >>> anvil-managed: settings\n\"unterminated\n",
+            "/* outside\n// >>> anvil-managed: settings\nold\n// <<< anvil-managed: settings\n",
+        ] {
+            assert_eq!(
+                repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, text),
+                None,
+                "{text:?}"
+            );
+        }
+        let text = "// >>> anvil-managed: settings\nold\n// <<< anvil-managed: settings\n";
+        spec.body = "\"unterminated".to_owned();
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, text),
+            None
+        );
+        spec.body = "// >>> anvil-managed: settings\n".to_owned();
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, text),
+            None
+        );
+        spec.body = "/*\n".to_owned();
+        let text = "// >>> anvil-managed: settings\nold\n// <<< anvil-managed: settings\n*/\n";
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, text),
+            None
+        );
+    }
+
+    #[test]
+    fn regression_case_renamed_retention_preserves_exact_item_provenance() {
+        for (structural, scanner, checksum_update) in [
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let mut previous = Manifest::default();
+            previous.set_region("config.json", "entries", "old-checksum");
+            if structural {
+                previous.json_array_paths.insert(
+                    RegionKey {
+                        host: "config.json".to_owned(),
+                        id: "entries".to_owned(),
+                    },
+                    vec!["items".to_owned()],
+                );
+            }
+            let target = Target::Region {
+                host: "Config.json".to_owned(),
+                id: "entries".to_owned(),
+            };
+            let mut plan = Plan::default();
+            plan.push(if checksum_update {
+                PlanItem::insync(target.clone(), "new-checksum".to_owned())
+            } else {
+                PlanItem::noop(target.clone(), Decision::LeaveAlone)
+            });
+            plan_removals_with_array_hosts(
+                Path::new("memory"),
+                &previous,
+                &mut plan,
+                &mut case_renamed_json_hosts(),
+                &ComposedHosts::default(),
+                &if scanner {
+                    BTreeSet::from(["Config.json".to_owned()])
+                } else {
+                    BTreeSet::new()
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.items().len(), if checksum_update { 2 } else { 3 });
+            if !checksum_update {
+                let retained = &plan.items()[1];
+                assert_eq!(retained.target, target);
+                assert_eq!(retained.rendered_checksum.as_deref(), Some("old-checksum"));
+                assert_eq!(retained.json_scanner, structural || scanner);
+                assert_eq!(retained.json_array_path, structural.then(|| vec!["items".to_owned()]));
+            }
+        }
+    }
+
+    #[test]
+    fn structural_history_keeps_hidden_duplicate_sentinels_out_of_retirement_repair() {
+        let text = concat!(
+            "{\"entries\": [],\n/*\n",
+            "// >>> anvil-managed: retired\n\"protected\",\n// <<< anvil-managed: retired\n",
+            "// >>> anvil-managed: retired\n\"protected\",\n// <<< anvil-managed: retired\n",
+            "*/\n\"keep\": true}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "retired", checksum_str("\"protected\",\n"));
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "config.json".to_owned(),
+                id: "retired".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", text.to_owned());
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-retirement"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty_catalog(),
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(plan.items().len(), 1);
+        assert_eq!(plan.items()[0].decision, Decision::OrphanedKept);
+        assert_eq!(plan.items()[0].spliced_host, None);
+        assert_eq!(hosts.cached("config.json").as_deref(), Some(text));
+        assert!(plan.projected_manifest(&manifest).regions.is_empty());
+    }
+
+    #[test]
+    fn a_later_splice_must_preserve_an_earlier_written_json_regions_required_entry() {
+        let spec = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"required\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let before = "{\"entries\": [\n// >>> anvil-managed: entries\n\"required\",\n// <<< anvil-managed: entries\n]}\n";
+        let after = "{\"entries\": [\n// >>> anvil-managed: entries\n// <<< anvil-managed: entries\n]}\n";
+        let arrays = BTreeMap::from([(
+            "config.json".to_owned(),
+            ArrayHost {
+                format: ArrayFormat::Json,
+                paths: vec![spec.path.clone()],
+                json_specs: BTreeMap::from([("entries".to_owned(), spec)]),
+            },
+        )]);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_region(
+            "config.json",
+            "entries",
+            "\"required\",\n".to_owned(),
+            before.to_owned(),
+            "checksum".to_owned(),
+        ));
+        plan.push(PlanItem::repair_region("config.json", "ordinary", after.to_owned()));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", before.to_owned());
+        let error = validate_array_plan(
+            Path::new("in-memory-composition"),
+            &plan,
+            &mut hosts,
+            &arrays,
+            &mut HashMap::from([("config.json".to_owned(), before.to_owned())]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Refused JSON array host config.json: required JSON array entry \"required\" occurs 0 times after composition. No plan was produced; no files were changed. Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported."
+        );
+    }
+
+    #[test]
+    fn json_preflight_and_scanner_discovery_return_their_errors() {
+        let root = Path::new("scripted-root");
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let mut hosts = HostTextCache {
+            resolve: |_, host| Ok(host.to_owned()),
+            read: |path| Err(app_err!("scripted host read failure: {}", path.display())),
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(root, &workspace, &Manifest::default(), &[], &json_array_catalog(), &mut hosts).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("scripted host read failure: {}", root.join("CloudBuild.json").display())
+        );
+
+        let mut manifest = Manifest::default();
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = HostTextCache {
+            resolve: |_, _| Err(app_err!("scripted scanner resolution error")),
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(root, &workspace, &manifest, &[], &empty_catalog(), &mut hosts).unwrap_err();
+        assert_eq!(error.to_string(), "scripted scanner resolution error");
+
+        manifest.set_region("config.json", "retired", "checksum");
+        let mut hosts = HostTextCache {
+            resolve: |_, host| Ok(host.to_owned()),
+            read: |path| Err(app_err!("scripted host read failure: {}", path.display())),
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(root, &workspace, &manifest, &[], &empty_catalog(), &mut hosts).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("scripted host read failure: {}", root.join("config.json").display())
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain multi-host refusal aggregation; focused JSON lexical validation and retirement tests remain interpreted"
+    )]
+    fn every_unsafe_retiring_json_host_is_refused_once_and_other_hosts_still_retire() {
+        let mut manifest = Manifest::default();
+        manifest.set_file("a.json", checksum_str("{\"previously_owned\":true}\n"));
+        for host in ["a.json", "b.json"] {
+            manifest.json_scanner_hosts.insert(host.to_owned());
+            manifest.set_region(host, "old", checksum_str("old\n"));
+        }
+        manifest.set_region("z.json", "old", checksum_str("old\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("a.json", "\"unterminated".to_owned());
+        hosts.set("b.json", "/* unterminated".to_owned());
+        hosts.set("z.json", "// >>> anvil-managed: old\nold\n// <<< anvil-managed: old\n".to_owned());
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("a.json".to_owned()),
+                id: RegionId::new("new"),
+                body: "new\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-retirement"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.refusals(),
+            [
+                "Refused to manage a.json [old]: JSON-like host contains an unterminated quoted string; close it before managing regions. This region was left unchanged; other regions in the same file and other artifacts may still be updated. Anvil could not repair this lexical error by restoring a tracked body between intact sentinels. Close the unterminated string or block comment in repository-owned text, repair malformed markers, or correct the generated template, then retry.",
+                "Refused to manage b.json [old]: JSON-like host contains an unterminated block comment; close it before managing regions. This region was left unchanged; other regions in the same file and other artifacts may still be updated. Anvil could not repair this lexical error by restoring a tracked body between intact sentinels. Close the unterminated string or block comment in repository-owned text, repair malformed markers, or correct the generated template, then retry.",
+                "Refused to manage a.json [new]: JSON-like host contains an unterminated quoted string; close it before managing regions. This region was left unchanged; other regions in the same file and other artifacts may still be updated. Anvil could not repair this lexical error by restoring a tracked body between intact sentinels. Close the unterminated string or block comment in repository-owned text, repair malformed markers, or correct the generated template, then retry.",
+            ]
+        );
+        assert_eq!(
+            plan.items()
+                .iter()
+                .map(|item| match &item.target {
+                    Target::Region { host, id } => (host.as_str(), id.as_str(), item.decision, item.spliced_host.as_deref()),
+                    Target::File { .. } => panic!("retiring regions must not plan owned-file changes"),
+                })
+                .collect::<Vec<_>>(),
+            [
+                ("a.json", "old", Decision::LeaveAlone, None),
+                ("b.json", "old", Decision::LeaveAlone, None),
+                ("a.json", "new", Decision::LeaveAlone, None),
+                ("z.json", "old", Decision::Remove, Some("")),
+            ]
+        );
+    }
+
+    #[test]
+    fn array_placement_validation_is_scoped_to_the_recorded_json_host_and_format() {
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let root = Path::new("in-memory-placement");
+        let catalog = array_catalog(None, true);
+        let mut manifest = Manifest::default();
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "unrelated.json".to_owned(),
+                id: "retired".to_owned(),
+            },
+            vec!["old".to_owned()],
+        );
+        let text = concat!(
+            "# \"\n[plugins]\ndefault = []\nvalue = \"\"\"\n",
+            "// >>> anvil-managed: retired\nbody\n// <<< anvil-managed: retired\n\"\"\"\n",
+        );
+        text.parse::<toml_edit::DocumentMut>().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.toml", text.to_owned());
+        let (_, originals) = array_host_inputs(root, &workspace, &manifest, &catalog, &mut hosts).unwrap();
+        assert_eq!(originals, HashMap::from([("config.toml".to_owned(), text.to_owned())]));
+
+        let text = "{ \"EnlistmentRootPaths\": { \"SourceRootDirs\": [\n// >>> anvil-managed: retired\n\"old\",\n// <<< anvil-managed: retired\n]}}\n";
+        let mut manifest = Manifest::default();
+        manifest.json_array_paths.insert(
+            RegionKey {
+                host: "unrelated.json".to_owned(),
+                id: "retired".to_owned(),
+            },
+            vec!["different".to_owned()],
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("CloudBuild.json", text.to_owned());
+        let (_, originals) = array_host_inputs(root, &workspace, &manifest, &json_array_catalog(), &mut hosts).unwrap();
+        assert_eq!(originals, HashMap::from([("CloudBuild.json".to_owned(), text.to_owned())]));
+    }
+
+    #[test]
+    fn survivor_xml_placement_errors_and_toml_special_cases_are_syntax_specific() {
+        let expected = "the XML document element is self-closing, so it cannot contain a managed region";
+        for text in [
+            "<root />\n",
+            "<!-- >>> anvil-managed: survivor -->\n<!-- <<< anvil-managed: survivor -->\n<root />\n",
+        ] {
+            assert_eq!(region_placement("survivor", CommentSyntax::Xml, Some(text)).unwrap_err(), expected);
+        }
+        let error = region_placement("survivor", CommentSyntax::Xml, Some("<root>\n</other>\n")).unwrap_err();
+        assert_eq!(error, "the XML host closes `other` while `root` is still open");
+    }
+
+    #[test]
+    fn survivor_marker_text_hidden_in_host_values_does_not_refuse_an_absent_region() {
+        for (host, text) in [
+            (
+                "config.toml",
+                "value = '''\n<!-- >>> anvil-managed: survivor -->\nbody\n<!-- <<< anvil-managed: survivor -->\n'''\n",
+            ),
+            (
+                "host.txt",
+                "<root>\n<![CDATA[\n<!-- >>> anvil-managed: survivor -->\nbody\n<!-- <<< anvil-managed: survivor -->\n]]>\n</root>\n",
+            ),
+        ] {
+            let mut plan = Plan::default();
+            let spec = RegionSpec {
+                host: HostSelector::Path(host.to_owned()),
+                id: RegionId::new("survivor"),
+                body: "managed\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            };
+            assert!(!refuse_region_syntax_change(
+                &mut plan,
+                &Manifest::default(),
+                host,
+                &spec,
+                Some(text),
+                HostScanner::for_path(host)
+            ));
+            assert_eq!(plan.refusals().len(), 0);
+            assert!(plan.items().is_empty());
+        }
+    }
+    #[test]
+    fn update_returns_a_late_manifest_read_error_before_publishing_any_changes() {
+        let root = Path::new("workspace");
+        let catalog = empty_catalog();
+        let error = run_update_with(
+            &catalog,
+            &local_only(),
+            root,
+            |start| {
+                assert_eq!(start, root);
+                Ok((root.to_owned(), Manifest::default(), false))
+            },
+            |path, _| {
+                assert_eq!(path, root);
+                Ok((Plan::default(), Vec::new()))
+            },
+            |path| {
+                assert_eq!(path, Manifest::path_for(root));
+                Err(ohno::app_err!("injected late manifest read failure"))
+            },
+            |_, _, _| panic!("a failed manifest read must prevent all publication"),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("injected late manifest read failure"), "{error}");
+    }
+
+    #[test]
+    fn expanded_owned_section_conflicts_with_a_member_region() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file_section("crates/example/Cargo.toml", "section", "body"))
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::EachMemberManifest,
+                id: RegionId::new("managed"),
+                body: "body".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }))
+            .build()
+            .unwrap();
+        let workspace = Workspace {
+            members: vec![crate::workspace::WorkspaceMember {
+                manifest_relpath: "crates/example/Cargo.toml".to_owned(),
+            }],
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: true,
+        };
+
+        let error = validate_expanded_section_ownership(&workspace, &[], &catalog).unwrap_err();
+        assert!(error.to_string().contains("conflict with managed-region host"), "{error}");
+    }
+
+    #[test]
+    fn build_plan_propagates_expanded_section_ownership_conflicts() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file_section("crates/example/Cargo.toml", "section", "body"))
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::EachMemberManifest,
+                id: RegionId::new("managed"),
+                body: "body".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }))
+            .build()
+            .unwrap();
+        let workspace = Workspace {
+            members: vec![crate::workspace::WorkspaceMember {
+                manifest_relpath: "crates/example/Cargo.toml".to_owned(),
+            }],
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: true,
+        };
+
+        let error = build_plan(Path::new("workspace"), &workspace, &Manifest::default(), &[], &catalog).unwrap_err();
+        assert!(error.to_string().contains("conflict with managed-region host"), "{error}");
+    }
+
+    #[test]
+    fn inactive_backend_sections_do_not_conflict_with_regions() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::backend_file_section(
+                Backend::GitHub,
+                "crates/example/Cargo.toml",
+                "github-only",
+                "body",
+            ))
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::EachMemberManifest,
+                id: RegionId::new("managed"),
+                body: "body".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }))
+            .build()
+            .unwrap();
+        let workspace = Workspace {
+            members: vec![crate::workspace::WorkspaceMember {
+                manifest_relpath: "crates/example/Cargo.toml".to_owned(),
+            }],
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: true,
+        };
+
+        validate_expanded_section_ownership(&workspace, &[], &catalog).unwrap();
+    }
+
+    #[test]
+    fn owned_section_planning_propagates_resolution_and_read_failures() {
+        fn fail_resolution(_: &Path, _: &str) -> Result<String, AppError> {
+            Err(ohno::app_err!("injected section resolution failure"))
+        }
+
+        fn fail_read(_: &Path) -> Result<Option<String>, AppError> {
+            Err(ohno::app_err!("injected section read failure"))
+        }
+
+        #[expect(
+            clippy::unnecessary_wraps,
+            reason = "the injected resolver must match HostTextCache's fallible function-pointer seam"
+        )]
+        fn preserve_path(_: &Path, path: &str) -> Result<String, AppError> {
+            Ok(path.to_owned())
+        }
+
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file_section("owned.just", "section", "body"))
+            .build()
+            .unwrap();
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: true,
+        };
+
+        let mut resolution_hosts = HostTextCache {
+            resolve: fail_resolution,
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(
+            Path::new("workspace"),
+            &workspace,
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut resolution_hosts,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "injected section resolution failure");
+
+        let mut read_hosts = HostTextCache {
+            resolve: preserve_path,
+            read: fail_read,
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(
+            Path::new("workspace"),
+            &workspace,
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut read_hosts,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "injected section read failure");
+    }
+
+    #[test]
+    fn owned_sections_compose_active_nonempty_bodies_only() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file_section(".anvil/composed", "empty", "\n"))
+            .with_artifact(Artifact::backend_file_section(
+                Backend::GitHub,
+                ".anvil/github-only",
+                "github",
+                "github-only",
+            ))
+            .with_artifact(Artifact::owned_file_section(".anvil/composed", "body", "\r\nbody\r\n"))
+            .build()
+            .unwrap();
+
+        let files = compose_owned_file_sections(&catalog, &[]);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, ".anvil/composed");
+        assert_eq!(files[0].body, "body\n");
+    }
+
+    #[test]
+    fn justfile_scaffold_is_seeded_only_for_the_absent_import_region() {
+        let spec = RegionSpec {
+            host: HostSelector::Path(artifacts::justfile::JUSTFILE_PATH.to_owned()),
+            id: RegionId::new(artifacts::justfile::JUSTFILE_REGION_ID),
+            body: "body".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        for (host, id, current, expected_seed) in [
+            (
+                artifacts::justfile::JUSTFILE_PATH,
+                artifacts::justfile::JUSTFILE_REGION_ID,
+                None,
+                true,
+            ),
+            (
+                artifacts::justfile::JUSTFILE_PATH,
+                artifacts::justfile::JUSTFILE_REGION_ID,
+                Some("existing".to_owned()),
+                false,
+            ),
+            ("Other", artifacts::justfile::JUSTFILE_REGION_ID, None, false),
+            (artifacts::justfile::JUSTFILE_PATH, "other", None, false),
+        ] {
+            let mut hosts = HostTextCache::default();
+            let mut candidate = spec.clone();
+            candidate.id = RegionId::new(id);
+            let result = seed_justfile_scaffold_if_absent(&mut hosts, host, &candidate, current.clone());
+            if expected_seed {
+                let scaffold = artifacts::justfile::scaffold();
+                assert_eq!(result.as_deref(), Some(scaffold));
+                assert_eq!(hosts.cached(host).as_deref(), Some(scaffold));
+            } else {
+                assert_eq!(result, current);
+                assert!(!hosts.texts.contains_key(host));
+            }
+        }
+    }
+
+    /// Minimal identity for tests that exercise catalog mechanics rather than
+    /// the built-in catalog's full embedded artifact set.
+    fn test_cli() -> CliMeta {
+        CliMeta::new("anvil")
+    }
+
+    fn array_catalog(ordinary: Option<RegionSpec>, array_first: bool) -> Catalog {
+        let array = TomlArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.toml".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"required\",\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            },
+            path: vec!["plugins".to_owned(), "default".to_owned()],
+        };
+        let mut builder = Catalog::builder(test_cli());
+        if array_first {
+            builder = builder.with_toml_array_region(array.clone());
+        }
+        if let Some(ordinary) = ordinary {
+            builder = builder.with_artifact(Artifact::region(ordinary));
+        }
+        if !array_first {
+            builder = builder.with_toml_array_region(array);
+        }
+        builder.build().unwrap()
+    }
+
+    fn array_plan(text: &str, manifest: &Manifest, catalog: &Catalog) -> Result<Plan, AppError> {
+        let mut hosts = memory_hosts();
+        hosts.set("config.toml", text.to_owned());
+        hosts.newlines.insert("config.toml".to_owned(), crate::region::text_newline(text));
+        build_plan_with_hosts(
+            Path::new("in-memory-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            manifest,
+            &[],
+            catalog,
+            &mut hosts,
+        )
+    }
+
+    fn json_array_catalog() -> Catalog {
+        Catalog::builder(test_cli())
+            .with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("CloudBuild.json".to_owned()),
+                    id: RegionId::new("anvil-source-root"),
+                    body: "\"build\\\\Extensions\\\\Anvil\",\n".to_owned(),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()],
+            })
+            .build()
+            .unwrap()
+    }
+
+    fn json_array_plan(text: &str, manifest: &Manifest, catalog: &Catalog) -> Result<Plan, AppError> {
+        let mut hosts = memory_hosts();
+        hosts.set("CloudBuild.json", text.to_owned());
+        hosts
+            .newlines
+            .insert("CloudBuild.json".to_owned(), crate::region::text_newline(text));
+        build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            manifest,
+            &[],
+            catalog,
+            &mut hosts,
+        )
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain missing-host orchestration; focused scaffolding, cache and JSON planner tests remain interpreted"
+    )]
+    fn json_array_missing_host_skips_preflight_repair_and_scaffolds() {
+        let catalog = Catalog::builder(test_cli())
+            .with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("config.json".to_owned()),
+                    id: RegionId::new("entries"),
+                    body: "\"managed\",\n".to_owned(),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec!["entries".to_owned()],
+            })
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.texts.insert("config.json".to_owned(), None);
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(plan.items().len(), 1);
+        assert!(hosts.cached("config.json").unwrap().contains("\"managed\","));
+    }
+
+    #[test]
+    fn non_json_scanner_provenance_is_ignored() {
+        let mut manifest = Manifest::default();
+        manifest.json_scanner_hosts.insert("settings.txt".to_owned());
+
+        let scanner_hosts = recorded_json_scanner_hosts(Path::new("in-memory-json-array-tests"), &manifest, &memory_hosts()).unwrap();
+
+        assert!(scanner_hosts.is_empty());
+    }
+
+    fn memory_hosts() -> HostTextCache<'static> {
+        HostTextCache {
+            resolve: |root, path| crate::io::resolve_case_insensitive_with(root, path, |_, _| Ok(None)),
+            ..HostTextCache::default()
+        }
+    }
+
+    fn dependabot_plan(configurations: [Option<&str>; 2], backends: &[Backend]) -> (Plan, HostTextCache<'static>) {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(artifacts::github::setup_action())
+            .with_artifact(artifacts::github::pr_impl_workflow())
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        for (path, text) in [".github/dependabot.yml", ".github/dependabot.yaml"]
+            .into_iter()
+            .zip(configurations)
+        {
+            hosts.texts.insert(path.to_owned(), text.map(str::to_owned));
+        }
+        let mut plan = Plan::default();
+        plan_dependabot_exclusions(Path::new("memory"), backends, &catalog, &mut plan, &mut hosts).unwrap();
+        (plan, hosts)
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain both configuration spellings; focused Dependabot patching and in-memory planning remain interpreted"
+    )]
+    fn github_generation_patches_either_dependabot_spelling_without_tracking_it() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n  schedule: {interval: weekly}\n";
+        for (configurations, path) in [
+            ([Some(source), None], ".github/dependabot.yml"),
+            ([None, Some(source)], ".github/dependabot.yaml"),
+        ] {
+            let (plan, hosts) = dependabot_plan(configurations, &[Backend::GitHub]);
+            assert_eq!(plan.items().len(), 1);
+            assert_eq!(plan.items()[0].target, Target::File { path: path.to_owned() });
+            let updated = hosts.cached(path).unwrap();
+            assert!(updated.contains(".anvil/github/actions/setup/action.yml"));
+            assert!(updated.contains(".github/workflows/anvil-pr-impl.yml"));
+            assert_eq!(plan.projected_manifest(&Manifest::default()), Manifest::default());
+            let rerun = if path == ".github/dependabot.yml" {
+                [Some(updated.as_str()), None]
+            } else {
+                [None, Some(updated.as_str())]
+            };
+            assert_eq!(dependabot_plan(rerun, &[Backend::GitHub]).0.dry_run_exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn dependabot_patches_do_not_recreate_retired_configuration() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        for (recorded, resolved) in [
+            (".github/dependabot.yml", ".github/dependabot.yml"),
+            (".github/Dependabot.yml", ".github/dependabot.yml"),
+            (".github/dependabot.yaml", ".github/dependabot.yaml"),
+        ] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .build()
+                .unwrap();
+            let mut hosts = memory_hosts();
+            hosts.resolve = |_, path| Ok(path.to_ascii_lowercase());
+            hosts.texts.insert(".github/dependabot.yml".to_owned(), None);
+            hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+            hosts.set(resolved, source.to_owned());
+            let mut plan = Plan::default();
+            plan.push(PlanItem::remove_file(recorded));
+            plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+            assert_eq!(plan.items().len(), 1);
+            assert_eq!(plan.items()[0].decision, Decision::Remove);
+            assert_eq!(plan.refusals().len(), 0);
+        }
+    }
+
+    #[test]
+    fn dependabot_exclusions_follow_the_owned_files_resolved_casing() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(artifacts::github::pr_impl_workflow())
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.resolve = |_, path| {
+            Ok(if path == ".github/workflows/anvil-pr-impl.yml" {
+                ".github/workflows/Anvil-PR-Impl.yml".to_owned()
+            } else {
+                path.to_owned()
+            })
+        };
+        hosts.set(".github/dependabot.yml", source.to_owned());
+        hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+        let mut plan = Plan::default();
+        plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+        let updated = hosts.cached(".github/dependabot.yml").unwrap();
+        assert!(updated.contains(".github/workflows/Anvil-PR-Impl.yml"));
+        assert!(!updated.contains(".github/workflows/anvil-pr-impl.yml"));
+    }
+
+    #[test]
+    fn survivor_dependabot_resolution_failures_stop_full_planning_in_spelling_order() {
+        let root = Path::new("in-memory-dependabot-planning");
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file(".github/workflows/generated.yml", "generated"))
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.resolve = |_, path| {
+            if path.starts_with(".github/dependabot.") {
+                bail!("cannot resolve {path}");
+            }
+            Ok(path.to_owned())
+        };
+        hosts.read = |path| {
+            assert_eq!(path.file_name().unwrap(), "generated.yml");
+            Ok(None)
+        };
+        let error = build_plan_with_hosts(root, &workspace, &Manifest::default(), &[Backend::GitHub], &catalog, &mut hosts).unwrap_err();
+        assert_eq!(error.message(), "cannot resolve .github/dependabot.yml");
+        assert!(!hosts.texts.contains_key(".github/dependabot.yml"));
+        assert!(!hosts.texts.contains_key(".github/dependabot.yaml"));
+    }
+
+    #[test]
+    fn survivor_dependabot_read_failures_leave_the_plan_and_configuration_cache_unchanged() {
+        let root = Path::new("memory");
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file(".github/workflows/generated.yml", "generated"))
+            .build()
+            .unwrap();
+        for path in [".github/dependabot.yml", ".github/dependabot.yaml"] {
+            let mut hosts = memory_hosts();
+            hosts.texts.insert(".github/dependabot.yml".to_owned(), None);
+            hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+            hosts.texts.remove(path);
+            hosts.read = |path| Err(ohno::app_err!("cannot read {}", path.display()));
+            let mut plan = Plan::default();
+            let error = plan_dependabot_exclusions(root, &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap_err();
+            assert_eq!(error.message(), format!("cannot read {}", root.join(path).display()));
+            assert!(plan.items().is_empty());
+            assert_eq!(plan.refusals().len(), 0);
+            assert!(!hosts.texts.contains_key(path));
+        }
+    }
+
+    #[test]
+    fn dependabot_path_resolution_errors_do_not_plan_partial_patches() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(artifacts::github::pr_impl_workflow())
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.resolve = |_, path| {
+            if path.starts_with(".github/workflows/") {
+                bail!("ambiguous owned-file casing");
+            }
+            Ok(path.to_owned())
+        };
+        hosts.set(".github/dependabot.yml", "version: 2\nupdates: []\n".to_owned());
+        hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+        let mut plan = Plan::default();
+        let error = plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap_err();
+        assert!(error.to_string().contains("ambiguous owned-file casing"));
+        assert!(plan.items().is_empty());
+    }
+
+    #[test]
+    fn dependabot_retirement_path_resolution_errors_are_reported() {
+        for item in [
+            PlanItem::remove_file(".github/Dependabot.yml"),
+            PlanItem::noop(
+                Target::Region {
+                    host: ".github/Dependabot.yml".to_owned(),
+                    id: "retired-policy".to_owned(),
+                },
+                Decision::LeaveAlone,
+            ),
+        ] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .build()
+                .unwrap();
+            let mut hosts = memory_hosts();
+            hosts.resolve = |_, path| {
+                assert_eq!(path, ".github/Dependabot.yml");
+                bail!("cannot resolve retired configuration");
+            };
+            let mut plan = Plan::default();
+            plan.push(item);
+            let error = plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap_err();
+            assert!(error.to_string().contains("cannot resolve retired configuration"));
+            assert_eq!(plan.items().len(), 1);
+        }
+    }
+
+    #[test]
+    fn dependabot_region_retirement_does_not_skip_the_repository_file_patch() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(artifacts::github::setup_action())
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set(".github/dependabot.yml", source.to_owned());
+        hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::remove_region(".github/dependabot.yml", "old-policy", source.to_owned()));
+        plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+        assert_eq!(plan.items().len(), 2);
+        assert!(matches!(plan.items()[1].target, Target::File { .. }));
+        assert_eq!(plan.items()[1].decision, Decision::Write);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain refused configuration retirement policy; focused patching, refusal and retirement tests remain interpreted"
+    )]
+    fn dependabot_patches_preserve_refused_retired_region_bodies() {
+        let original = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        let edited = format!("{original}  schedule: {{interval: monthly}}\n");
+        let source = upsert_region("", "retired-policy", &edited, CommentSyntax::Hash).unwrap();
+        for host in [".github/Dependabot.yml", ".github/Dependabot.yaml"] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .build()
+                .unwrap();
+            let mut manifest = Manifest::default();
+            manifest.set_region(host, "retired-policy", checksum_str(original));
+            let mut hosts = memory_hosts();
+            hosts.resolve = |_, path| Ok(path.to_ascii_lowercase());
+            hosts.texts.insert(".github/dependabot.yml".to_owned(), None);
+            hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+            let resolved = host.to_ascii_lowercase();
+            hosts.set(&resolved, source.clone());
+            let mut plan = Plan::default();
+            plan_removals_with_array_hosts(
+                Path::new("memory"),
+                &manifest,
+                &mut plan,
+                &mut hosts,
+                &ComposedHosts::default(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(plan.refusals().len(), 1);
+            plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+            assert_eq!(plan.items().len(), 1);
+            assert_eq!(plan.items()[0].decision, Decision::LeaveAlone);
+            assert_eq!(hosts.cached(&resolved).as_deref(), Some(source.as_str()));
+            assert_eq!(plan.projected_manifest(&manifest).regions, manifest.regions);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain duplicate configuration retirement policy; focused configuration refusal and retirement tests remain interpreted"
+    )]
+    fn dependabot_duplicate_spellings_include_refused_retired_configs() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        let edited = format!("{source}  schedule: {{interval: monthly}}\n");
+        let protected_source = upsert_region("", "retired-policy", &edited, CommentSyntax::Hash).unwrap();
+        for (protected, other) in [
+            (".github/Dependabot.yml", ".github/dependabot.yaml"),
+            (".github/Dependabot.yaml", ".github/dependabot.yml"),
+        ] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .build()
+                .unwrap();
+            let mut manifest = Manifest::default();
+            manifest.set_region(protected, "retired-policy", checksum_str(source));
+            let mut hosts = memory_hosts();
+            hosts.resolve = |_, path| Ok(path.to_ascii_lowercase());
+            let resolved = protected.to_ascii_lowercase();
+            hosts.set(&resolved, protected_source.clone());
+            hosts.set(other, source.to_owned());
+            let mut plan = Plan::default();
+            plan_removals_with_array_hosts(
+                Path::new("memory"),
+                &manifest,
+                &mut plan,
+                &mut hosts,
+                &ComposedHosts::default(),
+                &BTreeSet::new(),
+            )
+            .unwrap();
+            assert_eq!(plan.refusals().len(), 1);
+            plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+            assert_eq!(plan.items().len(), 1);
+            assert_eq!(plan.items()[0].decision, Decision::LeaveAlone);
+            assert_eq!(plan.refusals().len(), 2);
+            assert_eq!(
+                plan.refusals()[1],
+                "Refused to add Dependabot exclusions: both .github/dependabot.yml and .github/dependabot.yaml exist. \
+                 Keep one configuration file and rerun cargo anvil; both files were left unchanged."
+            );
+            assert_eq!(hosts.cached(&resolved).as_deref(), Some(protected_source.as_str()));
+            assert_eq!(hosts.cached(other).as_deref(), Some(source));
+            assert_eq!(plan.projected_manifest(&manifest).regions, manifest.regions);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain configuration retirement policy; focused Dependabot patching and retirement tests remain interpreted"
+    )]
+    fn dependabot_file_removal_disambiguates_the_remaining_configuration() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        for (retired, remaining) in [
+            (".github/Dependabot.yml", ".github/dependabot.yaml"),
+            (".github/Dependabot.yaml", ".github/dependabot.yml"),
+        ] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .build()
+                .unwrap();
+            let mut hosts = memory_hosts();
+            hosts.resolve = |_, path| Ok(path.to_ascii_lowercase());
+            hosts.set(".github/dependabot.yml", source.to_owned());
+            hosts.set(".github/dependabot.yaml", source.to_owned());
+            let mut plan = Plan::default();
+            plan.push(PlanItem::remove_file(retired));
+            plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+            let expected = crate::dependabot::update(source, &[".anvil/github/actions/setup/action.yml"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan.items().len(), 2);
+            assert_eq!(plan.items()[0].decision, Decision::Remove);
+            assert_eq!(
+                plan.items()[1].target,
+                Target::File {
+                    path: remaining.to_owned()
+                }
+            );
+            assert_eq!(plan.items()[1].decision, Decision::Write);
+            assert_eq!(plan.items()[1].rendered.as_deref(), Some(expected.as_str()));
+            assert_eq!(plan.refusals().len(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain customized configuration retirement policy; focused patching, refusal and retirement tests remain interpreted"
+    )]
+    fn dependabot_customized_file_retirement_still_allows_the_unowned_patch() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(artifacts::github::setup_action())
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set(".github/dependabot.yml", source.to_owned());
+        hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::orphaned_kept(Target::File {
+            path: ".github/dependabot.yml".to_owned(),
+        }));
+        plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+        let expected = crate::dependabot::update(source, &[".anvil/github/actions/setup/action.yml"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.items().len(), 2);
+        assert_eq!(plan.items()[0].decision, Decision::OrphanedKept);
+        assert_eq!(plan.items()[1].decision, Decision::Write);
+        assert_eq!(plan.items()[1].rendered.as_deref(), Some(expected.as_str()));
+        assert_eq!(hosts.cached(".github/dependabot.yml").as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn generation_leaves_absent_inapplicable_and_opted_out_dependabot_jobs_alone() {
+        let opted_out = concat!(
+            "# anvil: keep-generated-action-updates\n",
+            "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n",
+        );
+        for (configurations, backends) in [
+            ([None, None], vec![Backend::GitHub]),
+            ([Some("version: 2\nupdates: []\n"), None], vec![Backend::GitHub]),
+            ([Some("not even YAML: ["), None], vec![Backend::Ado]),
+            ([Some(opted_out), None], vec![Backend::GitHub]),
+        ] {
+            let (plan, _) = dependabot_plan(configurations, &backends);
+            assert_eq!(plan.dry_run_exit_code(), 0);
+            assert!(plan.items().is_empty());
+        }
+    }
+
+    #[test]
+    fn unsafe_dependabot_configuration_fails_drift_checks_without_writing() {
+        for configurations in [
+            [Some("version: 2\nupdates: ["), None],
+            [Some("version: 2\nupdates: []\n"), Some("version: 2\nupdates: []\n")],
+        ] {
+            let (plan, hosts) = dependabot_plan(configurations, &[Backend::GitHub]);
+            assert_eq!(plan.dry_run_exit_code(), 1);
+            assert!(plan.items().is_empty());
+            assert!(plan.refusals()[0].contains("left unchanged"));
+            assert_eq!(hosts.cached(".github/dependabot.yml").as_deref(), configurations[0]);
+            assert_eq!(hosts.cached(".github/dependabot.yaml").as_deref(), configurations[1]);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain configuration ownership policy; focused Dependabot patching and ownership tests remain interpreted"
+    )]
+    fn dependabot_patches_do_not_overwrite_catalog_owned_configuration() {
+        let source = "version: 2\nupdates:\n- package-ecosystem: github-actions\n  directory: /\n";
+        for owner in [
+            Artifact::owned_file(".github/dependabot.yml", source),
+            Artifact::owned_file_section(".github/dependabot.yml", "repository-policy", source),
+            Artifact::region(RegionSpec {
+                host: HostSelector::Path(".github/dependabot.yml".to_owned()),
+                id: RegionId::new("repository-policy"),
+                body: String::new(),
+                syntax: CommentSyntax::Hash,
+            }),
+        ] {
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(artifacts::github::setup_action())
+                .with_artifact(owner)
+                .build()
+                .unwrap();
+            let mut hosts = memory_hosts();
+            hosts.set(".github/dependabot.yml", source.to_owned());
+            hosts.texts.insert(".github/dependabot.yaml".to_owned(), None);
+            let mut plan = Plan::default();
+            plan_dependabot_exclusions(Path::new("memory"), &[Backend::GitHub], &catalog, &mut plan, &mut hosts).unwrap();
+            assert_eq!(plan.dry_run_exit_code(), 1);
+            assert!(plan.items().is_empty());
+            assert!(plan.refusals()[0].contains("Add generated-file exclusions to its catalog source instead"));
+            assert_eq!(hosts.cached(".github/dependabot.yml").as_deref(), Some(source));
+        }
+    }
+
+    fn case_renamed_json_hosts() -> HostTextCache<'static> {
+        HostTextCache {
+            resolve: |root, path| {
+                crate::io::resolve_case_insensitive_with(root, path, |_, name| {
+                    Ok(name.eq_ignore_ascii_case("config.json").then(|| "Config.json".to_owned()))
+                })
+            },
+            ..HostTextCache::default()
+        }
+    }
+
+    #[test]
+    fn survivor_planning_read_errors_return_without_publication_or_fixture_writes() {
+        let root = Path::new("in-memory-planning-read-failure");
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let hosts = || HostTextCache {
+            resolve: |_, _| Ok(".".to_owned()),
+            read: |path| {
+                assert_eq!(path, Path::new("in-memory-planning-read-failure").join("."));
+                Err(ohno::app_err!("scripted host read refusal"))
+            },
+            ..HostTextCache::default()
+        };
+        let error = repair_or_refuse(root, &mut Plan::default(), &mut hosts(), ".", "region", CommentSyntax::Hash, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "scripted host read refusal");
+        let mut previous = Manifest::default();
+        previous.set_file("bad.txt", "old-checksum");
+        let error = build_plan_with_hosts(root, &workspace, &previous, &[], &empty_catalog(), &mut hosts())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "scripted host read refusal");
+        let array = TomlArrayRegionSpec {
+            region: campaign_region("bad.toml", "entries", "\"managed\","),
+            path: vec!["items".to_owned()],
+        };
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_toml_array_region(array)
+            .build()
+            .unwrap();
+        let error = array_host_inputs(root, &workspace, &Manifest::default(), &catalog, &mut hosts())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "scripted host read refusal");
+    }
+
+    #[test]
+    fn survivor_array_host_errors_require_either_current_ownership_or_any_retired_owner() {
+        let root = Path::new("in-memory-array-ownership");
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let array = TomlArrayRegionSpec {
+            region: campaign_region("bad.toml", "entries", "\"managed\","),
+            path: vec!["items".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_toml_array_region(array).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("bad.toml", "items = [".to_owned());
+        let error = array_host_inputs(root, &workspace, &Manifest::default(), &catalog, &mut hosts).unwrap_err();
+        assert!(error.to_string().contains("bad.toml"), "{error}");
+
+        let mut manifest = Manifest::default();
+        manifest.set_region("bad.toml", "retired", "checksum");
+        manifest.set_region("other.txt", "unrelated", "checksum");
+        let error = array_host_inputs(root, &workspace, &manifest, &empty_catalog(), &mut hosts).unwrap_err();
+        assert!(error.to_string().contains("bad.toml"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the complete retirement policy scenario; focused retirement and lexical tests remain interpreted"
+    )]
+    fn survivor_retirement_continues_after_ambiguity_and_ignores_xml_cdata_evidence() {
+        let text = "<!--\n# >>> anvil-managed: retired\nhash\n# <<< anvil-managed: retired\n-->\n<root>\n\
+                    <![CDATA[\n<!-- >>> anvil-managed: retired -->\nxml\n<!-- <<< anvil-managed: retired -->\n]]>\n</root>\n";
+        assert_eq!(
+            infer_recorded_region_syntax(Some(text), HostScanner::Lines, "host.txt", "retired", "unmatched").unwrap(),
+            CommentSyntax::Hash
+        );
+        let ambiguous = "# >>> anvil-managed: retired\nsame\n# <<< anvil-managed: retired\n\
+                         // >>> anvil-managed: retired\nsame\n// <<< anvil-managed: retired\n";
+        let removable = "# >>> anvil-managed: retired\nowned\n# <<< anvil-managed: retired\n";
+        let mut previous = Manifest::default();
+        previous.set_region("a.txt", "retired", checksum_str("same\n"));
+        previous.set_region("z.txt", "retired", checksum_str("owned\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("a.txt", ambiguous.to_owned());
+        hosts.set("z.txt", removable.to_owned());
+        let mut plan = Plan::default();
+        plan_removals(
+            Path::new("in-memory-retirement"),
+            &previous,
+            &mut plan,
+            &mut hosts,
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.refusals().len(), 1);
+        assert!(plan.items().iter().any(|item| item.decision == Decision::Remove
+            && item.target
+                == Target::Region {
+                    host: "z.txt".to_owned(),
+                    id: "retired".to_owned()
+                }));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain every resolver failure; focused cache-error tests and successful planning remain interpreted"
+    )]
+    fn survivor_every_host_resolution_failure_is_returned_before_publication() {
+        assert_host_resolution_failures(Path::new("in-memory-owned-file-resolution"), true);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain every resolver failure; focused cache-error tests and successful planning remain interpreted"
+    )]
+    fn survivor_region_host_resolution_failures_are_returned_before_publication() {
+        assert_host_resolution_failures(Path::new("in-memory-survivor-resolution"), false);
+    }
+
+    fn assert_host_resolution_failures(repo_root: &Path, include_owned_file: bool) {
+        thread_local! {
+            static RESOLUTION: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((usize::MAX, 0)) };
+        }
+        fn resolve(_: &Path, host: &str) -> Result<String, AppError> {
+            RESOLUTION.with(|state| {
+                let (fail_at, calls) = state.get();
+                state.set((fail_at, calls + 1));
+                if calls == fail_at {
+                    Err(ohno::app_err!("injected host resolution failure at {calls}: {host}"))
+                } else {
+                    Ok(host.to_owned())
+                }
+            })
+        }
+        let ordinary = RegionSpec {
+            host: HostSelector::Path("config.toml".to_owned()),
+            id: RegionId::new("ordinary"),
+            body: "setting = true\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let array = TomlArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.toml".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"required\",\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            },
+            path: vec!["plugins".to_owned(), "default".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_toml_array_region(array);
+        let catalog = if include_owned_file {
+            catalog.with_artifact(Artifact::owned_file("owned.txt", "owned\n"))
+        } else {
+            catalog
+        };
+        let catalog = catalog
+            .with_artifact(Artifact::region(ordinary))
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("notes.txt".to_owned()),
+                id: RegionId::new("notes"),
+                body: "notes\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "ordinary", checksum_str("setting = true\n"));
+        manifest.set_region("config.toml", "retired", checksum_str("\"old\",\n"));
+        let run = || {
+            let mut hosts = HostTextCache {
+                resolve,
+                read: |_| Ok(None),
+                ..HostTextCache::default()
+            };
+            hosts.set(
+                "config.toml",
+                concat!(
+                    "[plugins]\ndefault = [\n",
+                    "# >>> anvil-managed: retired\n\"old\",\n# <<< anvil-managed: retired\n]\n",
+                    "# >>> anvil-managed: ordinary\nsetting = true\n# <<< anvil-managed: ordinary\n"
+                )
+                .to_owned(),
+            );
+            hosts.set("notes.txt", String::new());
+            build_plan_with_hosts(
+                repo_root,
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &manifest,
+                &[],
+                &catalog,
+                &mut hosts,
+            )
+        };
+        RESOLUTION.with(|state| state.set((usize::MAX, 0)));
+        let baseline = run().unwrap();
+        assert!(baseline.refusals().is_empty(), "{:?}", baseline.refusals());
+        let calls = RESOLUTION.with(|state| state.get().1);
+        assert!(
+            calls > 0,
+            "the failure-injection loop must exercise at least one resolution boundary"
+        );
+        for fail_at in 0..calls {
+            RESOLUTION.with(|state| state.set((fail_at, 0)));
+            let error = run().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("injected host resolution failure at {fail_at}:")),
+                "{error}"
+            );
+            assert_eq!(RESOLUTION.with(|state| state.get().1), fail_at + 1);
+        }
+    }
+
+    #[test]
+    fn owned_file_planning_reads_injected_disk_text_instead_of_composed_region_text() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file("owned.txt", "generated\n"))
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_file("owned.txt", checksum_str("generated\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("owned.txt", "generated\n".to_owned());
+        hosts.read = |path| {
+            assert_eq!(path, Path::new("in-memory-owned-planning").join("owned.txt"));
+            Ok(Some("user-edited\n".to_owned()))
+        };
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-owned-planning"),
+            &workspace,
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(plan.items().len(), 1);
+        assert_eq!(plan.items()[0].decision, Decision::LeaveAlone);
+        hosts.read = |_| Err(ohno::app_err!("owned file read refused"));
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-owned-planning"),
+            &workspace,
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "owned file read refused");
+    }
+
+    #[test]
+    fn owned_file_host_resolution_failure_is_returned_before_reading() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::owned_file("owned.txt", "generated\n"))
+            .build()
+            .unwrap();
+        let mut hosts = HostTextCache {
+            resolve: |_, host| {
+                assert_eq!(host, "owned.txt");
+                Err(ohno::app_err!("owned host resolution refused"))
+            },
+            read: |_| panic!("failed host resolution must not read any host"),
+            ..HostTextCache::default()
+        };
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-owned-resolution"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "owned host resolution refused");
+    }
+
+    #[test]
+    fn campaign_regression_array_preflight_propagates_selector_resolution_errors() {
+        let ordinary = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("config.toml".to_owned()),
+                id: RegionId::new("ordinary"),
+                body: "setting = true\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }))
+            .build()
+            .unwrap();
+        for catalog in [array_catalog(None, true), ordinary] {
+            let mut hosts = HostTextCache {
+                resolve: |root, host| {
+                    assert_eq!(root, Path::new("scripted-root"));
+                    assert_eq!(host, "config.toml");
+                    Err(ohno::app_err!("scripted selector resolution failure"))
+                },
+                ..HostTextCache::default()
+            };
+            let error = array_host_inputs(
+                Path::new("scripted-root"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &Manifest::default(),
+                &catalog,
+                &mut hosts,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "scripted selector resolution failure");
+            assert_eq!(hosts.texts, HashMap::new());
+        }
+    }
+
+    fn managed_region_plan(text: Option<&str>, manifest: &Manifest, spec: &RegionSpec) -> (Plan, HostTextCache<'static>) {
+        let HostSelector::Path(host) = &spec.host else {
+            panic!("the managed-region test helper requires HostSelector::Path");
+        };
+        let mut hosts = memory_hosts();
+        hosts.texts.insert(host.clone(), text.map(str::to_owned));
+        hosts.newlines.insert(host.clone(), crate::region::text_newline(text.unwrap_or("")));
+        let mut plan = Plan::default();
+        push_region_at(
+            Path::new("in-memory-managed-region-tests"),
+            manifest,
+            &mut plan,
+            &mut hosts,
+            &mut ComposedHosts::default(),
+            host,
+            spec,
+        )
+        .unwrap();
+        (plan, hosts)
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the cross-host identity scenario; focused catalog and single-host planning tests remain interpreted"
+    )]
+    fn array_and_plain_regions_can_share_an_id_without_sharing_a_host() {
+        let catalog = array_catalog(
+            Some(RegionSpec {
+                host: HostSelector::Path("other.conf".to_owned()),
+                id: RegionId::new("entries"),
+                body: "user documentation.\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }),
+            true,
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.toml", "[plugins]\ndefault = []\n".to_owned());
+        hosts.set("other.conf", String::new());
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(plan.items().len(), 2);
+        let outputs = plan
+            .items()
+            .iter()
+            .map(|item| item.spliced_host.as_deref().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(outputs.iter().filter(|text| text.contains("\"required\",")).count(), 1);
+        assert_eq!(outputs.iter().filter(|text| text.contains("user documentation.")).count(), 1);
+        assert!(outputs.iter().all(|text| text.contains("# >>> anvil-managed: entries")));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the retirement whitespace matrix; focused TOML splicing and planner lifecycle tests remain interpreted"
+    )]
+    fn toml_array_retirement_preserves_adjacent_repository_bytes() {
+        let catalog = array_catalog(None, true);
+        let empty = Catalog::builder(catalog.cli().clone()).build().unwrap();
+        for newline in ["\n", "\r\n"] {
+            for tail in ["\n\"user\"]\n", "\n\n# user\n\"user\"]", " \t\n\"user\"]\n", "]\n"] {
+                let source = format!("[plugins]\ndefault = [\n{tail}").replace('\n', newline);
+                let introduced = array_plan(&source, &Manifest::default(), &catalog).unwrap();
+                let managed = introduced.items()[0].spliced_host.as_ref().unwrap();
+                let manifest = introduced.projected_manifest(&Manifest::default());
+                let retired = array_plan(managed, &manifest, &empty).unwrap();
+                assert_eq!(retired.items().len(), 1);
+                assert_eq!(retired.items()[0].decision, Decision::Remove);
+                assert_eq!(retired.items()[0].spliced_host.as_deref(), Some(source.as_str()));
+                assert_eq!(retired.projected_manifest(&manifest).regions.len(), 0);
+                let emptied = managed.replace(&format!("  \"required\",{newline}"), "");
+                let retired_empty = array_plan(&emptied, &manifest, &empty).unwrap();
+                assert_eq!(retired_empty.items()[0].spliced_host.as_deref(), Some(source.as_str()));
+            }
+        }
+    }
+
+    #[test]
+    fn json_array_plan_lifecycle_preserves_repository_content_and_line_endings() {
+        let catalog = json_array_catalog();
+        let lf_source = concat!(
+            "{\n",
+            "  // repository\n",
+            "  \"EnlistmentRootPaths\": {\n",
+            "    \"SourceRootDirs\": [\"build\\\\Extensions\\\\Anvil\", \"src\"],\n",
+            "    \"Other\": true,\n",
+            "  },\n",
+            "  \"Tail\": 1,\n",
+            "}\n",
+        );
+        let updated_catalog = Catalog::builder(test_cli())
+            .with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("CloudBuild.json".to_owned()),
+                    id: RegionId::new("anvil-source-root"),
+                    body: "\"build\\\\Extensions\\\\Updated\",\n".to_owned(),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()],
+            })
+            .build()
+            .unwrap();
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let newlines: &[&str] = if cfg!(miri) { &["\r\n"] } else { &["\n", "\r\n", "\r"] };
+        for &newline in newlines {
+            let source = lf_source.replace('\n', newline);
+            let introduced = json_array_plan(&source, &Manifest::default(), &catalog).unwrap();
+            let managed = introduced.items()[0].spliced_host.as_deref().unwrap();
+            assert_eq!(managed.matches("\"build\\\\Extensions\\\\Anvil\"").count(), 1);
+            assert!(managed.contains("// repository"));
+            assert!(managed.contains("\"src\""));
+            assert!(managed.contains("\"Other\": true"));
+            assert!(managed.contains("\"Tail\": 1"));
+            let stripped = managed.replace(newline, "");
+            assert!(!stripped.contains('\r') && !stripped.contains('\n'), "{managed:?}");
+            let manifest = introduced.projected_manifest(&Manifest::default());
+            assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+            assert_eq!(
+                manifest.json_array_paths.values().next(),
+                Some(&vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()])
+            );
+
+            let updated = json_array_plan(managed, &manifest, &updated_catalog).unwrap();
+            let updated_host = updated.items()[0].spliced_host.as_deref().unwrap();
+            let updated_manifest = updated.projected_manifest(&manifest);
+            assert!(updated_host.contains("\"build\\\\Extensions\\\\Updated\""));
+            let stripped = updated_host.replace(newline, "");
+            assert!(!stripped.contains('\r') && !stripped.contains('\n'), "{updated_host:?}");
+
+            let retired = json_array_plan(updated_host, &updated_manifest, &empty).unwrap();
+            let output = retired.items()[0].spliced_host.as_deref().unwrap();
+            assert!(!output.contains("anvil-managed"));
+            assert!(!output.contains("\"build\\\\Extensions\\\\Updated\""));
+            assert!(output.contains("\"src\""));
+            assert!(output.contains("\"Other\": true"));
+            assert!(output.contains("\"Tail\": 1"));
+            let stripped = output.replace(newline, "");
+            assert!(!stripped.contains('\r') && !stripped.contains('\n'), "{output:?}");
+            let retired_manifest = retired.projected_manifest(&updated_manifest);
+            assert_eq!(retired_manifest.regions.len(), 0);
+            assert!(retired_manifest.json_scanner_hosts.is_empty());
+            assert_eq!(json_array_plan(output, &retired_manifest, &empty).unwrap().dry_run_exit_code(), 0);
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the ownership migration scenario; focused JSON scanner, splicing and lifecycle tests remain interpreted"
+    )]
+    fn introducing_json_array_retires_legacy_ordinary_region_with_recorded_scanner() {
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_json_array_region(array).build().unwrap();
+        let source = concat!(
+            "{\n",
+            "  /*\n",
+            "  // >>> anvil-managed: legacy\n",
+            "  */\n",
+            "  \"legacy\": true,\n",
+            "  /*\n",
+            "  // <<< anvil-managed: legacy\n",
+            "  */\n",
+            "  \"entries\": []\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "legacy", checksum_str("  */\n  \"legacy\": true,\n  /*\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+        let projected = plan.projected_manifest(&manifest);
+
+        assert!(!output.contains("\"legacy\": true"));
+        assert!(!output.contains("anvil-managed: legacy"));
+        assert!(output.contains("\"managed\","));
+        assert_eq!(projected.region_checksum("config.json", "legacy"), None);
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", output);
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+        let rerun = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &projected,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(rerun.dry_run_exit_code(), 0);
+    }
+
+    #[test]
+    fn json_array_templates_with_cr_line_endings_round_trip_in_lf_hosts() {
+        for body in ["\"one\",\r\"two\",\r", "\"one\",\r\n\"two\",\r"] {
+            let catalog = Catalog::builder(test_cli())
+                .with_json_array_region(crate::JsonArrayRegionSpec {
+                    region: RegionSpec {
+                        host: HostSelector::Path("config.json".to_owned()),
+                        id: RegionId::new("entries"),
+                        body: body.to_owned(),
+                        syntax: CommentSyntax::SlashSlash,
+                    },
+                    path: vec!["entries".to_owned()],
+                })
+                .build()
+                .unwrap();
+            let source = "{\n  \"entries\": []\n}\n";
+            let mut hosts = memory_hosts();
+            hosts.set("config.json", source.to_owned());
+            hosts.newlines.insert("config.json".to_owned(), "\n");
+
+            let introduced = build_plan_with_hosts(
+                Path::new("in-memory-json-array-tests"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &Manifest::default(),
+                &[],
+                &catalog,
+                &mut hosts,
+            )
+            .unwrap();
+            let output = hosts.cached("config.json").unwrap();
+            let manifest = introduced.projected_manifest(&Manifest::default());
+            assert!(!output.contains('\r'), "{output:?}");
+            let mut hosts = memory_hosts();
+            hosts.set("config.json", output);
+            hosts.newlines.insert("config.json".to_owned(), "\n");
+
+            let rerun = build_plan_with_hosts(
+                Path::new("in-memory-json-array-tests"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &manifest,
+                &[],
+                &catalog,
+                &mut hosts,
+            )
+            .unwrap();
+
+            assert_eq!(rerun.dry_run_exit_code(), 0);
+        }
+    }
+
+    #[test]
+    fn json_array_invalid_retirement_refuses_before_producing_a_plan() {
+        let source = concat!(
+            "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[\n",
+            "// >>> anvil-managed: anvil-source-root\n",
+            "\"build\\\\Extensions\\\\Anvil\",\n",
+            "// <<< anvil-managed: anvil-source-root\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region(
+            "CloudBuild.json",
+            "anvil-source-root",
+            checksum_str("  \"build\\\\Extensions\\\\Anvil\",\n"),
+        );
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "CloudBuild.json".to_owned(),
+                id: "anvil-source-root".to_owned(),
+            },
+            vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()],
+        );
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+
+        let error = json_array_plan(source, &manifest, &empty).unwrap_err().to_string();
+        assert!(error.starts_with("Refused JSON array host CloudBuild.json:"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn json_array_dotfile_retirement_runs_structural_preflight() {
+        let source = concat!(
+            "{\"entries\":[\n",
+            "// >>> anvil-managed: entries\n",
+            "\"managed\",\n",
+            "// <<< anvil-managed: entries\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region(".json", "entries", checksum_str("\"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: ".json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set(".json", source.to_owned());
+        hosts.newlines.insert(".json".to_owned(), crate::region::text_newline(source));
+
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.starts_with("Refused JSON array host .json:"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_json_region_retirement_does_not_require_strict_json() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("ordinary"),
+            body: "managed\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli()).with_artifact(Artifact::region(spec)).build().unwrap();
+        let source = "{\n  'quote\"': true\n}\n";
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+        let introduced = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let managed = introduced.items()[0].spliced_host.as_deref().unwrap();
+        let manifest = introduced.projected_manifest(&Manifest::default());
+        assert!(manifest.json_array_paths.is_empty());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", managed.to_owned());
+        hosts
+            .newlines
+            .insert("config.json".to_owned(), crate::region::text_newline(managed));
+        let synced = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(synced.dry_run_exit_code(), 0);
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", managed.to_owned());
+        hosts
+            .newlines
+            .insert("config.json".to_owned(), crate::region::text_newline(managed));
+
+        let retired = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(retired.items()[0].decision, Decision::Remove);
+        assert_eq!(retired.items()[0].spliced_host.as_deref(), Some(source));
+    }
+
+    #[test]
+    fn ordinary_region_in_structural_json_host_preserves_block_comment_examples() {
+        let ordinary = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(ordinary))
+            .with_json_array_region(array)
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "  \"entries\": []\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+
+        let _plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+
+        assert!(output.contains(example));
+        assert!(output.contains("\"setting\": false,\n"), "{output}");
+    }
+
+    #[test]
+    fn scanner_only_host_supports_single_quoted_strings_during_update_and_retirement() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  'quote\"': true,\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let updated = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let updated_host = hosts.cached("config.json").unwrap();
+        let updated_manifest = updated.projected_manifest(&manifest);
+        assert!(updated_host.contains("\"setting\": false,\n"));
+        assert!(updated_host.contains(example));
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", updated_host);
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+        let _retired = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &updated_manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+
+        assert!(output.contains(example));
+        assert!(!output.contains("\"setting\": false,\n"));
+    }
+
+    #[test]
+    fn scanner_only_host_refuses_generated_incomplete_lexical_state() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "/*\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository */\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(plan.refusals().len(), 1);
+        assert!(plan.refusals()[0].contains("opening sentinel but no closing sentinel"));
+        assert!(plan.refusals()[0].contains("Repair the catalog template"));
+        assert_eq!(hosts.cached("config.json").as_deref(), Some(source));
+    }
+
+    #[test]
+    fn scanner_only_host_repairs_incomplete_lexical_state_inside_tracked_body() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "  \"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"unterminated\n",
+            "  // <<< anvil-managed: settings\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let repaired = hosts.cached("config.json").unwrap();
+
+        assert!(plan.refusals().is_empty(), "{:?}", plan.refusals());
+        assert_eq!(plan.items().len(), 2);
+        assert_eq!(plan.items()[0].spliced_host.as_deref(), Some(repaired.as_str()));
+        assert!(plan.items()[1].json_scanner);
+        assert_eq!(repaired.matches("// >>> anvil-managed: settings").count(), 1);
+        assert_eq!(repaired.matches("// <<< anvil-managed: settings").count(), 1);
+        assert!(repaired.contains("  \"setting\": false,\n"));
+        assert!(!repaired.contains("\"unterminated"));
+    }
+
+    #[test]
+    fn tracked_json_body_repair_requires_json_scanning_and_manifest_ownership() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": true,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let text = concat!(
+            "{\n",
+            "// >>> anvil-managed: settings\n",
+            "\"unterminated\n",
+            "// <<< anvil-managed: settings\n",
+            "}\n",
+        );
+
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&Manifest::default(), "config.json", &spec, HostScanner::Json, text),
+            None
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("\"setting\": false,\n"));
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Lines, text),
+            None
+        );
+        let repaired = repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, text)
+            .expect("tracked malformed JSON body is replaced with the catalog body");
+        assert!(repaired.contains("\"setting\": true,\n"));
+        assert!(!repaired.contains("\"unterminated"));
+        assert_eq!(
+            repair_tracked_json_body_for_scan(&manifest, "config.json", &spec, HostScanner::Json, &repaired),
+            None
+        );
+    }
+
+    #[test]
+    fn retained_json_scanner_host_refuses_hash_comment_regions() {
+        let region = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "setting = true\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(region))
+            .build()
+            .unwrap();
+        let source = "{\n  'json5': true\n}\n";
+        let mut manifest = Manifest::default();
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let standalone = Manifest::default();
+        for previous in [&manifest, &standalone] {
+            let mut hosts = memory_hosts();
+            hosts.set("config.json", source.to_owned());
+            hosts.newlines.insert("config.json".to_owned(), "\n");
+
+            let plan = build_plan_with_hosts(
+                Path::new("in-memory-json-region-tests"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                previous,
+                &[],
+                &catalog,
+                &mut hosts,
+            )
+            .unwrap();
+
+            if previous.json_scanner_hosts.is_empty() {
+                assert_eq!(plan.refusals().len(), 0);
+            } else {
+                assert_eq!(plan.refusals().len(), 1);
+                assert!(plan.refusals()[0].contains("must use slash-slash comment markers"));
+                assert_eq!(hosts.cached("config.json").as_deref(), Some(source));
+            }
+        }
+    }
+
+    #[test]
+    fn scanner_only_host_refuses_unterminated_block_comment_for_update_and_retirement() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        for (source, diagnostic) in [
+            (
+                concat!(
+                    "{\n",
+                    "  /* unterminated repository comment\n",
+                    "  // >>> anvil-managed: settings\n",
+                    "  \"setting\": true,\n",
+                    "  // <<< anvil-managed: settings\n",
+                    "}\n",
+                ),
+                "unterminated block comment",
+            ),
+            (
+                concat!(
+                    "{\n",
+                    "  'broken\n",
+                    "  // >>> anvil-managed: settings\n",
+                    "  \"setting\": true,\n",
+                    "  // <<< anvil-managed: settings\n",
+                    "  string': true\n",
+                    "}\n",
+                ),
+                "unescaped line ending inside a quoted string",
+            ),
+        ] {
+            for target_catalog in [&catalog, &empty] {
+                let mut hosts = memory_hosts();
+                hosts.set("config.json", source.to_owned());
+                hosts.newlines.insert("config.json".to_owned(), "\n");
+
+                let plan = build_plan_with_hosts(
+                    Path::new("in-memory-json-region-tests"),
+                    &Workspace {
+                        members: Vec::new(),
+                        manifest_relpath: "Cargo.toml".to_owned(),
+                        has_workspace_table: false,
+                    },
+                    &manifest,
+                    &[],
+                    target_catalog,
+                    &mut hosts,
+                )
+                .unwrap();
+                let projected = plan.projected_manifest(&manifest);
+
+                assert_eq!(plan.refusals().len(), 1);
+                assert!(plan.refusals()[0].contains(diagnostic), "{:?}", plan.refusals());
+                assert_eq!(hosts.cached("config.json").as_deref(), Some(source));
+                assert_eq!(
+                    projected.region_checksum("config.json", "settings"),
+                    manifest.region_checksum("config.json", "settings")
+                );
+                assert!(projected.json_scanner_hosts.contains("config.json"));
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_region_round_trips_in_bare_cr_structural_json_host() {
+        let ordinary = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": true,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(ordinary))
+            .with_json_array_region(array)
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\r",
+            "  // >>> anvil-managed: settings\r",
+            "  // <<< anvil-managed: settings\r",
+            "  \"entries\": []\r",
+            "}\r",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str(""));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\r");
+
+        let introduced = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+        let projected = introduced.projected_manifest(&manifest);
+        assert!(!output.contains('\n'));
+        let expected_checksum = checksum_str("\"setting\": true,\r");
+        assert_eq!(
+            projected.region_checksum("config.json", "settings"),
+            Some(expected_checksum.as_str()),
+            "{output:?}"
+        );
+        let region = HostScanner::Json
+            .find(&output, "settings", CommentSyntax::SlashSlash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(checksum_str(region.body_str()), expected_checksum, "{output:?}");
+        let entries = HostScanner::Json
+            .find(&output, "entries", CommentSyntax::SlashSlash)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected.region_checksum("config.json", "entries"),
+            Some(checksum_str(entries.body_str()).as_str()),
+            "{output:?}"
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", output);
+        hosts.newlines.insert("config.json".to_owned(), "\r");
+
+        let rerun = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &projected,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(rerun.dry_run_exit_code(), 0);
+    }
+
+    #[test]
+    fn json_array_invalid_retirement_resolves_repeated_separators() {
+        let source = concat!(
+            "{\"entries\":[\n",
+            "// >>> anvil-managed: entries\n",
+            "\"managed\",\n",
+            "// <<< anvil-managed: entries\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("a//config.json", "entries", checksum_str("\"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "a//config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("a/config.json", source.to_owned());
+        hosts
+            .newlines
+            .insert("a/config.json".to_owned(), crate::region::text_newline(source));
+
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.starts_with("Refused JSON array host a/config.json:"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    fn redundant_json_marker_plan(catalog: &Catalog) -> (Plan, HostTextCache<'static>) {
+        let source = concat!(
+            "{\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        (plan, hosts)
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain preflight repair orchestration; focused marker repair and JSON lifecycle tests remain interpreted"
+    )]
+    fn json_array_live_region_repairs_redundant_marker_before_preflight() {
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_json_array_region(array).build().unwrap();
+
+        let (plan, hosts) = redundant_json_marker_plan(&catalog);
+        let output = hosts.cached("config.json").unwrap();
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(output.matches("// >>> anvil-managed: entries").count(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain preflight repair orchestration; focused marker repair and JSON lifecycle tests remain interpreted"
+    )]
+    fn json_array_retirement_repairs_redundant_marker_before_preflight() {
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+
+        let (plan, hosts) = redundant_json_marker_plan(&empty);
+        let output = hosts.cached("config.json").unwrap();
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert!(!output.contains("anvil-managed: entries"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain multi-region preflight coalescing; focused preflight and marker-repair tests remain interpreted"
+    )]
+    fn json_array_preflight_coalesces_repairs_for_multiple_regions() {
+        let mut builder = Catalog::builder(test_cli());
+        let mut manifest = Manifest::default();
+        for id in ["a", "b"] {
+            builder = builder.with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("config.json".to_owned()),
+                    id: RegionId::new(id),
+                    body: format!("\"{id}\",\n"),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec![id.to_owned()],
+            });
+            manifest.set_region("config.json", id, checksum_str(&format!("    \"{id}\",\n")));
+            manifest.json_array_paths.insert(
+                crate::manifest::RegionKey {
+                    host: "config.json".to_owned(),
+                    id: id.to_owned(),
+                },
+                vec![id.to_owned()],
+            );
+        }
+        let catalog = builder.build().unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"a\": [\n",
+            "    // >>> anvil-managed: a\n",
+            "    // >>> anvil-managed: a\n",
+            "    \"a\",\n",
+            "    // <<< anvil-managed: a\n",
+            "  ],\n",
+            "  \"b\": [\n",
+            "    // >>> anvil-managed: b\n",
+            "    // >>> anvil-managed: b\n",
+            "    \"b\",\n",
+            "    // <<< anvil-managed: b\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(output.matches("// >>> anvil-managed: a").count(), 1);
+        assert_eq!(output.matches("// >>> anvil-managed: b").count(), 1);
+    }
+
+    #[test]
+    fn json_array_lifecycle_preserves_block_comment_after_bare_cr_line_comment() {
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_json_array_region(array).build().unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"entries\": [\n",
+            "    \"managed\",\n",
+            "    // repository\r",
+            "    /* example:\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "    */\n",
+            "  ]\n",
+            "}\n",
+        );
+        let example = concat!(
+            "    // repository\r",
+            "    /* example:\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "    */\n",
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+        let introduced = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let managed = hosts.cached("config.json").unwrap();
+        assert!(managed.contains(example));
+        let manifest = introduced.projected_manifest(&Manifest::default());
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let newline = crate::region::text_newline(&managed);
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", managed);
+        hosts.newlines.insert("config.json".to_owned(), newline);
+
+        let _retired = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+
+        assert!(output.contains(example));
+    }
+
+    fn misplaced_json_array_retirement_error(source: &str) -> String {
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "entries", checksum_str(""));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+
+        build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string()
+    }
+
+    #[test]
+    fn json_array_retirement_refuses_empty_markers_moved_outside_arrays() {
+        let error = misplaced_json_array_retirement_error(concat!(
+            "{\n",
+            "  \"entries\": [],\n",
+            "  // >>> anvil-managed: entries\n",
+            "  // <<< anvil-managed: entries\n",
+            "  \"tail\": true\n",
+            "}\n",
+        ));
+
+        assert!(error.contains("outside its recorded JSON array"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn json_array_retirement_refuses_empty_markers_moved_to_another_array() {
+        let error = misplaced_json_array_retirement_error(concat!(
+            "{\n",
+            "  \"entries\": [],\n",
+            "  \"other\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        ));
+
+        assert!(error.contains("outside its recorded JSON array"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_reintroduction_refuses_markers_outside_retained_json_array() {
+        let source = "{\"entries\":[]}\n";
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "entries", checksum_str(""));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: String::new(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-json-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.contains("outside its recorded JSON array"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn ordinary_region_retirement_in_structural_json_host_preserves_block_comment_examples() {
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli()).with_json_array_region(array).build().unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": true,\n"));
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+
+        let _plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("config.json").unwrap();
+
+        assert!(output.contains(example));
+        assert_eq!(output.matches("// >>> anvil-managed: settings").count(), 1);
+        assert_eq!(output.matches("// <<< anvil-managed: settings").count(), 1);
+        assert!(!output.contains("\"setting\": true,\n"));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain scanner-provenance policy; focused scanner and region-preservation tests remain interpreted"
+    )]
+    fn edited_region_keeps_host_scanner_with_empty_catalog() {
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": \"edited\",\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": original,\n"));
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        manifest.json_scanner_hosts.insert("config.json".to_owned());
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let retired = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap();
+        let retired_host = hosts.cached("config.json").unwrap();
+        let projected = retired.projected_manifest(&manifest);
+        assert_eq!(retired.refusals().len(), 1);
+        assert!(projected.json_scanner_hosts.contains("config.json"));
+        assert!(retired_host.contains(example));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", retired_host);
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let rerun = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &projected,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(rerun.refusals().len(), 1);
+        assert!(hosts.cached("config.json").unwrap().contains(example));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain scanner-provenance retirement policy; focused scanner and JSON lifecycle tests remain interpreted"
+    )]
+    fn ordinary_region_keeps_json_scanner_after_final_array_retirement() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "settings", checksum_str("  \"setting\": original,\n"));
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = case_renamed_json_hosts();
+        hosts.set("Config.json", source.to_owned());
+        hosts.newlines.insert("Config.json".to_owned(), crate::region::text_newline(source));
+
+        let retirement = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let retired = hosts.cached("Config.json").unwrap();
+        let projected = retirement.projected_manifest(&manifest);
+        assert!(projected.json_array_paths.is_empty());
+        assert!(projected.json_scanner_hosts.contains("Config.json"));
+        let recorded_settings = checksum_str("  \"setting\": original,\n");
+        assert_eq!(
+            projected.region_checksum("Config.json", "settings"),
+            Some(recorded_settings.as_str())
+        );
+        assert_eq!(retirement.refusals().len(), 1);
+        assert!(retired.contains(example));
+        let permissive = retired.replacen("{\n", "{\n  'json5': true,\n", 1);
+        let newline = crate::region::text_newline(&permissive);
+        let mut hosts = case_renamed_json_hosts();
+        hosts.set("Config.json", permissive);
+        hosts.newlines.insert("Config.json".to_owned(), newline);
+
+        let rerun = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &projected,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let output = hosts.cached("Config.json").unwrap();
+
+        assert_eq!(rerun.refusals().len(), 1);
+        assert!(output.contains(example));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain renamed-selector provenance; focused selector, scanner and planning tests remain interpreted"
+    )]
+    fn case_renamed_structural_region_keeps_selector_when_catalog_becomes_ordinary() {
+        let ordinary = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("entries"),
+            body: "\"managed\",\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(ordinary))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = case_renamed_json_hosts();
+        hosts.set("Config.json", source.to_owned());
+        hosts.newlines.insert("Config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let projected = plan.projected_manifest(&manifest);
+        let renamed_key = crate::manifest::RegionKey {
+            host: "Config.json".to_owned(),
+            id: "entries".to_owned(),
+        };
+        assert_eq!(projected.json_array_paths.get(&renamed_key), Some(&vec!["entries".to_owned()]));
+        let malformed = source.trim_end_matches("}\n");
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = case_renamed_json_hosts();
+        hosts.set("Config.json", malformed.to_owned());
+        hosts.newlines.insert("Config.json".to_owned(), "\n");
+
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &projected,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(error.starts_with("Refused JSON array host Config.json:"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain refused-region scanner policy; focused scanner, refusal and retirement tests remain interpreted"
+    )]
+    fn untracked_refused_region_keeps_host_scanner_after_array_retirement() {
+        let settings = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"setting\": false,\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let initial_catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings.clone()))
+            .with_json_array_region(array)
+            .build()
+            .unwrap();
+        let settings_only = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(settings))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+            "  \"entries\": []\n",
+            "}\n",
+        );
+        let example = concat!(
+            "  /* repository example:\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"example\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  */\n",
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), crate::region::text_newline(source));
+        let adopted = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &Manifest::default(),
+            &[],
+            &initial_catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let adopted_host = hosts.cached("config.json").unwrap();
+        let adopted_manifest = adopted.projected_manifest(&Manifest::default());
+        assert_eq!(adopted.refusals().len(), 1);
+        assert_eq!(adopted_manifest.region_checksum("config.json", "settings"), None);
+        assert!(adopted_manifest.json_scanner_hosts.contains("config.json"));
+        assert!(adopted_host.contains(example));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", adopted_host);
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+        let retired = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &adopted_manifest,
+            &[],
+            &settings_only,
+            &mut hosts,
+        )
+        .unwrap();
+        let retired_host = hosts.cached("config.json").unwrap();
+        let retired_manifest = retired.projected_manifest(&adopted_manifest);
+        assert!(retired_manifest.json_array_paths.is_empty());
+        assert!(retired_manifest.json_scanner_hosts.contains("config.json"));
+        assert!(retired_host.contains(example));
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", retired_host);
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let rerun = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &retired_manifest,
+            &[],
+            &settings_only,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(rerun.refusals().len(), 1);
+        assert!(hosts.cached("config.json").unwrap().contains(example));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the neighbor-order policy matrix; focused JSON duplicate validation and splicing tests remain interpreted"
+    )]
+    fn json_array_required_entries_refuse_later_neighbor_duplicates_in_both_orders() {
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("CloudBuild.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let neighbor = RegionSpec {
+            host: HostSelector::Path("CloudBuild.json".to_owned()),
+            id: RegionId::new("settings"),
+            body: "\"managed\",\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let source = concat!(
+            "{\"entries\":[\n",
+            "// >>> anvil-managed: settings\n",
+            "\"old\",\n",
+            "// <<< anvil-managed: settings\n",
+            "]}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("CloudBuild.json", "settings", checksum_str("\"old\",\n"));
+        for array_first in [false, true] {
+            let mut builder = Catalog::builder(test_cli());
+            if array_first {
+                builder = builder.with_json_array_region(array.clone());
+            }
+
+            builder = builder.with_artifact(Artifact::region(neighbor.clone()));
+            if !array_first {
+                builder = builder.with_json_array_region(array.clone());
+            }
+            let error = json_array_plan(source, &manifest, &builder.build().unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("required JSON array entry \"managed\""), "{error}");
+            assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain cross-region visibility policy; focused JSON lexical, marker and splicing tests remain interpreted"
+    )]
+    fn json_array_required_entries_refuse_neighbor_that_hides_structural_region() {
+        let neighbor = RegionSpec {
+            host: HostSelector::Path("config.json".to_owned()),
+            id: RegionId::new("neighbor"),
+            body: "// <<< anvil-managed: neighbor\n/*\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let array = crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("config.json".to_owned()),
+                id: RegionId::new("entries"),
+                body: "\"managed\",\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec!["entries".to_owned()],
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_json_array_region(array)
+            .with_artifact(Artifact::region(neighbor))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"entries\": [\n",
+            "    // >>> anvil-managed: neighbor\n",
+            "    // <<< anvil-managed: neighbor\n",
+            "    // >>> anvil-managed: entries\n",
+            "    \"managed\",\n",
+            "    // <<< anvil-managed: entries\n",
+            "    /* repository */\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.json", "neighbor", checksum_str(""));
+        manifest.set_region("config.json", "entries", checksum_str("    \"managed\",\n"));
+        manifest.json_array_paths.insert(
+            crate::manifest::RegionKey {
+                host: "config.json".to_owned(),
+                id: "entries".to_owned(),
+            },
+            vec!["entries".to_owned()],
+        );
+        let mut hosts = memory_hosts();
+        hosts.set("config.json", source.to_owned());
+        hosts.newlines.insert("config.json".to_owned(), "\n");
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-json-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(plan.refusals().len(), 1);
+        assert!(plan.refusals()[0].contains("generated region body is not preserved"));
+        assert_eq!(hosts.cached("config.json").as_deref(), Some(source));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain requirement application ordering; focused JSON validation and planner lifecycle tests remain interpreted"
+    )]
+    fn json_array_updates_activate_requirements_in_application_order() {
+        let array = |id: &'static str, path: &'static str, value: &str| crate::JsonArrayRegionSpec {
+            region: RegionSpec {
+                host: HostSelector::Path("CloudBuild.json".to_owned()),
+                id: RegionId::new(id),
+                body: format!("\"{value}\",\n"),
+                syntax: CommentSyntax::SlashSlash,
+            },
+            path: vec![path.to_owned()],
+        };
+        let source = concat!(
+            "{\n",
+            "  \"a\": [\n",
+            "  // >>> anvil-managed: a\n",
+            "  \"old-a\",\n",
+            "  // <<< anvil-managed: a\n",
+            "  ],\n",
+            "  \"b\": [\n",
+            "  // >>> anvil-managed: b\n",
+            "  \"old-b\",\n",
+            "  // <<< anvil-managed: b\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("CloudBuild.json", "a", checksum_str("  \"old-a\",\n"));
+        manifest.set_region("CloudBuild.json", "b", checksum_str("  \"old-b\",\n"));
+        for reverse in [false, true] {
+            let mut builder = Catalog::builder(test_cli());
+            let specs = [array("a", "a", "new-a"), array("b", "b", "new-b")];
+            for spec in if reverse {
+                specs.into_iter().rev().collect::<Vec<_>>()
+            } else {
+                specs.into_iter().collect::<Vec<_>>()
+            } {
+                builder = builder.with_json_array_region(spec);
+            }
+            let plan = json_array_plan(source, &manifest, &builder.build().unwrap()).unwrap();
+            let output = plan
+                .items()
+                .iter()
+                .filter_map(|item| item.spliced_host.as_deref())
+                .next_back()
+                .unwrap();
+            assert_eq!(output.matches("\"new-a\"").count(), 1);
+            assert_eq!(output.matches("\"new-b\"").count(), 1);
+            assert!(!output.contains("\"old-a\""));
+            assert!(!output.contains("\"old-b\""));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain region/requirement application ordering; focused JSON validation and planner lifecycle tests remain interpreted"
+    )]
+    fn ordinary_region_may_update_before_independent_json_array_requirement() {
+        let source = concat!(
+            "{\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"setting\": false,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  \"entries\": [\n",
+            "  // >>> anvil-managed: entries\n",
+            "  \"old\",\n",
+            "  // <<< anvil-managed: entries\n",
+            "  ]\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("CloudBuild.json", "settings", checksum_str("  \"setting\": false,\n"));
+        manifest.set_region("CloudBuild.json", "entries", checksum_str("  \"old\",\n"));
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("CloudBuild.json".to_owned()),
+                id: RegionId::new("settings"),
+                body: "\"setting\": true,\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .with_json_array_region(crate::JsonArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path("CloudBuild.json".to_owned()),
+                    id: RegionId::new("entries"),
+                    body: "\"new\",\n".to_owned(),
+                    syntax: CommentSyntax::SlashSlash,
+                },
+                path: vec!["entries".to_owned()],
+            })
+            .build()
+            .unwrap();
+
+        let plan = json_array_plan(source, &manifest, &catalog).unwrap();
+        let output = plan
+            .items()
+            .iter()
+            .filter_map(|item| item.spliced_host.as_deref())
+            .next_back()
+            .unwrap();
+        assert!(output.contains("\"setting\": true"));
+        assert_eq!(output.matches("\"new\"").count(), 1);
+        assert!(!output.contains("\"old\""));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain cross-region refusal policy; focused JSON duplicate validation and splicing tests remain interpreted"
+    )]
+    fn json_array_plan_refuses_neighbor_that_introduces_duplicate_properties() {
+        let catalog = json_array_catalog()
+            .into_builder()
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("CloudBuild.json".to_owned()),
+                id: RegionId::new("settings"),
+                body: "\"flag\": true,\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"EnlistmentRootPaths\": {\"SourceRootDirs\": []},\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"old\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  \"flag\": false\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("CloudBuild.json", "settings", checksum_str("  \"old\": true,\n"));
+
+        let error = json_array_plan(source, &manifest, &catalog).unwrap_err().to_string();
+
+        assert!(
+            error.contains("JSON object property \"flag\" occurs more than once, so array ownership is ambiguous"),
+            "{error}"
+        );
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain cross-region refusal policy; focused JSON marker validation and splicing tests remain interpreted"
+    )]
+    fn json_array_plan_refuses_neighbor_that_introduces_nested_markers() {
+        let catalog = json_array_catalog()
+            .into_builder()
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("CloudBuild.json".to_owned()),
+                id: RegionId::new("settings"),
+                body: concat!(
+                    "// >>> anvil-managed: nested\n",
+                    "\"flag\": true,\n",
+                    "// <<< anvil-managed: nested\n",
+                )
+                .to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let source = concat!(
+            "{\n",
+            "  \"EnlistmentRootPaths\": {\"SourceRootDirs\": []},\n",
+            "  // >>> anvil-managed: settings\n",
+            "  \"old\": true,\n",
+            "  // <<< anvil-managed: settings\n",
+            "  \"tail\": false\n",
+            "}\n",
+        );
+        let mut manifest = Manifest::default();
+        manifest.set_region("CloudBuild.json", "settings", checksum_str("  \"old\": true,\n"));
+
+        let error = json_array_plan(source, &manifest, &catalog).unwrap_err().to_string();
+
+        assert!(error.contains("duplicate or nested opening sentinel"), "{error}");
+        assert!(error.contains("No plan was produced; no files were changed"), "{error}");
+    }
+
+    #[test]
+    fn json_array_plan_refuses_existing_whole_file_ownership() {
+        let source = "{\"EnlistmentRootPaths\":{\"SourceRootDirs\":[]}}\n";
+        let mut manifest = Manifest::default();
+        manifest.files.insert("CloudBuild.json".to_owned(), checksum_str(source));
+
+        assert_eq!(
+            json_array_plan(source, &manifest, &json_array_catalog()).unwrap_err().to_string(),
+            "retire whole-file ownership separately before managing JSON array entries: CloudBuild.json"
+        );
+    }
+
+    #[test]
+    fn toml_array_preflight_leaves_live_ordinary_hosts_alone() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("config.toml".to_owned()),
+                id: RegionId::new("settings"),
+                body: "setting = true\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            }))
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "settings", checksum_str("setting = true\n"));
+        for text in ["setting = true\n", "not valid TOML\n"] {
+            let mut hosts = memory_hosts();
+            hosts.set("config.toml", text.to_owned());
+            let (paths, originals) = array_host_inputs(
+                Path::new("in-memory-array-tests"),
+                &Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+                &manifest,
+                &catalog,
+                &mut hosts,
+            )
+            .unwrap();
+            assert_eq!(paths, ArrayHosts::new());
+            assert_eq!(originals, HashMap::new());
+        }
+    }
+
+    #[test]
+    fn toml_array_invalid_retirement_refuses_before_producing_a_plan() {
+        let source = "[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n";
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "entries", checksum_str("\"required\",\n"));
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let refusal = crate::emit::toml_array_region::existing_array_paths(source).unwrap_err();
+        assert_eq!(
+            array_plan(source, &manifest, &empty).unwrap_err().to_string(),
+            toml_array_plan_refusal("config.toml", &refusal).to_string()
+        );
+        // A declared array without historical ownership must also refuse at preflight.
+        let catalog = array_catalog(None, true);
+        assert_eq!(
+            array_plan(source, &Manifest::default(), &catalog).unwrap_err().to_string(),
+            toml_array_plan_refusal("config.toml", &refusal).to_string()
+        );
+    }
+
+    #[test]
+    fn toml_array_dotfile_retirement_runs_structural_preflight() {
+        let source = "[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n";
+        let mut manifest = Manifest::default();
+        manifest.set_region("dir/.ToML", "entries", checksum_str("\"required\",\n"));
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("dir/.ToML", source.to_owned());
+        hosts.newlines.insert("dir/.ToML".to_owned(), "\n");
+        let refusal = crate::emit::toml_array_region::existing_array_paths(source).unwrap_err();
+
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-array-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &empty,
+            &mut hosts,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, toml_array_plan_refusal("dir/.ToML", &refusal).to_string());
+    }
+
+    #[test]
+    fn toml_array_plan_lifecycle_preserves_repository_and_schema_one() {
+        let catalog = array_catalog(None, true);
+        let source = "# user\n[plugins]\ndefault = ['required', \"user\", { option = true }]\n";
+        let expected = "# user\n[plugins]\ndefault = [\n  # >>> anvil-managed: entries\n  \"required\",\n  # <<< anvil-managed: entries\n \"user\", { option = true }]\n";
+        let plan = array_plan(source, &Manifest::default(), &catalog).unwrap();
+        assert_eq!(plan.items().len(), 1);
+        assert_eq!(plan.items()[0].spliced_host.as_deref(), Some(expected));
+        assert_eq!(plan.dry_run_exit_code(), 1);
+        let manifest = plan.projected_manifest(&Manifest::default());
+        assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+        assert_eq!(manifest.regions.len(), 1);
+        let plan = array_plan(expected, &manifest, &catalog).unwrap();
+        assert_eq!(plan.items()[0].decision, Decision::InSync);
+        assert_eq!(plan.dry_run_exit_code(), 0);
+        let empty = Catalog::builder(catalog.cli().clone()).build().unwrap();
+        let plan = array_plan(expected, &manifest, &empty).unwrap();
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some("# user\n[plugins]\ndefault = [\n \"user\", { option = true }]\n")
+        );
+        assert_eq!(plan.projected_manifest(&manifest).regions.len(), 0);
+        let edited = expected.replace("\"required\"", "\"edited\"");
+        assert_eq!(
+            array_plan(&edited, &manifest, &catalog).unwrap_err().to_string(),
+            "Refused TOML array host config.toml: the managed region contains edits that do not match its last render or the current template. Restore its generated content, or empty its body to regenerate it; keep user settings outside the sentinels. No plan was produced; no files were changed. The body between the sentinels is anvil's to write, and it will not overwrite changes it did not make. Settings that must survive belong outside the sentinels, where anvil never touches them."
+        );
+        let plan = array_plan(&edited, &manifest, &empty).unwrap();
+        assert_ne!(plan.refusals().len(), 0);
+        assert_eq!(plan.projected_manifest(&manifest), manifest);
+        assert!(plan.items().iter().all(|item| item.spliced_host.is_none()));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain both neighbor orders; focused TOML splicing and planner lifecycle tests remain interpreted"
+    )]
+    fn toml_array_plan_allows_independent_neighbors_in_either_order() {
+        let source =
+            "[plugins]\ndefault = [\"user\"]\n\n# >>> anvil-managed: settings\n[settings]\nmode = true\n# <<< anvil-managed: settings\n";
+        let expected = "[plugins]\ndefault = [\n  # >>> anvil-managed: entries\n  \"required\",\n  # <<< anvil-managed: entries\n\"user\"]\n\n# >>> anvil-managed: settings\n[settings]\nmode = false\n# <<< anvil-managed: settings\n";
+        let neighbor = RegionSpec {
+            host: HostSelector::Path("config.toml".to_owned()),
+            id: RegionId::new("settings"),
+            body: "[settings]\nmode = false\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "settings", checksum_str("[settings]\nmode = true\n"));
+        for array_first in [false, true] {
+            let catalog = array_catalog(Some(neighbor.clone()), array_first);
+            let plan = array_plan(source, &manifest, &catalog).unwrap();
+            assert_eq!(plan.refusals(), &[] as &[String]);
+            assert_eq!(
+                plan.items().iter().filter_map(|item| item.spliced_host.as_deref()).next_back(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the multi-deletion adoption matrix; focused Unicode, TOML adoption and planner lifecycle tests remain interpreted"
+    )]
+    fn survivor_table_adoption_preserves_arrays_between_multiple_deletions() {
+        for (source, body) in [
+            (
+                "[first]\nmode = true\n[plugins]\ndefault = [\"user\"]\n[last]\nmode = true\n",
+                "[first]\nmode = true\n[last]\nmode = true\n",
+            ),
+            (
+                "first = true\nplugins.default = [\"user\"]\nlast = true\n",
+                "first = true\nlast = true\n",
+            ),
+        ] {
+            for newline in ["\n", "\r\n"] {
+                let source = format!("# café\n{source}").replace('\n', newline);
+                let neighbor = RegionSpec {
+                    host: HostSelector::Path("config.toml".to_owned()),
+                    id: RegionId::new("settings"),
+                    body: body.to_owned(),
+                    syntax: CommentSyntax::Hash,
+                };
+                for array_first in [false, true] {
+                    let catalog = array_catalog(Some(neighbor.clone()), array_first);
+                    let plan = array_plan(&source, &Manifest::default(), &catalog).unwrap();
+                    assert_eq!(plan.refusals().len(), 0);
+                    let final_host = plan
+                        .items()
+                        .iter()
+                        .filter_map(|item| item.spliced_host.as_deref())
+                        .next_back()
+                        .unwrap();
+                    let document = final_host.parse::<toml_edit::DocumentMut>().unwrap();
+                    let entries = document["plugins"]["default"].as_array().unwrap();
+                    assert_eq!(entries.len(), 2);
+                    assert_eq!(entries.get(0).unwrap().as_str(), Some("required"));
+                    assert_eq!(entries.get(1).unwrap().as_str(), Some("user"));
+                    assert!(final_host.starts_with(&format!("# café{newline}")));
+                    let manifest = plan.projected_manifest(&Manifest::default());
+                    assert_eq!(array_plan(final_host, &manifest, &catalog).unwrap().dry_run_exit_code(), 0);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        pub(super) static ADOPTION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain adoption error publication ordering; focused adoption, refusal and planner tests remain interpreted"
+    )]
+    fn survivor_parent_table_adoption_returns_its_array_dependency_error_before_publication() {
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                ADOPTION_CHECKS.set(self.0);
+            }
+        }
+        let _restore = Restore(ADOPTION_CHECKS.replace(0));
+        let source = "[plugins]\ndefault = [\n# >>> anvil-managed: orphan\n\"user\",\n# <<< anvil-managed: orphan\n]\n";
+        let neighbor = RegionSpec {
+            host: HostSelector::Path("config.toml".to_owned()),
+            id: RegionId::new(DELTA_REGION_ID),
+            body: "[plugins]\nmode = true\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(neighbor))
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "orphan", checksum_str("\"user\",\n"));
+        let error = array_plan(source, &manifest, &catalog).unwrap_err();
+        assert_eq!(ADOPTION_CHECKS.get(), 1);
+        assert!(error.to_string().contains("Refused TOML array host config.toml"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain both adoption orders and retirement; focused TOML adoption and planner lifecycle tests remain interpreted"
+    )]
+    fn toml_array_neighbor_adoption_preserves_the_array_between_edits() {
+        let source = "[settings]\nmode = true\n\n[plugins]\ndefault = [\"user\"]\n";
+        let expected = "[plugins]\ndefault = [\n  # >>> anvil-managed: entries\n  \"required\",\n  # <<< anvil-managed: entries\n\"user\"]\n\n# >>> anvil-managed: settings\n[settings]\nmode = true\n# <<< anvil-managed: settings\n";
+        let neighbor = RegionSpec {
+            host: HostSelector::Path("config.toml".to_owned()),
+            id: RegionId::new("settings"),
+            body: "[settings]\nmode = true\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        for array_first in [false, true] {
+            let catalog = array_catalog(Some(neighbor.clone()), array_first);
+            let plan = array_plan(source, &Manifest::default(), &catalog).unwrap();
+            assert_eq!(plan.refusals().len(), 0);
+            assert_eq!(
+                plan.items().iter().filter_map(|item| item.spliced_host.as_deref()).next_back(),
+                Some(expected)
+            );
+            let manifest = plan.projected_manifest(&Manifest::default());
+            let synced = array_plan(expected, &manifest, &catalog).unwrap();
+            assert_eq!(synced.dry_run_exit_code(), 0);
+            let retired = array_plan(expected, &manifest, &array_catalog(None, array_first)).unwrap();
+            assert_eq!(
+                retired.items().iter().filter_map(|item| item.spliced_host.as_deref()).next_back(),
+                Some(
+                    "[plugins]\ndefault = [\n  # >>> anvil-managed: entries\n  \"required\",\n  # <<< anvil-managed: entries\n\"user\"]\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn toml_array_plan_refuses_existing_whole_file_ownership() {
+        let mut manifest = Manifest::default();
+        manifest
+            .files
+            .insert("config.toml".to_owned(), checksum_str("[plugins]\ndefault = []\n"));
+        assert_eq!(
+            array_plan("[plugins]\ndefault = []\n", &manifest, &array_catalog(None, true))
+                .unwrap_err()
+                .to_string(),
+            "retire whole-file ownership separately before managing TOML array entries: config.toml"
+        );
+    }
+
+    #[test]
+    fn array_plan_refusal_preserves_guidance_without_partial_apply_advice() {
+        for (remedy, expected) in [
+            (
+                RefusalRemedy::ArrayShape,
+                "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.",
+            ),
+            (
+                RefusalRemedy::ArrayScaffold,
+                "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.",
+            ),
+            (
+                RefusalRemedy::ArrayDependency,
+                "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.",
+            ),
+            (
+                RefusalRemedy::EnclosingOwnership,
+                "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.",
+            ),
+            (
+                RefusalRemedy::MisplacedArrayMarkers,
+                "Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.",
+            ),
+            (
+                RefusalRemedy::InvalidGeneratedToml,
+                "The generated region is invalid TOML even without repository content. Repair the catalog template that renders this region before retrying.",
+            ),
+            (
+                RefusalRemedy::InvalidGeneratedJson,
+                "The generated region is invalid JSON even without repository content. Repair the catalog template that renders this region before retrying.",
+            ),
+            (
+                RefusalRemedy::HostAlreadyUnparsable,
+                "This file does not parse as it stands, before this region is written, so no run can write it until the existing TOML is repaired.",
+            ),
+            (
+                RefusalRemedy::BetweenManagedRegions,
+                "Reconcile the neighboring managed regions in the catalog before retrying; array hosts cannot depend on staged ownership migrations.",
+            ),
+            (
+                RefusalRemedy::MalformedMarkers,
+                "Without a matching pair of sentinels the boundary of the generated body cannot be established, so anvil will not write this region rather than risk appending a second copy of it. Restore the missing sentinel around the body anvil generated, or delete the stray one together with the body it was meant to enclose.",
+            ),
+            (
+                RefusalRemedy::RetirementInference,
+                "Identify the marker pair whose body matches the recorded generated content and remove only competing marker lines while preserving their bodies. If XML tokenization failed, repair the repository-owned XML first so anvil can inspect the complete host, then retry.",
+            ),
+            (
+                RefusalRemedy::SyntaxChange,
+                "Restore the catalog's previous comment syntax, or deliberately remove the old marker lines and their generated body before retrying with the new syntax.",
+            ),
+            (
+                RefusalRemedy::XmlPlacement,
+                "Create or restore a well-formed XML host with its closing document-root element on its own line so anvil can insert the managed region inside the root, then retry.",
+            ),
+            (
+                RefusalRemedy::EditedRegion,
+                "The body between the sentinels is anvil's to write, and it will not overwrite changes it did not make. Settings that must survive belong outside the sentinels, where anvil never touches them.",
+            ),
+        ] {
+            assert_eq!(
+                toml_array_plan_refusal(
+                    "config.toml",
+                    &crate::emit::managed_region::ManagedRegionRefusal::new(app_err!("problem"), remedy)
+                )
+                .to_string(),
+                format!("Refused TOML array host config.toml: problem. No plan was produced; no files were changed. {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn json_array_refusal_uses_json_parse_guidance_only_for_existing_host_errors() {
+        let unparsable = crate::emit::managed_region::ManagedRegionRefusal::new(app_err!("problem"), RefusalRemedy::HostAlreadyUnparsable);
+        assert_eq!(
+            json_array_plan_refusal("config.json", &unparsable).to_string(),
+            "Refused JSON array host config.json: problem. No plan was produced; no files were changed. \
+             This file does not parse as it stands, before this region is written, so no run can write it until the existing JSON is repaired."
+        );
+        let planned = json_array_plan("{", &Manifest::default(), &json_array_catalog())
+            .unwrap_err()
+            .to_string();
+        assert!(planned.contains("until the existing JSON is repaired"), "{planned}");
+        assert!(!planned.contains("existing TOML"), "{planned}");
+        let dependency = crate::emit::managed_region::ManagedRegionRefusal::new(app_err!("problem"), RefusalRemedy::BetweenManagedRegions);
+        assert!(
+            json_array_plan_refusal("config.json", &dependency)
+                .to_string()
+                .contains("Reconcile the neighboring managed regions")
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the migration/refusal matrix; focused TOML validation, refusal and planning tests remain interpreted"
+    )]
+    fn toml_array_plan_refuses_header_dependencies_and_partial_migrations() {
+        let header = "# >>> anvil-managed: parent\n[plugins]\n# <<< anvil-managed: parent\n";
+        let entries = "default = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n\"user\"]\n";
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "parent", checksum_str("[plugins]\n"));
+        manifest.set_region("config.toml", "entries", checksum_str("\"required\",\n"));
+        let parent = RegionSpec {
+            host: HostSelector::Path("config.toml".to_owned()),
+            id: RegionId::new("parent"),
+            body: "[other]\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let dependency = "Refused TOML array host config.toml: this change would remove or rebind the live TOML array selector [\"plugins\", \"default\"]. No plan was produced; no files were changed. Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported.";
+        for array_first in [false, true] {
+            let error = array_plan(
+                &format!("{header}{entries}"),
+                &manifest,
+                &array_catalog(Some(parent.clone()), array_first),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if array_first {
+                    dependency
+                } else {
+                    "Refused TOML array host config.toml: the managed region is outside its selected TOML array. No plan was produced; no files were changed. Keep array scaffolding repository-owned and independent of other regions. Ownership migrations are not supported."
+                }
+            );
+        }
+        // Both regions retiring must not rebind the remaining user array either.
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        assert_eq!(
+            array_plan(&format!("{header}{entries}"), &manifest, &empty)
+                .unwrap_err()
+                .to_string(),
+            dependency
+        );
+        let malformed = format!("{header}{entries}# >>> anvil-managed: stray\n");
+        let error = array_plan(&malformed, &manifest, &empty).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Refused TOML array host config.toml: opening sentinel without its matching close. No plan was produced; no files were changed. Without a matching pair of sentinels the boundary of the generated body cannot be established, so anvil will not write this region rather than risk appending a second copy of it. Restore the missing sentinel around the body anvil generated, or delete the stray one together with the body it was meant to enclose."
+        );
+        let duplicate = format!("{header}{entries}\n[plugins]\nmode = true\n");
+        for array_first in [false, true] {
+            assert_eq!(
+                array_plan(&duplicate, &manifest, &array_catalog(None, array_first))
+                    .unwrap_err()
+                    .to_string(),
+                "Refused TOML array host config.toml: TOML parse error at line 10, column 2\n   |\n10 | [plugins]\n   |  ^^^^^^^\nduplicate key\n. No plan was produced; no files were changed. This file does not parse as it stands, before this region is written, so no run can write it until the existing TOML is repaired."
+            );
+        }
+    }
+
+    #[test]
+    fn toml_array_plan_retirement_ignores_markers_in_multiline_string_data() {
+        let source = "text = '''\n# >>> anvil-managed: entries\nnot ownership\n# <<< anvil-managed: entries\n'''\n[plugins]\ndefault = [\n# >>> anvil-managed: entries\n\"required\",\n# <<< anvil-managed: entries\n\"user\"]\n";
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.toml", "entries", checksum_str("\"required\",\n"));
+        let empty = Catalog::builder(test_cli()).build().unwrap();
+        let plan = array_plan(source, &manifest, &empty).unwrap();
+        assert_eq!(plan.items().len(), 1);
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some(
+                "text = '''\n# >>> anvil-managed: entries\nnot ownership\n# <<< anvil-managed: entries\n'''\n[plugins]\ndefault = [\n\"user\"]\n"
+            )
+        );
+        assert_eq!(plan.projected_manifest(&manifest).regions.len(), 0);
+    }
+
+    #[test]
+    fn toml_array_plan_rejects_resolved_identity_aliases_before_planning() {
+        for (selector, workspace) in [
+            (
+                HostSelector::WorkspaceCargoToml,
+                Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: true,
+                },
+            ),
+            (
+                HostSelector::SingleCrateCargoToml,
+                Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                },
+            ),
+            (
+                HostSelector::EachMemberManifest,
+                Workspace {
+                    members: vec![workspace::WorkspaceMember {
+                        manifest_relpath: "Cargo.toml".to_owned(),
+                    }],
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: true,
+                },
+            ),
+        ] {
+            let spec = RegionSpec {
+                host: selector,
+                id: RegionId::new("same"),
+                body: "\"x\",\n".to_owned(),
+                syntax: CommentSyntax::Hash,
+            };
+            let mut literal = spec.clone();
+            literal.host = HostSelector::Path("Cargo.toml".to_owned());
+            let catalog = Catalog::builder(test_cli())
+                .with_artifact(Artifact::region(literal))
+                .with_toml_array_region(TomlArrayRegionSpec {
+                    region: spec,
+                    path: vec!["items".to_owned()],
+                })
+                .build()
+                .unwrap();
+            let error = build_plan_with_hosts(
+                Path::new("in-memory-array-tests"),
+                &workspace,
+                &Manifest::default(),
+                &[],
+                &catalog,
+                &mut memory_hosts(),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "duplicate resolved region identity: Cargo.toml [same]");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain syntax-alias policy; focused identity, resolution and TOML planning tests remain interpreted"
+    )]
+    fn toml_array_plan_rejects_resolved_syntax_aliases_before_planning() {
+        for selector in [
+            HostSelector::WorkspaceCargoToml,
+            HostSelector::SingleCrateCargoToml,
+            HostSelector::EachMemberManifest,
+        ] {
+            let workspace = Workspace {
+                members: vec![workspace::WorkspaceMember {
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                }],
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: selector != HostSelector::SingleCrateCargoToml,
+            };
+            for reverse in [false, true] {
+                for swap in [false, true] {
+                    let literal = HostSelector::Path("Cargo.toml".to_owned());
+                    let array = TomlArrayRegionSpec {
+                        region: RegionSpec {
+                            host: if swap { literal.clone() } else { selector.clone() },
+                            id: RegionId::new("entries"),
+                            body: "\"required\",\n".to_owned(),
+                            syntax: CommentSyntax::Hash,
+                        },
+                        path: vec!["items".to_owned()],
+                    };
+                    let ordinary = Artifact::region(RegionSpec {
+                        host: if swap { selector.clone() } else { literal },
+                        id: RegionId::new("ordinary"),
+                        body: String::new(),
+                        syntax: CommentSyntax::SlashSlash,
+                    });
+                    let builder = Catalog::builder(test_cli());
+                    let catalog = if reverse {
+                        builder.with_artifact(ordinary).with_toml_array_region(array)
+                    } else {
+                        builder.with_toml_array_region(array).with_artifact(ordinary)
+                    }
+                    .build()
+                    .unwrap();
+                    let mut hosts = memory_hosts();
+                    hosts.set("Cargo.toml", String::new());
+                    let error = build_plan_with_hosts(
+                        Path::new("in-memory-array-tests"),
+                        &workspace,
+                        &Manifest::default(),
+                        &[],
+                        &catalog,
+                        &mut hosts,
+                    )
+                    .unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        "region 'ordinary' has comment syntax incompatible with its TOML array host: Cargo.toml"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain alias-resolution policy; focused identity, resolution and TOML planning tests remain interpreted"
+    )]
+    fn toml_array_plan_rejects_absent_owned_file_aliases() {
+        for (array_host, owned_path) in [
+            ("config.toml", "CONFIG.toml"),
+            ("a/config.toml", "a//config.toml"),
+            ("a//config.toml", "a/config.toml"),
+        ] {
+            for owned_first in [false, true] {
+                let mut builder = Catalog::builder(test_cli());
+                if owned_first {
+                    builder = builder.with_artifact(Artifact::owned_file(owned_path, "other = true\n"));
+                }
+                let array = TomlArrayRegionSpec {
+                    region: RegionSpec {
+                        host: HostSelector::Path(array_host.to_owned()),
+                        id: RegionId::new("entries"),
+                        body: "\"x\",\n".to_owned(),
+                        syntax: CommentSyntax::Hash,
+                    },
+                    path: vec!["items".to_owned()],
+                };
+                builder = builder.with_toml_array_region(array.clone());
+                if !owned_first {
+                    builder = builder.with_artifact(Artifact::owned_file(owned_path, "other = true\n"));
+                }
+                let workspace = Workspace {
+                    members: Vec::new(),
+                    manifest_relpath: "Cargo.toml".to_owned(),
+                    has_workspace_table: false,
+                };
+                let mut hosts = memory_hosts();
+                let root = Path::new("in-memory-array-tests");
+                let resolved = (hosts.resolve)(root, array_host).unwrap();
+                hosts.texts.insert(resolved, None);
+                let error = build_plan_with_hosts(
+                    Path::new("in-memory-array-tests"),
+                    &workspace,
+                    &Manifest::default(),
+                    &[],
+                    &builder.build().unwrap(),
+                    &mut hosts,
+                )
+                .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("a TOML array host cannot also be an owned file: {owned_path}")
+                );
+                let catalog = Catalog::builder(test_cli()).with_toml_array_region(array).build().unwrap();
+                let mut manifest = Manifest::default();
+                manifest.files.insert(owned_path.to_owned(), checksum_str("other = true\n"));
+                let error = build_plan_with_hosts(root, &workspace, &manifest, &[], &catalog, &mut hosts).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("retire whole-file ownership separately before managing TOML array entries: {owned_path}")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toml_array_plan_rejects_absent_case_aliases() {
+        let mut builder = Catalog::builder(test_cli());
+        for (host, id) in [("config.toml", "one"), ("CONFIG.toml", "two")] {
+            builder = builder.with_toml_array_region(TomlArrayRegionSpec {
+                region: RegionSpec {
+                    host: HostSelector::Path(host.to_owned()),
+                    id: RegionId::new(id),
+                    body: "\"x\",\n".to_owned(),
+                    syntax: CommentSyntax::Hash,
+                },
+                path: vec!["items".to_owned()],
+            });
+        }
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: false,
+        };
+        let mut hosts = memory_hosts();
+        hosts.texts.insert("config.toml".to_owned(), None);
+        hosts.texts.insert("CONFIG.toml".to_owned(), None);
+        let error = build_plan_with_hosts(
+            Path::new("in-memory-array-tests"),
+            &workspace,
+            &Manifest::default(),
+            &[],
+            &builder.build().unwrap(),
+            &mut hosts,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "ambiguous casing for TOML array host: CONFIG.toml and config.toml"
+        );
+    }
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -1257,6 +7308,9 @@ mod tests {
             let hand_written = remedy_for(RefusalRemedy::HandWrittenTable);
             assert!(hand_written.contains("Reconcile the hand-written table"), "{hand_written}");
 
+            let generated = remedy_for(RefusalRemedy::InvalidGeneratedToml);
+            assert!(generated.contains("Repair the catalog template"), "{generated}");
+
             let already = remedy_for(RefusalRemedy::HostAlreadyUnparsable);
             assert!(already.contains("does not parse as it stands"), "{already}");
             assert!(
@@ -1304,6 +7358,13 @@ mod tests {
                 !markers.contains("Reconcile the hand-written table"),
                 "a marker fault has nothing to do with a table: {markers}"
             );
+
+            let syntax = remedy_for(RefusalRemedy::SyntaxChange);
+            assert!(syntax.contains("previous comment syntax"), "{syntax}");
+            assert!(!syntax.contains("missing sentinel"), "{syntax}");
+
+            let xml = remedy_for(RefusalRemedy::XmlPlacement);
+            assert!(xml.contains("inside the root"), "{xml}");
         }
 
         #[test]
@@ -1442,6 +7503,26 @@ mod tests {
         }
 
         #[test]
+        fn scaffold_first_line_matching_does_not_accept_partial_parser_keys() {
+            for (scaffold, host, offset) in [
+                ("# syntax=docker/dockerfile:1\n", "# syntactic=different\nFROM base\n", 0),
+                (
+                    "# ordinary header\nlater\n",
+                    "# ordinary header\nFROM base\n",
+                    "# ordinary header".len(),
+                ),
+                ("", "\nFROM base\n", 0),
+                ("", "FROM base\n", 0),
+            ] {
+                assert_eq!(
+                    super::super::composed_placement(&["new"], scaffold, "new", Some(host)),
+                    RegionPlacement::At(offset),
+                    "{scaffold:?}, {host:?}"
+                );
+            }
+        }
+
+        #[test]
         fn a_scaffold_that_grew_still_places_below_its_first_line() {
             // A scaffold is written once and never reconciled, so a file created
             // by an earlier release carries only what that release seeded. If a
@@ -1475,6 +7556,15 @@ mod tests {
         }
 
         #[test]
+        fn a_directive_only_host_uses_its_full_length() {
+            const DIRECTIVE: &str = "# syntax=docker/dockerfile:1.7";
+            assert_eq!(
+                super::super::composed_placement(ORDER, SCAFFOLD, "a", Some(DIRECTIVE)),
+                RegionPlacement::At(DIRECTIVE.len())
+            );
+        }
+
+        #[test]
         fn a_first_line_that_is_not_a_parser_directive_places_at_the_top() {
             // Only a directive earns the reserved first line. Anything else is
             // ordinary content the region goes above.
@@ -1503,11 +7593,12 @@ mod tests {
             let RegionPlacement::At(offset) = super::super::composed_placement(ORDER, SCAFFOLD, "a", Some(&host)) else {
                 panic!("expected an offset placement");
             };
-            assert!(offset > 0, "the directive must keep line 1 on a CRLF checkout");
-            assert!(
-                host[..offset].starts_with(SCAFFOLD.trim_end_matches('\n')),
-                "the offset must fall after the directive, not inside it"
+            assert_eq!(
+                offset,
+                SCAFFOLD.trim_end_matches('\n').len(),
+                "the CR is a line ending, not part of the parser directive"
             );
+            assert_eq!(&host[..offset], SCAFFOLD.trim_end_matches('\n'));
         }
 
         #[test]
@@ -1605,26 +7696,24 @@ mod tests {
         };
         let outcome = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         assert!(outcome.applied);
-        assert!(outcome.backends.is_empty());
+        assert_eq!(outcome.backends.len(), 0);
         assert!(outcome.plan.has_changes());
 
         for expected in [
             "Justfile",
-            "justfiles/anvil/mod.just",
-            "justfiles/anvil/helpers.just",
-            "justfiles/anvil/checks/fmt.just",
-            "justfiles/anvil/checks/miri.just",
-            "justfiles/anvil/groups/pr-fast.just",
-            "justfiles/anvil/groups/scheduled-exhaustive.just",
-            "justfiles/anvil/tiers.just",
-            "justfiles/anvil/tools.just",
-            "justfiles/anvil/versions.just",
+            ".anvil/anvil.just",
+            ".anvil/checks.just",
+            ".anvil/groups.just",
+            ".anvil/helpers.just",
+            ".anvil/setup.just",
+            ".anvil/container.just",
+            ".anvil/manifest.toml",
+            ".anvil/container/Dockerfile",
+            ".anvil/container/Dockerfile.dockerignore",
             "deny.toml",
             "rustfmt.toml",
             ".delta.toml",
-            "spellcheck.toml",
             "clippy.toml",
-            ".anvil.lock",
         ] {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after update");
         }
@@ -1634,12 +7723,15 @@ mod tests {
             "anvil-workspace-rust-lints",
             "anvil-workspace-rustdoc-lints",
             "anvil-workspace-clippy-lints",
+            "anvil-workspace-spellotron",
         ] {
             assert!(root_manifest.contains(&format!("# >>> anvil-managed: {region}")));
         }
         let member_manifest = fs::read_to_string(tmp.path().join("crates/alpha/Cargo.toml")).unwrap();
         assert!(member_manifest.contains("# >>> anvil-managed: anvil-lints"));
         assert!(member_manifest.contains("workspace = true"));
+        let justfile = fs::read_to_string(tmp.path().join("Justfile")).unwrap();
+        assert!(justfile.contains("set windows-shell"));
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -1670,11 +7762,10 @@ mod tests {
         let outcome = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         assert!(!outcome.applied);
         assert!(outcome.plan.has_changes());
-        assert!(!tmp.path().join("justfiles/anvil/tools.just").exists());
-        assert!(!tmp.path().join(".anvil.lock").exists());
+        assert!(!tmp.path().join(".anvil/anvil.just").exists());
+        assert!(!Manifest::path_for(tmp.path()).exists());
     }
 
-    #[mutants::skip]
     fn assert_dry_run_detects_manifest_drift(mutate: impl FnOnce(&mut Manifest)) {
         let tmp = empty_workspace();
         let catalog = Catalog::anvil();
@@ -1691,7 +7782,7 @@ mod tests {
 
         assert!(!outcome.applied);
         assert_eq!(outcome.plan.dry_run_exit_code(), 1);
-        assert!(outcome.plan.summary(Some(&manifest)).contains(".anvil.lock"));
+        assert!(outcome.plan.summary(Some(&manifest)).contains(".anvil/manifest.toml"));
         assert_eq!(fs::read_to_string(Manifest::path_for(tmp.path())).unwrap(), stale_lock);
     }
 
@@ -1781,12 +7872,30 @@ mod tests {
     /// entirely -- see `unpaired_markers_are_refused_rather_than_unmanaged`.
     #[cfg_attr(miri, ignore = "uses filesystem")]
     #[test]
-    fn marker_recovery_preserves_content_and_settles_for_both_syntaxes() {
-        use crate::catalog::{CliMeta, RegionId};
-        for syntax in [CommentSyntax::Hash, CommentSyntax::SlashSlash] {
-            let prefix = if syntax == CommentSyntax::Hash { "#" } else { "//" };
-            let open = format!("{prefix} >>> anvil-managed: repair\r\n");
-            let close = format!("{prefix} <<< anvil-managed: repair\r\n");
+    fn marker_recovery_preserves_content_and_settles_for_all_syntaxes() {
+        for (syntax, prefix, open, close, suffix) in [
+            (
+                CommentSyntax::Hash,
+                "",
+                "# >>> anvil-managed: repair\r\n",
+                "# <<< anvil-managed: repair\r\n",
+                "",
+            ),
+            (
+                CommentSyntax::SlashSlash,
+                "",
+                "// >>> anvil-managed: repair\r\n",
+                "// <<< anvil-managed: repair\r\n",
+                "",
+            ),
+            (
+                CommentSyntax::Xml,
+                "<root>\r\n",
+                "<!-- >>> anvil-managed: repair -->\r\n",
+                "<!-- <<< anvil-managed: repair -->\r\n",
+                "</root>\r\n",
+            ),
+        ] {
             let catalog = Catalog::builder(CliMeta::new("anvil"))
                 .with_artifact(Artifact::region(RegionSpec {
                     host: HostSelector::Path("host.txt".to_owned()),
@@ -1797,25 +7906,353 @@ mod tests {
                 .build()
                 .unwrap();
             for input in [
-                format!("{open}{open}generated\r\n{close}user\r\n"),
-                format!("{open}generated\r\n{close}user\r\n{close}"),
+                format!("{prefix}{open}{open}generated\r\n{close}user\r\n{suffix}"),
+                format!("{prefix}{open}generated\r\n{close}user\r\n{close}{suffix}"),
             ] {
                 let tmp = empty_workspace();
                 let path = tmp.path().join("host.txt");
                 write(&path, &input);
                 let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-                assert!(outcome.plan.refusals().is_empty());
+                assert_eq!(outcome.plan.refusals().len(), 0);
                 let output = fs::read_to_string(&path).unwrap();
                 let region = find_region(&output, "repair", syntax).unwrap().unwrap();
                 assert_eq!(region.body_str(), "generated\r\n");
                 assert!(remove_region(&output, "repair", syntax).unwrap().contains("user"));
-                assert_eq!(output.matches(&open).count(), 1);
-                assert_eq!(output.matches(&close).count(), 1);
+                assert_eq!(output.matches(open).count(), 1);
+                assert_eq!(output.matches(close).count(), 1);
                 assert!(!output.replace("\r\n", "").contains('\n'));
                 assert!(!run_update(&catalog, &local_only(), tmp.path()).unwrap().plan.has_changes());
                 assert_eq!(fs::read_to_string(&path).unwrap(), output);
             }
         }
+    }
+
+    #[test]
+    fn absent_xml_region_is_inserted_inside_the_project_root() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("dirs.proj".to_owned()),
+            id: RegionId::new("projects"),
+            body: "  <Project Include=\"generated.proj\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let (plan, _) = managed_region_plan(
+            Some("<Project>\n  <Import Project=\"repository.props\" />\n</Project>\n"),
+            &Manifest::default(),
+            &spec,
+        );
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some(concat!(
+                "<Project>\n",
+                "  <Import Project=\"repository.props\" />\n",
+                "\n",
+                "<!-- >>> anvil-managed: projects -->\n",
+                "  <Project Include=\"generated.proj\" />\n",
+                "<!-- <<< anvil-managed: projects -->\n",
+                "\n",
+                "</Project>\n",
+            ))
+        );
+    }
+
+    #[test]
+    fn absent_xml_region_is_inserted_inside_an_arbitrary_document_root() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.xml".to_owned()),
+            id: RegionId::new("settings"),
+            body: "  <setting name=\"generated\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let (plan, _) = managed_region_plan(
+            Some("<configuration>\n  <setting name=\"user\" />\n</configuration>\n"),
+            &Manifest::default(),
+            &spec,
+        );
+
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some(concat!(
+                "<configuration>\n",
+                "  <setting name=\"user\" />\n",
+                "\n",
+                "<!-- >>> anvil-managed: settings -->\n",
+                "  <setting name=\"generated\" />\n",
+                "<!-- <<< anvil-managed: settings -->\n",
+                "\n",
+                "</configuration>\n",
+            ))
+        );
+    }
+
+    #[test]
+    fn changing_a_live_region_syntax_refuses_without_duplicating_the_region() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("host.txt".to_owned()),
+            id: RegionId::new("projects"),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let complete = "# >>> anvil-managed: projects\ngenerated\n# <<< anvil-managed: projects\n";
+        let malformed = "# >>> anvil-managed: projects\ngenerated\n";
+        for host in [complete, malformed] {
+            let mut manifest = Manifest::default();
+            manifest.set_region("host.txt", "projects", checksum_str("generated\n"));
+            let (plan, hosts) = managed_region_plan(Some(host), &manifest, &spec);
+
+            assert_eq!(
+                plan.refusals(),
+                &["Refused to manage host.txt [projects]: existing marker lines use hash comments, but the catalog now declares XML comments. \
+                   Changing marker syntax in place is not supported because the manifest does not record the previous syntax. This region was left unchanged; \
+                   other regions in the same file and other artifacts may still be updated. Restore the catalog's previous comment syntax, or deliberately \
+                   remove the old marker lines and their generated body before retrying with the new syntax."
+                    .to_owned()]
+            );
+            assert_eq!(hosts.cached("host.txt").as_deref(), Some(host));
+            assert_eq!(host.matches("generated").count(), 1);
+        }
+    }
+
+    #[test]
+    fn untracked_region_in_another_syntax_is_refused_without_duplication() {
+        let host = "# >>> anvil-managed: projects\ngenerated\n# <<< anvil-managed: projects\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path("host.txt".to_owned()),
+            id: RegionId::new("projects"),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+
+        let (plan, hosts) = managed_region_plan(Some(host), &Manifest::default(), &spec);
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage host.txt [projects]: existing marker lines use hash comments, but the catalog now declares slash-slash comments. \
+               Changing marker syntax in place is not supported because the manifest does not record the previous syntax. This region was left unchanged; \
+               other regions in the same file and other artifacts may still be updated. Restore the catalog's previous comment syntax, or deliberately \
+               remove the old marker lines and their generated body before retrying with the new syntax."
+                .to_owned()]
+        );
+        assert_eq!(hosts.cached("host.txt").as_deref(), Some(host));
+        assert_eq!(host.matches("generated").count(), 1);
+    }
+
+    #[test]
+    fn empty_declared_syntax_pair_does_not_mask_the_tracked_region() {
+        let host = "# >>> anvil-managed: projects\ngenerated\n# <<< anvil-managed: projects\n\
+                    // >>> anvil-managed: projects\n// <<< anvil-managed: projects\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path("host.txt".to_owned()),
+            id: RegionId::new("projects"),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::SlashSlash,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("host.txt", "projects", checksum_str("generated\n"));
+        let (plan, hosts) = managed_region_plan(Some(host), &manifest, &spec);
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage host.txt [projects]: existing marker lines use hash comments, but the catalog now declares slash-slash comments. \
+               Changing marker syntax in place is not supported because the manifest does not record the previous syntax. This region was left unchanged; \
+               other regions in the same file and other artifacts may still be updated. Restore the catalog's previous comment syntax, or deliberately \
+               remove the old marker lines and their generated body before retrying with the new syntax."
+                .to_owned()]
+        );
+        assert_eq!(hosts.cached("host.txt").as_deref(), Some(host));
+    }
+
+    #[test]
+    fn live_syntax_change_refuses_when_xml_failure_hides_the_tracked_pair() {
+        let host = "<root>\n<broken attr=>\n<!-- >>> anvil-managed: settings -->\n  <generated />\n<!-- <<< anvil-managed: settings -->\n</root>\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.xml".to_owned()),
+            id: RegionId::new("settings"),
+            body: "setting = true\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.xml", "settings", checksum_str("  <generated />\n"));
+        let (plan, hosts) = managed_region_plan(Some(host), &manifest, &spec);
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage config.xml [settings]: managed region 'settings' in 'config.xml' has XML marker-shaped lines after an XML tokenization failure, so \
+               absence cannot be proven. This region was left unchanged; other regions in the same file and other artifacts may still be updated. Restore the catalog's \
+               previous comment syntax, or deliberately remove the old marker lines and their generated body before retrying with the new syntax."
+                .to_owned()]
+        );
+        assert_eq!(hosts.cached("config.xml").as_deref(), Some(host));
+    }
+
+    #[test]
+    fn deleted_live_region_markers_allow_regeneration_in_the_declared_syntax() {
+        for (host, syntax, path) in [
+            ("<root>\n</root>\n", CommentSyntax::Xml, "config.xml"),
+            ("user content\n", CommentSyntax::SlashSlash, "config.txt"),
+        ] {
+            let spec = RegionSpec {
+                host: HostSelector::Path(path.to_owned()),
+                id: RegionId::new("settings"),
+                body: "generated\n".to_owned(),
+                syntax,
+            };
+            let mut manifest = Manifest::default();
+            manifest.set_region(path, "settings", checksum_str("old generated\n"));
+            let (plan, _) = managed_region_plan(Some(host), &manifest, &spec);
+
+            assert!(plan.refusals().is_empty(), "{:?}", plan.refusals());
+            assert_eq!(plan.items()[0].decision, Decision::Write);
+            assert!(plan.items()[0].spliced_host.as_deref().unwrap().contains("anvil-managed: settings"));
+        }
+    }
+
+    #[test]
+    fn existing_xml_region_outside_the_document_root_is_refused() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.xml".to_owned()),
+            id: RegionId::new("settings"),
+            body: "  <setting name=\"generated\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.xml", "settings", checksum_str(""));
+        for host in [
+            "<!-- >>> anvil-managed: settings -->\n<!-- <<< anvil-managed: settings -->\n<configuration>\n</configuration>\n",
+            "<configuration>\n</configuration>\n<!-- >>> anvil-managed: settings -->\n<!-- <<< anvil-managed: settings -->\n",
+        ] {
+            let (plan, hosts) = managed_region_plan(Some(host), &manifest, &spec);
+
+            assert_eq!(
+                plan.refusals(),
+                &["Refused to manage config.xml [settings]: the existing XML managed region is outside the document root. This region was left unchanged; other regions \
+                   in the same file and other artifacts may still be updated. Create or restore a well-formed XML host with its closing document-root element on its own \
+                   line so anvil can insert the managed region inside the root, then retry."
+                    .to_owned()]
+            );
+            assert_eq!(hosts.cached("config.xml").as_deref(), Some(host));
+        }
+    }
+
+    #[test]
+    fn existing_xml_region_may_touch_the_document_root_boundaries() {
+        let host = "<configuration>\n<!-- >>> anvil-managed: settings -->\n\
+                    <!-- <<< anvil-managed: settings -->\n</configuration>\n";
+        let spec = RegionSpec {
+            host: HostSelector::Path("config.xml".to_owned()),
+            id: RegionId::new("settings"),
+            body: String::new(),
+            syntax: CommentSyntax::Xml,
+        };
+        let mut manifest = Manifest::default();
+        manifest.set_region("config.xml", "settings", checksum_str(""));
+        let (plan, _) = managed_region_plan(Some(host), &manifest, &spec);
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(plan.items()[0].decision, Decision::InSync);
+    }
+
+    #[test]
+    fn xml_region_containment_includes_exact_root_boundaries() {
+        let root = crate::region::XmlRootBounds {
+            opening_end: 10,
+            closing_start: 20,
+            closing_line_start: Some(20),
+        };
+        assert!(region_is_inside_xml_root(10, 20, root));
+        assert!(region_is_inside_xml_root(11, 19, root));
+        assert!(!region_is_inside_xml_root(9, 20, root));
+        assert!(!region_is_inside_xml_root(10, 21, root));
+    }
+
+    #[test]
+    fn compact_xml_root_refuses_region_introduction() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("dirs.proj".to_owned()),
+            id: RegionId::new("projects"),
+            body: "  <Project Include=\"generated.proj\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let host = "<Project></Project>\n";
+        let (plan, hosts) = managed_region_plan(Some(host), &Manifest::default(), &spec);
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage dirs.proj [projects]: the XML host has no complete-line closing root element, so a safe insertion point cannot be established. \
+               This region was left unchanged; other regions in the same file and other artifacts may still be updated. Create or restore a well-formed XML host \
+               with its closing document-root element on its own line so anvil can insert the managed region inside the root, then retry."
+                .to_owned()]
+        );
+        assert_eq!(hosts.cached("dirs.proj").as_deref(), Some(host));
+    }
+
+    #[test]
+    fn missing_xml_host_refuses_region_introduction() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("dirs.proj".to_owned()),
+            id: RegionId::new("projects"),
+            body: "  <Project Include=\"generated.proj\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let (plan, hosts) = managed_region_plan(None, &Manifest::default(), &spec);
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage dirs.proj [projects]: the XML host does not exist, so its document root and a safe insertion point cannot be established. This region \
+               was left unchanged; other regions in the same file and other artifacts may still be updated. Create or restore a well-formed XML host with its closing \
+               document-root element on its own line so anvil can insert the managed region inside the root, then retry."
+                .to_owned()]
+        );
+        assert_eq!(hosts.cached("dirs.proj"), None);
+    }
+
+    #[test]
+    fn xml_insertion_ignores_project_close_text_inside_trailing_comment() {
+        let spec = RegionSpec {
+            host: HostSelector::Path("dirs.proj".to_owned()),
+            id: RegionId::new("projects"),
+            body: "  <Project Include=\"generated.proj\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let host = "<Project>\n</Project>\n<!--\n</Project>\n-->\n";
+        let (plan, _) = managed_region_plan(Some(host), &Manifest::default(), &spec);
+
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some(
+                "<Project>\n\n<!-- >>> anvil-managed: projects -->\n  <Project Include=\"generated.proj\" />\n<!-- <<< anvil-managed: projects -->\n\n</Project>\n<!--\n</Project>\n-->\n"
+            )
+        );
+    }
+
+    #[test]
+    fn xml_region_ids_that_match_toml_special_cases_still_insert_inside_root() {
+        for id in ["anvil-rust-lints", "anvil-delta"] {
+            assert_eq!(
+                region_placement(id, CommentSyntax::Xml, Some("<Project>\n</Project>\n")),
+                Ok(RegionPlacement::At("<Project>\n".len()))
+            );
+        }
+        let spec = RegionSpec {
+            host: HostSelector::Path("dirs.proj".to_owned()),
+            id: RegionId::new("anvil-rust-lints"),
+            body: "  <Project Include=\"generated.proj\" />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let (plan, _) = managed_region_plan(Some("<Project>\n</Project>\n"), &Manifest::default(), &spec);
+        let spliced = plan.items()[0].spliced_host.as_deref().unwrap();
+        assert!(spliced.find("anvil-managed").unwrap() < spliced.find("</Project>").unwrap());
+
+        let delta_spec = RegionSpec {
+            host: HostSelector::Path("config.xml".to_owned()),
+            id: RegionId::new(DELTA_REGION_ID),
+            body: "  <generated />\n".to_owned(),
+            syntax: CommentSyntax::Xml,
+        };
+        let (plan, _) = managed_region_plan(Some("<root>\n</root>\n"), &Manifest::default(), &delta_spec);
+        assert!(plan.refusals().is_empty(), "{:?}", plan.refusals());
+        assert!(plan.items()[0].spliced_host.as_deref().unwrap().contains("<generated />"));
     }
 
     /// A region that has lost one of its sentinels still holds a body anvil
@@ -1830,10 +8267,23 @@ mod tests {
     #[test]
     fn unpaired_markers_are_refused_rather_than_unmanaged() {
         use crate::catalog::{CliMeta, RegionId};
-        for syntax in [CommentSyntax::Hash, CommentSyntax::SlashSlash] {
-            let prefix = if syntax == CommentSyntax::Hash { "#" } else { "//" };
-            let open = format!("{prefix} >>> anvil-managed: repair\r\n");
-            let close = format!("{prefix} <<< anvil-managed: repair\r\n");
+        for (syntax, open, close) in [
+            (
+                CommentSyntax::Hash,
+                "# >>> anvil-managed: repair\r\n",
+                "# <<< anvil-managed: repair\r\n",
+            ),
+            (
+                CommentSyntax::SlashSlash,
+                "// >>> anvil-managed: repair\r\n",
+                "// <<< anvil-managed: repair\r\n",
+            ),
+            (
+                CommentSyntax::Xml,
+                "<!-- >>> anvil-managed: repair -->\r\n",
+                "<!-- <<< anvil-managed: repair -->\r\n",
+            ),
+        ] {
             let catalog = Catalog::builder(CliMeta::new("anvil"))
                 .with_artifact(Artifact::region(RegionSpec {
                     host: HostSelector::Path("host.txt".to_owned()),
@@ -1887,6 +8337,225 @@ mod tests {
                 assert_eq!(fs::read_to_string(&path).unwrap(), input);
             }
         }
+    }
+
+    #[test]
+    fn retired_xml_region_is_removed_with_surrounding_content_preserved() {
+        let host = "<Project>\n<!-- >>> anvil-managed: projects -->\n  <Project Include=\"generated.proj\" />\n<!-- <<< anvil-managed: projects -->\n  <Target Name=\"User\" />\n</Project>\n";
+        let mut previous = Manifest::default();
+        previous.set_region("dirs.proj", "projects", checksum_str("  <Project Include=\"generated.proj\" />\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("dirs.proj", host.to_owned());
+        hosts.newlines.insert("dirs.proj".to_owned(), crate::region::text_newline(host));
+        let mut plan = Plan::default();
+        plan_removals(
+            Path::new("in-memory-managed-region-tests"),
+            &previous,
+            &mut plan,
+            &mut hosts,
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert_eq!(plan.refusals().len(), 0);
+        assert_eq!(plan.items()[0].decision, Decision::Remove);
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some("<Project>\n  <Target Name=\"User\" />\n</Project>\n")
+        );
+    }
+
+    #[test]
+    fn retirement_uses_recorded_checksum_to_disambiguate_marker_syntax() {
+        let host = "# >>> anvil-managed: retired\nhash body\n# <<< anvil-managed: retired\n\
+                    // >>> anvil-managed: retired\nslash body\n// <<< anvil-managed: retired\n";
+        let mut previous = Manifest::default();
+        previous.set_region("host.txt", "retired", checksum_str("slash body\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("host.txt", host.to_owned());
+        hosts.newlines.insert("host.txt".to_owned(), crate::region::text_newline(host));
+        let mut plan = Plan::default();
+
+        plan_removals(
+            Path::new("in-memory-managed-region-tests"),
+            &previous,
+            &mut plan,
+            &mut hosts,
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert_eq!(plan.items()[0].decision, Decision::Remove);
+        assert_eq!(
+            plan.items()[0].spliced_host.as_deref(),
+            Some("# >>> anvil-managed: retired\nhash body\n# <<< anvil-managed: retired\n")
+        );
+    }
+
+    #[test]
+    fn retirement_refuses_complete_and_malformed_evidence_in_different_syntaxes() {
+        for malformed in [
+            "// >>> anvil-managed: retired\n// >>> anvil-managed: retired\nowned body\n// <<< anvil-managed: retired\n",
+            "// >>> anvil-managed: retired\nowned body\n",
+        ] {
+            let host = format!("# >>> anvil-managed: retired\n# <<< anvil-managed: retired\n{malformed}");
+            let mut hosts = memory_hosts();
+            hosts.set("host.txt", host);
+
+            assert_eq!(
+                recorded_region_syntax(
+                    Path::new("in-memory-managed-region-tests"),
+                    &mut hosts,
+                    "host.txt",
+                    "retired",
+                    &checksum_str("owned body\n"),
+                )
+                .unwrap_err()
+                .to_string(),
+                "managed region 'retired' in 'host.txt' has ambiguous marker lines in multiple comment syntaxes"
+            );
+        }
+    }
+
+    #[test]
+    fn ambiguous_retirement_refuses_only_that_region_and_plans_unrelated_artifacts() {
+        let host = "# >>> anvil-managed: retired\nsame body\n# <<< anvil-managed: retired\n\
+                    // >>> anvil-managed: retired\nsame body\n// <<< anvil-managed: retired\n";
+        let mut previous = Manifest::default();
+        previous.set_region("host.txt", "retired", checksum_str("same body\n"));
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(Artifact::region(campaign_region("other.txt", "unrelated", "generated\n")))
+            .build()
+            .unwrap();
+        let mut hosts = memory_hosts();
+        hosts.set("host.txt", host.to_owned());
+        hosts.set("other.txt", String::new());
+
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-managed-region-tests"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &previous,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+
+        assert_eq!(plan.refusals().len(), 1);
+        assert_eq!(
+            plan.refusals()[0],
+            "Refused to manage host.txt [retired]: managed region 'retired' in 'host.txt' has multiple marker syntaxes whose bodies match the recorded checksum. \
+             This region was left unchanged; other regions in the same file and other artifacts may still be updated. Identify the marker pair whose body matches \
+             the recorded generated content and remove only competing marker lines while preserving their bodies. If XML tokenization failed, repair the \
+             repository-owned XML first so anvil can inspect the complete host, then retry."
+        );
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "other.txt".to_owned(),
+                    id: "unrelated".to_owned(),
+                }
+                && item.decision == Decision::Write
+        }));
+        let recorded = checksum_str("same body\n");
+        assert_eq!(
+            plan.projected_manifest(&previous).region_checksum("host.txt", "retired"),
+            Some(recorded.as_str())
+        );
+    }
+
+    #[test]
+    fn retirement_refuses_multiple_checksum_matching_syntaxes() {
+        let host = "# >>> anvil-managed: retired\nsame body\n# <<< anvil-managed: retired\n\
+                    // >>> anvil-managed: retired\nsame body\n// <<< anvil-managed: retired\n";
+        let mut hosts = memory_hosts();
+        hosts.set("host.txt", host.to_owned());
+
+        assert_eq!(
+            recorded_region_syntax(
+                Path::new("in-memory-managed-region-tests"),
+                &mut hosts,
+                "host.txt",
+                "retired",
+                &checksum_str("same body\n"),
+            )
+            .unwrap_err()
+            .to_string(),
+            "managed region 'retired' in 'host.txt' has multiple marker syntaxes whose bodies match the recorded checksum"
+        );
+    }
+
+    #[test]
+    fn retirement_refuses_when_xml_tokenization_hides_marker_lines() {
+        let host = "<root>\n<broken attr=>\n<!-- >>> anvil-managed: settings -->\n  <generated />\n<!-- <<< anvil-managed: settings -->\n</root>\n";
+        let mut hosts = memory_hosts();
+        hosts.set("config.xml", host.to_owned());
+
+        assert_eq!(
+            recorded_region_syntax(
+                Path::new("in-memory-managed-region-tests"),
+                &mut hosts,
+                "config.xml",
+                "settings",
+                &checksum_str("  <generated />\n"),
+            )
+            .unwrap_err()
+            .to_string(),
+            "managed region 'settings' in 'config.xml' has XML marker-shaped lines after an XML tokenization failure, so absence cannot be proven"
+        );
+        assert_eq!(hosts.cached("config.xml").as_deref(), Some(host));
+    }
+
+    #[test]
+    fn retirement_inference_refusal_explains_malformed_xml_recovery() {
+        let host = "<root>\n<broken attr=>\n<!-- >>> anvil-managed: settings -->\n  <generated />\n<!-- <<< anvil-managed: settings -->\n</root>\n";
+        let mut previous = Manifest::default();
+        previous.set_region("config.xml", "settings", checksum_str("  <generated />\n"));
+        let mut hosts = memory_hosts();
+        hosts.set("config.xml", host.to_owned());
+        let mut plan = Plan::default();
+
+        plan_removals(
+            Path::new("in-memory-managed-region-tests"),
+            &previous,
+            &mut plan,
+            &mut hosts,
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.refusals(),
+            &["Refused to manage config.xml [settings]: managed region 'settings' in 'config.xml' has XML marker-shaped lines after an XML tokenization failure, so \
+               absence cannot be proven. This region was left unchanged; other regions in the same file and other artifacts may still be updated. Identify the marker \
+               pair whose body matches the recorded generated content and remove only competing marker lines while preserving their bodies. If XML tokenization failed, \
+               repair the repository-owned XML first so anvil can inspect the complete host, then retry."
+                .to_owned()]
+        );
+    }
+
+    #[test]
+    fn retirement_ignores_xml_marker_shaped_text_inside_toml_strings() {
+        let host = "# >>> anvil-managed: settings\nowned = true\n# <<< anvil-managed: settings\n\
+                    text = '''\n<!-- >>> anvil-managed: settings -->\nuser text\n<!-- <<< anvil-managed: settings -->\n'''\n";
+        let mut hosts = memory_hosts();
+        hosts.set("config.toml", host.to_owned());
+
+        assert_eq!(
+            recorded_region_syntax(
+                Path::new("in-memory-managed-region-tests"),
+                &mut hosts,
+                "config.toml",
+                "settings",
+                &checksum_str("owned = true\n"),
+            )
+            .unwrap(),
+            CommentSyntax::Hash
+        );
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem")]
@@ -1947,103 +8616,9 @@ mod tests {
                 upsert_region(&current, "old", recovery, CommentSyntax::Hash).unwrap()
             };
             write(&path, &reconciled);
-            assert!(run_update(&next, &local_only(), tmp.path()).unwrap().plan.refusals().is_empty());
+            assert_eq!(run_update(&next, &local_only(), tmp.path()).unwrap().plan.refusals().len(), 0);
             assert!(!Manifest::load(tmp.path()).unwrap().regions.keys().any(|key| key.id == "old"));
             assert!(!run_update(&next, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn shipped_spellcheck_split_migrates_and_adopts_matching_root_settings() {
-        let header = "# Copyright (c) Microsoft Corporation.\n# Licensed under the MIT License.\n";
-        let body = [
-            include_str!("../templates/regions/spellcheck.toml"),
-            include_str!("../templates/regions/spellcheck-hunspell.toml"),
-            include_str!("../templates/regions/spellcheck-quirks.toml"),
-        ]
-        .join("\n");
-        for (managed, newline) in [(true, "\n"), (true, "\r\n"), (false, "\n")] {
-            let tmp = empty_workspace();
-            if managed {
-                let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", &body);
-                run_update(&old, &local_only(), tmp.path()).unwrap();
-            } else {
-                write(&tmp.path().join("spellcheck.toml"), &body);
-            }
-            let path = tmp.path().join("spellcheck.toml");
-            let input = format!(
-                "{header}{}\n# repository quirks\nallow_dashes = true\n",
-                fs::read_to_string(&path).unwrap()
-            )
-            .replace("\r\n", "\n")
-            .replace('\n', newline);
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["Hunspell"]["quirks"]["allow_dashes"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-            assert!(outcome.plan.refusals().is_empty(), "{:?}", outcome.plan.refusals());
-            let output = fs::read_to_string(tmp.path().join("spellcheck.toml")).unwrap();
-            assert!(output.starts_with(&header.replace('\n', newline)), "{output}");
-            assert_eq!(output.matches("Copyright (c) Microsoft Corporation.").count(), 1);
-            assert!(find_region(&output, "anvil-spellcheck", CommentSyntax::Hash).unwrap().is_none());
-            let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(parsed["dev_comments"].as_bool(), Some(false));
-            assert_eq!(parsed["skip_readme"].as_bool(), Some(false));
-            assert!(parsed["Hunspell"]["quirks"].is_table());
-            assert_eq!(
-                parsed["Hunspell"]["quirks"].get("allow_dashes").and_then(toml_edit::Item::as_bool),
-                before["Hunspell"]["quirks"]["allow_dashes"].as_bool()
-            );
-            assert!(!parsed.contains_key("allow_dashes"));
-            assert!(output.contains("# repository quirks"));
-            if newline == "\r\n" {
-                assert!(!output.replace("\r\n", "").contains('\n'));
-            }
-            assert!(!run_update(&catalog, &local_only(), tmp.path()).unwrap().plan.has_changes());
-        }
-    }
-
-    #[cfg_attr(miri, ignore = "uses filesystem")]
-    #[test]
-    fn empty_spellcheck_retirement_preserves_conflicting_user_root_settings() {
-        for body in ["", " \t\n"] {
-            let tmp = empty_workspace();
-            let path = tmp.path().join("spellcheck.toml");
-            let old = one_region_catalog("spellcheck.toml", "anvil-spellcheck", "[Hunspell.quirks]\n");
-            run_update(&old, &local_only(), tmp.path()).unwrap();
-            let input = format!(
-                "{}dev_comments = true\n",
-                upsert_region("", "anvil-spellcheck", body, CommentSyntax::Hash).unwrap()
-            );
-            write(&path, &input);
-            let before = input.parse::<toml_edit::DocumentMut>().unwrap();
-            assert_eq!(before["dev_comments"].as_bool(), Some(true));
-            let catalog = Catalog::anvil();
-            for pass in 0..2 {
-                let outcome = run_update(&catalog, &local_only(), tmp.path()).unwrap();
-                assert_eq!(outcome.plan.refusals().len(), 1);
-                assert!(outcome.plan.refusals()[0].contains("anvil-spellcheck-root"));
-                if pass == 1 {
-                    assert!(!outcome.plan.has_changes());
-                }
-                let output = fs::read_to_string(&path).unwrap();
-                let parsed = output.parse::<toml_edit::DocumentMut>().unwrap();
-                assert_eq!(
-                    parsed.get("dev_comments").and_then(toml_edit::Item::as_bool),
-                    before["dev_comments"].as_bool()
-                );
-                assert!(parsed["Hunspell"].get("dev_comments").is_none());
-                assert!(parsed["Hunspell"]["quirks"].get("dev_comments").is_none());
-                assert!(
-                    !Manifest::load(tmp.path())
-                        .unwrap()
-                        .regions
-                        .keys()
-                        .any(|key| key.id == "anvil-spellcheck")
-                );
-            }
         }
     }
 
@@ -2087,12 +8662,652 @@ mod tests {
         }
     }
 
+    fn empty_catalog() -> Catalog {
+        Catalog::builder(test_cli()).build().unwrap()
+    }
+
+    #[test]
+    fn survivor_live_syntax_refusals_never_publish_a_retirement_marker_repair() {
+        let mut live = campaign_region("host.txt", "live", "new\n");
+        live.syntax = CommentSyntax::SlashSlash;
+        let catalog = Catalog::builder(test_cli()).with_artifact(Artifact::region(live)).build().unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("host.txt", "live", checksum_str("body\n"));
+        let mut hosts = memory_hosts();
+        hosts.set(
+            "host.txt",
+            "# >>> anvil-managed: live\n# >>> anvil-managed: live\nbody\n# <<< anvil-managed: live\n".to_owned(),
+        );
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-live-syntax"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        assert_eq!(plan.refusals().len(), 1);
+        assert!(plan.items().iter().all(|item| item.spliced_host.is_none()));
+        assert!(plan.items().iter().all(|item| item.decision != Decision::Write));
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain publication ordering across hosts; focused retirement, refusal and planning tests remain interpreted"
+    )]
+    fn survivor_retirement_repairs_precede_live_writes_even_after_an_unrelated_refusal() {
+        let catalog = Catalog::builder(test_cli())
+            .with_artifact(Artifact::region(campaign_region("z.txt", "live", "new\n")))
+            .build()
+            .unwrap();
+        let mut manifest = Manifest::default();
+        manifest.set_region("a.txt", "retired", checksum_str("same\n"));
+        manifest.set_region("z.txt", "retired", checksum_str("body\n"));
+        let mut hosts = memory_hosts();
+        hosts.set(
+            "a.txt",
+            "# >>> anvil-managed: retired\nsame\n# <<< anvil-managed: retired\n\
+                    // >>> anvil-managed: retired\nsame\n// <<< anvil-managed: retired\n"
+                .to_owned(),
+        );
+        hosts.set(
+            "z.txt",
+            "# >>> anvil-managed: retired\n# >>> anvil-managed: retired\nbody\n# <<< anvil-managed: retired\n".to_owned(),
+        );
+        let plan = build_plan_with_hosts(
+            Path::new("in-memory-retirement-order"),
+            &Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table: false,
+            },
+            &manifest,
+            &[],
+            &catalog,
+            &mut hosts,
+        )
+        .unwrap();
+        let first_write = plan
+            .items()
+            .iter()
+            .find(|item| item.decision == Decision::Write && matches!(&item.target, Target::Region { host, .. } if host == "z.txt"))
+            .unwrap();
+        assert_eq!(
+            first_write.spliced_host.as_deref(),
+            Some("# >>> anvil-managed: retired\nbody\n# <<< anvil-managed: retired\n")
+        );
+    }
+
+    fn campaign_region(host: &str, id: &'static str, body: &str) -> RegionSpec {
+        RegionSpec {
+            host: HostSelector::Path(host.into()),
+            id: RegionId::new(id),
+            body: body.into(),
+            syntax: CommentSyntax::Hash,
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn planning_propagates_every_case_resolution_failure_boundary() {
+        let tmp = empty_workspace();
+        fs::write(tmp.path().join("blocked"), "").expect("blocking path exists");
+        let workspace = workspace::load_workspace(tmp.path()).expect("fixture workspace loads");
+        for artifact in [
+            Artifact::owned_file("blocked/file", "body"),
+            Artifact::region(campaign_region("blocked/host", "region", "body")),
+        ] {
+            let catalog = Catalog::builder(CliMeta::new("anvil"))
+                .with_artifact(artifact)
+                .build()
+                .expect("fixture catalog is valid");
+            build_plan(tmp.path(), &workspace, &Manifest::default(), &[], &catalog)
+                .expect_err("owned and live region resolution errors propagate through planning");
+        }
+        let mut manifest = Manifest::default();
+        manifest.set_region("blocked/host", "retired", "checksum");
+        build_plan(tmp.path(), &workspace, &manifest, &[], &empty_catalog()).expect_err("retired marker resolution errors propagate");
+        for regions in [false, true] {
+            let mut manifest = Manifest::default();
+            if regions {
+                manifest.set_region("blocked/host", "retired", "checksum");
+            } else {
+                manifest.files.insert("blocked/file".into(), "checksum".into());
+                build_plan(tmp.path(), &workspace, &manifest, &[], &empty_catalog())
+                    .expect_err("the full plan propagates removal failures");
+            }
+            plan_removals(
+                tmp.path(),
+                &manifest,
+                &mut Plan::default(),
+                &mut HostTextCache::default(),
+                &ComposedHosts::default(),
+            )
+            .expect_err("retired file/region resolution errors propagate");
+        }
+        push_region_at(
+            tmp.path(),
+            &Manifest::default(),
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            &mut ComposedHosts::default(),
+            "blocked/host",
+            &campaign_region("blocked/host", "region", "body"),
+        )
+        .expect_err("single-host region resolution errors propagate");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn live_region_discovery_continues_after_owned_file_artifacts() {
+        let tmp = empty_workspace();
+        let workspace = workspace::load_workspace(tmp.path()).expect("fixture workspace loads");
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(Artifact::owned_file("owned", "body"))
+            .with_artifact(Artifact::region(campaign_region("host", "region", "body")))
+            .build()
+            .expect("fixture catalog is valid");
+        assert_eq!(
+            live_region_keys(tmp.path(), &workspace, &catalog, &HostTextCache::default()).expect("region discovery succeeds"),
+            BTreeSet::from([("host".to_owned(), "region".to_owned())])
+        );
+    }
+
+    #[test]
+    fn manifest_comparison_preserves_read_errors_absence_and_line_ending_equivalence() {
+        let error = manifest_matches(Err(ohno::app_err!("lock read unavailable")), "expected").expect_err("lock read errors propagate");
+        assert!(error.to_string().contains("lock read unavailable"), "{error}");
+        assert!(!manifest_matches(Ok(None), "").expect("absent lock is not current"));
+        assert!(manifest_matches(Ok(Some("same\r\n".into())), "same\n").expect("line endings are normalized"));
+        assert!(!manifest_matches(Ok(Some("other\n".into())), "same\n").expect("different locks are not current"));
+    }
+
+    #[test]
+    fn emptied_owned_regions_remain_retiring_after_the_checksum_changes() {
+        let text = "# >>> anvil-managed: retired\n \t\n# <<< anvil-managed: retired\n";
+        let mut previous = Manifest::default();
+        previous.set_region("host", "retired", "original-render-checksum");
+        let retiring = ComposedHosts::default().retiring_regions(&previous, "host", text, CommentSyntax::Hash);
+        assert_eq!(retiring, BTreeSet::from(["retired".to_owned()]));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn retirement_skips_refused_hosts_but_composes_all_later_removals_in_cache() {
+        let tmp = empty_workspace();
+        let body = "old\n";
+        let text =
+            "# >>> anvil-managed: first\nold\n# <<< anvil-managed: first\n# >>> anvil-managed: second\nold\n# <<< anvil-managed: second\n";
+        write(&tmp.path().join("later"), text);
+        write(&tmp.path().join("blocked"), text);
+        let mut previous = Manifest::default();
+        previous.set_region("blocked", "first", checksum_str(body));
+        previous.set_region("later", "first", checksum_str(body));
+        previous.set_region("later", "second", checksum_str(body));
+        let mut composed = ComposedHosts::default();
+        composed
+            .states
+            .insert("blocked".into(), ComposedHostState::Unsafe("refused".into()));
+        let mut plan = Plan::default();
+        let mut hosts = HostTextCache::default();
+        plan_removals(tmp.path(), &previous, &mut plan, &mut hosts, &composed).expect("nonrefused regions retire");
+        assert_eq!(plan.items().len(), 2);
+        assert!(plan.items().iter().all(|item| item.decision == Decision::Remove));
+        let remaining = hosts.cached("later").expect("removal caches the resulting host");
+        assert!(!remaining.contains("anvil-managed"));
+        assert!(!remaining.contains("old"));
+        assert!(!hosts.texts.contains_key("blocked"));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn edited_legacy_lints_emit_one_refusal_for_all_replacement_regions() {
+        let tmp = empty_workspace();
+        let manifest_path = tmp.path().join("Cargo.toml");
+        let mut text = fs::read_to_string(&manifest_path).expect("workspace manifest exists");
+        text.push_str("# >>> anvil-managed: anvil-workspace-lints\n[workspace.lints]\nrust.changed = 'warn'\n# <<< anvil-managed: anvil-workspace-lints\n");
+        write(&manifest_path, &text);
+        let mut manifest = Manifest::default();
+        manifest.set_region("Cargo.toml", "anvil-workspace-lints", "not-the-current-checksum");
+        manifest.save(tmp.path()).expect("legacy ownership is recorded");
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(Artifact::region(campaign_region(
+                "Cargo.toml",
+                "anvil-workspace-rust-lints",
+                "[workspace.lints.rust]\nchanged='warn'\n",
+            )))
+            .with_artifact(Artifact::region(campaign_region(
+                "Cargo.toml",
+                "anvil-workspace-clippy-lints",
+                "[workspace.lints.clippy]\nother='warn'\n",
+            )))
+            .build()
+            .expect("replacement catalog is valid");
+        let result = run_update(
+            &catalog,
+            &Cli {
+                dry_run: true,
+                ..local_only()
+            },
+            tmp.path(),
+        )
+        .expect("edited legacy contents are a refusal, not a run error");
+        assert_eq!(result.plan.refusals().len(), 1);
+        assert_eq!(fs::read_to_string(&manifest_path).expect("host remains readable"), text);
+    }
+
+    // Command-boundary and error-propagation contracts.
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn run_update_propagates_manifest_load_failures() {
+        let tmp = empty_workspace();
+        write(&Manifest::path_for(tmp.path()), "not valid manifest TOML");
+
+        let err = run_update(&empty_catalog(), &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("failed to parse manifest"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn run_update_propagates_workspace_load_failures() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp.path().join("Cargo.toml"), "[workspace]\nresolver = \"2\"\nmembers = 7\n");
+
+        let err = run_update(&empty_catalog(), &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("members"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn run_update_propagates_file_application_failures() {
+        let tmp = empty_workspace();
+        let catalog = Catalog::builder(crate::catalog::CliMeta::new("anvil"))
+            .with_artifact(Artifact::owned_file("generated.txt", "generated\n"))
+            .build()
+            .unwrap();
+        fs::create_dir(tmp.path().join("generated.txt.anvil-tmp")).unwrap();
+
+        let err = run_update(&catalog, &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("failed to clear"), "{err}");
+        assert!(!tmp.path().join("generated.txt").exists());
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn run_update_propagates_manifest_save_failures() {
+        let tmp = empty_workspace();
+        fs::create_dir(tmp.path().join(".anvil")).unwrap();
+        fs::create_dir(Manifest::path_for(tmp.path()).with_extension("toml.tmp")).unwrap();
+
+        let err = run_update(&empty_catalog(), &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("failed to clear"), "{err}");
+        assert!(!Manifest::path_for(tmp.path()).exists());
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn build_plan_propagates_retired_marker_read_failures() {
+        let tmp = empty_workspace();
+        let mut manifest = Manifest::default();
+        manifest.set_region("host.txt", "retired", "sha256:body");
+        manifest.save(tmp.path()).unwrap();
+        fs::create_dir(tmp.path().join("host.txt")).unwrap();
+
+        let err = run_update(&empty_catalog(), &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("host.txt"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn live_non_hash_regions_are_not_pre_repaired_as_hash_regions() {
+        let tmp = empty_workspace();
+        let host = concat!(
+            "# >>> anvil-managed: live\n",
+            "# >>> anvil-managed: live\n",
+            "hash body\n",
+            "# <<< anvil-managed: live\n",
+            "// >>> anvil-managed: live\n",
+            "slash body\n",
+            "// <<< anvil-managed: live\n",
+        );
+        write(&tmp.path().join("host.txt"), host);
+        let mut manifest = Manifest::default();
+        manifest.set_region("host.txt", "live", checksum_str("slash body\n"));
+        manifest.save(tmp.path()).unwrap();
+        let catalog = Catalog::builder(CliMeta::new("anvil"))
+            .with_artifact(Artifact::region(RegionSpec {
+                host: HostSelector::Path("host.txt".to_owned()),
+                id: RegionId::new("live"),
+                body: "slash body\n".to_owned(),
+                syntax: CommentSyntax::SlashSlash,
+            }))
+            .build()
+            .unwrap();
+        let args = Cli {
+            dry_run: true,
+            ..local_only()
+        };
+
+        let outcome = run_update(&catalog, &args, tmp.path()).unwrap();
+        let host_items: Vec<_> = outcome
+            .plan
+            .items()
+            .iter()
+            .filter(|item| {
+                item.target
+                    == Target::Region {
+                        host: "host.txt".to_owned(),
+                        id: "live".to_owned(),
+                    }
+            })
+            .collect();
+
+        assert_eq!(host_items.len(), 1, "the live region must not receive a hash-marker repair");
+        assert_eq!(host_items[0].decision, Decision::InSync);
+        assert_eq!(fs::read_to_string(tmp.path().join("host.txt")).unwrap(), host);
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn build_plan_propagates_owned_file_read_failures() {
+        let tmp = empty_workspace();
+        fs::create_dir(tmp.path().join("generated.txt")).unwrap();
+        let catalog = Catalog::builder(crate::catalog::CliMeta::new("anvil"))
+            .with_artifact(Artifact::owned_file("generated.txt", "generated\n"))
+            .build()
+            .unwrap();
+
+        let err = run_update(&catalog, &local_only(), tmp.path()).unwrap_err();
+
+        assert!(err.to_string().contains("generated.txt"), "{err}");
+    }
+
+    // Host-cache and composed-host preparation contracts.
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn host_text_cache_records_missing_hosts_and_their_default_newline() {
+        let tmp = TempDir::new().unwrap();
+        let mut hosts = HostTextCache::default();
+
+        assert_eq!(hosts.get_or_read(tmp.path(), "missing.txt").unwrap(), None);
+        assert_eq!(hosts.newlines.get("missing.txt"), Some(&"\n"));
+        assert_eq!(hosts.texts.get("missing.txt"), Some(&None));
+
+        fs::create_dir(tmp.path().join("missing.txt")).unwrap();
+        assert_eq!(
+            hosts.get_or_read(tmp.path(), "missing.txt").unwrap(),
+            None,
+            "the cached absence must prevent a second disk read"
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn host_text_cache_propagates_initial_read_failures() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("host.txt")).unwrap();
+
+        let err = HostTextCache::default().get_or_read(tmp.path(), "host.txt").unwrap_err();
+
+        assert!(err.to_string().contains("host.txt"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn push_region_propagates_marker_repair_failures() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("host.txt")).unwrap();
+        let spec = RegionSpec {
+            host: HostSelector::Path("host.txt".to_owned()),
+            id: crate::catalog::RegionId::new("test"),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+
+        let err = push_region_at(
+            tmp.path(),
+            &Manifest::default(),
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            &mut ComposedHosts::default(),
+            "host.txt",
+            &spec,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("host.txt"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn composed_host_preparation_propagates_marker_repair_failures() {
+        let tmp = TempDir::new().unwrap();
+        let declared = crate::anvil::artifacts::container::composed_host();
+        fs::create_dir_all(tmp.path().join(declared.path)).unwrap();
+        let spec = RegionSpec {
+            host: HostSelector::Path(declared.path.to_owned()),
+            id: crate::catalog::RegionId::new(declared.order[0]),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+
+        let err = settle_composed_host(
+            tmp.path(),
+            &Manifest::default(),
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            &mut ComposedHosts::default(),
+            declared.path,
+            &spec,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains(declared.path), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn composed_host_preparation_propagates_the_final_host_read_failure() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("host.txt")).unwrap();
+        let declared = ComposedHost {
+            path: "host.txt",
+            scaffold: "",
+            order: &[],
+        };
+
+        let result = prepare_composed_host(
+            tmp.path(),
+            &Manifest::default(),
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            declared,
+            "host.txt",
+        );
+        let Err(err) = result else {
+            panic!("a directory cannot be read as composed-host text");
+        };
+
+        assert!(err.to_string().contains("host.txt"), "{err}");
+    }
+
+    #[test]
+    fn an_unsafe_composed_host_is_reported_only_once() {
+        let declared = crate::anvil::artifacts::container::composed_host();
+        let spec = RegionSpec {
+            host: HostSelector::Path(declared.path.to_owned()),
+            id: crate::catalog::RegionId::new(declared.order[0]),
+            body: "generated\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let mut plan = Plan::default();
+        let mut hosts = HostTextCache::default();
+        let mut composed = ComposedHosts::default();
+        composed
+            .states
+            .insert(declared.path.to_owned(), ComposedHostState::Unsafe("broken order".to_owned()));
+
+        assert!(
+            !settle_composed_host(
+                Path::new("."),
+                &Manifest::default(),
+                &mut plan,
+                &mut hosts,
+                &mut composed,
+                declared.path,
+                &spec,
+            )
+            .unwrap()
+        );
+        assert!(
+            !settle_composed_host(
+                Path::new("."),
+                &Manifest::default(),
+                &mut plan,
+                &mut hosts,
+                &mut composed,
+                declared.path,
+                &spec,
+            )
+            .unwrap()
+        );
+        assert_eq!(plan.refusals().len(), 1);
+        assert!(composed.reported.contains(declared.path));
+    }
+
+    #[test]
+    fn malformed_marker_refusals_distinguish_live_and_retired_regions() {
+        let text = "# >>> anvil-managed: test\ngenerated\n";
+
+        for (retiring, expected, rejected) in [
+            (
+                false,
+                "this region's marker lines do not form a matching pair",
+                "this retired managed region",
+            ),
+            (
+                true,
+                "this retired managed region has marker lines that do not form a matching pair",
+                "this region's marker lines",
+            ),
+        ] {
+            let mut plan = Plan::default();
+            let mut hosts = memory_hosts();
+            hosts.set("host.txt", text.to_owned());
+            assert!(
+                !repair_or_refuse(
+                    Path::new("workspace"),
+                    &mut plan,
+                    &mut hosts,
+                    "host.txt",
+                    "test",
+                    CommentSyntax::Hash,
+                    retiring,
+                )
+                .unwrap()
+            );
+            let refusal = &plan.refusals()[0];
+            assert!(refusal.contains(expected), "{refusal}");
+            assert!(!refusal.contains(rejected), "{refusal}");
+        }
+    }
+
+    #[test]
+    fn planning_a_live_region_reports_live_marker_refusal() {
+        let text = "# >>> anvil-managed: test\ngenerated\n";
+        let mut hosts = memory_hosts();
+        hosts.set("host.txt", text.to_owned());
+        let spec = RegionSpec {
+            host: HostSelector::Path("host.txt".to_owned()),
+            id: crate::catalog::RegionId::new("test"),
+            body: "replacement\n".to_owned(),
+            syntax: CommentSyntax::Hash,
+        };
+        let mut plan = Plan::default();
+
+        push_region_at(
+            Path::new("workspace"),
+            &Manifest::default(),
+            &mut plan,
+            &mut hosts,
+            &mut ComposedHosts::default(),
+            "host.txt",
+            &spec,
+        )
+        .unwrap();
+
+        assert_eq!(plan.refusals().len(), 1);
+        let refusal = &plan.refusals()[0];
+        assert!(
+            refusal.contains("this region's marker lines do not form a matching pair"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("retired managed region"), "{refusal}");
+        assert_eq!(hosts.cached("host.txt").as_deref(), Some(text));
+    }
+
+    // Lock ownership, workspace lookup, and process-exit contracts.
+
     fn seed_lock_owner(root: &Path, tool: &str) {
         let m = Manifest {
             tool: Some(tool.to_owned()),
             ..Manifest::default()
         };
         m.save(root).unwrap();
+    }
+
+    #[cfg_attr(miri, ignore = "canonicalizes a missing workspace; miri isolation forbids it")]
+    #[test]
+    fn workspace_lookup_failure_is_returned_instead_of_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-workspace");
+        let err = run_update(&Catalog::anvil(), &local_only(), &missing).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("cannot canonicalize start path"), "{message}");
+        assert!(message.contains(&missing.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn run_propagates_current_directory_failures() {
+        let error = std::io::Error::new(std::io::ErrorKind::NotFound, "working directory disappeared");
+        let err = run_with_current_dir(&Catalog::anvil(), &local_only(), Err(error)).unwrap_err();
+        assert!(err.to_string().contains("working directory disappeared"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn run_returns_the_observable_process_exit_code() {
+        let changed = empty_workspace();
+        let mut dry_run = local_only();
+        dry_run.dry_run = true;
+        assert_eq!(
+            run_with_current_dir(&Catalog::anvil(), &dry_run, Ok(changed.path().to_owned())).unwrap(),
+            1
+        );
+        assert!(!Manifest::path_for(changed.path()).exists());
+
+        let clean = empty_workspace();
+        assert_eq!(
+            run_with_current_dir(&Catalog::anvil(), &local_only(), Ok(clean.path().to_owned())).unwrap(),
+            0
+        );
+        assert_eq!(
+            run_with_current_dir(&Catalog::anvil(), &dry_run, Ok(clean.path().to_owned())).unwrap(),
+            0
+        );
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -2113,7 +9328,7 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("managed by 'forge2'"), "got: {msg}");
         assert!(msg.contains("--force"), "refusal should suggest --force; got: {msg}");
-        assert!(!tmp.path().join("justfiles/anvil/tools.just").exists(), "guard must write nothing");
+        assert!(!tmp.path().join(".anvil/anvil.just").exists(), "guard must write nothing");
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -2167,7 +9382,7 @@ mod tests {
         let catalog = Catalog::anvil();
         let outcome = run_update(&catalog, &args, tmp.path()).unwrap();
         assert!(outcome.applied, "force should proceed as a normal update");
-        assert!(tmp.path().join("justfiles/anvil/tools.just").is_file());
+        assert!(tmp.path().join(".anvil/anvil.just").is_file());
         let saved = Manifest::load(tmp.path()).unwrap();
         assert_eq!(saved.tool.as_deref(), Some("anvil"), "force rewrites the lock owner");
         assert_eq!(saved.catalog_checksum, Some(catalog.checksum()));
@@ -2335,7 +9550,7 @@ mod tests {
         assert_eq!(Manifest::load(tmp.path()).unwrap().regions[&key], manifest.regions[&key]);
         fs::write(&path, host).unwrap();
         let reconciled = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
-        assert!(reconciled.plan.refusals().is_empty());
+        assert_eq!(reconciled.plan.refusals().len(), 0);
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -2352,16 +9567,17 @@ mod tests {
         assert!(outcome.applied);
         assert_eq!(outcome.backends, vec![Backend::GitHub]);
         for expected in [
-            ".github/actions/anvil-setup/action.yml",
-            ".github/actions/anvil-setup/just-problem-matcher.json",
-            ".github/actions/anvil-run-group/action.yml",
-            ".github/actions/anvil-report-status/action.yml",
-            ".github/actions/anvil-impact/action.yml",
+            ".anvil/github/actions/setup/action.yml",
+            ".anvil/github/actions/setup/just-problem-matcher.json",
+            ".anvil/github/actions/run-group/action.yml",
+            ".anvil/github/actions/report-status/action.yml",
+            ".anvil/github/actions/impact/action.yml",
             ".github/workflows/anvil-pr-impl.yml",
             ".github/workflows/anvil-scheduled-impl.yml",
             ".github/workflows/anvil-pr.yml",
             ".github/workflows/anvil-scheduled.yml",
             ".github/skills/code-review/SKILL.md",
+            ".github/skills/code-review/test-review.md",
         ] {
             assert!(tmp.path().join(expected).is_file(), "expected '{expected}' after github update");
         }
@@ -2400,20 +9616,20 @@ mod tests {
         assert!(outcome.applied);
         assert_eq!(outcome.backends, vec![Backend::Ado]);
         for expected in [
-            ".pipelines/anvil/steps/setup.yml",
-            ".pipelines/anvil/steps/impact.yml",
-            ".pipelines/anvil/steps/advisory-comments.yml",
-            ".pipelines/anvil/steps/pr-fast.yml",
-            ".pipelines/anvil/steps/pr-test.yml",
-            ".pipelines/anvil/steps/pr-msrv.yml",
-            ".pipelines/anvil/steps/pr-runtime-analysis.yml",
-            ".pipelines/anvil/steps/pr-mutants.yml",
-            ".pipelines/anvil/steps/scheduled-test.yml",
-            ".pipelines/anvil/steps/scheduled-advisories.yml",
-            ".pipelines/anvil/steps/scheduled-runtime-analysis.yml",
-            ".pipelines/anvil/steps/scheduled-exhaustive.yml",
-            ".pipelines/anvil/pr.yml",
-            ".pipelines/anvil/scheduled.yml",
+            ".anvil/ado/steps/setup.yml",
+            ".anvil/ado/steps/impact.yml",
+            ".anvil/ado/steps/pr-fast.yml",
+            ".anvil/ado/steps/pr-test.yml",
+            ".anvil/ado/steps/pr-msrv.yml",
+            ".anvil/ado/steps/pr-fuzzing.yml",
+            ".anvil/ado/steps/pr-mutants.yml",
+            ".anvil/ado/steps/pr-miri.yml",
+            ".anvil/ado/steps/scheduled-test.yml",
+            ".anvil/ado/steps/scheduled-advisories.yml",
+            ".anvil/ado/steps/scheduled-runtime-analysis.yml",
+            ".anvil/ado/steps/scheduled-exhaustive.yml",
+            ".anvil/ado/pr.yml",
+            ".anvil/ado/scheduled.yml",
             ".pipelines/anvil-pr.yml",
             ".pipelines/anvil-scheduled.yml",
         ] {
@@ -2434,6 +9650,185 @@ mod tests {
         let _ = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         let second = run_update(&Catalog::anvil(), &args, tmp.path()).unwrap();
         assert!(!second.plan.has_changes());
+    }
+
+    #[test]
+    fn spelling_migration_leftovers_are_noted_unless_spellotron_reads_them() {
+        let notes = |files: &[(&str, &str)]| {
+            let mut hosts = HostTextCache {
+                read: |_| Ok(None),
+                ..HostTextCache::default()
+            };
+            for (path, text) in files {
+                hosts.texts.insert((*path).to_owned(), Some((*text).to_owned()));
+            }
+            let mut plan = Plan::default();
+            note_spelling_migration_leftovers(Path::new("memory"), "Cargo.toml", &mut plan, &mut hosts).unwrap();
+            plan.notes().to_vec()
+        };
+        let spelling = |config: &str| notes(&[(".spelling", "word\n"), ("spellotron.toml", config)]);
+
+        assert_eq!(notes(&[]), Vec::<String>::new());
+        let leftover = notes(&[("spellcheck.toml", "[Hunspell]\n")]);
+        assert_eq!(leftover.len(), 1);
+        assert!(leftover[0].contains("then delete spellcheck.toml"), "{leftover:?}");
+
+        let unread = notes(&[(".spelling", "word\n")]);
+        assert_eq!(unread.len(), 1);
+        assert!(unread[0].contains("then delete .spelling"), "{unread:?}");
+        for unreferenced in [
+            "[vocabulary]\nword-files = [\"words.txt\"]\n",
+            "[files]\nexclude = [\".spelling\"]\n",
+            "[other.vocabulary]\nword-files = [\".spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"a/../../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../other/.spelling\"]\n",
+        ] {
+            assert_eq!(spelling(unreferenced), unread, "{unreferenced}");
+        }
+        for referenced in [
+            "[vocabulary]\nword-files = [\"words.txt\", \".spelling\"]\n",
+            "[[overrides]]\npaths = [\"docs/**\"]\n\n[[overrides]]\npaths = [\"src/**\"]\n\n[overrides.vocabulary]\nword-files = [\"./.spelling\"]\n",
+            "[vocabulary]\nword-files = ['.\\.spelling']\n",
+            "[vocabulary]\nword-files = [\"x/../.spelling\"]\n",
+            "[vocabulary]\nword-files = [\".//.spelling\"]\n",
+            "[vocabulary]\nword-files = [\"../memory/.spelling\"]\n",
+            "vocabulary = { word-files = [\".spelling\"] }\n",
+            "overrides = [{ paths = [\"docs/**\"] }, { paths = [\"src/**\"], vocabulary = { word-files = [\".spelling\"] } }]\n",
+            "not toml = [\n",
+        ] {
+            assert!(spelling(referenced).is_empty(), "{referenced}");
+        }
+        let manifest = |text: &str| notes(&[(".spelling", "word\n"), ("Cargo.toml", text)]);
+        for referenced in [
+            "[workspace.metadata.spellotron.vocabulary]\nword-files = [\".spelling\"]\n",
+            "[package.metadata.spellotron]\nvocabulary.word-files = [\".spelling\"]\n",
+            "not toml = [\n",
+        ] {
+            assert!(manifest(referenced).is_empty(), "{referenced}");
+        }
+        for unreferenced in [
+            "[workspace.metadata.docs]\nword-files = [\".spelling\"]\n",
+            "[package.metadata.docs.vocabulary]\nword-files = [\".spelling\"]\n",
+        ] {
+            assert_eq!(manifest(unreferenced), unread, "{unreferenced}");
+        }
+    }
+
+    #[test]
+    fn spelling_migration_leftovers_propagate_read_failures() {
+        let files = [
+            "spellcheck.toml",
+            ".spelling",
+            "spellotron.toml",
+            "Cargo.toml",
+            "rust/spellotron.toml",
+            "rust/Cargo.toml",
+        ];
+        for unreadable in files {
+            let mut hosts = HostTextCache {
+                read: |path| Err(app_err!("unreadable {}", path.display())),
+                ..HostTextCache::default()
+            };
+            for file in files.into_iter().take_while(|file| *file != unreadable) {
+                let _ = hosts.texts.insert(
+                    file.replace('/', std::path::MAIN_SEPARATOR_STR),
+                    (file == ".spelling").then(|| "word\n".to_owned()),
+                );
+            }
+
+            let result = note_spelling_migration_leftovers(Path::new("memory"), "rust/Cargo.toml", &mut Plan::default(), &mut hosts);
+
+            assert_eq!(
+                result.expect_err(unreadable).to_string(),
+                format!(
+                    "unreadable {}",
+                    Path::new("memory")
+                        .join(unreadable.replace('/', std::path::MAIN_SEPARATOR_STR))
+                        .display()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn word_files_resolve_against_the_canonical_repository_root() {
+        let windows = cfg!(windows);
+        let root = if windows { r"\\?\C:\work\repo" } else { "/work/repo" };
+        let names = |entry: &str| {
+            let config = format!("[vocabulary]\nword-files = [{entry:?}]\n");
+            reads_word_file(Some(&config), None, Path::new(root), ".spelling")
+        };
+
+        for entry in ["../repo/.spelling", "../../work/repo/.spelling", "/work/repo/.spelling"] {
+            assert!(names(entry), "{entry}");
+        }
+        for entry in ["../.spelling", "../../../../.spelling", "/work/.spelling", "D:/work/repo/.spelling"] {
+            assert!(!names(entry), "{entry}");
+        }
+        assert_eq!(names("c:/work/repo/.spelling"), windows);
+        assert_eq!(
+            resolved_path(Path::new(r"\\?\C:\work\repo"), ".spelling"),
+            resolved_path(Path::new(r"C:\work\repo"), ".spelling")
+        );
+    }
+    #[test]
+    fn spelling_migration_leftovers_are_noted_only_when_the_catalog_manages_spellotron() {
+        let notes = |catalog: &Catalog, has_workspace_table: bool| {
+            let mut hosts = HostTextCache {
+                read: |_| Ok(None),
+                ..memory_hosts()
+            };
+            hosts.set("spellcheck.toml", "[Hunspell]\n".to_owned());
+            let workspace = Workspace {
+                members: Vec::new(),
+                manifest_relpath: "Cargo.toml".to_owned(),
+                has_workspace_table,
+            };
+            build_plan_with_hosts(Path::new("memory"), &workspace, &Manifest::default(), &[], catalog, &mut hosts)
+                .unwrap()
+                .notes()
+                .len()
+        };
+        let spellotron = Catalog::builder(test_cli())
+            .with_artifact(artifacts::region::workspace_spellotron())
+            .with_artifact(artifacts::region::single_crate_spellotron())
+            .build()
+            .unwrap();
+        let workspace_only = Catalog::builder(test_cli())
+            .with_artifact(artifacts::region::workspace_spellotron())
+            .build()
+            .unwrap();
+
+        assert_eq!(notes(&spellotron, true), 1);
+        assert_eq!(notes(&spellotron, false), 1);
+        assert_eq!(notes(&workspace_only, false), 0);
+        assert_eq!(notes(&empty_catalog(), true), 0);
+
+        let mut unreadable = HostTextCache {
+            read: |path| {
+                if path.ends_with("spellcheck.toml") {
+                    Err(app_err!("unreadable"))
+                } else {
+                    Ok(None)
+                }
+            },
+            ..memory_hosts()
+        };
+        let workspace = Workspace {
+            members: Vec::new(),
+            manifest_relpath: "Cargo.toml".to_owned(),
+            has_workspace_table: true,
+        };
+        let result = build_plan_with_hosts(
+            Path::new("memory"),
+            &workspace,
+            &Manifest::default(),
+            &[],
+            &spellotron,
+            &mut unreadable,
+        );
+        let _ = result.expect_err("an unreadable spellcheck.toml fails the plan");
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -2505,7 +9900,11 @@ mod tests {
             host: ".delta.toml".to_owned(),
             id: DELTA_REGION_ID.to_owned(),
         };
-        let expected_checksum = checksum_str(include_str!("../templates/regions/delta.toml"));
+        let expected_checksum = checksum_str(
+            &crate::workspace::load_workspace(tmp.path())
+                .unwrap()
+                .render(include_str!("../templates/regions/delta.toml")),
+        );
         assert_eq!(saved.regions.get(&key).map(String::as_str), Some(expected_checksum.as_str()));
 
         let second = run_update(&Catalog::anvil(), &local_only(), tmp.path()).unwrap();
@@ -2762,6 +10161,58 @@ mod tests {
         assert_eq!(orphans, vec![("Justfile", "anvil-r")]);
     }
 
+    #[test]
+    fn region_targets_are_not_live_owned_files() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::noop(
+            Target::Region {
+                host: "Justfile".to_owned(),
+                id: "anvil-r".to_owned(),
+            },
+            Decision::InSync,
+        ));
+        plan.push(PlanItem::noop(
+            Target::File {
+                path: "owned.txt".to_owned(),
+            },
+            Decision::InSync,
+        ));
+
+        assert_eq!(live_files(&plan), BTreeSet::from(["owned.txt".to_owned()]));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn skipping_a_live_region_host_does_not_stop_later_file_removals() {
+        let tmp = TempDir::new().unwrap();
+        let mut previous = Manifest::default();
+        previous.set_file("Justfile", "sha256:old-host");
+        previous.set_file("retired.txt", "sha256:retired");
+
+        let mut plan = Plan::default();
+        plan.push(PlanItem::noop(
+            Target::Region {
+                host: "Justfile".to_owned(),
+                id: "anvil-r".to_owned(),
+            },
+            Decision::InSync,
+        ));
+        plan_removals(
+            tmp.path(),
+            &previous,
+            &mut plan,
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert!(plan.items().iter().any(|item| item.target
+            == Target::File {
+                path: "retired.txt".to_owned()
+            }
+            && item.decision == Decision::Remove));
+    }
+
     /// Direct unit test of `plan_removals` for a region orphan whose host
     /// file exists with a customized (checksum-diverged) region body: it
     /// must refuse, preserving the user's edits and tracking checksum.
@@ -2799,6 +10250,9 @@ mod tests {
             .collect();
         assert_eq!(orphans, vec![("Justfile", "anvil-r")]);
         assert_eq!(plan.refusals().len(), 1);
+        assert!(plan.refusals()[0].contains(
+            "this retired managed region contains edits. Restore its last generated body, empty it, or remove it to complete retirement"
+        ));
         assert_eq!(plan.projected_manifest(&previous).regions, previous.regions);
         // Host file untouched.
         assert!(
@@ -2809,15 +10263,179 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn plan_removals_propagates_owned_file_read_failures() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("retired.txt")).unwrap();
+        let mut previous = Manifest::default();
+        previous.set_file("retired.txt", "sha256:body");
+
+        let err = plan_removals(
+            tmp.path(),
+            &previous,
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("retired.txt"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn plan_removals_propagates_retired_region_read_failures() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("host.txt")).unwrap();
+        let mut previous = Manifest::default();
+        previous.set_region("host.txt", "retired", "sha256:body");
+
+        let err = plan_removals(
+            tmp.path(),
+            &previous,
+            &mut Plan::default(),
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("host.txt"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn case_resolved_live_region_does_not_stop_later_retirements() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("host.txt"),
+            "# >>> anvil-managed: live\nbody\n# <<< anvil-managed: live\n",
+        );
+        let mut previous = Manifest::default();
+        previous.set_region("HOST.TXT", "live", checksum_str("body\n"));
+        previous.set_region("missing.txt", "retired", "sha256:body");
+        let mut plan = Plan::default();
+        plan.push(PlanItem::noop(
+            Target::Region {
+                host: "host.txt".to_owned(),
+                id: "live".to_owned(),
+            },
+            Decision::InSync,
+        ));
+
+        plan_removals(
+            tmp.path(),
+            &previous,
+            &mut plan,
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "HOST.TXT".to_owned(),
+                    id: "live".to_owned(),
+                }
+                && item.decision == Decision::OrphanedKept
+        }));
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "missing.txt".to_owned(),
+                    id: "retired".to_owned(),
+                }
+                && item.decision == Decision::OrphanedKept
+        }));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn a_missing_retired_host_does_not_stop_later_region_removals() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            &tmp.path().join("present.txt"),
+            "# >>> anvil-managed: present\nbody\n# <<< anvil-managed: present\n",
+        );
+        let mut previous = Manifest::default();
+        previous.set_region("missing.txt", "missing", "sha256:body");
+        previous.set_region("present.txt", "present", checksum_str("body\n"));
+        let mut plan = Plan::default();
+
+        plan_removals(
+            tmp.path(),
+            &previous,
+            &mut plan,
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "missing.txt".to_owned(),
+                    id: "missing".to_owned(),
+                }
+                && item.decision == Decision::OrphanedKept
+        }));
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "present.txt".to_owned(),
+                    id: "present".to_owned(),
+                }
+                && item.decision == Decision::Remove
+        }));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn a_malformed_retired_region_does_not_stop_later_region_removals() {
+        let tmp = TempDir::new().unwrap();
+        write(&tmp.path().join("a-malformed.txt"), "# >>> anvil-managed: malformed\nbody\n");
+        write(
+            &tmp.path().join("z-present.txt"),
+            "# >>> anvil-managed: present\nbody\n# <<< anvil-managed: present\n",
+        );
+        let mut previous = Manifest::default();
+        previous.set_region("a-malformed.txt", "malformed", checksum_str("body\n"));
+        previous.set_region("z-present.txt", "present", checksum_str("body\n"));
+        let mut plan = Plan::default();
+
+        plan_removals(
+            tmp.path(),
+            &previous,
+            &mut plan,
+            &mut HostTextCache::default(),
+            &ComposedHosts::default(),
+        )
+        .unwrap();
+
+        assert!(
+            plan.refusals()
+                .iter()
+                .any(|refusal| refusal.contains("a-malformed.txt") && refusal.contains("matching pair")),
+            "the malformed retirement must be refused: {:?}",
+            plan.refusals()
+        );
+        assert!(plan.items().iter().any(|item| {
+            item.target
+                == Target::Region {
+                    host: "z-present.txt".to_owned(),
+                    id: "present".to_owned(),
+                }
+                && item.decision == Decision::Remove
+        }));
+    }
+
     /// A catalog with two managed regions targeting the same host file —
     /// the shape that `deny.toml`'s per-section split uses. Built on the
     /// `anvil` identity so the single-tool guard stays satisfied.
     /// One region on one host, for staging the state a later catalog grows out
     /// of.
     fn one_region_catalog(host: &str, id: &str, body: &str) -> Catalog {
-        use crate::catalog::CliMeta;
-        use crate::catalog::artifact::RegionId;
-
         let id: &'static str = Box::leak(id.to_owned().into_boxed_str());
         Catalog::builder(CliMeta::new("anvil"))
             .with_artifact(Artifact::region(RegionSpec {
@@ -2831,9 +10449,6 @@ mod tests {
     }
 
     fn two_region_catalog(host: &str, id_a: &str, body_a: &str, id_b: &str, body_b: &str) -> Catalog {
-        use crate::catalog::CliMeta;
-        use crate::catalog::artifact::RegionId;
-
         let region = |id: &'static str, body: &str| {
             Artifact::region(RegionSpec {
                 host: HostSelector::Path(host.to_owned()),
@@ -3072,9 +10687,6 @@ mod tests {
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn splitting_a_region_removes_old_and_keeps_new_in_one_host() {
-        use crate::catalog::CliMeta;
-        use crate::catalog::artifact::RegionId;
-
         let tmp = empty_workspace();
 
         // First run: a single combined region on shared.toml.

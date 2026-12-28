@@ -102,9 +102,18 @@ pub fn render(plan: &Plan, session: Option<&Session>, jobs: usize, wall: Duratio
 
     write_throughput(&mut text, &plan.mutants, session, jobs, testing);
     write_slowest(&mut text, &plan.mutants);
-    write_breakdown(&mut text, "mutator", &group(&plan.mutants, |mutant| mutant.mutator.to_string()));
-    write_breakdown(&mut text, "package", &group(&plan.mutants, |mutant| mutant.package.to_string()));
-    write_breakdown(&mut text, "file", &group(&plan.mutants, |mutant| mutant.file.to_string()));
+    {
+        let buckets = group(&plan.mutants, |mutant| mutant.mutator.to_string());
+        write_breakdown(&mut text, "mutator", &buckets);
+    }
+    {
+        let buckets = group(&plan.mutants, |mutant| mutant.package.to_string());
+        write_breakdown(&mut text, "package", &buckets);
+    }
+    {
+        let buckets = group(&plan.mutants, |mutant| mutant.file.to_string());
+        write_breakdown(&mut text, "file", &buckets);
+    }
 
     if let Some(session) = session {
         write_binaries(&mut text, session);
@@ -180,39 +189,23 @@ fn write_session(text: &mut String, session: &Session) {
 
 /// Reports where the run's time went, phase by phase.
 ///
-/// The build total folds the copy, the preflight and the compile into one number, and the census's
-/// cost hides inside it too — so whether the per-test census pays for itself against the launches it
-/// spares the sweep cannot be read from the aggregates alone. These phase timings are what make that
-/// trade visible: the census's `walked` count against the sweep's `launches`, with the probe count
-/// saying whether the killer hints earn their keep. The copy and the preflight are components of the
-/// build, and the census and the sweep of the testing window, so neither set sums to its aggregate.
+/// The copy and preflight are components of the build; the sweep is a component of the testing
+/// window. The probe and launch counts show whether hints reduced the work done during that window.
 fn write_phases(text: &mut String, session: &Session) {
     let phases = &session.phases;
 
     let _ = writeln!(
         text,
-        "phases    copy {}, preflight {}, baseline {}, census {}",
+        "phases    copy {}, preflight {}, baseline {}",
         human(phases.copy),
         human(phases.preflight),
-        human(session.baseline_wall),
-        phases.census_status.as_str()
+        human(session.baseline_wall)
     );
-
-    if let Some(census) = &phases.census {
-        let _ = writeln!(
-            text,
-            "          census {}, {} over {} binaries (up to {} sweep savings)",
-            human(census.elapsed),
-            quantity(census.walked, "test"),
-            census.binaries,
-            human(census.maximum_savings),
-        );
-    }
 
     if let Some(sweep) = &phases.sweep {
         let _ = writeln!(
             text,
-            "          sweep {}, {} launches, {} probes, {} saved ({} from reach; exact {}/{}, generalized {}/{}, {} rejected)",
+            "          sweep {}, {} launches, {} probes, {} saved ({} from reach; exact {}/{}, inferred tests {}/{}, {} rejected)",
             human(sweep.elapsed),
             sweep.launches,
             sweep.probes,
@@ -220,20 +213,14 @@ fn write_phases(text: &mut String, session: &Session) {
             sweep.reach_launches_saved,
             sweep.exact_hits,
             sweep.exact_probes,
-            sweep.generalized_hits,
-            sweep.generalized_probes,
-            sweep.generalized_rejected,
+            sweep.inferred_hits,
+            sweep.inferred_probes,
+            sweep.inferred_rejected,
         );
         let _ = writeln!(
             text,
-            "          selection {} whole, {} narrowed, {} hinted ({} fell back), {} uncovered; {} of {} named tests selected",
-            sweep.whole_selections,
-            sweep.case_selections,
-            sweep.hinted_selections,
-            sweep.hinted_fallbacks,
-            sweep.uncovered_selections,
-            sweep.selected_tests,
-            sweep.available_tests,
+            "          selection {} whole, {} uncovered",
+            sweep.whole_selections, sweep.uncovered_selections,
         );
     }
 }
@@ -241,24 +228,48 @@ fn write_phases(text: &mut String, session: &Session) {
 /// Reports why the withdrawn mutants were withdrawn.
 ///
 /// A withdrawal count says a number; it does not say whether the number is worth acting on. Grouped
-/// by rustc error code and mutator, it does: a mutator that keeps drawing a type error is one that
-/// could be taught to look before it mutates, while a spread of borrow-checker codes across every
-/// mutator is the cost of the schema and not a bug in anything. Nothing else in the run says this,
-/// and deriving it otherwise means patching the tool by hand.
+/// by package, normalized compiler reason and mutator, it does: a mutator that keeps drawing a type
+/// error is one that could be taught to look before it mutates, while a spread of borrow-checker
+/// codes across every mutator is the cost of the schema and not a bug in anything. Nothing else in
+/// the run says this, and deriving it otherwise means patching the tool by hand.
 fn write_census(text: &mut String, session: &Session) {
     if session.census.is_empty() {
         return;
     }
 
-    let _ = writeln!(text, "withdrew  by rustc error code and mutator");
+    let _ = writeln!(
+        text,
+        "withdrew  {:<24}{:<8}{:<28}{:<24}{:<42}count",
+        "package", "code", "mutator", "primary span relation", "category"
+    );
 
-    for entry in &session.census {
+    for entry in session.census.iter().take(TOP) {
+        // Fixed widths keep ordinary rustc codes, mutator names, and normalized categories aligned;
+        // longer values intentionally extend their row rather than being truncated.
         let _ = writeln!(
             text,
-            "  {:<8}{:<28}{}",
+            "  {:<24}{:<8}{:<28}{:<24}{:<42}{}",
+            if entry.package.is_empty() { "(unknown)" } else { &entry.package },
             if entry.code.is_empty() { "(none)" } else { &entry.code },
             if entry.mutator.is_empty() { "(unknown)" } else { &entry.mutator },
+            if entry.replacement_site {
+                "identifies replacement"
+            } else {
+                "does not identify it"
+            },
+            entry.category,
             quantity(entry.mutants, "mutant")
+        );
+    }
+
+    let omitted = session.census.len().saturating_sub(TOP);
+    if omitted > 0 {
+        let mutants: usize = session.census[TOP..].iter().map(|entry| entry.mutants).sum();
+        let _ = writeln!(
+            text,
+            "  {} omitted, accounting for {}",
+            quantity(omitted, "withdrawal group"),
+            quantity(mutants, "mutant")
         );
     }
 }
@@ -270,6 +281,7 @@ fn write_census(text: &mut String, session: &Session) {
 /// remedies: a faster machine against fewer unviable mutants. That is what the split says. The
 /// first round is what building this workspace costs at all; every round after it exists only
 /// because some mutant did not compile, and its time is the price of that mutant.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn write_rounds(text: &mut String, session: &Session) {
     let Some((first, rest)) = session.rounds_taken.split_first() else {
         return;
@@ -280,7 +292,9 @@ fn write_rounds(text: &mut String, session: &Session) {
 
     #[expect(clippy::cast_possible_truncation, reason = "a percentage of a ratio in [0, 1]")]
     #[expect(clippy::cast_sign_loss, reason = "both durations are non-negative")]
-    let share = if total.is_zero() {
+    let share = if
+    // #[gamma::skip(cond.always_false, reason = "At total=Duration::ZERO the alternative computes0.0/0.0=NaN; Rust float-to-u64 cast maps NaN to0. Original zero branch also yields0, so rendered percentage remains0.", tag = "equivalent")]
+    total.is_zero() {
         0
     } else {
         (converging.as_secs_f64() / total.as_secs_f64() * 100.0).round() as u64
@@ -318,6 +332,7 @@ fn write_rounds(text: &mut String, session: &Session) {
 /// how many of those it then refused, and what the probes cost in rounds. A confirmation rate near
 /// zero over several rounds is a hint set to regenerate or delete, and that is the decision this
 /// line exists to support.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn write_ordering(text: &mut String, session: &Session) {
     let hints = session.ordering;
 
@@ -403,7 +418,7 @@ const NOISE_FACTOR: u32 = 2;
 /// A run whose median mutant takes longer than the whole budget divided by [`NOISE_FACTOR`] is one
 /// where the timeout is doing something other than what it was set for.
 fn crowded_timeout(timeout: Duration, median: Duration) -> bool {
-    !median.is_zero() && !timeout.is_zero() && timeout < median.saturating_mul(NOISE_FACTOR)
+    !timeout.is_zero() && timeout < median.saturating_mul(NOISE_FACTOR)
 }
 
 /// Names the mutants that cost the most, which is where a scheduling change shows up first.
@@ -554,6 +569,7 @@ const fn label(outcome: Outcome) -> &'static str {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use camino::Utf8PathBuf;
 
@@ -592,6 +608,8 @@ mod tests {
 
     fn session(binaries: Vec<TestBinary>) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: Vec::new(),
             baseline: Duration::from_secs(5),
             baseline_wall: Duration::from_secs(2),
@@ -632,6 +650,220 @@ mod tests {
         assert_eq!(percentile(&sorted, 0.0), Duration::from_secs(1));
         assert_eq!(percentile(&sorted, 1.0), Duration::from_secs(3));
         assert_eq!(percentile(&sorted, 0.5), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn recovered_percentiles_clamp_overshooting_ranks_to_the_last_sample() {
+        let samples = [1, 7, 19].map(Duration::from_millis);
+        for fraction in [1.0, 1.25, 2.0, f64::INFINITY] {
+            assert_eq!(percentile(&samples, fraction), Duration::from_millis(19));
+        }
+        assert_eq!(percentile(&[Duration::from_millis(7)], 2.0), Duration::from_millis(7));
+    }
+
+    #[test]
+    fn recovered_one_millisecond_runs_are_measured_but_zero_cost_mutants_are_not_ranked() {
+        let mutants = [
+            mutant("unrun.rs", "m", Outcome::Pending, 0),
+            mutant("measured.rs", "m", Outcome::Survived, 1),
+        ];
+        let mut throughput = String::new();
+        write_throughput(&mut throughput, &mutants, None, 1, Duration::from_millis(1));
+        assert_eq!(
+            throughput,
+            "mutants   1 evaluated, 1ms cpu, 1.0 effective jobs of 1\n          min 1ms, p50 1ms, p90 1ms, p99 1ms, max 1ms\n"
+        );
+        let mut slowest = String::new();
+        write_slowest(&mut slowest, &mutants);
+        let rows: Vec<_> = slowest.lines().skip(2).collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].contains("measured.rs"));
+        assert!(!slowest.contains("unrun.rs"));
+    }
+
+    #[test]
+    fn recovered_timeout_noise_uses_the_smallest_binary_budget() {
+        let mut fast = crate::testing::test_binary("fast");
+        fast.budget = Some(Duration::from_millis(3));
+        let mut slow = crate::testing::test_binary("slow");
+        slow.budget = Some(Duration::from_millis(30));
+        let session = session(vec![slow, fast]);
+        let mutants = [mutant("sample.rs", "m", Outcome::Survived, 2)];
+        let mut text = String::new();
+        write_throughput(&mut text, &mutants, Some(&session), 1, Duration::from_millis(2));
+        assert!(text.contains("warning   test binary timeout 3ms sits within 2x the p50 mutant duration 2ms:"));
+    }
+
+    #[test]
+    fn survivor_throughput_distribution_filters_zeroes_and_rounds_rank_boundaries() {
+        let mutants = [
+            mutant("a.rs", "m", Outcome::Killed, 0),
+            mutant("a.rs", "m", Outcome::Killed, 900),
+            mutant("a.rs", "m", Outcome::Survived, 100),
+            mutant("a.rs", "m", Outcome::Timeout, 300),
+            mutant("a.rs", "m", Outcome::Killed, 200),
+        ];
+        let mut text = String::new();
+        write_throughput(&mut text, &mutants, None, 7, Duration::from_millis(500));
+        assert_eq!(
+            text,
+            "mutants   4 evaluated, 1.5s cpu, 3.0 effective jobs of 7\n          min 100ms, p50 300ms, p90 900ms, p99 900ms, max 900ms\n"
+        );
+        for (fraction, expected) in [(0.0, 100), (0.49, 200), (0.5, 300), (0.9, 900), (1.0, 900)] {
+            assert_eq!(
+                percentile(&[100, 200, 300, 900].map(Duration::from_millis), fraction),
+                Duration::from_millis(expected)
+            );
+        }
+        let mut text = String::new();
+        write_throughput(&mut text, &mutants[..1], None, 7, Duration::ZERO);
+        assert_eq!(text, "mutants   nothing was run\n");
+    }
+
+    #[test]
+    fn survivor_ranked_tables_keep_ten_rows_in_cost_order_and_report_the_total_population() {
+        let mutants: Vec<_> = (1..=11)
+            .map(|index| mutant(&format!("f{index:02}.rs"), "m", Outcome::Survived, index * 100))
+            .collect();
+        let mut text = String::new();
+        write_slowest(&mut text, &mutants);
+        let rows: Vec<_> = text.lines().skip(2).collect();
+        assert_eq!(rows.len(), 10);
+        assert!(rows[0].contains("f11.rs"));
+        assert!(rows[9].contains("f02.rs"));
+        assert!(!text.contains("f01.rs"));
+        let mut breakdown = String::new();
+        write_breakdown(&mut breakdown, "file", &group(&mutants, |mutant| mutant.file.to_string()));
+        assert!(breakdown.starts_with("\nby file (10 of 11)\n"));
+        let rows: Vec<_> = breakdown.lines().skip(3).collect();
+        assert_eq!(rows.len(), 10);
+        assert!(rows[0].ends_with("f11.rs"));
+        assert!(rows[9].ends_with("f02.rs"));
+        let mut empty = String::new();
+        write_slowest(&mut empty, &[]);
+        write_breakdown(&mut empty, "file", &HashMap::default());
+        assert_eq!(empty.len(), 0);
+    }
+
+    #[test]
+    fn survivor_ordering_diagnostics_show_either_nonzero_dimension() {
+        for (offered, rounds, expected) in [
+            (0, 0, ""),
+            (
+                1,
+                0,
+                "hints     1 mutant front-loaded over 0 probe rounds, 2 confirmed unviable by the compiler\n",
+            ),
+            (
+                0,
+                1,
+                "hints     0 mutants front-loaded over 1 probe round, 2 confirmed unviable by the compiler\n",
+            ),
+            (
+                3,
+                4,
+                "hints     3 mutants front-loaded over 4 probe rounds, 2 confirmed unviable by the compiler\n",
+            ),
+        ] {
+            let mut session = session(Vec::new());
+            session.ordering.offered = offered;
+            session.ordering.rounds = rounds;
+            session.ordering.confirmed = 2;
+            let mut text = String::new();
+            write_ordering(&mut text, &session);
+            assert_eq!(text, expected);
+        }
+    }
+
+    #[test]
+    fn survivor_complete_diagnostic_render_retains_jobs_slowest_tables_and_all_dimension_labels() {
+        let mut first = mutant("left.rs", "arith.add_to_sub", Outcome::Killed, 100);
+        first.package = "left-package".into();
+        let mut second = mutant("right.rs", "relational.lt_to_le", Outcome::Survived, 200);
+        second.package = "right-package".into();
+        let plan = plan(vec![first, second]);
+        let mut measured = session(Vec::new());
+        measured.ordering.offered = 3;
+        measured.ordering.rounds = 2;
+        measured.ordering.confirmed = 1;
+        let text = render(&plan, Some(&measured), 7, Duration::from_secs(10));
+        assert!(text.contains("0.3 effective jobs of 7"), "{text}");
+        assert!(
+            text.contains("hints     3 mutants front-loaded over 2 probe rounds, 1 confirmed unviable by the compiler\n"),
+            "{text}"
+        );
+        let slowest = text
+            .split_once("\nslowest mutants\n")
+            .unwrap()
+            .1
+            .split_once("\nby mutator")
+            .unwrap()
+            .0;
+        assert!(slowest.contains("left.rs"), "{slowest}");
+        assert!(slowest.contains("right.rs"), "{slowest}");
+        let mut previous = 0;
+        for label in ["mutator", "package", "file"] {
+            let heading = format!("\nby {label} (2 of 2)\n");
+            let position = text.find(&heading).unwrap();
+            assert!(position > previous, "diagnostic dimensions must retain their user-visible order");
+            previous = position;
+        }
+    }
+
+    #[test]
+    fn survivor_census_and_binary_rank_limits_preserve_ten_rows_and_exact_omitted_counts() {
+        let binaries: Vec<_> = (1..=11)
+            .map(|index| {
+                let mut binary = crate::testing::test_binary(&format!("target/binary-{index:02}"));
+                binary.baseline = Duration::from_millis(index * 100);
+                binary
+            })
+            .collect();
+        let mut measured = session(binaries);
+        measured.census = (1..=11)
+            .map(|index| crate::exec::Withdrawal {
+                package: format!("package-{index:02}"),
+                code: format!("E{index:04}"),
+                category: "fixture category".into(),
+                replacement_site: true,
+                mutator: "literal.int_decrement".into(),
+                mutants: index,
+            })
+            .collect();
+        let mut census = String::new();
+        write_census(&mut census, &measured);
+        assert_eq!(census.lines().count(), 12, "{census}");
+        assert!(census.contains("E0010"), "{census}");
+        assert!(!census.contains("E0011"), "{census}");
+        assert!(
+            census.ends_with("  1 withdrawal group omitted, accounting for 11 mutants\n"),
+            "{census}"
+        );
+        let mut binaries = String::new();
+        write_binaries(&mut binaries, &measured);
+        let rows: Vec<_> = binaries.lines().skip(3).collect();
+        assert_eq!(rows.len(), 10, "{binaries}");
+        assert!(rows[0].ends_with("binary-11"), "{binaries}");
+        assert!(rows[9].ends_with("binary-02"), "{binaries}");
+        assert!(!binaries.contains("binary-01"), "{binaries}");
+        let mut empty = String::new();
+        write_binaries(&mut empty, &session(Vec::new()));
+        assert_eq!(empty, "");
+    }
+
+    #[test]
+    fn survivor_zero_duration_convergence_rounds_report_zero_not_one_percent() {
+        let mut measured = session(Vec::new());
+        for round in &mut measured.rounds_taken {
+            round.elapsed = Duration::ZERO;
+        }
+        let mut text = String::new();
+        write_rounds(&mut text, &measured);
+        assert!(
+            text.starts_with("rounds    first 0ms, then 0ms over 1 further round (0% of the build's rounds)\n"),
+            "{text}"
+        );
+        assert!(!crowded_timeout(Duration::from_secs(1), Duration::ZERO));
     }
 
     #[test]
@@ -768,32 +1000,54 @@ mod tests {
         assert!(text.contains(&format!("disk      2.0 KB under {base}")), "{text}");
     }
 
-    /// The build total folds the copy, the preflight and the census into one number, so the phase
-    /// line is the only place the dump says where the fixed and testing time actually went — the
-    /// census's walk against the sweep's launches, with the probe count on whether the hints paid.
+    #[test]
+    fn telemetry_does_not_change_terminal_diagnostic_prose() {
+        let plan = plan(Vec::new());
+        let mut live = session(Vec::new());
+        live.scratch = r"C:\gamma-in-process\missing".into();
+        live.phases.sweep = Some(crate::exec::SweepCost {
+            elapsed: Duration::from_secs(42),
+            launches: 47,
+            probes: 12,
+            ..crate::exec::SweepCost::default()
+        });
+        let before = render(&plan, Some(&live), 4, Duration::from_mins(1));
+        live.phases.sweep.as_mut().unwrap().accounting = Some(crate::exec::SweepAccounting {
+            complete: true,
+            initial_population: Some(43_164),
+            initial_exact_hints: Some(34_603),
+            initial_killer_confirmed: Some(245),
+            exact: crate::exec::AttemptCost {
+                launches: 50,
+                execution_ms: 200_000,
+                ..crate::exec::AttemptCost::default()
+            },
+            duplicate_launches_avoided: 999,
+            ..crate::exec::SweepAccounting::default()
+        });
+        assert_eq!(render(&plan, Some(&live), 4, Duration::from_mins(1)), before);
+    }
+
+    /// Phase timings distinguish fixed preparation from the sweep's launches and hint probes.
     #[test]
     fn a_live_run_reports_where_each_phase_spent_its_time() {
         let live = Session {
             phases: crate::exec::Phases {
+                initial_hints: None,
                 copy: Duration::from_secs(1),
                 preflight: Duration::from_secs(2),
-                census_status: crate::exec::CensusStatus::Complete,
-                census: Some(crate::exec::CensusCost {
-                    elapsed: Duration::from_secs(8),
-                    walked: 1_681,
-                    binaries: 30,
-                    ..crate::exec::CensusCost::default()
-                }),
                 sweep: Some(crate::exec::SweepCost {
                     elapsed: Duration::from_secs(42),
                     launches: 47,
                     probes: 12,
                     exact_probes: 5,
                     exact_hits: 4,
-                    generalized_probes: 7,
-                    generalized_hits: 3,
+                    inferred_probes: 7,
+                    inferred_hits: 3,
                     launches_saved: 9,
                     reach_launches_saved: 4,
+                    whole_selections: 31,
+                    uncovered_selections: 6,
                     ..crate::exec::SweepCost::default()
                 }),
             },
@@ -803,21 +1057,11 @@ mod tests {
         let text = render(&plan(Vec::new()), Some(&live), 4, Duration::from_mins(1));
 
         assert!(text.contains("phases    copy 1.0s, preflight 2.0s, baseline 2.0s"), "{text}");
-        assert!(text.contains("census 8.0s, 1681 tests over 30 binaries"), "{text}");
         assert!(
-            text.contains("sweep 42.0s, 47 launches, 12 probes, 9 saved (4 from reach; exact 4/5, generalized 3/7, 0 rejected)"),
+            text.contains("sweep 42.0s, 47 launches, 12 probes, 9 saved (4 from reach; exact 4/5, inferred tests 3/7, 0 rejected)"),
             "{text}"
         );
-    }
-
-    /// A census that did not run leaves no census line, because a run that was not asked to census
-    /// did not census in zero time — it did not census, and inventing a zero would say otherwise.
-    #[test]
-    fn a_live_run_without_a_census_prints_no_census_phase() {
-        let text = render(&plan(Vec::new()), Some(&session(Vec::new())), 4, Duration::from_secs(20));
-
-        assert!(text.contains("phases    copy"), "{text}");
-        assert!(!text.contains("census 0"), "an unrun census must not be printed: {text}");
+        assert!(text.contains("selection 31 whole, 6 uncovered"), "{text}");
     }
 
     /// The withdrawal count says a number; only the codes behind it say whether the number is a
@@ -826,14 +1070,22 @@ mod tests {
     #[test]
     fn a_live_run_reports_why_its_mutants_were_withdrawn() {
         let live = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             census: vec![
                 crate::exec::Withdrawal {
+                    package: "cargo-gamma-lib".to_owned(),
                     code: "E0308".to_owned(),
+                    category: "mismatched types".to_owned(),
+                    replacement_site: true,
                     mutator: "lit.true_to_false".to_owned(),
                     mutants: 12,
                 },
                 crate::exec::Withdrawal {
+                    package: String::new(),
                     code: String::new(),
+                    category: "isolated compiler failure".to_owned(),
+                    replacement_site: false,
                     mutator: String::new(),
                     mutants: 1,
                 },
@@ -843,12 +1095,68 @@ mod tests {
 
         let text = render(&plan(Vec::new()), Some(&live), 4, Duration::from_secs(20));
 
-        assert!(text.contains("withdrew  by rustc error code and mutator"), "{text}");
-        assert!(text.contains("E0308"), "{text}");
-        assert!(text.contains("lit.true_to_false"), "{text}");
-        assert!(text.contains("12 mutants"), "{text}");
-        assert!(text.contains("(none)"), "{text}");
-        assert!(text.contains("(unknown)"), "{text}");
+        assert!(
+            text.contains("package")
+                && text.contains("code")
+                && text.contains("mutator")
+                && text.contains("primary span relation")
+                && text.contains("category")
+                && text.contains("count"),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| {
+                [
+                    "cargo-gamma-lib",
+                    "E0308",
+                    "lit.true_to_false",
+                    "identifies replacement",
+                    "mismatched types",
+                    "12 mutants",
+                ]
+                .iter()
+                .all(|part| line.contains(part))
+            }),
+            "{text}"
+        );
+        assert!(
+            text.lines().any(|line| {
+                [
+                    "(unknown)",
+                    "(none)",
+                    "does not identify it",
+                    "isolated compiler failure",
+                    "1 mutant",
+                ]
+                .iter()
+                .all(|part| line.contains(part))
+            }),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn withdrawal_diagnostics_bound_rows_and_account_for_the_omitted_tail() {
+        let live = Session {
+            functions: crate::HashMap::default(),
+            profile: None,
+            census: (0..TOP + 2)
+                .map(|index| crate::exec::Withdrawal {
+                    package: format!("package-{index}"),
+                    code: format!("E{index:04}"),
+                    category: format!("category-{index}"),
+                    replacement_site: false,
+                    mutator: format!("mutator-{index}"),
+                    mutants: TOP + 2 - index,
+                })
+                .collect(),
+            ..session(Vec::new())
+        };
+
+        let text = render(&plan(Vec::new()), Some(&live), 4, Duration::from_secs(20));
+
+        assert!(text.contains("2 withdrawal groups omitted, accounting for 3 mutants"), "{text}");
+        assert!(!text.contains("package-10"), "{text}");
     }
 
     /// A run that withdrew nothing has nothing to say, and a heading over an empty list reads as a

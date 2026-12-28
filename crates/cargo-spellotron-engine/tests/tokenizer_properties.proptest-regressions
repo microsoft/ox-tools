@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e197727eb5cf10b0f793ca4d3f84d140f8e3768f4045afc980072155722153b1 # shrinks to text = "https://example.com/a", tokenizer = Tokenizer { split_identifiers: true, skip_code_spans: true }

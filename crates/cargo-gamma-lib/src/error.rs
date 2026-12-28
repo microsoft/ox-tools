@@ -233,8 +233,47 @@ macro_rules! error {
 pub(crate) use error;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn recovered_new_errors_are_not_skippable_until_explicitly_marked() {
+        let error = Error::new("must not skip");
+        assert!(!error.is_skippable());
+        assert!(error.skippable().is_skippable());
+    }
+
+    #[test]
+    fn survivor_display_preserves_formatting_errors_before_and_inside_the_cause() {
+        struct Limited {
+            remaining: usize,
+            written: String,
+        }
+        impl fmt::Write for Limited {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s.len() > self.remaining {
+                    return Err(fmt::Error);
+                }
+                self.remaining -= s.len();
+                self.written.push_str(s);
+                Ok(())
+            }
+        }
+        let error = Error::from(io::Error::other("cause"));
+        assert_eq!(error.to_string(), "I/O error: cause");
+        assert!(!error.is_usage());
+        for remaining in [0, "I/O error".len() + 2] {
+            let mut destination = Limited {
+                remaining,
+                written: String::new(),
+            };
+            fmt::write(&mut destination, format_args!("{error}")).expect_err("the limited formatter must reject the error text");
+            assert!(destination.written.len() <= remaining);
+        }
+    }
 
     #[test]
     fn message_is_preserved() {
@@ -303,5 +342,33 @@ mod tests {
         assert!(error.is_usage());
         assert!(error.is_skippable());
         assert!(error.source().is_some());
+    }
+
+    #[test]
+    fn mutable_error_details_preserve_classification_and_diagnostics() {
+        let mut error = Error::new("outer")
+            .skippable()
+            .with_nested_artifact("first".to_owned(), "one.json", json!(1));
+        let mut other = Error::new("other").with_nested_artifact("second".to_owned(), "two.json", json!(2));
+
+        error.append_artifacts(&mut other);
+        assert_eq!(error.artifacts().len(), 2);
+        assert!(other.artifacts().is_empty());
+        error.append_artifacts(&mut other);
+        assert_eq!(
+            error.artifacts().len(),
+            2,
+            "appending an empty error must retain the existing diagnostics"
+        );
+
+        error.append_message(" context");
+        assert_eq!(error.message(), "outer context");
+
+        error.set_message("replacement");
+        assert_eq!(error.message(), "replacement");
+
+        assert!(error.is_skippable());
+        // Access itself is the contract: conversion and mutation must retain the original capture.
+        let _captured = error.backtrace();
     }
 }

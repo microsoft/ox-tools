@@ -29,7 +29,7 @@ const BINARIES_METADATA_FILE: &str = "nextest-binaries.json";
 const CARGO_METADATA_FILE: &str = "nextest-metadata.json";
 
 /// The metadata that lets nextest run a tree it did not build, and the ids it knows the binaries by.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Harness {
     /// Where the binaries nextest may run are described.
     binaries: Utf8PathBuf,
@@ -46,13 +46,77 @@ pub(super) struct Harness {
 }
 
 impl Harness {
+    pub(super) fn testing_paths(&self) -> [&Utf8Path; 2] {
+        [&self.binaries, &self.metadata]
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    use super::*;
+
+    #[test]
+    fn leading_progress_indentation_is_discarded_before_identifying_the_first_failure() {
+        let output = " \tPASS [0.1s] binary ignored\n \tFAIL [0.2s] (2/3) binary first::failed \t\nFAIL [0.3s] binary later::failed\n";
+        assert_eq!(first_failure(output), Some("first::failed"));
+    }
+
+    #[test]
+    fn recovered_an_empty_nextest_argument_list_never_appends_the_harness_separator() {
+        let root = Utf8PathBuf::from("adopted-nextest");
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let harness = Harness::fake(&[("subject-binary", "subject::tests")]);
+        let command = harness
+            .command(&work, &crate::testing::test_binary("subject-binary"), &[], false, false)
+            .unwrap();
+        let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert!(!args.iter().any(|arg| arg == "--"));
+        assert_eq!(args.last().map(String::as_str), Some("pass"));
+    }
+
+    #[test]
+    fn narrowed_nextest_commands_cannot_turn_an_empty_selection_into_a_pass() {
+        let root = Utf8PathBuf::from(if cfg!(windows) { "C:/nextest-policy" } else { "/nextest-policy" });
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let binary = crate::testing::test_binary("subject-binary");
+        let harness = Harness::fake(&[("subject-binary", "subject::tests")]);
+        assert_eq!(
+            harness.testing_paths(),
+            [Utf8Path::new("/t/binaries.json"), Utf8Path::new("/t/metadata.json")]
+        );
+        for only in [&[][..], &["suite::one"][..]] {
+            let command = harness.command(&work, &binary, only, true, true).unwrap();
+            let arguments = command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                arguments.iter().filter(|argument| *argument == "--no-tests").count(),
+                usize::from(only.is_empty())
+            );
+            assert!(arguments.iter().any(|argument| argument == "--fail-fast"));
+            assert!(arguments.windows(2).any(|pair| pair == ["--test-threads", "1"]));
+        }
+    }
+}
+
+impl Harness {
     /// Describes the built tree to nextest, so that no later run of it needs cargo.
+    ///
+    /// `packages` and `test_lib` are the test build's package and target selections, which the listing must repeat.
     ///
     /// # Errors
     ///
     /// Returns an error if nextest is not installed or cannot enumerate the built tree.
-    pub(super) fn prepare(work: &Workspace, binaries: &[TestBinary], metadata: &str) -> Result<Self> {
-        let listing = work.capture_nextest_list(binaries)?;
+    pub(super) fn prepare(
+        work: &Workspace,
+        binaries: &[TestBinary],
+        packages: Option<&[String]>,
+        test_lib: bool,
+        metadata: &str,
+    ) -> Result<Self> {
+        let listing = work.capture_nextest_list(packages, test_lib)?;
         let ids = binary_ids(&listing);
 
         let paths = work.write_scratch(BINARIES_METADATA_FILE, &listing)?;
@@ -77,18 +141,16 @@ impl Harness {
     /// Builds the command that runs one binary's tests under nextest.
     ///
     /// `only` narrows the run to specific tests. A narrowed run keeps nextest's default of failing
-    /// when nothing matched, because such a run *is* the binary as far as the verdict is concerned
-    /// and an empty selection means the filterset and the built tree disagree — a fact about the
-    /// run, not evidence the mutant survived. Nextest also intersects command-line filtersets with
-    /// the `default-filter` in its own config, which the census cannot see because it lists tests by
-    /// running the binary directly under libtest, so an empty intersection is reachable in ordinary
-    /// use.
+    /// when nothing matched: an empty selection means the filterset and the built tree disagree,
+    /// not that the mutant survived. Nextest also intersects command-line filtersets with its own
+    /// `default-filter`, so a named probe can legitimately have an empty intersection. Exit
+    /// settlement treats that named no-match result as inconclusive and continues the ordinary sweep.
     ///
     /// # Errors
     ///
     /// Returns an error if nextest does not know the binary, which means the two disagree about what
     /// was built.
-    pub(super) fn command(&self, work: &Workspace, binary: &TestBinary, only: &[&str], fail_fast: bool) -> Result<Command> {
+    pub(super) fn command(&self, work: &Workspace, binary: &TestBinary, only: &[&str], fail_fast: bool, serial: bool) -> Result<Command> {
         let id = self.id(&binary.path)?;
         let mut command = Command::new(nextest_binary());
 
@@ -110,6 +172,9 @@ impl Harness {
             "--cargo-metadata",
             self.metadata.as_str(),
         ]);
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let _ = command.arg("--profile").arg(profile);
+        }
         for filterset in filtersets(&id, only) {
             let _ = command.args(["-E", &filterset]);
         }
@@ -117,6 +182,9 @@ impl Harness {
         // so workspace configuration cannot hide the runtime marker and turn infrastructure
         // failure into a mutation kill.
         let _ = command.args(["--failure-output", "immediate-final"]);
+        if serial {
+            let _ = command.args(["--test-threads", "1"]);
+        }
         if fail_fast {
             let _ = command.arg("--fail-fast");
         }
@@ -126,9 +194,8 @@ impl Harness {
         // directly, such a binary reports no tests and exits clean, and it must mean the same
         // thing here.
         //
-        // Only for a whole-binary run. A narrowed run stands in for the binary and its absence of
-        // failures is read as a verdict, so suppressing the empty-run exit code there would turn
-        // "the filterset matched nothing" into "the mutant survived".
+        // Only for a whole-binary run. Suppressing a named probe's empty-run exit would fabricate
+        // pass evidence instead of preserving an inconclusive result for the ordinary sweep.
         if only.is_empty() {
             let _ = command.args(["--no-tests", "pass"]);
         }
@@ -286,6 +353,7 @@ pub(super) fn first_failure(output: &str) -> Option<&str> {
 }
 
 #[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod fuzz {
     use super::first_failure;
     use crate::testing::{spliced, token};
@@ -313,6 +381,7 @@ mod fuzz {
     /// it by dropping everything up to the last separator it recognizes, so a malformed line can
     /// leave nothing behind, and a caller told the test is named `""` cannot act on it.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn arbitrary_output_is_read_without_panicking() {
         bolero::check!().with_type::<String>().for_each(|output| {
             if let Some(name) = first_failure(output) {
@@ -324,6 +393,7 @@ mod fuzz {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -410,6 +480,11 @@ mod tests {
         assert_eq!(first_failure("FAIL [  0.123s]   \n"), None);
     }
 
+    #[test]
+    fn a_failure_without_a_test_name_does_not_report_the_binary_as_the_test() {
+        assert_eq!(first_failure("FAIL binary "), None);
+    }
+
     /// The scan must not stop at the first line that is not a failure, or a suite that reports
     /// anything at all before its failure would convict a mutant without naming what caught it.
     #[test]
@@ -452,9 +527,14 @@ mod tests {
         let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
 
         let command = harness
-            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false)
+            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false, false)
             .expect("a known binary yields a command");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let mut args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let selection = args.iter().position(|argument| argument == "--profile").unwrap();
+            assert_eq!(args[selection + 1], profile.to_string_lossy());
+            let _ = args.drain(selection..selection + 2);
+        }
 
         assert_eq!(command.get_program(), "cargo-nextest");
         assert_eq!(
@@ -493,7 +573,7 @@ mod tests {
 
         let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
         let command = harness
-            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false)
+            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false, false)
             .expect("a known binary yields a command");
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
@@ -507,7 +587,7 @@ mod tests {
         let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
 
         let command = harness
-            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], true)
+            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], true, false)
             .expect("a known binary yields a command");
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
@@ -515,6 +595,19 @@ mod tests {
         let fail_fast = args.iter().position(|arg| arg == "--fail-fast").expect("fail-fast argument");
         let separator = args.iter().position(|arg| arg == "--").unwrap_or(usize::MAX);
         assert!(fail_fast < separator, "{args:?}");
+    }
+
+    #[test]
+    fn a_resource_bearing_command_serializes_nextest_processes() {
+        let (_scratch, work) = crate::testing::helper_workspace("nextest-resource-threads", &[]);
+        let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
+
+        let command = harness
+            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false, true)
+            .expect("a known binary yields a command");
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        assert!(args.windows(2).any(|pair| pair == ["--test-threads", "1"]), "{args:?}");
     }
 
     #[test]
@@ -526,9 +619,14 @@ mod tests {
         let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
 
         let command = harness
-            .command(&work, &binary, &[], false)
+            .command(&work, &binary, &[], false, false)
             .expect("a known binary yields a command");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        let mut args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        if let Some(profile) = std::env::var_os("NEXTEST_PROFILE") {
+            let selection = args.iter().position(|argument| argument == "--profile").unwrap();
+            assert_eq!(args[selection + 1], profile.to_string_lossy());
+            let _ = args.drain(selection..selection + 2);
+        }
 
         assert_eq!(command.get_program(), "cargo-nextest");
         assert_eq!(command.get_current_dir(), Some(work.root().as_std_path()));
@@ -567,8 +665,8 @@ mod tests {
 
     #[test]
     fn nextest_metadata_files_are_distinct_nonempty_json_names() {
-        assert!(!BINARIES_METADATA_FILE.is_empty());
-        assert!(!CARGO_METADATA_FILE.is_empty());
+        assert_ne!(BINARIES_METADATA_FILE.len(), 0);
+        assert_ne!(CARGO_METADATA_FILE.len(), 0);
         assert_ne!(BINARIES_METADATA_FILE, CARGO_METADATA_FILE);
         assert!(
             std::path::Path::new(BINARIES_METADATA_FILE)
@@ -591,7 +689,7 @@ mod tests {
         let harness = Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]);
 
         let failure = harness
-            .command(&work, &crate::testing::test_binary("/t/deps/stranger-def"), &[], false)
+            .command(&work, &crate::testing::test_binary("/t/deps/stranger-def"), &[], false, false)
             .unwrap_err()
             .to_string();
 
@@ -617,6 +715,7 @@ mod tests {
                 &crate::testing::test_binary("/t/deps/nxspike-abc"),
                 &["tests::parses"],
                 false,
+                false,
             )
             .expect("a known binary yields a command");
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -628,10 +727,8 @@ mod tests {
     }
 
     /// Nextest intersects a command-line filterset with the `default-filter` in its own config, and
-    /// the census cannot see that filter because it lists a binary's tests by running it directly
-    /// under libtest. An empty intersection with `--no-tests pass` in force exits 0, and a narrowed
-    /// run's absence of failures is read as a verdict — so the mutant is reported as a survivor
-    /// though nothing ran. Keeping nextest's default `fail` turns that into exit code 4, which
+    /// named probes may have an empty intersection. With `--no-tests pass` in force, such a run
+    /// exits 0 despite having checked no test. Keeping nextest's default `fail` turns that into exit code 4, which
     /// `settle` reads as a fact about the run.
     #[test]
     #[cfg(unix)]
@@ -647,6 +744,7 @@ mod tests {
                 &crate::testing::test_binary("/t/deps/nxspike-abc"),
                 &["tests::parses"],
                 false,
+                false,
             )
             .expect("a known binary yields a command");
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -655,15 +753,15 @@ mod tests {
 
         // A whole-binary run still needs it: a target with no tests at all is ordinary.
         let whole = harness
-            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false)
+            .command(&work, &crate::testing::test_binary("/t/deps/nxspike-abc"), &[], false, false)
             .expect("a known binary yields a command");
         let whole: Vec<_> = whole.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
         assert!(whole.windows(2).any(|pair| pair == ["--no-tests", "pass"]), "{whole:?}");
     }
 
-    /// A census names every test that reaches a mutant, and nextest has to be asked for all of
-    /// them at once. The group of names is combined with the binary by `and` rather than by `or`, or a
+    /// A grouped probe asks nextest for several named tests at once.
+    /// The group of names is combined with the binary by `and` rather than by `or`, or a
     /// name that also exists in another binary would drag that binary's tests into a run budgeted
     /// for this one.
     #[test]
@@ -679,6 +777,7 @@ mod tests {
                 &work,
                 &crate::testing::test_binary("/t/deps/nxspike-abc"),
                 &["tests::parses", "tests::rejects"],
+                false,
                 false,
             )
             .expect("a known binary yields a command");

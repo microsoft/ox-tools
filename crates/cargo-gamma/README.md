@@ -38,7 +38,7 @@ Fast mutation testing for Rust.
     * [Taking suppressions back out](#taking-suppressions-back-out)
   * [Hangs](#hangs)
     * [Bounding what a mutant allocates](#bounding-what-a-mutant-allocates)
-    * [Telling a detection from a flaky test](#telling-a-detection-from-a-flaky-test)
+    * [Baseline and intermittent test failures](#baseline-and-intermittent-test-failures)
 * [Suppressing mutations](#suppressing-mutations)
   * [Choosing a channel](#choosing-a-channel)
   * [In-source directives](#in-source-directives)
@@ -57,8 +57,9 @@ Fast mutation testing for Rust.
   * [Where the time goes](#where-the-time-goes)
   * [Optimizing compute-heavy suites](#optimizing-compute-heavy-suites)
   * [Checking in the hints file](#checking-in-the-hints-file)
-  * [Running only the tests that reach the mutant](#running-only-the-tests-that-reach-the-mutant)
+  * [Learning reachability while testing](#learning-reachability-while-testing)
   * [Incremental runs](#incremental-runs)
+  * [Resuming interrupted testing](#resuming-interrupted-testing)
   * [What a run remembers](#what-a-run-remembers)
   * [Diagnosing a slow run](#diagnosing-a-slow-run)
     * [Reporting a run that went wrong](#reporting-a-run-that-went-wrong)
@@ -120,7 +121,7 @@ mutation testing solutions for Rust, so why use `cargo-gamma`?
   days for large workspaces. `cargo-gamma` compiles every mutant into a single instrumented test binary and activates them
   individually at runtime, turning multi-minute rebuilds into fast process launches. Finally, it remembers
   what it learned while running to accelerate subsequent runs and CI workflows with check-in-ready hints.
-* **Thoroughness.** `cargo-gamma` tests over 100 mutator transforms across 23 families. It catches off-by-one
+* **Thoroughness.** `cargo-gamma` tests 146 mutator transforms across 31 families. It catches off-by-one
   errors (`<` vs `<=`), inverted conditions, arithmetic typos (`+` vs `-`), dropped statements, match
   guard errors, and literal tweaks.
 * **Seamless workflow.** Works with your standard `cargo test` suite or `cargo-nextest`, provides built-in
@@ -165,11 +166,18 @@ After adding those tests, use the completed run’s JSON report to check only th
 genuinely survived:
 
 ```bash
-cargo gamma run --only-survivors-from target/cargo-gamma/gamma-report.json
+cargo gamma run --only-survivors
 ```
 
-Mutant identities remain stable when only tests change. Timeout and memory-limit outcomes are
-not selected, even though the report format represents them as survived.
+`--only-survivors` reads `gamma-report.json` from the artifact directory. Mutant identities remain
+stable when only tests change. Timeout and memory-limit outcomes are not selected, even though
+the report format represents them as survived.
+
+To select an exact mutant from the current source population without consulting that report:
+
+```bash
+cargo gamma run --mutant c6d3802ceceb
+```
 
 ### Mutators
 
@@ -185,7 +193,9 @@ A [mutator preset][__link9] groups the catalog by what a mutant disturbs. For ex
 is literal replacement and expression perturbation.
 
 The `@default` mutator selection enables the main catalog; additional low-yield mutators live in `@pedantic` and are
-not enabled by default.
+not enabled by default. Ordinary runs also skip a few forms that frequently fail to compile when the
+source does not reveal enough type information. A non-default selector that includes the mutator —
+its name, family, another preset, or `all` — includes those forms.
 
 ```bash
 cargo gamma run --mutators @control --file src/dispatch.rs
@@ -226,13 +236,14 @@ flowchart LR
 
 |Phase|What happens|What it costs|
 |-----|------------|-------------|
-|**Analysis**|Parse source tree and identify mutation sites.|Seconds|
+|**Analysis**|Resolve configuration, Cargo metadata, packages, targets, and source scope.|Seconds|
 |**Mutation**|Copy workspace to temporary location and introduce<br>all mutations.|Seconds|
-|**Building**|Compile instrumented tree.<br>Unviable mutants are eliminated.|Seconds or minutes, this does a full debug build|
+|**Building**|Check the instrumented tree, exclude unviable mutants,<br>then generate the test binaries.|Seconds or minutes|
 |**Baselining**|Run unmutated suite to verify baseline<br>duration and peak memory.|One suite run|
 |**Testing**|Test in parallel, stopping at<br>first test failure.|N test runs — where all<br>the time goes|
 
-The Building phase will take a little longer than a normal debug build of your workspace/crate,
+The Building phase checks the complete instrumented schema and may take longer than a normal
+debug build of your workspace/crate,
 the Baselining phase will take a little longer than one run of your test suite. And the Testing phase
 will take (number-of-mutants * time-it-takes-to-run-your-test-suite / N) where N varies based on the test suite.
 In an idealized setting, N is around 2. So if you have a test suite that takes 1/2 hour to run and you have
@@ -291,7 +302,17 @@ cargo gamma run -p ledger -p ledger-core   # mutate only these packages
 cargo gamma run --test-package ledger      # let this package's tests judge a mutant too
 cargo gamma run --exclude-test conformance # keep a test target out of the oracle
 cargo gamma run --test-workspace           # let every package's tests judge a mutant
+cargo gamma run --test-lib                 # use only library unit-test harnesses
+cargo gamma list mutants --re one_line    # preview mutants in this function
+cargo gamma run --re one_line             # test only matching mutants
 ```
+
+`--re` matches the full name shown by `cargo gamma list mutants`: workspace-relative file,
+line and column, qualified function path, change description, and any suppression marker. It uses a Rust regular
+expression, matches substrings by default, and may be repeated to include matches from any
+pattern. Control characters use the visible escapes printed by the listing; a regular expression
+needs `\\` to match a displayed backslash. Use `list mutants --re ...` to preview the exact
+population before a run.
 
 By default, each mutant is judged by tests from its own package. That applies both to a run inside
 `ledger-core` and to a whole-workspace run containing it: crates that depend on `ledger-core` are
@@ -313,6 +334,8 @@ names the packages that could and suggests the flag.
 `--test-workspace` lets every package’s tests decide, which is the most thorough oracle available
 and costs a workspace-wide build and test run per mutant. It lifts the cap, not reachability: a
 mutant no test binary links is still `uncovered` rather than a survivor.
+`--test-lib` instead constrains the target kind: Cargo compiles and runs only library unit-test
+harnesses, never integration, binary, example, or benchmark targets.
 
 Within the cap, reachability is still an optimization: a test binary that cannot link the mutated
 code is never built or run.
@@ -341,27 +364,19 @@ cargo gamma run --in-diff change.patch
 
 ##### Compile-fail targets
 
-A `trybuild` or `compiletest_rs` target is an expensive special case, and a run says so before it
-builds anything:
+Before building, Gamma warns about test binaries whose root source names a `trybuild` or
+`compiletest_rs` dev-dependency:
 
 ```text
-warning 1 test target invokes the compiler once per case, so every mutant pays for a full rustc run
-        and almost none are convicted by it: `router_compile_fail` in routerama (trybuild).
-        If it is not part of what should be judging these mutants, exclude it with
-        `--exclude-test router_compile_fail`.
-        Left in, it is likely to make this run take hours.
+warning 1 test binary may have test cases that invoke the Rust compiler, which may lead to very long mutation test runs:
+          `router_compile_fail` in routerama (trybuild)
+        Consider omitting the specific test cases using `--skip` harness filters.
 ```
 
-The cost is real: such a target has been measured putting a single mutant at one to two minutes,
-which turns a run of a few thousand mutants into a multi-day one. What it asserts is that some code
-*fails* to compile, and a mutated function body in another crate almost never changes that — so
-nearly every mutant pays the full price and is convicted by something else anyway.
-
-Nothing is excluded for you. On a proc-macro crate `trybuild` is often the *primary* oracle: a
-mutant that corrupts a diagnostic message is caught there and nowhere else, so excluding it by
-default would gut the oracle for exactly the code the technique suits best, and the mutants would
-come back as survivors rather than as anything visibly wrong. Whether the catch rate justifies the
-price is yours to weigh, so the run states the price and the flag and leaves the decision alone.
+This is a static heuristic, not evidence that a particular case runs the compiler or makes the
+campaign slow. Comments and string literals do not trigger it. Review the cases in each named
+binary and use [`--skip` harness filters][__link10] for
+those that should not judge mutants. Nothing is excluded automatically.
 
 #### Controlling a run
 
@@ -369,8 +384,9 @@ price is yours to weigh, so the run states the price and the flag and leaves the
 cargo gamma run --jobs 8                      # mutants tested in parallel
 cargo gamma run --test-timeout-multiplier 2.0 # multiple of each test binary's baseline duration
 cargo gamma run --minimum-test-timeout 5      # floor under the computed budget
-cargo gamma run --build-timeout 600           # bound the single build
+cargo gamma run --build-timeout 600           # bound each compiler invocation
 cargo gamma run --min-score 80                # fail the run below a score
+cargo gamma run --max-flaky 0                 # reject flaky nextest enumeration-control outcomes
 cargo gamma run --dry-run                     # report the plan without building anything
 cargo gamma run --show-killed                 # list what the suite killed, not just what survived
 cargo gamma run --show-unviable               # list the mutants that could not compile
@@ -378,14 +394,23 @@ cargo gamma run --leak-dirs                   # keep incomplete scratch trees fo
 cargo gamma run --cache-dir /fast/disk        # put reusable workspace and build state here
 cargo gamma run --artifact-dir reports        # put all five user-facing artifacts here
 cargo gamma clean                             # delete this workspace's reusable cache
-cargo gamma run --incremental build           # default: reuse unviability and checked hints
-cargo gamma run --incremental no              # cold run: build and test everything from scratch
+cargo gamma run --incremental build           # default: reuse ordinary compiler outcomes and checked hints
+cargo gamma run --incremental no              # no incremental reuse; compiler exclusions still apply
 ```
 
 A run computes each mutant’s budget from the unmutated suite, so a fast suite gets a tight one.
-`--minimum-test-timeout` stops a loaded machine from reporting scheduling noise as a hang. The build
-is paid for exactly once, so a build that never finishes costs the whole run; `--build-timeout` and
-`--build-timeout-multiplier` bound it, and a build that outstays its budget is stopped.
+`--minimum-test-timeout` stops a loaded machine from reporting scheduling noise as a hang.
+Compiler work consists of convergence checks, bounded proof checks when attribution needs them,
+and one final code-generating build. `--build-timeout` and `--build-timeout-multiplier` bound
+each invocation, and an invocation that outstays its budget is stopped with its Cargo stage named.
+
+The campaign establishes a compiler-viable mutant schema before any mutant is executed.
+`cargo check` examines the instrumented packages together and compiler-rejected mutants are
+withdrawn until the schema checks; a code-generating build then produces the converged test
+binaries. Packages without library targets work both on their own and alongside library packages
+in a workspace run. A code-generation or linking failure uses the same bounded convergence rules.
+`--build-timeout` bounds each compiler invocation, while
+`--build-timeout-multiplier` bounds later convergence rounds relative to the first.
 
 The workspace is copied to `workspace/` under cargo-gamma’s external scratch area before
 anything is rewritten. By default, Cargo artifacts and campaign state live under
@@ -397,17 +422,23 @@ itself and must be empty on first use; cargo-gamma marks it as belonging to that
 refuses to let another workspace adopt or share it. A workspace-specific lock in cargo-gamma’s
 default external scratch area serializes commands targeting the same original workspace, while
 a second lock protects redirected cache state.
+To move only compiler artifacts while preserving checkout-visible Git metadata for build scripts,
+leave `--cache-dir` unset and use Cargo’s `CARGO_TARGET_DIR` or `build.target-dir`.
 
 `cargo gamma clean` deletes the workspace-specific external scratch and target-resident campaign
 cache after taking the same lock as a run. It leaves published reports under
 `target/cargo-gamma`, checked-in hints and source suppressions untouched.
 
-As soon as a measured run acquires its campaign cache, it truncates `gamma-progress.log`. Every
-mutant verdict is appended and flushed there as it
-arrives, using the console’s outcome-line format but without color or redraw escapes. Unlike the
-console, the journal includes ordinary killed mutants as well as survivors, timeouts, memory exhaustion,
-flakes and uncovered mutants. An interrupted run therefore leaves every complete verdict it had
-already reached available for recovery, even though its final reports were never written.
+As soon as a fresh measured run acquires its campaign cache, it truncates `gamma-progress.log` and
+`gamma-selection.jsonl`. Testing-only resume preserves these logs without replaying their previous
+verdict lines. Every new mutant verdict is appended and flushed to the progress journal as
+it arrives, using the console’s outcome-line format but without color or redraw escapes. Unlike
+the console, the journal includes ordinary killed mutants as well as survivors, timeouts, memory
+exhaustion, flakes and uncovered mutants. The JSON Lines selection journal is transient,
+non-verdict scheduling telemetry; its fields are explained with the test-selection model below.
+An interrupted run therefore leaves every complete verdict and the retained prefix of complete
+selection attempts available for recovery and heuristic analysis, even though its final reports
+were never written.
 
 What gets copied follows version control: files git tracks are always copied, whatever an ignore
 rule says about them. `--copy-ignored` adds the untracked ones, and is for the build that reads
@@ -429,12 +460,16 @@ ledger untouched and writes only its best-effort scheduling knowledge to
 `incomplete-gamma-learning.json`; the next completed campaign consumes and clears that separate
 cache. Dry runs write neither file, and `--incremental no` does not read or write incomplete
 learning. A repeated incremental run reads the completed record and incomplete learning, so it
-avoids rediscovering compiler unviability and tries the previous killer when canonical iteration
-reaches its binary. Killer tests are hints, not cached verdicts: every mutant is executed again
-before it contributes to the score. Reusing unviability requires the same compiler, Cargo configuration, and
-build policy plus unchanged compilation inputs. See
-[What a run remembers](#what-a-run-remembers) for the details; `--incremental no` performs a cold
-run. `cargo gamma hints` promotes the parts that cannot move a score directly from that record,
+avoids rediscovering compiler unviability and tries the previous killer before inferred tests.
+Killer tests are hints, not cached verdicts: every score-bearing mutant is executed again.
+Ordinary cached unviability requires the same compiler, Cargo configuration, build policy,
+and unchanged compilation inputs. Independently, `compiler-exclusions.json` in the campaign
+cache excludes exact mutant IDs across context changes and even with `--incremental no`.
+To reconsider a repaired mutant, remove its inventory entry and use `--incremental no`;
+deleting the whole inventory can import old compiler failures again. See
+[Compiler exclusions][__link11] and
+[What a run remembers](#what-a-run-remembers). `cargo gamma hints` promotes
+the parts that cannot move a score directly from that record,
 after using Cargo metadata to validate the current workspace identity but without source
 discovery, into `gamma-hints.yaml`, which you can commit so a fresh CI container starts warm.
 
@@ -443,18 +478,18 @@ Control how the tree is compiled and how the tests are invoked:
 ```bash
 cargo gamma run --all-features
 cargo gamma run --features serde,rayon --no-default-features
-cargo gamma run --profile gamma           # use an optimized profile defined in Cargo.toml
+cargo gamma run --profile test            # use ordinary Cargo test builds instead of Gamma's optimized default
 cargo gamma run --cargo-arg --offline
 cargo gamma run --cargo-test-arg --skip --cargo-test-arg slow_
 cargo gamma run -- --skip slow_           # the same thing, for arguments that need no escaping
 cargo gamma run --nextest                 # a process per test, for suites that need the isolation
 ```
 
-An optimized profile can be the right trade because the build is paid once and thousands of
-mutants run against it. Avoid using `release` without considering its semantics: it normally turns
-`debug_assertions` and overflow checks off, so mutants those checks would have caught may survive
-instead. [Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) defines a safer
-opt-in profile and explains when it pays.
+Gamma optimizes mutation test binaries by default while retaining debug assertions and overflow checks.
+The build happens once, while the tests run for each mutant.
+Explicit profiles retain their configuration. The `release` profile normally disables those checks,
+so mutants that the checks catch can survive instead.
+[Optimizing compute-heavy suites](#optimizing-compute-heavy-suites) explains the costs and behavior changes.
 
 Three flags pass arguments through, and they go to two different places. `--cargo-arg` is handed to
 **cargo**, so it controls the build: `--offline`, `--locked`, `--frozen` and anything else cargo
@@ -463,7 +498,7 @@ they control the harness: `--skip`, `--test-threads`, `--nocapture`. The last tw
 destination and are concatenated in the order written, so pick whichever reads better — `--` is
 shorter and needs no escaping, while `--cargo-test-arg` can be interleaved with other flags,
 survives being appended to by a wrapper script, and is the form the
-[`cargo-test-args`][__link10] configuration key takes, which a file cannot write as a trailing
+[`cargo-test-args`][__link12] configuration key takes, which a file cannot write as a trailing
 `--`.
 
 A mutant is usually caught by one test, so a binary is stopped at the first test that announces a
@@ -483,9 +518,9 @@ nothing to measure against. `--nextest` gives each test its own process, which m
 trees measurable at all.
 
 It costs less than it appears to. Nextest is handed the already-built tree and never invokes cargo,
-so the single build is still paid for once, and budgets, ordering, timeouts and memory accounting
-work as they do otherwise. It does need `cargo-nextest` on the path. The two runners agree on the
-verdicts for any suite that passes under both.
+so it adds no compiler work, and budgets, ordering, timeouts and memory accounting work as they do
+otherwise. It does need `cargo-nextest` on the path. The two runners agree on the verdicts for any
+suite that passes under both.
 
 Point the run somewhere other than the current directory, or say explicitly that the whole workspace
 is in scope:
@@ -508,9 +543,11 @@ mutant that turns a loop bound into an infinite loop should be cut off quickly. 
 slower than the baseline a mutant may run in that binary before it is called a timeout, and `--minimum-test-timeout` provides a floor under the budget.
 
 Some mutants cannot compile — replacing a body with `Some(Default::default())` only works when the
-type implements `Default`. These are withdrawn automatically, rebuilt without, and reported as
-unviable rather than counted against the score. Withdrawal is iterative, because rustc reports only
-the errors it reaches before it gives up, so a large tree can need several rounds to converge.
+type implements `Default`. cargo-gamma checks the complete instrumented schema first, withdraws
+compiler-rejected mutants, and checks again. The converged test binaries are generated only after
+these rounds finish. Withdrawn mutants are reported as unviable rather than counted against the
+score. Convergence is iterative because rustc reports only the errors it reaches before it gives
+up, so a large tree can need several rounds.
 `--rollback-rounds` raises the cap; raise it when a run stops with a rollback-limit error and the
 withdrawal counts it is printing are still falling.
 
@@ -526,11 +563,11 @@ thousands of near-identical lines when nothing is there to interpret the escapes
 styling alone, so a log can stay colorless without losing the progress the flag would otherwise
 suppress.
 
-The two builds a run performs — the instrumented tree, then the baseline test binaries — are the
-longest silences in it, so cargo’s own progress bar is shown while they run, alongside the first few
-compiler errors. Only errors: an instrumented tree emits a great many warnings, and none of them say
-whether the build will produce the binaries the run needs. `--show-build` lets the rest of cargo’s
-output through unfiltered, which is what to reach for when the build itself is what is going wrong:
+Compiler convergence can invoke Cargo several times with different unit graphs. Cargo’s `X/Y`
+counter therefore resets and does not measure progress toward a viable schema. The normal display
+hides it and instead reports a monotonic `Excluding unviable mutants (N found)` phase, followed by
+the final unviable and viable counts. `--show-build` exposes Cargo’s raw narration for
+troubleshooting:
 
 ```bash
 cargo gamma run --show-build
@@ -543,7 +580,7 @@ mutant, and that shows up as a red baseline before a single mutant runs.
 Be aware of what stepping aside costs. A test that returns early on `CARGO_GAMMA` is not deciding
 anything, so every mutant only that test could have caught is reported as a survivor rather than as
 uncovered — the score falls, and the reason is invisible. Prefer moving cargo-driving tests into a
-test target of their own and naming it to [`--exclude-test`][__link11]: the run
+test target of their own and naming it to [`--exclude-test`][__link13]: the run
 then knows those tests were withheld and says so in the oracle note, instead of silently crediting
 their absence to your code.
 
@@ -557,9 +594,9 @@ flowchart TD
     Filter -->|Suppressed or out of shard| Ignored["Ignored / not built<br/>(excluded)"]
     Filter -->|Yes| Compiles{"Compiles?"}
     Compiles -->|No| Unviable["Unviable<br/>(excluded)"]
-    Compiles -->|Yes| Census{"Reached by tests?"}
-    Census -->|No| Uncovered["Uncovered<br/>(undetected)"]
-    Census -->|Yes| TestRun["Execute test suite"]
+    Compiles -->|Yes| Reach{"Known unreachable?"}
+    Reach -->|Yes| Uncovered["Uncovered<br/>(undetected)"]
+    Reach -->|No| TestRun["Execute test suite"]
     TestRun --> Outcome{"Test outcome"}
     Outcome -->|Test fails| Killed["Killed<br/>(detected)"]
     Outcome -->|Hangs or stalls| Timeout["Timed out<br/>(undetected)"]
@@ -577,7 +614,7 @@ flowchart TD
 |Unviable|`unviable`|The mutation does not compile|excluded|
 |Ignored|`ignored`|Withdrawn by a directive, attribute or config rule|excluded|
 |Not built|`notbuilt`|Conditional compilation kept this file out of the build|excluded|
-|Flaky|`flaky`|The suite failed with no mutant active too, so nothing was established|excluded|
+|Flaky|`flaky`|An unmutated nextest enumeration control failed or was inconclusive,<br>or a historical report recorded a flaky outcome|excluded|
 |Not run|`pending`|Never judged — outside shard, settled by<br>earlier report, run ended first, or the machine<br>refused to start the test binary|excluded|
 
 The middle column is the name a JSON report carries and a log can be grepped for; the console uses
@@ -599,8 +636,18 @@ make.
 
 Only a failing assertion increases the numerator. Timeout, out-of-memory, survivor, and
 uncovered verdicts increase only the denominator. An excluded verdict changes neither. If
-there are no scored mutants at all, the displayed ratio is 100%, but `--min-score` treats the
-run as ungraded rather than allowing an empty population to pass a quality gate.
+there are no scored mutants at all, the displayed ratio is 100%. Populations containing only
+unviable and ignored verdicts satisfy `--min-score` and `--max-flaky` vacuously. During `run`,
+a population with no score-bearing outcomes fails a requested gate when it contains never-built
+or pending work. Flaky verdicts fail `--min-score` when nothing was scored and remain subject to
+the `--max-flaky` budget. A score-bearing verdict that contradicts
+`#[gamma::expect_killed]` or `#[gamma::expect_survived]` fails the run. Such an expectation is
+unverified on a run with no score-bearing verdicts, which also fails the run. Imported merge
+reports retain `RuntimeError` as a no-score status and represent never-built work as `Ignored`
+with a `not built:` reason. A run that selects no mutants succeeds with these gates; a compatible
+merge does the same after completeness checks pass. See [the full gate
+rules][__link14]. Ordinary test failures are not rerun without the mutant, so
+the flaky gate does not detect intermittent assertion failures after baseline.
 
 Uncovered mutants are in the denominator and never in the numerator, so they cost you exactly what
 a survivor costs you. That is deliberate. *Which* mutants went undetected is a diagnosis, and “no
@@ -608,7 +655,7 @@ test reaches this code” is a different problem from “the tests that ran it d
 report never merges them. But *how much* of the code is defended is one number, and code no test
 reaches is undefended.
 
-The [mutation-testing-elements][__link12]
+The [mutation-testing-elements][__link15]
 schema treats its `Timeout` status as detected. Gamma exports timeout and out-of-memory
 verdicts as schema `Survived` with a reason that preserves the actual outcome, so the standard
 report UI computes this same fail-closed score.
@@ -626,7 +673,7 @@ Other legitimate mismatches have the same shape:
 * a coverage service may combine operating systems, feature sets or test targets that are absent
   from this gamma run;
 * cfg-disabled code and proc-macro or build-time code may compile without executing during gamma’s
-  runtime census;
+  runtime test execution;
 * line coverage can mark a line even though a particular expression or branch on that line did not
   execute; and
 * doctests are not part of gamma’s runtime oracle.
@@ -677,14 +724,14 @@ without workspace synchronization, rebuilding, baselining, or rerunning tests. A
 persisted workspace locator avoids Cargo metadata; without one, or whenever `--cache-dir` is
 explicit, the command uses metadata to resolve and validate the selected workspace.
 It validates only affected source files against the persisted site identity and leaves both
-`last-gamma-run.json` and `gamma-progress.log` unchanged. Use `--dry-run-suppress` to preview
-source edits; the inherited run flag `--dry-run` is rejected rather than silently editing:
+`last-gamma-run.json` and `gamma-progress.log` unchanged. Like `unsuppress`, it previews by
+default and requires `--apply` to edit source; the inherited run flag `--dry-run` is rejected:
 
 ```bash
-cargo gamma suppress --dry-run-suppress             # print the diff, change nothing
-cargo gamma suppress                                # timeouts and out-of-memory mutants
-cargo gamma suppress --eligible timeout             # timeouts only
-cargo gamma suppress --eligible timeout,outofmem,unviable   # also those that would not compile
+cargo gamma suppress                                      # print the diff, change nothing
+cargo gamma suppress --apply                              # timeouts and out-of-memory mutants
+cargo gamma suppress --apply --eligible timeout           # timeouts only
+cargo gamma suppress --apply --eligible timeout,outofmem,unviable
 ```
 
 The default covers both `timeout` and `outofmem`, because both are a mutant the machine stopped
@@ -720,7 +767,7 @@ cargo gamma unsuppress --apply    # remove them
 ```
 
 It removes exactly the directives a run reports as suppressing nothing, and the preview is the
-default — the reverse of `suppress`, because a directive written in error can be read back and
+default for both suppression commands. A directive written in error can be read back and
 reverted at leisure, while one deleted in error takes its reason with it.
 
 Nothing is built and no test is run: whether a directive governs a mutant is a fact about the
@@ -776,35 +823,38 @@ set too tight can stop a healthy mutant, which is why the note carries both numb
 
 `--memory measure` meters and reports without ever stopping a mutant, which is what to use if you
 want the numbers before you trust the ceiling. `--memory off` disables both. A mutant whose site is
-genuinely allowed to allocate this much can be taken out of the run for good with `cargo gamma suppress`, which treats `outofmem` as eligible by default alongside `timeout`.
+genuinely allowed to allocate this much can be taken out of the run for good with
+`cargo gamma suppress --apply`, which treats `outofmem` as eligible by default alongside
+`timeout`.
 
-##### Telling a detection from a flaky test
+On Linux and Windows the kernel enforces the ceiling for the whole process tree. macOS has no
+equivalent, so there cargo-gamma samples the memory of the test’s process group and its descendants
+every 10 ms and stops them once they pass the ceiling. That bound is soft. A mutant growing very fast
+can overshoot by roughly its growth rate times 10 ms. A process that leaves the process group and
+outlives its parent is not counted. The run says so once at the start. This also covers `--nextest`,
+which runs each test in a process group of its own.
 
-Nothing about a red test says the mutant made it red. A test that fails now and then would otherwise
-be scored as a kill every time it happened to fail while a mutant was active — inflating the score
-by however many mutants it was run against, invisibly, because the report has no way to show it.
+##### Baseline and intermittent test failures
 
-So every failing test is re-run with no mutant active before the kill is believed. If it fails that
-time too, the suite is what is unreliable, and the mutant is reported as `FLAKY`:
+Baseline runs the selected tests with no mutant active before mutation testing. After that,
+a failing mutant execution is accepted as a kill immediately, including when a hinted test
+catches it. There is no additional unmutated run per kill.
 
-```text
-FLAKY src/ledger.rs:41:9: delete self.audit.push(entry); [stmt.delete_call]:
-      test `audit::retries` in `unit-2181f69f` fails with no mutant active as well as with one,
-      so this mutant was never judged
+A passing baseline does not prove that tests are deterministic. An intermittent assertion
+failure after baseline can therefore be counted as a kill; cargo-gamma does not distinguish it
+from a mutation-induced failure by rerunning that test. Fix flaky tests before relying on the
+score. `--no-baseline` also removes the initial healthy-suite check.
 
-Summary 2 mutants (2 killed, 0 survived, 0 timed out, 0 out of memory, 0 uncovered => 100.0%),
-        1 flaky mutant never judged
-```
+Nextest enumeration failures still receive an unmutated control run to distinguish a broken
+test runner from a mutation-induced enumeration failure. If that control run fails a test,
+the mutant is reported as `FLAKY`, excluded from the score, and retried in later campaigns.
+A control that times out, stalls or exceeds its memory ceiling also occupies this score-neutral
+bucket, with its resource failure recorded rather than a claim that the test failed twice.
+Enumeration controls are the only remaining source of new flaky verdicts, not a general flaky-test detector.
+Historical flaky verdicts remain readable in reports and can be gated during merging.
+Timeout, stall and memory suspicions retain their resource-specific retries.
 
-It is deliberately neither a kill nor a survivor. Crediting the mutant would let one unreliable test
-manufacture detections; calling it a survivor would claim the tests have a gap and send you to write
-an assertion for code an assertion already covers. Nothing was established, so it stays out of the
-score entirely — the way an unviable mutant does — and the report names the test to fix, which is the
-only thing anybody can act on here. Incremental runs retry flakes rather than carrying them forward.
-
-The confirmation costs one extra run per kill, of the cheapest kind: it stops at the first failing
-test rather than running the whole binary. `--no-confirm` turns it off, which buys that time back at
-the price of a score that counts flakes as kills and cannot show you which ones they were.
+`--no-confirm` and `no-confirm` are unsupported; omit them from commands and configuration.
 
 ### Suppressing mutations
 
@@ -1044,6 +1094,8 @@ To see what a mutator does and how to switch it off:
 ```bash
 cargo gamma explain relational.lt_to_le   # a mutator
 cargo gamma explain @arithmetic           # everything a preset selects
+cargo gamma explain c6d3802ceceb           # a current mutant
+cargo gamma explain --report old.json c6d3802ceceb # a mutant from a retained report
 ```
 
 To write directives in bulk for the mutants a run could not decide on, see
@@ -1069,7 +1121,7 @@ exclude-trait-impls = ["Debug", "Display"]
 count = 30
 ```
 
-**[docs/CONFIG.md][__link13] documents every key.** [docs/gamma.toml][__link14] is a
+**[docs/CONFIG.md][__link16] documents every key.** [docs/gamma.toml][__link17] is a
 file listing all of them with their defaults, commented out — copy it and delete what you do not
 need:
 
@@ -1114,12 +1166,12 @@ min-score = 80.0
 
 Doctests are not built or run, so a mutant whose only coverage is a doctest is reported as a survivor.
 
-Types are read syntactically rather than resolved, so a type alias is not seen through and falls
-back to `Default::default()`. Where the tool can tell that no such guess could hold — a bare type
-parameter, an associated type projected out of one, a `Box<dyn Trait>`, or an `impl Trait` that is
-not an iterator — it withholds the mutant instead of generating one that cannot compile. The same
-absence of type resolution is why `expr` occasionally perturbs an expression that turns out not to
-be numeric.
+Types are analyzed from source rather than fully resolved by the compiler. A generated
+`Default::default()` requires positive evidence that the type supports it; unresolved aliases
+and dependency types receive no guessed default. Independent alternatives such as `None` and
+empty collections remain available. Use [`#[gamma::value(...)]`][__link18]
+to supply a known replacement when source analysis cannot establish one. The absence of full
+type resolution also means `expr` occasionally perturbs an expression that turns out not to be numeric.
 
 An `impl Trait` return that is not an iterator is still passed over. `impl Future` is the case that
 comes up most, and cargo-mutants does not cover it either.
@@ -1136,7 +1188,7 @@ Every run writes all three reports without being asked. Normally they are
 original workspace. [`--artifact-dir`](#controlling-a-run) moves the complete set to another
 directory and creates it when necessary. `--cache-dir` only relocates internal reusable state.
 
-The JSON is the [`mutation-testing-elements`][__link15]
+The JSON is the [`mutation-testing-elements`][__link19]
 interchange format, which is what the Azure DevOps and GitHub mutation report extensions consume, so
 no translation step is needed.
 
@@ -1150,8 +1202,8 @@ read and disclose the source and results embedded in the report.
 Mutation testing with schemas is orders of magnitude faster than rebuilding per mutant because the
 build is paid once for the entire population. Even so, running thousands of mutants against a large
 test suite takes time. Improving performance means knowing where time is spent and applying the
-right combination of levers: checking in hints for warm CI runs, optional case-level test
-selection with `--optimize-test-execution`, incremental runs with `--incremental`, and tuning
+right combination of levers: checking in hints for warm CI runs,
+incremental runs with `--incremental`, and tuning
 timeouts and harness options.
 
 #### Where the time goes
@@ -1226,39 +1278,40 @@ is stopped only by its timeout, and then re-run to confirm the timeout was real.
 floor under it, so on a fast suite one hang can cost what several thousand judged mutants cost.
 `--minimum-test-timeout` lowers the floor and makes every hang cheaper.
 
-**Instrumented code is not free.** Every mutation site becomes a runtime branch, and tests build
-without optimizations by default, where those branches are real calls rather than something the
-optimizer folds away. A crate whose tests drive a hot path through mutated code pays that on every
-mutant run. If your suite is compute-heavy and your crate builds quickly, this is the case where an
-optimized profile can recover the most time.
+**Instrumented code is not free.** Every mutation site becomes a runtime branch.
+Gamma optimizes test binaries by default to reduce the cost of those branches.
+Compute-heavy suites can benefit because they execute the instrumented code for every mutant.
 
 #### Optimizing compute-heavy suites
 
-Use a custom profile when the diagnostics show that mutant execution, rather than builds or I/O,
-dominates the run. Parser, regex, cryptography, schema, numeric, and transformation suites are
-common candidates. Put this profile in the workspace root `Cargo.toml`:
+Without an explicit profile, Gamma supplies this Cargo configuration for its own invocations:
 
 ```toml
-[profile.gamma]
+[profile.gamma-default]
 inherits = "dev"
 opt-level = 2
 debug-assertions = true
 overflow-checks = true
 ```
 
-Then select it explicitly:
+Gamma does not edit your manifest. Other profile settings retain their inherited values.
+If Cargo already defines `gamma-default`, select that profile or another profile explicitly.
+This also applies to matching `CARGO_PROFILE_GAMMA_DEFAULT_*` environment variables.
+Gamma never silently replaces your profile.
+
+Use an explicit profile to override the default. For ordinary test builds, run:
 
 ```bash
-cargo gamma run --profile gamma
+cargo gamma run --profile test
 ```
 
-The profile keeps development-mode assertions and overflow checks while optimizing the code paid
-once per mutant. It remains opt-in because it is not a universal win: a build-heavy narrow run
-may spend more compiling than it saves, and an I/O-bound suite has little CPU time to recover.
-Compare a representative shard before adopting it for a long campaign.
+The default keeps development-mode assertions and overflow checks while optimizing code that runs for each mutant.
+Optimization increases compilation cost. A narrow, build-heavy run can spend more compiling than it saves.
+An I/O-bound suite has little CPU time to recover.
+Compare a representative shard before choosing a profile for a long campaign.
 
-The active Cargo profile is part of a run’s build context. Changing it invalidates
-unviability reuse, and the changed code generation can change which mutants tests catch even
+The active Cargo profile is part of a run’s build context. Changing it invalidates ordinary
+unviability reuse, but not the compiler-exclusion inventory. Changed code generation can change which mutants tests catch even
 when development checks remain enabled. Scores produced under different profiles are therefore
 not directly comparable. Choose the profile before a long campaign and keep it fixed across every
 run or shard whose scores will be compared or merged.
@@ -1276,23 +1329,28 @@ cargo gamma hints --dry-run           # see what would be promoted
 cargo gamma hints                     # update gamma-hints.yaml
 ```
 
-Later runs read `gamma-hints.yaml` automatically without any command-line flags. Three
-kinds of information are promoted into the hints file, and none can change an answer:
+Later runs read `gamma-hints.yaml` automatically without any command-line flags. Inferred tests
+are candidates proposed from related items, files, or observed reachability; an exact killer hint
+identifies the previous killer for the same mutant. Three kinds of information are promoted into
+the hints file, and none can change an answer:
 
-* **Killer hints** — which test caught each mutant. Canonical binary order is preserved, and the
-  named test narrows its own binary only when filtering cannot replace another outcome. It is run
-  rather than believed, so a stale hint costs one filtered process before falling back to the
-  standard whole-binary sweep.
-* **Generalized scheduling hints** — ranked candidate tests for an item, candidate binaries for
+* **Killer hints** — which test caught each mutant. The named test is tried before inferred tests,
+  regardless of its binary’s position. A kill settles immediately without running
+  earlier binaries. It is run rather than believed, so a stale hint falls
+  back to inferred selection and the standard whole-binary sweep. Duplicate targeted attempts
+  are skipped without removing resource retries, nextest enumeration controls, or necessary
+  whole-binary fallback.
+* **Test-selection hints** — ranked candidate tests for an item, candidate binaries for
   a source file, and test sets observed reaching a stable source site. Every candidate is run
-  again and falls back conservatively when stale; no prior verdict is carried forward.
+  again as inferred tests and falls back conservatively when stale; no prior verdict is carried
+  forward. The persisted section retains its `generalized` name for compatibility.
 * **Build order** — which mutants failed to compile for whoever promoted the file. These are *not*
   carried as verdicts. They are spliced in and offered to the compiler first, on their own, so a
   mutant that really is unviable is blamed in a single probe round without another mutant’s error
   hiding it. A hint that is wrong produces a mutant that compiles, stays live, and is judged exactly
   as if it had never been named.
 
-The version-3 YAML layout groups mutants by workspace-relative source file. Within each file,
+The version-4 YAML layout groups mutants by workspace-relative source file. Within each file,
 repeated killer identities are stored once in a table and mutants refer to them by index, so a
 large run does not repeat the same path, package, target, and test for every adjacent mutant.
 Groups and tables are sorted deterministically for stable reviewable diffs. Ordinary promotion
@@ -1307,55 +1365,34 @@ cannot be round-tripped by today’s serializer. YAML changed by another writer 
 left intact and reported as a conflict. Malformed, foreign, and unsupported artifacts remain
 safe to ignore.
 
-#### Running only the tests that reach the mutant
+#### Learning reachability while testing
 
-By default gamma skips the reachability census and runs complete reachable test binaries after
-exact and generalized test hints have been tried. Pass `--optimize-test-execution` to
-experimentally narrow mutants to the test cases observed executing their sites:
+Every campaign drains exact killer hints first. Each worker then finishes one unresolved mutant
+through inferred named tests, inferred full binaries, and remaining reachable full binaries
+before claiming another. New killers supply hints for queued siblings. Full-binary results are
+reused across the last two stages. Both passes honor `--jobs`, without an additional
+CPU-count cap or aggregate memory reservation. Reduce `--jobs` if concurrent runs exhaust system
+memory; per-process memory limits and named-resource constraints remain enforced.
 
-```bash
-cargo gamma run --optimize-test-execution
-```
+Remaining full binaries run own-package first, then by descending distinct-mutant kill count
+within each package tier. Known exact hints seed the counts and observed kills update them
+live without crediting the same mutant twice. Baseline runtime and stable identity break ties.
 
-It needs no coverage instrumentation and no second build, because the instrumented tree is already
-carrying the probe. Every mutation site is a call into the gamma runtime, so running the suite once
-with that runtime in *census* mode records exactly which sites each test reached — a finer
-measurement than a coverage region, and keyed by the very thing a mutant is named by.
+Each ordinary mutant launch records whether its active guard was reached,
+without a separate build or sampling subprocess. Positive observations improve later test ordering.
 
-The relation it measures is exact rather than conservative, which is unusual for something built on
-coverage. A mutant sits at one site and changes nothing whatsoever before that site executes, so a
-test that reaches the site without a mutant reaches it with one too; and a test that never reaches
-the site never fires the mutant at all, so its run is identical to the baseline’s and it still does
-not reach the site. There is no third case.
+A complete, sealed, passing whole-binary observation that did not reach the active guard may
+exclude that binary for another replacement at the exact same stable source site. If no
+reachable binary remains, gamma reports **uncovered** rather than a survivor. Filtered, failed,
+missing, or incomplete observations never prove absence.
 
-Two things follow. Mutants whose site no test reaches are reported as **uncovered** rather than as
-survivors — a real correction, because blaming your assertions for code nothing calls sends you to
-strengthen tests that were never the problem. And a survivor stops being the expensive case: instead
-of running every reachable test to completion, it runs the handful that could have caught it.
-
-Gamma does not pay that cost blindly. It considers only binaries that can reach selected pending
-mutants, and only those mutants’ sites. It measures each binary’s listing launch as a startup-cost
-proxy and skips case discovery when the projected launches cannot repay even the maximum work they
-could save during the sweep. When discovery proceeds, that same maximum saving is its time budget.
-It also stops sampling a binary once every relevant site is reached by more than half its tests,
-because those sites will use the whole binary anyway.
-
-Reachability can vary in a suite whose control flow depends on threads, the clock, randomness or
-hash iteration order. `--whole-test-binaries` explicitly suppresses case-level selection and
-conflicts with `--optimize-test-execution`:
+This transfer assumes deterministic reachability. For suites whose control flow depends on
+threads, the clock, randomness, or hash iteration order, `--whole-test-binaries` suppresses
+case-level selection and deterministic reach narrowing:
 
 ```bash
 cargo gamma run --whole-test-binaries
 ```
-
-The optimization assumes a test reaches the same code every time it runs. A suite whose control flow
-turns on threads, the clock, the network or hash iteration order can be censused on a run where some
-test did not reach a site it usually does. Only a complete census may exclude tests or establish that a site is
-uncovered. A test positively observed before the economic budget expires is retained only as a
-checked hint: gamma tries it when filtering cannot replace another outcome, accepts an actual
-failure as a kill, and otherwise falls back to the whole binary. A failure from a complete census
-selection is checked by rerunning the whole binary before its outcome is assigned. A binary that
-cannot be listed or whose sample fails is not narrowed at all.
 
 #### Incremental runs
 
@@ -1363,14 +1400,36 @@ During development, a previous run can avoid repeated compiler work without carr
 verdicts into a new score:
 
 ```bash
-cargo gamma run --incremental build         # default: reuses unviability and checked hints
-cargo gamma run --incremental no            # cold run: build and test everything from scratch
+cargo gamma run --incremental build         # default: reuses ordinary compiler outcomes and checked hints
+cargo gamma run --incremental no            # no incremental reuse; compiler exclusions still apply
 ```
 
-In `build` mode (the default), compiler-unviable mutants are skipped only when the compilation
-context and inputs match. Every killed, survived, timed-out, out-of-memory, flaky, ignored, or
-uncovered mutant is evaluated again. A previous killer is tried first, but its result is checked
-and the ordinary suite follows when it no longer kills the mutant.
+In `build` mode (the default), ordinary cached compiler outcomes require matching compilation
+context and inputs. The separate compiler-exclusion inventory remains authoritative in both
+modes, until its exact mutant entry is removed. Every other killed, survived, timed-out,
+out-of-memory, flaky, ignored, or uncovered mutant is evaluated again. A previous killer is
+tried first, but its result is checked and the ordinary suite follows when it no longer kills
+the mutant. See [Compiler exclusions][__link20] before retrying a
+repaired identity.
+
+#### Resuming interrupted testing
+
+Once mutant testing starts, each settled verdict is persisted before its progress is reported.
+After Ctrl+C or a host restart, continue that same campaign with:
+
+```bash
+cargo gamma run --resume-testing
+```
+
+Resume reuses the copied, instrumented workspace and compiled tests without rebuilding or
+repeating settled mutants. Only unfinished work runs again. The original selection and testing
+settings stay frozen, even if the live source, hints, or suppressions change. Missing, damaged,
+incompatible, completed, or pre-testing state is an error, not a request to start over.
+Campaigns started before this feature do not contain the required checkpoint.
+
+`cargo gamma hints`, `cargo gamma suppress`, and `cargo gamma unsuppress` also work after an
+interruption. Hints and suppressions use recorded partial evidence; pending mutants are not
+treated as verdicts. Use the same `--cache-dir` when a campaign used a redirected cache.
 
 #### What a run remembers
 
@@ -1411,46 +1470,25 @@ keyed by the mutant’s content id, which hashes the file, the item path, the mu
 replacement.
 
 A run adopts only compiler unviability under a matching build context. Test outcomes are
-observations that can vary even when every captured input is unchanged, so they are never reused.
+observations that can vary even when every captured input is unchanged, so a new campaign never
+reuses them. Testing-only resume instead continues the same frozen campaign.
 
-**A skip directive is not a cache and must never be treated as one.** `cargo gamma suppress` writes
-a finding into the source, where it is reviewed, committed, and survives a clean checkout. That is a
-claim you stand behind. Everything in the record — and everything in the hints file, committed or
+**A skip directive is not a cache and must never be treated as one.**
+`cargo gamma suppress --apply` writes a suppression directive into the source, where it is
+reviewed, committed, and survives a clean checkout. That is a claim you stand behind.
+Everything in the record — and everything in the hints file, committed or
 not — is a convenience that must be safe to delete: removing the cargo-gamma cache and
 `rm gamma-hints.yaml` cost you time and nothing else.
 
 #### Diagnosing a slow run
 
 Mutation testing is the kind of tool that gets adopted enthusiastically, runs for four hours, and is
-then quietly deleted from the CI configuration. Two options exist to prevent that.
+then quietly deleted from the CI configuration. Cargo-gamma writes an advice document on every
+run so that measured bottlenecks can be addressed instead of guessed at:
 
 ```bash
-cargo gamma run --estimate            # project the run once the fixed cost is measured, then carry on
 cargo gamma run --artifact-dir reports # write every user-facing artifact here
 ```
-
-`--estimate` reports at the exact point a run stops measuring and starts waiting. Everything behind
-it was measured rather than guessed — the build really built, the baseline really ran, and mutants
-that cannot compile were really withdrawn. It prints one line and then continues, because stopping
-there would throw away the build it just paid for:
-
-```rust
-    Estimate 14m if none hang, 3.1h if 15% do, for 18 751 mutants at 16 jobs;
-             9.7h worst case for test time, before per-mutant overhead
-```
-
-The range is wide on purpose, and each end is labeled with what produces it. The worst case bounds
-time spent *running tests*; per-mutant process launch, scheduling and reporting are not in it, so a
-run with a very short suite will overshoot the figure. What a run costs is
-decided less by how many mutants there are than by how many of them hang: a mutant that turns a
-loop counter into an infinite loop is stopped only by its timeout, which has a floor under it, and
-is then re-run to confirm. On a suite that finishes in a second, one hang can cost as much as
-several thousand mutants that do not. Nothing measurable before the mutants execute can say how
-many there will be, so it is reported as the thing that decides the answer rather than averaged
-into a single confident number that would be wrong by two orders of magnitude.
-
-If the top of that range is intolerable, `--minimum-test-timeout` is the lever: it sets the floor
-under a mutant’s budget, and lowering it makes every hang cheaper.
 
 The advice document is written on every run, to `target/cargo-gamma/gamma-perf-advice.md`;
 `--artifact-dir` moves it with the other artifacts. It turns a finished run into a Markdown document: a list of findings, each a measured
@@ -1516,9 +1554,8 @@ The file carries its own `schemaVersion`, independent of the mutation-testing-el
 JSON report follows, so a diagnostic tool can tell what it is reading.
 Its aggregate telemetry is intended to answer whether the algorithms paid off without making the
 bundle scale one row per mutant. Build rounds show package-attributed withdrawals against the real
-workspace-wide round duration. Census fields show admission size, listing success, estimated walk
-cost and admission, sampling work, and evidence completeness. Sweep fields show whole versus narrowed decisions, selected versus available
-tests, candidate/probe/hit funnels by hint tier, launches saved, and overlapping package wall spans.
+workspace-wide round duration. Sweep fields show whole-binary and uncovered decisions,
+candidate/probe/hit funnels by hint tier, launches saved, and overlapping package wall spans.
 Package CPU totals and wall spans are deliberately separate: concurrent packages can occupy the same
 wall-clock interval, and Cargo does not expose a truthful per-package share of a workspace build round.
 
@@ -1532,7 +1569,7 @@ What to reach for, in rough order of what it costs you:
 |cold CI runs starting from scratch|check in `gamma-hints.yaml` with `cargo gamma hints`|nothing|
 |the build, on a narrow run|incremental execution (`--incremental`)|nothing|
 |non-deterministic test reachability|`--whole-test-binaries`|every selected case in a reachable binary is repeated for every mutant|
-|unviable convergence across checkouts|`cargo gamma hints` or `cargo gamma suppress`|nothing|
+|unviable convergence across checkouts|`cargo gamma hints` or `cargo gamma suppress --apply`|nothing|
 |hangs|lower `--minimum-test-timeout`|a genuine hang is caught sooner but a slow test may be misread as one|
 |a whole-population run in CI|`--shard-count` with `cargo gamma merge`|a verdict is up to one rotation old|
 |one generated or tabular file|`--exclude-file`|those mutants stop being tested|
@@ -1565,8 +1602,10 @@ rather than trimmed. When a cap bites, the run says so and the full population s
 SARIF rule identifiers are the stable mutator names, so GitHub’s grouping and dismissal work per
 mutator: a team can permanently dismiss every `literal.int_zero` alert without touching anything
 else, and that decision keeps applying to code written next year. Results are fingerprinted by the
-content-addressed mutant ID, so an alert follows its code through reformatting instead of being
-dismissed and resurrected. The level is `note` by default, because a surviving mutant is an
+content-addressed mutant ID, so comments, changes to existing whitespace runs, and movement
+within a file do not by themselves change the fingerprint. Adding or removing token separators
+or trailing commas can change it; arbitrary `cargo fmt` output is not identity-preserving.
+The level is `note` by default, because a surviving mutant is an
 observation about the test suite rather than a defect in the code, and drowning the security tab is
 how a good signal gets turned off; `--sarif-level warning` raises it.
 
@@ -1661,7 +1700,8 @@ Keep each night’s report and merge the rotation to get a score for the whole p
 ```bash
 cargo gamma run --shard-count 30 --shard-index $((10#$(date +%j) % 30)) \
     --artifact-dir reports/$(date +%F)
-cargo gamma merge reports --window 45 --min-score 70 --html-report merged.html
+cargo gamma list mutants --json-report reports/current.json
+cargo gamma merge reports/current.json reports/*/gamma-report.json --window 45 --min-score 70 --html-report merged.html
 ```
 
 Merging unions verdicts by mutant identity and keeps the most recent one. Because identity is
@@ -1670,14 +1710,19 @@ predecessor earned — it reappears as never tested, which is also how it stays 
 denominator.
 
 Removing the *old* identity needs one more thing, because a union by itself never drops anything: at
-least one input has to be an unsharded run or listing, which states the complete population of every
-file it covers. An identity absent from the newest such input has been withdrawn, and the summary
-counts it under `Withdrawn`. A sharded report describes only its own slice, so it never withdraws
-anything — merge a full `list mutants --json` alongside the rotation to keep the denominator honest:
+least one input has to be an unsharded, unfiltered run or listing, which states the complete
+population of every file it covers. An identity absent from the newest complete input has been
+withdrawn, and the summary counts it under `Withdrawn`.
+
+A report narrowed by `--re` is partial even without sharding, so it cannot establish a withdrawal.
+If its source text changed, an available unfiltered source stays the presentation for unmatched
+historical mutants; include a current unfiltered listing for current presentations. A sharded
+report describes only its own slice, so it never withdraws anything — merge a full
+`list mutants --json` alongside the rotation to keep the denominator honest:
 
 ```bash
 cargo gamma list mutants --json-report reports/current.json
-cargo gamma merge reports --window 45
+cargo gamma merge reports/current.json reports/*/gamma-report.json --window 45
 ```
 
 The summary also reports how fresh the verdicts are and which shards the rotation has yet to visit.
@@ -1690,13 +1735,18 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
 
  [__link0]: docs/CMDLINE.md
  [__link1]: docs/CONFIG.md
- [__link10]: docs/CONFIG.md
- [__link11]: docs/CMDLINE.md#full-option-reference
- [__link12]: https://github.com/stryker-mutator/mutation-testing-elements
- [__link13]: docs/CONFIG.md
- [__link14]: docs/gamma.toml
+ [__link10]: docs/CONFIG.md#excluding-individual-test-cases
+ [__link11]: docs/CMDLINE.md#compiler-exclusions
+ [__link12]: docs/CONFIG.md
+ [__link13]: docs/CMDLINE.md#full-option-reference
+ [__link14]: docs/CMDLINE.md#exit-status
  [__link15]: https://github.com/stryker-mutator/mutation-testing-elements
+ [__link16]: docs/CONFIG.md
+ [__link17]: docs/gamma.toml
+ [__link18]: docs/MUTATORS.md#stating-the-value-yourself
+ [__link19]: https://github.com/stryker-mutator/mutation-testing-elements
  [__link2]: docs/MIGRATION.md
+ [__link20]: docs/CMDLINE.md#compiler-exclusions
  [__link3]: docs/MUTATORS.md
  [__link4]: docs/DESIGN.md
  [__link5]: docs/gamma.toml

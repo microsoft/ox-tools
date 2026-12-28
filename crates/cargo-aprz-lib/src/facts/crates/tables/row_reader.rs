@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use semver::{BuildMetadata, Prerelease, Version};
 
 #[derive(Debug)]
@@ -52,10 +52,10 @@ impl<'a> RowReader<'a> {
         (self.read_byte() != 0).then(|| self.read_u64())
     }
 
-    pub fn read_datetime(&mut self) -> DateTime<Utc> {
+    pub fn read_datetime(&mut self) -> Timestamp {
         let timestamp = self.read_u64();
         let timestamp = i64::try_from(timestamp).expect("timestamp in range");
-        Utc.timestamp_opt(timestamp, 0).single().expect("valid timestamp")
+        Timestamp::from_second(timestamp).expect("timestamp was in range when the table was written")
     }
 
     pub fn read_version(&mut self) -> Version {
@@ -156,5 +156,21 @@ mod tests {
         assert!(round_trip("1.0.0-alpha") < round_trip("1.0.0"));
         assert!(round_trip("1.0.0-alpha") < round_trip("1.0.0-beta"));
         assert!(round_trip("1.0.0") < round_trip("2.0.0-alpha"));
+    }
+
+    #[test]
+    fn datetime_decoding_uses_zero_nanoseconds() {
+        let mut buffer = Vec::new();
+        {
+            let mut writer = RowWriter::new(&mut buffer);
+            writer.write_u64(1);
+            writer.row_done().expect("writing to a Vec cannot fail");
+        }
+        buffer.extend_from_slice(&[0u8; 10]);
+
+        assert_eq!(
+            RowReader::new(&buffer).read_datetime(),
+            Timestamp::from_second(1).expect("one second after the epoch is valid")
+        );
     }
 }

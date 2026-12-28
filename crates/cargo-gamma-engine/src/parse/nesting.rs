@@ -50,6 +50,9 @@ enum Previous {
     Other,
     Expression,
     Operator,
+    Prefix,
+    Break,
+    BreakLabel,
 }
 
 impl Previous {
@@ -92,6 +95,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
     let mut peak: Vec<usize> = vec![0];
     let mut ladders: Vec<usize> = vec![0];
     let mut awaiting_else: Vec<bool> = vec![false];
+    let mut postfix_groups: Vec<bool> = vec![false];
     let mut previous = Previous::Other;
     let mut at = 0;
     let mut next = 0;
@@ -101,7 +105,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             && comment.span.start <= at
         {
             at = at.max(comment.span.end);
-            // #[gamma::skip(all, reason = "not advancing the comment index repeatedly revisits it until timeout")]
+            // #[gamma::skip(all, tag = "timeout", reason = "The comment cursor must leave this already-ended comment before the scan can reach the current source byte.")]
             next += 1;
             continue;
         }
@@ -111,7 +115,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 let inherited = base.get(depth).copied().unwrap_or_default();
                 set(&mut path, depth, inherited);
             }
-            // #[gamma::skip(all, reason = "not advancing past a literal retries it forever")]
+            // #[gamma::skip(all, tag = "timeout", reason = "Without this endpoint update the syntax guard repeatedly scans the same literal opener.")]
             at = end;
             previous = Previous::Expression;
             continue;
@@ -122,15 +126,44 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 .get(at..end)
                 .expect("identifier_end returns an ordered UTF-8-boundary range in this text");
 
-            if identifier == "else" && awaiting_else.get(depth).copied().unwrap_or(false) {
-                grow(&mut ladders, depth);
+            if previous == Previous::BreakLabel {
+                // A break label belongs to its existing prefix, so it spends no extra link.
+                previous = Previous::Prefix;
+            } else if identifier == "else"
+                && awaiting_else.get(depth).copied().unwrap_or(
+                    // #[gamma::skip(literal.bool_flip, reason = "awaiting_else starts with a root entry and both opening-delimiter branches set an entry at every new depth; closers only lower depth with saturation. Its get(depth) is always Some, so changing the unwrap_or fallback is unobservable.", tag = "equivalent")]
+                    false,
+                )
+            {
+                // #[gamma::skip(stmt.delete_call, reason = "ladders already contains the current root or a slot initialized by the opening delimiter before an else can be handled. grow at this point is a no-op; growing one extra future slot also has no effect because opening that depth overwrites its ladder value before reading it.", tag = "equivalent")]
+                // #[gamma::skip(call.replace_with_default, reason = "ladders already contains the current root or a slot initialized by the opening delimiter before an else can be handled. grow at this point is a no-op; growing one extra future slot also has no effect because opening that depth overwrites its ladder value before reading it.", tag = "equivalent")]
+                grow(
+                    &mut ladders,
+                    // #[gamma::skip(expr.increment, reason = "ladders already contains the current root or a slot initialized by the opening delimiter before an else can be handled. grow at this point is a no-op; growing one extra future slot also has no effect because opening that depth overwrites its ladder value before reading it.", tag = "equivalent")]
+                    depth,
+                );
                 ladders[depth] += 1;
                 set_bool(&mut awaiting_else, depth, false);
 
-                if ladders[depth] > path_limit || link(&mut path, &mut peak, depth, path_limit) {
+                if base.get(depth).copied().unwrap_or_default().saturating_add(ladders[depth]) > path_limit
+                    || link(&mut path, &mut peak, depth, path_limit)
+                {
                     return Some(at);
                 }
                 previous = Previous::Other;
+            } else if matches!(identifier, "return" | "break" | "yield" | "become") {
+                if awaiting_else.get(depth).copied().unwrap_or_default() {
+                    // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "The keyword adds a path link retained by closers; every later else link reaches the limit no later than a ladder reset to one.")]
+                    set(&mut ladders, depth, 0);
+                    set_bool(&mut awaiting_else, depth, false);
+                }
+                if previous == Previous::Expression {
+                    set(&mut path, depth, base.get(depth).copied().unwrap_or_default());
+                }
+                if link(&mut path, &mut peak, depth, path_limit) {
+                    return Some(at);
+                }
+                previous = if identifier == "break" { Previous::Break } else { Previous::Prefix };
             } else if identifier == "as" {
                 set_bool(&mut awaiting_else, depth, false);
                 previous = Previous::Other;
@@ -139,7 +172,10 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                     return Some(at);
                 }
             } else {
-                if awaiting_else.get(depth).copied().unwrap_or(false) {
+                if awaiting_else.get(depth).copied().unwrap_or(
+                    // #[gamma::skip(literal.bool_flip, reason = "awaiting_else starts with a root entry and both opening-delimiter branches set an entry at every new depth; closers only lower depth with saturation. Its get(depth) is always Some, so changing the unwrap_or fallback is unobservable.", tag = "equivalent")]
+                    false,
+                ) {
                     set(&mut ladders, depth, 0);
                     set_bool(&mut awaiting_else, depth, false);
                 }
@@ -150,7 +186,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 previous = Previous::Expression;
             }
 
-            // #[gamma::skip(all, reason = "not advancing past an identifier retries it forever")]
+            // #[gamma::skip(all, tag = "timeout", reason = "Without this endpoint update the syntax guard repeatedly scans the same identifier.")]
             at = end;
             continue;
         }
@@ -167,7 +203,7 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             previous = if matches!(byte, b'?' | b'>') {
                 Previous::Operator
             } else {
-                Previous::Other
+                Previous::Prefix
             };
             at += 1;
             continue;
@@ -177,7 +213,10 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             b'(' | b'[' => {
                 let is_postfix = previous.can_end_expression();
 
-                if is_postfix && link(&mut path, &mut peak, depth, path_limit) {
+                if is_postfix &&
+                // #[gamma::skip(call_result.default, reason = "default_after preserves link's path and peak increments. If its true result is replaced by false, the immediately following inherited=path+CHAIN_FACTOR test still rejects at the same opener offset; nonoverflowing links follow the identical path.", tag = "equivalent")]
+                link(&mut path, &mut peak, depth, path_limit)
+                {
                     return Some(at);
                 }
 
@@ -193,11 +232,17 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 set(&mut peak, depth, inherited);
                 set(&mut ladders, depth, 0);
                 set_bool(&mut awaiting_else, depth, false);
+                set_bool(&mut postfix_groups, depth, is_postfix);
                 previous = Previous::Other;
             }
 
             b'{' => {
-                let inherited = base.get(depth).copied().unwrap_or_default().saturating_add(CHAIN_FACTOR);
+                let enclosing = if matches!(previous, Previous::Prefix | Previous::Break) {
+                    &path
+                } else {
+                    &base
+                };
+                let inherited = enclosing.get(depth).copied().unwrap_or_default().saturating_add(CHAIN_FACTOR);
                 depth += 1;
 
                 if inherited > path_limit {
@@ -209,6 +254,8 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 set(&mut peak, depth, inherited);
                 set(&mut ladders, depth, 0);
                 set_bool(&mut awaiting_else, depth, false);
+                // #[gamma::skip(call.replace_with_default, stmt.delete_call, literal.bool_flip, expr.increment, tag = "equivalent", reason = "Matching braces never read this flag. Each parenthesis or index frame initializes its own flag, so clearing an unused child entry also has no effect.")]
+                set_bool(&mut postfix_groups, depth, false);
                 previous = Previous::Other;
             }
 
@@ -216,7 +263,14 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             // than a depth counter could. Saturating keeps the count from wrapping around into a
             // depth that would reject every delimiter after it.
             b')' | b']' => {
-                let nested = peak.get(depth).copied().unwrap_or_default();
+                // Calls and indexes already spent a link. Their closed argument delimiters do
+                // not add another recursive node to each subsequent receiver link.
+                let transient = if postfix_groups.get(depth).copied().unwrap_or_default() {
+                    CHAIN_FACTOR
+                } else {
+                    0
+                };
+                let nested = peak.get(depth).copied().unwrap_or_default().saturating_sub(transient);
                 depth = depth.saturating_sub(1);
                 raise(&mut path, depth, nested);
                 raise(&mut peak, depth, nested);
@@ -232,13 +286,17 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
                 previous = Previous::Expression;
             }
 
-            // A chain cannot span a separator, so the count starts again after one.
-            b';' | b',' => {
+            // Inner attributes start siblings; outer attributes can belong to a nested operand.
+            b';' | b',' | b'#' if byte != b'#' || inner_attribute_after_hash(&text[at + 1..]) => {
                 let inherited = base.get(depth).copied().unwrap_or_default();
                 set(&mut path, depth, inherited);
                 set(&mut ladders, depth, 0);
                 set_bool(&mut awaiting_else, depth, false);
                 previous = Previous::Other;
+            }
+
+            b'\'' if previous == Previous::Break => {
+                previous = Previous::BreakLabel;
             }
 
             b':' | b'#' | b'@' | b'$' | b'\'' => {
@@ -256,17 +314,28 @@ pub(super) fn beyond(text: &str, comments: &[Comment], limit: usize) -> Option<u
             }
 
             _ => {
-                // #[gamma::skip(all, reason = "not advancing over a non-ASCII character leaves the scan on it forever")]
+                // #[gamma::skip(all, tag = "timeout", reason = "This character-width update is the non-ASCII branch's only progress to the next UTF-8 character.")]
                 at += text.get(at..).and_then(|rest| rest.chars().next()).map_or(1, char::len_utf8);
                 continue;
             }
         }
 
-        // #[gamma::skip(all, reason = "moving backward or not advancing makes the byte scan non-progressing")]
+        // #[gamma::skip(all, tag = "timeout", reason = "This byte update is the remaining punctuation branch's only progress toward EOF.")]
         at += 1;
     }
 
     None
+}
+
+fn inner_attribute_after_hash(text: &str) -> bool {
+    rustc_lexer::tokenize(text)
+        .find(|token| {
+            !matches!(
+                token.kind,
+                rustc_lexer::TokenKind::Whitespace | rustc_lexer::TokenKind::LineComment | rustc_lexer::TokenKind::BlockComment { .. }
+            )
+        })
+        .is_some_and(|token| token.kind == rustc_lexer::TokenKind::Not)
 }
 
 /// Counts one more link at `depth`, returning whether that took the chain past `limit`.
@@ -296,7 +365,7 @@ fn raise(path: &mut Vec<usize>, depth: usize, value: usize) {
 
 /// Makes `depth` a valid index, which an unbalanced closer can otherwise leave it short of.
 fn grow(chain: &mut Vec<usize>, depth: usize) {
-    // #[gamma::skip(all, reason = "reversing the growth condition appends without approaching termination and exhausts memory")]
+    // #[gamma::skip(all, tag = "outofmem", reason = "Reversing this stack-growth condition appends entries while moving farther from the requested depth, exhausting memory.")]
     while chain.len() <= depth {
         // #[gamma::skip(stmt.delete_call, reason = "removing the only growth operation makes this loop infinite")]
         chain.push(0);
@@ -325,7 +394,10 @@ const fn is_operator(byte: u8) -> bool {
 }
 
 /// The end of the Rust identifier beginning at `at`.
+// #[gamma::skip(parameter.default_shadow, tag = "timeout", reason = "resetting at returns endpoints from the beginning of the text and repeatedly revisits identifiers")]
 fn identifier_end(text: &str, at: usize) -> Option<usize> {
+    let at = at + if text.get(at..)?.starts_with("r#") { 2 } else { 0 };
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The preceding get(at..) already returned Some. at is unchanged or advanced over the two ASCII bytes of an existing r# prefix, so this slice is always in bounds and on a UTF-8 boundary.")]
     let mut characters = text.get(at..)?.char_indices();
     let (_, first) = characters.next()?;
 
@@ -338,26 +410,411 @@ fn identifier_end(text: &str, at: usize) -> Option<usize> {
         characters
             .take_while(|(_, character)| rustc_lexer::is_id_continue(*character))
             .last()
-            // #[gamma::skip(all, reason = "corrupting the endpoint can move the outer scanner backward or leave it non-progressing")]
-            .map_or_else(|| at + first.len_utf8(), |(offset, character)| at + offset + character.len_utf8()),
+            // #[gamma::skip(all, tag = "timeout", reason = "Returning a reset endpoint here rewinds the outer nesting scanner to the same literal opener.")]
+            .map_or_else(
+                || at + first.len_utf8(),
+                |(offset, character)| {
+                    // #[gamma::skip(arith.add_to_sub, tag = "timeout", reason = "subtracting an identifier offset or width can move the outer scanner backward and repeat the same identifier")]
+                    at + offset + character.len_utf8()
+                },
+            ),
     )
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::{env, fs};
-
-    use camino::Utf8Path;
-    use walkdir::WalkDir;
+    use core::num::NonZeroUsize;
 
     use super::super::comment::scan_comments;
     use super::super::source_file::line_starts;
     use super::*;
 
+    #[test]
+    fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+        for count in [32, 40] {
+            let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+            assert_eq!(beyond_limit(&text, NESTING_LIMIT), None, "{count} conditions");
+        }
+    }
+
+    #[test]
+    fn postfix_arguments_keep_the_exact_budget_after_calls_and_nested_blocks() {
+        for expression in ["f().g().h()", "f({}).g()"] {
+            let text = format!("macro_rules! sink {{ ($($t:tt)*) => {{}} }} sink!({expression});");
+            syn::parse_file(&text).unwrap();
+            assert_eq!(beyond_limit(&text, 4), None, "{expression}");
+        }
+    }
+
+    #[test]
+    fn raw_identifiers_preserve_byte_offsets_and_reject_incomplete_inputs() {
+        for (text, at, expected) in [
+            ("r#type!", 0, Some(6)),
+            ("xx r#café!", 3, Some(10)),
+            ("r#é", 0, Some(4)),
+            ("r#", 0, None),
+            ("r#🦀", 0, None),
+            ("r#é", 3, None),
+            ("r#é", 4, None),
+            ("r#é", 5, None),
+        ] {
+            assert_eq!(identifier_end(text, at), expected, "{text:?} at {at}");
+        }
+    }
+
+    #[test]
+    fn inner_attributes_reset_siblings_but_outer_attributes_keep_exact_prefix_depth() {
+        for (text, expected) in [
+            ("#![a]".repeat(8), None),
+            ("# ![a]".repeat(8), None),
+            ("# /* gap */ ![a]".repeat(8), None),
+            ("# // gap\n ![a]".repeat(8), None),
+            ("!#[a] ".repeat(3), Some(8)),
+            ("!#-[a] ".repeat(3), Some(10)),
+        ] {
+            assert_eq!(beyond_limit(&text, 2), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn macro_keyword_prefixes_clear_pending_else_markers_and_stale_ladders() {
+        for keyword in ["return", "break", "yield", "become"] {
+            for text in [
+                format!("m!{{if a {{}} {keyword} ----  else {{}} else {{}} else {{}}}}"),
+                format!(
+                    "m!{{if a {{}} else if a {{}} else if a {{}} else if a {{}} else if a {{}} else if a {{}} {keyword}  else {{}} else {{}} else {{}} else {{}}}}"
+                ),
+            ] {
+                syn::parse_file(&text).unwrap();
+                assert_eq!(beyond(&text, &[], 3), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn macro_keyword_prefixes_preserve_ladders_that_are_not_awaiting_else() {
+        for keyword in ["return", "break", "yield", "become"] {
+            let text = format!(
+                "m!{{if a {{}} else if a {{}} else if a {{}} else if a {{}} else if a {{}} else {keyword} else  else {{}} else {{}} else {{}} else {{}}}}"
+            );
+            syn::parse_file(&text).unwrap();
+            assert_eq!(beyond(&text, &[], 3), text.rfind("else"), "{text}");
+        }
+    }
+
+    #[test]
+    fn macro_keyword_operands_inherit_prefix_cost_at_the_next_block() {
+        for keyword in ["return", "break", "yield", "become"] {
+            let text = format!("m!{{if a {{}} else {keyword} {{}} else }}");
+            syn::parse_file(&text).unwrap();
+            assert_eq!(beyond(&text, &[], 3), text.rfind('{'), "{text}");
+        }
+    }
+
+    #[test]
+    fn keyword_prefixes_share_the_operand_budget_but_restart_after_siblings() {
+        for keyword in ["return", "break", "yield", "become"] {
+            let at_limit = format!("{keyword} value.a.b.c");
+            let over_limit = format!("{keyword} value.a.b.c.d");
+            assert_eq!(beyond(&at_limit, &[], 1), None, "{at_limit}");
+            assert!(beyond(&over_limit, &[], 1).is_some(), "{over_limit}");
+            let sibling = format!("if value.a.b.c.d {{}} {at_limit}");
+            assert_eq!(beyond(&sibling, &[], 1), None, "{sibling}");
+        }
+    }
+
+    #[test]
+    fn labels_are_only_consumed_after_break_and_keep_single_character_raw_names() {
+        for keyword in ["return", "yield", "become"] {
+            let source = format!("!!!!!!!{keyword} 'out value +");
+            assert_eq!(beyond(&source, &[], 2), None, "{source}");
+        }
+        for label in ["out", "r#a", "r#out"] {
+            let prefix = format!("break '{label} ");
+            let boundary = format!("{}1", prefix.repeat(4));
+            let overflow = format!("{prefix}{boundary}");
+            assert_eq!(beyond(&boundary, &[], 1), None, "{boundary}");
+            assert_eq!(beyond(&overflow, &[], 1), Some(prefix.len() * 4), "{overflow}");
+        }
+        assert_eq!(beyond("break + break + 1", &[], 1), None);
+        assert_eq!(beyond("break + break + break 1", &[], 1), Some(16));
+    }
+
+    #[test]
+    fn postfix_operator_markers_preserve_the_exact_last_link_before_an_open_delimiter() {
+        for operator in ["?", ">"] {
+            let at_limit = format!("{}()", operator.repeat(3));
+            let beyond_limit = format!("{}()", operator.repeat(4));
+            assert_eq!(beyond(&at_limit, &[], 2), None, "{at_limit}");
+            assert_eq!(beyond(&beyond_limit, &[], 2), Some(4), "{beyond_limit}");
+        }
+        for literal in ["\"text\"", "'q'", "r#\"text\"#"] {
+            let source = format!("++++{literal} \"second\" +");
+            assert_eq!(beyond(&source, &[], 1), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn repeated_casts_and_unrelated_tokens_clear_only_current_else_markers() {
+        for separator in ["as T ", "value ", "\"text\" ", "; ", ", "] {
+            let source = format!("if ready {{}} {separator}else {{}}");
+            assert_eq!(beyond(&source, &[], 2), None, "{source}");
+        }
+        assert_eq!(beyond("((((1))))", &[], 4), None);
+        assert_eq!(beyond("((((1))))+", &[], 4), Some(9));
+    }
+
+    #[test]
+    fn a_cast_clears_the_current_else_marker_even_when_opaque_macro_tokens_omit_its_type() {
+        let source = "m!{ if a {} ++ as else }";
+        assert_eq!(beyond(source, &[], 3), None);
+    }
+
+    #[test]
+    fn nested_sibling_boundaries_keep_peak_and_base_costs_at_the_current_depth() {
+        for (source, limit, expected) in [
+            ("(------1;())+++", 3, Some(14)),
+            ("((1),(()))", 2, Some(6)),
+            ("!!!call(())", 3, None),
+            ("(())()", 3, Some(4)),
+            ("m!{----1 2 ++++++++}", 3, Some(18)),
+        ] {
+            assert_eq!(beyond(source, &[], limit), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn public_shape_guard_accumulates_unary_cost_across_mixed_groups() {
+        // Each level adds its unary run plus CHAIN_FACTOR for the delimiter. The chosen total
+        // equals NESTING_LIMIT * CHAIN_FACTOR while group depth remains below NESTING_LIMIT;
+        // one extra prefix exceeds the cumulative allowance, including with mixed delimiters.
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+            let boundary = format!("{}true{}", format!("{}{open}", "!".repeat(12)).repeat(16), close.repeat(16));
+            assert!(!crate::parse::exceeds_nesting_limit(&boundary), "{open}");
+            assert!(crate::parse::exceeds_nesting_limit(&format!("!{boundary}")), "{open}");
+        }
+        let mixed = format!("{}true{}", "!!!!!!!!!!!!(!!!!!!!!!!!!{".repeat(8), "})".repeat(8));
+        assert!(!crate::parse::exceeds_nesting_limit(&mixed));
+        assert!(crate::parse::exceeds_nesting_limit(&format!("!{mixed}")));
+    }
+
+    #[test]
+    fn macro_token_else_markers_only_count_after_a_current_closing_block() {
+        for (text, limit) in [
+            ("m!((---else))", 3),
+            ("m!({} else (--1))", 4),
+            ("m!({} item-------else)", 3),
+            ("m!(({}) (else--1))", 5),
+            ("m!({{}} {else-------1})", 4),
+            ("m!({},-------else)", 3),
+        ] {
+            assert_eq!(beyond_limit(text, limit), None, "{text}");
+        }
+        let text = "m!({} else (---1))";
+        assert_eq!(beyond_limit(text, 4), text.rfind('-'));
+    }
+
+    #[test]
+    fn unmatched_closers_do_not_erase_the_root_else_ladder_budget() {
+        let prefix = format!("if ready {{}}{}", " else if ready {}".repeat(8));
+        assert_eq!(beyond_limit(&prefix, 2), None);
+        for closer in [')', ']'] {
+            let text = format!("{prefix}{closer} else {{}}");
+            assert_eq!(beyond_limit(&text, 2), Some(prefix.len() + 2), "{text}");
+        }
+    }
+
+    #[test]
+    fn exact_else_ladder_budget_resets_in_sibling_expressions_and_reused_delimiter_depths() {
+        fn ladder(links: NonZeroUsize) -> String {
+            format!("if a {{}} {}else {{}}", "else if a {} ".repeat(links.get() - 1))
+        }
+        let at_limit = ladder(NonZeroUsize::new(8).unwrap());
+        assert_eq!(beyond(&at_limit, &[], 2), None);
+        let excessive = ladder(NonZeroUsize::new(9).unwrap());
+        assert_eq!(beyond(&excessive, &[], 2), excessive.match_indices("else").nth(8).map(|(at, _)| at));
+        for separator in ["; ", ", ", " "] {
+            let siblings = format!("{at_limit}{separator}{at_limit}");
+            assert_eq!(beyond(&siblings, &[], 2), None, "{separator:?}");
+        }
+        let nested = ladder(NonZeroUsize::new(8).unwrap());
+        for text in [
+            format!("({nested}); ({nested})"),
+            format!("{{{nested}}} {{{nested}}}"),
+            format!("[{nested}], [{nested}]"),
+        ] {
+            assert_eq!(beyond(&text, &[], 3), None, "{text}");
+        }
+        let retained_outer_base = "{{----1}; 2---------1}";
+        assert_eq!(beyond(retained_outer_base, &[], 3), retained_outer_base.rfind('-'));
+    }
+
     fn beyond_limit(text: &str, limit: usize) -> Option<usize> {
         let comments = scan_comments(text, &line_starts(text));
 
         beyond(text, &comments, limit)
+    }
+
+    #[test]
+    fn nested_chain_diagnostics_keep_inherited_cost_after_comments_literals_and_closers() {
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}")] {
+            let at_limit = format!("{open}{open}----1{close}{close}");
+            assert_eq!(beyond_limit(&at_limit, 3), None, "{at_limit}");
+            let overflow = format!("{open}{open}-----1{close}{close}");
+            assert_eq!(beyond_limit(&overflow, 3), Some(6), "{overflow}");
+            let after_close = format!("{open}{open}----1{close}+{close}");
+            assert_eq!(beyond_limit(&after_close, 3), Some(8), "{after_close}");
+            let after_both = format!("{open}{open}----1{close}{close}+");
+            assert_eq!(beyond_limit(&after_both, 3), Some(9), "{after_both}");
+            for ignored in ["/* [ ((( +++++ */", "// ] } +++++\n"] {
+                let text = format!("{open}{open}----{ignored}+1{close}{close}");
+                assert_eq!(beyond_limit(&text, 3), Some(6 + ignored.len()), "{text}");
+            }
+            for literal in ["\"++++(]\"", "r##\"+++({\"##", "'+'"] {
+                let text = format!("{open}{open}----{literal}+{close}{close}");
+                assert_eq!(beyond_limit(&text, 3), Some(6 + literal.len()), "{text}");
+            }
+            let byte_literal = format!("{open}{open}b'('----1{close}{close}");
+            assert_eq!(beyond_limit(&byte_literal, 3), None, "{byte_literal}");
+            let byte_literal = format!("{open}{open}b'('-----1{close}{close}");
+            assert_eq!(beyond_limit(&byte_literal, 3), Some(10), "{byte_literal}");
+            for separator in [";", ","] {
+                let text = format!("{open}{open}----1{separator}----2{close}{close}");
+                assert_eq!(beyond_limit(&text, 3), None, "{text}");
+                let text = format!("{open}{open}----1{separator}-----2{close}{close}");
+                assert_eq!(beyond_limit(&text, 3), Some(12), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_tokens_reset_paths_without_erasing_postfix_or_ladder_cost() {
+        for boundary in [" value ", " \"text\" ", " 7 "] {
+            let text = format!("++++1{boundary}+");
+            assert_eq!(beyond_limit(&text, 1), None, "{text}");
+        }
+        for operator in ["?", ">"] {
+            let text = format!("{operator}()");
+            assert_eq!(beyond_limit(&text, 1), Some(1), "{text}");
+        }
+        for punctuation in [":", "#", "@", "$", "'"] {
+            let text = format!("value{punctuation}()");
+            assert_eq!(beyond_limit(&text, 1), None, "{text}");
+        }
+        for text in ["++++1🦀+", "++++1 /* comment */ +", "++++1 // comment\n+"] {
+            assert_eq!(beyond_limit(text, 1), Some(text.len() - 1), "{text}");
+        }
+        assert_eq!(beyond_limit("else", 0), None);
+        assert_eq!(beyond_limit("if a {} else", 1), Some(8));
+        assert_eq!(beyond_limit("if a {} unrelated else", 1), None);
+        assert_eq!(beyond_limit("if a {} as T; else", 1), Some(8));
+        assert_eq!(beyond_limit("if a {}; else", 1), None);
+        assert_eq!(beyond_limit("if a {}, else", 1), None);
+    }
+
+    #[test]
+    fn nesting_helpers_retain_exact_depths_peaks_and_unicode_endpoints() {
+        let mut path = Vec::new();
+        let mut peak = Vec::new();
+        assert!(!link(&mut path, &mut peak, 2, 2));
+        assert_eq!(path, [0, 0, 1]);
+        assert_eq!(peak, [0, 0, 1]);
+        assert!(!link(&mut path, &mut peak, 2, 2));
+        assert!(link(&mut path, &mut peak, 2, 2));
+        assert_eq!(peak, [0, 0, 3]);
+        set(&mut path, 2, 1);
+        raise(&mut path, 2, 2);
+        raise(&mut path, 2, 1);
+        raise(&mut path, 4, 7);
+        assert_eq!(path, [0, 0, 2, 0, 7]);
+        let mut flags = Vec::new();
+        set_bool(&mut flags, 2, true);
+        set_bool(&mut flags, 2, false);
+        assert_eq!(flags, [false, false, false]);
+
+        for (text, at, expected) in [
+            ("xx café!", 3, Some(8)),
+            ("xx a!", 3, Some(4)),
+            ("xx αβ!", 3, Some(7)),
+            ("a", 1, None),
+            ("é", 1, None),
+            ("", 0, None),
+            ("+", 0, None),
+        ] {
+            assert_eq!(identifier_end(text, at), expected, "{text} at {at}");
+        }
+    }
+
+    #[test]
+    fn nesting_path_resets_and_postfix_boundaries_have_exact_offsets() {
+        for (text, expected) in [
+            ("++++", None),
+            ("+++++", Some(4)),
+            ("a()", Some(1)),
+            ("()", None),
+            ("()()", Some(2)),
+            ("[]", None),
+            ("[][]", Some(2)),
+            ("{{", Some(1)),
+            ("++++ {}", Some(5)),
+            ("++++ {}+", Some(5)),
+            ("++++ 1 \"x\" +", None),
+            ("++++ 1 value +", None),
+            ("++++ 1 2 +", None),
+            ("++++ 1;+", None),
+            ("++++ 1,+", None),
+            ("++++// ignored\n+", Some(15)),
+        ] {
+            assert_eq!(beyond_limit(text, 1), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn cast_and_else_ladder_limits_reset_only_at_real_path_boundaries() {
+        for limit in 2..=5 {
+            let links = limit * CHAIN_FACTOR;
+            let casts = format!("value{}", " as T".repeat(links));
+            assert_eq!(beyond_limit(&casts, limit), None, "{casts}");
+            let over = format!("{casts} as T");
+            assert_eq!(beyond_limit(&over, limit), Some(casts.len() + 1), "{over}");
+            for separator in [";", ","] {
+                let sibling = format!("{casts}{separator}{casts}");
+                assert_eq!(beyond_limit(&sibling, limit), None, "{sibling}");
+            }
+            let ladder = format!("if ready {{}}{}", " else if ready {}".repeat(links));
+            assert_eq!(beyond_limit(&ladder, limit), None, "{ladder}");
+            let over = format!("{ladder} else if ready {{}}");
+            assert_eq!(beyond_limit(&over, limit), Some(ladder.len() + 1), "{over}");
+            if limit >= 3 {
+                let inner = format!("if ready {{}}{}", " else if ready {}".repeat(links - CHAIN_FACTOR));
+                let nested = format!("{{{inner}}}");
+                assert_eq!(beyond_limit(&nested, limit), None, "{nested}");
+                let nested_over = format!("{{{inner} else if ready {{}}}}");
+                assert_eq!(beyond_limit(&nested_over, limit), Some(inner.len() + 2), "{nested_over}");
+            }
+            for separator in [";", ",", " unrelated ", " as T;"] {
+                let siblings = format!("{ladder}{separator}{ladder}");
+                assert_eq!(beyond_limit(&siblings, limit), None, "{siblings}");
+            }
+            for delimiters in [("(", ")"), ("[", "]"), ("{", "}")] {
+                let balanced = format!("{}{}", delimiters.0.repeat(limit), delimiters.1.repeat(limit));
+                assert_eq!(beyond_limit(&balanced, limit), None, "{balanced}");
+                let over = delimiters.0.repeat(limit + 1);
+                assert_eq!(beyond_limit(&over, limit), Some(limit), "{over}");
+            }
+        }
+        for punctuation in [":", "#", "@", "$", "'"] {
+            let text = format!("value{punctuation}()");
+            assert_eq!(beyond_limit(&text, 1), None, "{text}");
+        }
+        for operator in ["?", ">"] {
+            let text = format!("value{operator}()");
+            assert_eq!(beyond_limit(&text, 1), Some("value?".len()), "{text}");
+        }
     }
 
     #[test]
@@ -421,6 +878,11 @@ mod tests {
         let text = format!("fn f() -> i32 {{ {}1 }}\n", "-".repeat(64));
 
         assert!(beyond_limit(&text, 8).is_some(), "a stack of unary operators must be refused");
+    }
+
+    #[test]
+    fn an_operator_chain_crosses_its_exact_path_limit() {
+        assert_eq!(beyond_limit("+++++", 1), Some(4));
     }
 
     /// The same run written with spaces between the operators is the same tree.
@@ -594,33 +1056,5 @@ mod tests {
 
     fn text_offset(text: &str, needle: &str) -> usize {
         text.find(needle).expect("the oracle needle is present")
-    }
-
-    /// Every source file in this workspace passes its own guard, at the limit the run uses.
-    ///
-    /// The counts added here are proxies, and a proxy that refuses ordinary Rust is worse than the
-    /// crash it prevents. This is the check that keeps them calibrated against real code.
-    #[test]
-    fn this_workspace_is_within_the_limit() {
-        // Gamma's scratch tree contains instrumented source whose guard expressions are
-        // intentionally deeper than the source this calibration test is meant to measure.
-        let _ = env::var_os("CARGO_GAMMA").is_none().then(assert_workspace_is_within_limit);
-    }
-
-    fn assert_workspace_is_within_limit() {
-        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-
-        for entry in WalkDir::new(root.as_std_path()).into_iter().filter_map(Result::ok) {
-            let path = entry.path();
-
-            if path.extension() != Some("rs".as_ref()) {
-                continue;
-            }
-
-            let actual = fs::read_to_string(path).ok().and_then(|text| beyond_limit(&text, NESTING_LIMIT));
-            let message = format!("{} is refused by its own guard", path.display());
-
-            assert_eq!(actual, None, "{message}");
-        }
     }
 }

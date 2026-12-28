@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma"
 description = "Fast mutation testing for Rust"
-version = "0.2.1"
+version = "0.9.3"
 readme = "README.md"
 keywords = ["cargo", "cargo-plugin", "mutation-testing", "testing"]
 categories = ["command-line-utilities", "development-tools::testing"]
@@ -15,18 +15,30 @@ authors.workspace = true
 license.workspace = true
 homepage.workspace = true
 repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-gamma"
+exclude = ["docs/TODO.md"]
 
 [package.metadata.docs.rs]
 all-features = true
 
+# cargo-udeps does not detect dependencies used only by doctests.
+[package.metadata.cargo-udeps.ignore]
+development = ["cargo-gamma-attrs"]
+
+[features]
+system-tests = ["cargo-gamma-lib/system-tests"]
+
 [dependencies]
 cargo-gamma-lib = { workspace = true }
-rallocator = { workspace = true }
 terminal_size = { workspace = true }
 
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+rallocator = { workspace = true }
+
 [dev-dependencies]
+cargo-gamma-attrs = { workspace = true }
 cargo-gamma-lib = { workspace = true, features = ["internals"] }
 clap = { workspace = true }
+serde_json = { workspace = true }
 
 # >>> anvil-managed: anvil-lints
 [lints]

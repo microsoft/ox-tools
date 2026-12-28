@@ -128,11 +128,18 @@ struct Arguments {
 /// `--mutators` accepts, which is the whole point of having a single vocabulary.
 fn parse_arguments(tokens: &TokenStream) -> Arguments {
     let mut arguments = Arguments::default();
+    if let Some(error) = empty_argument_error(tokens) {
+        arguments.errors.push(error.to_owned());
+        return arguments;
+    }
+
     let mut selectors: Vec<String> = Vec::new();
     let mut current: Vec<TokenTree> = Vec::new();
 
     let mut flush = |current: &mut Vec<TokenTree>, arguments: &mut Arguments| {
-        if current.is_empty() {
+        if
+        // #[gamma::skip(cond.always_false, reason = "Empty current tokens would otherwise return early. Removing that guard merely takes the empty Vec, fails len>=3, renders/cleans an empty String, and skips cleaned.is_empty body. No selectors, multiplier, named values, unknowns or errors change.", tag = "equivalent")]
+        current.is_empty() {
             return;
         }
 
@@ -241,6 +248,27 @@ fn parse_arguments(tokens: &TokenStream) -> Arguments {
     arguments
 }
 
+fn empty_argument_error(tokens: &TokenStream) -> Option<&'static str> {
+    let mut current_is_empty = true;
+    let mut saw_comma = false;
+
+    for token in tokens.clone() {
+        if matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            if current_is_empty {
+                return Some("directive arguments must not contain an empty comma-delimited segment");
+            }
+            current_is_empty = true;
+            saw_comma = true;
+        } else {
+            current_is_empty =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
+        }
+    }
+
+    (saw_comma && current_is_empty).then_some("directive arguments must not end with an empty comma-delimited segment")
+}
+
 /// Records the one timeout multiplier a directive may state, refusing a second.
 ///
 /// An item has one timeout, so a second multiplier — positional or named, and in whichever order
@@ -292,11 +320,125 @@ fn unquote(text: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use proc_macro2::{Group, Ident, Literal, Punct, Spacing};
 
     use super::super::directives;
     use super::*;
+    use crate::fixtures;
+
+    #[test]
+    fn recovered_signed_multiplier_rejects_a_third_value_token() {
+        for name in ["test_timeout_multiplier", "timeout_multiplier", "multiplier", "factor"] {
+            let parsed = parse_arguments(&format!("{name} = +2 3").parse().unwrap());
+            assert_eq!(parsed.errors, [format!("trailing tokens after `{name}` value")]);
+            assert_eq!(parsed.test_timeout_multiplier, None);
+        }
+    }
+
+    #[test]
+    fn recovered_first_unknown_named_argument_is_the_reported_error() {
+        let source = file("#[gamma::skip(arith, first_typo = 1, second_typo = 2)]\nfn f() {}");
+        let error = directives(&source).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "test.rs:1: unknown argument `first_typo` in directive, expected `reason`, `tag`, or `test_timeout_multiplier`"
+        );
+    }
+
+    #[test]
+    fn recovered_empty_selector_fragments_do_not_create_separator_gaps() {
+        let tokens = TokenStream::from(TokenTree::Group(Group::new(Delimiter::None, TokenStream::new())));
+        let arguments = parse_arguments(&tokens);
+        assert_eq!(arguments.selectors, "");
+        assert_eq!(arguments.errors.len(), 0);
+        assert_eq!(arguments.reason, None);
+        assert_eq!(arguments.test_timeout_multiplier, None);
+        for text in [r#"arith, "", literal"#, r#"arith, "   ", literal"#] {
+            let parsed = parse_arguments(&text.parse().unwrap());
+            assert_eq!(parsed.selectors, "arith,literal");
+            assert_eq!(parsed.errors.len(), 0);
+        }
+    }
+
+    #[test]
+    fn recovered_transparent_groups_preserve_named_arguments_and_two_token_selectors() {
+        let tokens = TokenStream::from(TokenTree::Group(Group::new(Delimiter::None, r#"reason = "kept""#.parse().unwrap())));
+        let parsed = parse_arguments(&tokens);
+        assert_eq!(parsed.reason.as_deref(), Some("kept"));
+        assert_eq!(parsed.test_timeout_multiplier, None);
+        assert_eq!(parsed.selectors, "");
+        assert_eq!(parsed.errors.len(), 0);
+        let tokens = TokenStream::from(TokenTree::Group(Group::new(Delimiter::None, "factor = 2".parse().unwrap())));
+        let parsed = parse_arguments(&tokens);
+        assert_eq!(parsed.test_timeout_multiplier, Some(2.0));
+        assert_eq!(parsed.selectors, "");
+        assert_eq!(parsed.errors.len(), 0);
+        for name in ["reason", "factor"] {
+            let parsed = parse_arguments(&format!("{name} =").parse().unwrap());
+            assert_eq!(parsed.selectors, format!("{name}="));
+            assert_eq!(parsed.reason, None);
+            assert_eq!(parsed.test_timeout_multiplier, None);
+            assert_eq!(parsed.errors.len(), 0);
+        }
+    }
+
+    #[test]
+    fn recovered_governing_scope_excludes_its_exact_end() {
+        let source = file("fn f() {}");
+        let mut directive = build(None, &TokenStream::new(), Channel::Attribute, 1, 10..20, &source).unwrap();
+        let mut mutant = fixtures::mutant();
+        for (start, expected) in [(9, false), (10, true), (19, true), (20, false), (21, false)] {
+            mutant.span = start..start + 1;
+            assert_eq!(directive.governs(&mutant), expected, "{start}");
+        }
+        directive.scope = 20..20;
+        mutant.span = 20..21;
+        assert!(!directive.governs(&mutant));
+    }
+
+    #[test]
+    fn survivor_argument_token_shapes_keep_multiplier_aliases_and_first_error() {
+        for name in ["test_timeout_multiplier", "timeout_multiplier", "multiplier", "factor"] {
+            for (value, expected) in [
+                ("2", Some(2.0)),
+                ("+2", Some(2.0)),
+                ("-2", None),
+                ("2 3", None),
+                ("x 2", None),
+                ("2 3 4", None),
+            ] {
+                let tokens = format!("{name} = {value}").parse().unwrap();
+                let parsed = parse_arguments(&tokens);
+                assert_eq!(parsed.test_timeout_multiplier, expected, "{name} = {value}");
+                assert_eq!(parsed.errors.is_empty(), expected.is_some(), "{name} = {value}");
+            }
+        }
+        let tokens: TokenStream = "factor = x, factor = -2".parse().unwrap();
+        let source = file("fn f() {}");
+        let error = build(None, &tokens, Channel::Attribute, 7, 0..9, &source).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "test.rs:7: timeout multiplier must be a positive number, got `x`"
+        );
+        let literal = TokenTree::Group(Group::new(Delimiter::None, "arith".parse().unwrap()));
+        let parsed = parse_arguments(&TokenStream::from(literal));
+        assert_eq!(parsed.selectors, "arith");
+        let parenthesized = parse_arguments(&"(arith)".parse().unwrap());
+        assert_eq!(parenthesized.selectors, "(arith)");
+        assert_eq!(unquote("r###"), "r###");
+    }
+
+    #[test]
+    fn empty_comma_delimited_arguments_are_rejected() {
+        for arguments in [",arith", "arith,,reason = \"covered\"", "arith,", ","] {
+            let source = format!("#[gamma::skip({arguments})]\nfn f(a: i32) -> i32 {{ a + 1 }}");
+            let error = directives(&file(&source)).expect_err("empty arguments must not widen or alter a directive");
+
+            assert!(error.to_string().contains("empty comma-delimited segment"), "{arguments}: {error}");
+        }
+    }
 
     fn file(source: &str) -> SourceFile {
         SourceFile::parse("test.rs", source.to_owned()).unwrap()

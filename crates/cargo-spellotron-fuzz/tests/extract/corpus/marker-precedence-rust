@@ -1,0 +1,4 @@
+/// doc
+//! inner
+// plain
+/*! inner block */

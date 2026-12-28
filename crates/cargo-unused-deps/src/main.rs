@@ -21,7 +21,7 @@
 //! ```
 //!
 //! With no package selector, only the workspace-global catalog check runs.
-//! `--fix` removes catalog entries that no member inherits.
+//! `--fix` removes unused catalog entries but keeps paths to workspace members.
 
 use std::process::ExitCode;
 

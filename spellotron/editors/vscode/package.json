@@ -1,0 +1,90 @@
+{
+  "name": "spellotron",
+  "displayName": "spellotron",
+  "description": "Spell checking for source code and prose. Pure Rust, no C toolchain.",
+  "version": "0.1.0",
+  "publisher": "geeknoid",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/microsoft/ox-tools.git",
+    "directory": "spellotron/editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/microsoft/ox-tools/issues"
+  },
+  "homepage": "https://github.com/microsoft/ox-tools",
+  "categories": [
+    "Linters",
+    "Programming Languages"
+  ],
+  "keywords": [
+    "spell check",
+    "spelling",
+    "typos",
+    "linter",
+    "rust"
+  ],
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "configuration": {
+      "title": "spellotron",
+      "properties": {
+        "spellotron.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine-overridable",
+          "markdownDescription": "The `spellotron` binary to run. Empty means look on the `PATH`. A graphical editor on macOS usually does not inherit the shell's `PATH`, which is what this setting is for."
+        },
+        "spellotron.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "How much of the conversation with the language server to write to the output channel."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "spellotron.restart",
+        "title": "Restart the language server",
+        "category": "spellotron"
+      }
+    ]
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc --project ./",
+    "watch": "tsc --watch --project ./",
+    "check": "tsc --noEmit --project ./",
+    "test": "npm run compile && node --test out/*.test.js",
+    "compile:test": "tsc --project ./tsconfig.test.json",
+    "test:integration": "npm run compile:test && node ./out/test/runIntegration.js",
+    "test:vsix": "npm run compile:test && node ./out/test/runInstalledVsix.js",
+    "test:glspc": "npm run compile:test && node ./out/test/runGlspc.js",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.7",
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/test-electron": "^2.4.1",
+    "@vscode/vsce": "4.1.1",
+    "mocha": "^12.0.3",
+    "ovsx": "1.4.0",
+    "typescript": "^5.5.0"
+  }
+}

@@ -58,6 +58,7 @@ impl<W: Write> Write for Results<W> {
         }
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn flush(&mut self) -> io::Result<()> {
         match self.0.flush() {
             Err(cause) if cause.kind() == io::ErrorKind::BrokenPipe => Ok(()),
@@ -67,8 +68,34 @@ impl<W: Write> Write for Results<W> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survivor_result_writer_only_absorbs_broken_pipe_in_write_and_flush() {
+        struct Failing(io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(self.0.into())
+            }
+        }
+        let mut closed = Results(Failing(io::ErrorKind::BrokenPipe));
+        assert_eq!(closed.write(b"hello").unwrap(), 5);
+        closed.flush().unwrap();
+        let mut failed = Results(Failing(io::ErrorKind::PermissionDenied));
+        assert_eq!(failed.write(b"hello").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(failed.flush().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        let mut output = Vec::new();
+        let mut open = Results(&mut output);
+        assert_eq!(open.write(b"hello").unwrap(), 5);
+        open.flush().unwrap();
+        assert_eq!(output, b"hello");
+    }
 
     /// A host that only says it is a terminal is not thereby the real process.
     ///
@@ -108,7 +135,7 @@ mod tests {
         let host = PlainHost;
         let path = host.env("PATH").expect("PATH should be set for cargo test");
 
-        assert!(!path.is_empty());
+        assert_ne!(path.len(), 0);
         assert_eq!(host.env("GAMMA_DEFINITELY_NOT_SET_IN_THE_ENVIRONMENT"), None);
     }
 

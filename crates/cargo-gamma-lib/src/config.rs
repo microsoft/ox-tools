@@ -17,11 +17,13 @@
 //! honoring it silently would mean that file's `exclude_re` entries quietly changing which
 //! mutants this one suppresses.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::commands::{RunArgs, SelectArgs};
 use crate::error::{Error, error};
@@ -29,9 +31,6 @@ use crate::{Result, bounds};
 
 /// Where the file lives, relative to the directory being analyzed.
 const RELATIVE_PATH: &str = "gamma.toml";
-
-/// A foreign configuration file that is noticed but deliberately not read.
-const FOREIGN_PATH: &str = ".cargo/mutants.toml";
 
 /// A parsed `gamma.toml`.
 ///
@@ -60,8 +59,14 @@ pub struct Config {
     /// Fail the run below this mutation score.
     pub min_score: Option<f64>,
 
+    /// Fail the run above this many unresolved flaky outcomes.
+    pub max_flaky: Option<usize>,
+
     /// How many mutants to test at once.
-    pub jobs: Option<usize>,
+    pub(crate) jobs: Option<usize>,
+
+    /// Maximum concurrency for source-declared shared test resources.
+    pub(crate) resources: BTreeMap<String, usize>,
 
     /// The multiple of each test binary's baseline duration a mutant is allowed.
     pub test_timeout_multiplier: Option<f64>,
@@ -72,20 +77,17 @@ pub struct Config {
     /// Skip the baseline measurement.
     pub no_baseline: Option<bool>,
 
-    /// Believe a failing test without re-running it with no mutant active.
-    pub no_confirm: Option<bool>,
-
     /// Packages to mutate. Empty means every package in the workspace.
     pub packages: Vec<String>,
 
     /// Packages whose tests decide a verdict. Empty means each mutant's own package.
     pub test_packages: Vec<String>,
 
+    /// Use only library unit-test harnesses as the verdict oracle.
+    pub test_lib: Option<bool>,
+
     /// Let tests from every workspace package judge mutants they can reach.
     pub test_workspace: Option<bool>,
-
-    /// Run the experimental case-level reachability census.
-    pub optimize_test_execution: Option<bool>,
 
     /// Run every selected test in each reachable test binary instead of selecting cases by reachability.
     pub whole_test_binaries: Option<bool>,
@@ -182,6 +184,7 @@ impl Config {
             extra: self.cargo_args.clone(),
             ..crate::exec::CargoOptions::default()
         }
+        .with_default_profile()
     }
 
     /// Loads the configuration named by the command line, honoring `--config` and `--no-config`.
@@ -190,17 +193,20 @@ impl Config {
     /// was misspelled is the failure this guards against, whereas a missing conventional file is
     /// the ordinary case.
     pub fn resolve(select: &SelectArgs) -> Result<Self> {
+        Self::resolve_with(select, Self::parse)
+    }
+
+    pub(crate) fn resolve_reporting_gates(select: &SelectArgs) -> Result<Self> {
+        Self::resolve_with(select, Self::parse_reporting_gates)
+    }
+
+    fn resolve_with(select: &SelectArgs, parse: fn(&str) -> Result<Self, String>) -> Result<Self> {
         if select.config.no_config {
             return Ok(Self::default());
         }
 
-        let Some(path) = select.config.path.as_ref() else {
-            return Self::load(&select.dir);
-        };
-
-        let text = fs::read_to_string(path).map_err(|cause| error!("could not read `{path}`").caused_by(cause))?;
-
-        Self::parse(&text).map_err(|cause| error!("{path}: {cause}").usage())
+        let path = select.config.path.clone().unwrap_or_else(|| select.dir.join(RELATIVE_PATH));
+        Self::read(&path, select.config.path.is_none(), parse)
     }
 
     /// Loads the configuration for a directory, if there is one.
@@ -208,17 +214,71 @@ impl Config {
     /// Returns the default configuration when the file is absent, which is the overwhelmingly
     /// common case and is not worth distinguishing from an empty file.
     pub fn load(dir: &Utf8Path) -> Result<Self> {
-        let path = dir.join(RELATIVE_PATH);
+        Self::read(&dir.join(RELATIVE_PATH), true, Self::parse)
+    }
 
-        let text = match fs::read_to_string(&path) {
+    fn read(path: &Utf8Path, optional: bool, parse: fn(&str) -> Result<Self, String>) -> Result<Self> {
+        let text = match fs::read_to_string(path) {
             Ok(text) => text,
 
-            Err(cause) if cause.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(cause) if optional && cause.kind() == ErrorKind::NotFound => return Ok(Self::default()),
 
             Err(cause) => return Err(error!("could not read `{path}`").caused_by(cause)),
         };
 
-        Self::parse(&text).map_err(|cause| error!("{path}: {cause}").usage())
+        parse(&text).map_err(|cause| error!("{path}: {cause}").usage())
+    }
+
+    fn parse_reporting_gates(text: &str) -> Result<Self, String> {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+        struct ReportingGates {
+            min_score: Option<f64>,
+            max_flaky: Option<usize>,
+            mutators: Option<IgnoredAny>,
+            files: Option<IgnoredAny>,
+            exclude_files: Option<IgnoredAny>,
+            exclude_trait_impls: Option<IgnoredAny>,
+            jobs: Option<IgnoredAny>,
+            resources: Option<IgnoredAny>,
+            test_timeout_multiplier: Option<IgnoredAny>,
+            incremental: Option<IgnoredAny>,
+            no_baseline: Option<IgnoredAny>,
+            packages: Option<IgnoredAny>,
+            test_packages: Option<IgnoredAny>,
+            test_lib: Option<IgnoredAny>,
+            test_workspace: Option<IgnoredAny>,
+            whole_test_binaries: Option<IgnoredAny>,
+            include_tests: Option<IgnoredAny>,
+            exclude_tests: Option<IgnoredAny>,
+            features: Option<IgnoredAny>,
+            all_features: Option<IgnoredAny>,
+            no_default_features: Option<IgnoredAny>,
+            profile: Option<IgnoredAny>,
+            cargo_args: Option<IgnoredAny>,
+            cargo_test_args: Option<IgnoredAny>,
+            errors: Option<IgnoredAny>,
+            minimum_test_timeout: Option<IgnoredAny>,
+            nextest: Option<IgnoredAny>,
+            memory: Option<IgnoredAny>,
+            memory_multiplier: Option<IgnoredAny>,
+            memory_headroom: Option<IgnoredAny>,
+            memory_limit: Option<IgnoredAny>,
+            baseline_memory_limit: Option<IgnoredAny>,
+            build_timeout: Option<IgnoredAny>,
+            build_timeout_multiplier: Option<IgnoredAny>,
+            artifact_dir: Option<IgnoredAny>,
+            shard: Option<IgnoredAny>,
+        }
+
+        let gates: ReportingGates = toml::from_str(text).map_err(|cause| cause.message().to_owned())?;
+        let config = Self {
+            min_score: gates.min_score,
+            max_flaky: gates.max_flaky,
+            ..Self::default()
+        };
+        config.validate()?;
+        Ok(config)
     }
 
     /// Parses configuration text.
@@ -279,16 +339,16 @@ impl Config {
             return Err(format!("exclude-trait-impls entry `{name}` must be an unqualified Rust identifier"));
         }
 
+        for (name, concurrency) in &self.resources {
+            crate::exec::ResourceLimit::new(name, *concurrency).map_err(|cause| format!("resources.{name}: {cause}"))?;
+        }
+
         Ok(())
     }
 
-    /// Reports whether a foreign configuration file exists but is not being read.
-    ///
-    /// A project with only this foreign file would otherwise see its settings silently do nothing,
-    /// so the run says so out loud.
-    #[must_use]
-    pub fn foreign_present(dir: &Utf8Path) -> bool {
-        dir.join(FOREIGN_PATH).is_file() && !dir.join(RELATIVE_PATH).is_file()
+    pub(crate) fn apply_reporting_gates(&self, args: &mut RunArgs) {
+        args.min_score = args.min_score.or(self.min_score);
+        args.max_flaky = args.max_flaky.or(self.max_flaky);
     }
 
     /// Applies the configuration underneath the command line.
@@ -306,8 +366,25 @@ impl Config {
 
         let implied_by_cli = crate::exec::implied_memory_control(args.measure.memory_limit, args.measure.baseline_memory_limit);
 
-        args.min_score = args.min_score.or(self.min_score);
+        self.apply_reporting_gates(args);
         args.measure.jobs = args.measure.jobs.or(self.jobs);
+        let mut command_line_resources = BTreeSet::new();
+        for limit in &args.measure.resource_concurrency {
+            if !command_line_resources.insert(limit.name().to_owned()) {
+                return Err(error!(
+                    "`--resource-concurrency` specifies `{}` more than once; each resource may have only one command-line capacity",
+                    limit.name()
+                )
+                .usage());
+            }
+        }
+        for (name, max_concurrency) in &self.resources {
+            if !command_line_resources.contains(name) {
+                args.measure.resource_concurrency.push(
+                    crate::exec::ResourceLimit::new(name, *max_concurrency).map_err(|cause| error!("resources.{name}: {cause}").usage())?,
+                );
+            }
+        }
         args.measure.test_timeout_multiplier = args.measure.test_timeout_multiplier.or(self.test_timeout_multiplier);
         args.measure.minimum_test_timeout = args.measure.minimum_test_timeout.or(self.minimum_test_timeout);
         args.measure.nextest = args.measure.nextest || self.nextest.unwrap_or(false);
@@ -326,13 +403,12 @@ impl Config {
         args.measure.cargo_args.extend(self.cargo_args.iter().cloned());
         args.measure.cargo_test_args.extend(self.cargo_test_args.iter().cloned());
         args.measure.test_packages.extend(self.test_packages.iter().cloned());
+        args.measure.test_lib = args.measure.test_lib || self.test_lib.unwrap_or(false);
         args.measure.test_workspace = args.measure.test_workspace || self.test_workspace.unwrap_or(false);
-        args.measure.optimize_test_execution = args.measure.optimize_test_execution || self.optimize_test_execution.unwrap_or(false);
         args.measure.whole_test_binaries = args.measure.whole_test_binaries || self.whole_test_binaries.unwrap_or(false);
         args.measure.include_tests.extend(self.include_tests.iter().cloned());
         args.measure.exclude_tests.extend(self.exclude_tests.iter().cloned());
         args.no_baseline = args.no_baseline || self.no_baseline.unwrap_or(false);
-        args.no_confirm = args.no_confirm || self.no_confirm.unwrap_or(false);
         args.artifact_dir = args.artifact_dir.take().or_else(|| self.artifact_dir.clone());
         if !args.measure.test_packages.is_empty() && args.measure.test_workspace {
             return Err(contradiction(
@@ -342,23 +418,43 @@ impl Config {
                 self.test_workspace == Some(true),
             ));
         }
-        if args.measure.optimize_test_execution && args.measure.whole_test_binaries {
-            return Err(contradiction(
-                "optimize-test-execution",
-                self.optimize_test_execution == Some(true),
-                "whole-test-binaries",
-                self.whole_test_binaries == Some(true),
-            ));
+        if args.measure.test_lib
+            && let Some(argument) = args.measure.cargo_args.iter().find(|argument| {
+                matches!(
+                    argument.as_str(),
+                    "--tests"
+                        | "--all-targets"
+                        | "--bins"
+                        | "--bin"
+                        | "--examples"
+                        | "--example"
+                        | "--benches"
+                        | "--bench"
+                        | "--test"
+                        | "--doc"
+                ) || argument.starts_with("--bin=")
+                    || argument.starts_with("--example=")
+                    || argument.starts_with("--bench=")
+                    || argument.starts_with("--test=")
+            })
+        {
+            return Err(error!(
+                "`test-lib` cannot be combined with Cargo target selector `{argument}`, which would widen or replace the library-only oracle"
+            )
+            .usage());
         }
 
         Ok(())
     }
 
-    /// Folds the file's selection keys into `select` — the step `list`, `unsuppress`, and `hints`
-    /// each take before discovery, and that `run` and `suppress` reach through [`apply`](Self::apply).
+    /// Folds the file's selection keys into `select` — the step `list`, `unsuppress`, `hints`, and
+    /// mutant-ID explanation each take before discovery, and that `run` and `suppress` reach
+    /// through [`apply`](Self::apply).
     ///
-    /// `explain` is deliberately not in that set: it resolves a named subject rather than a
-    /// selection, so it never calls this and the file's selection keys do not reach it.
+    /// Registry-subject explanation does not call this because it resolves a named mutator rather
+    /// than a discovered mutant. Mutant-ID explanation retains the configured file, package,
+    /// feature, error, and trait-implementation filters, then selects all mutators so it can find
+    /// the requested current ID even when the configured mutator set would otherwise exclude it.
     ///
     /// # Errors
     ///
@@ -432,7 +528,268 @@ fn contradiction(first: &str, first_from_file: bool, second: &str, second_from_f
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod miri_tests {
+    use super::*;
+
+    #[test]
+    fn validation_reports_exact_keys_and_preserves_first_error_precedence() {
+        for key in [
+            "test-timeout-multiplier",
+            "minimum-test-timeout",
+            "build-timeout",
+            "build-timeout-multiplier",
+            "memory-multiplier",
+        ] {
+            assert_eq!(
+                Config::parse(&format!("{key} = 0")).expect_err("zero is not a positive factor or timeout"),
+                format!("{key}: `0` must be a number greater than zero")
+            );
+        }
+        assert_eq!(
+            Config::parse("min-score = 101").expect_err("scores cannot exceed one hundred"),
+            "min-score: `101` is not a percentage between 0 and 100"
+        );
+        for key in ["memory-headroom", "memory-limit", "baseline-memory-limit"] {
+            assert_eq!(
+                Config::parse(&format!("{key} = \"oops\"")).expect_err("oops is not a supported size unit"),
+                format!("{key}: `oops` does not end in a size unit such as `KiB`, `MiB` or `GiB`")
+            );
+        }
+        assert_eq!(
+            Config::parse("test-timeout-multiplier = 0\nmemory-multiplier = 0").expect_err("both factors are invalid"),
+            "test-timeout-multiplier: `0` must be a number greater than zero"
+        );
+        assert!(
+            Config::parse("memory-headroom = \"oops\"\nbaseline-memory-limit = \"oops\"")
+                .expect_err("both sizes are invalid")
+                .starts_with("memory-headroom:")
+        );
+    }
+
+    #[test]
+    fn absent_or_false_configuration_never_clears_command_line_flags() {
+        for configured in [None, Some(false)] {
+            let config = Config {
+                nextest: configured,
+                test_lib: configured,
+                no_baseline: configured,
+                all_features: configured,
+                no_default_features: configured,
+                ..Config::default()
+            };
+            let mut args = RunArgs {
+                no_baseline: true,
+                ..RunArgs::default()
+            };
+            args.measure.nextest = true;
+            args.measure.test_lib = true;
+            args.select.features.all_features = true;
+            args.select.features.no_default_features = true;
+            config.apply(&mut args).expect("these independent CLI settings do not contradict");
+            assert!(args.measure.nextest);
+            assert!(args.measure.test_lib);
+            assert!(args.no_baseline);
+            assert!(args.select.features.all_features);
+            assert!(args.select.features.no_default_features);
+        }
+    }
+
+    #[test]
+    fn package_workspace_conflicts_require_both_halves_and_name_their_origins() {
+        for configured_packages in [false, true] {
+            for cli_packages in [false, true] {
+                for configured_workspace in [None, Some(false), Some(true)] {
+                    for cli_workspace in [false, true] {
+                        let packages: Vec<String> = if configured_packages {
+                            vec!["configured".to_owned()]
+                        } else {
+                            Vec::new()
+                        };
+                        let config = Config {
+                            test_packages: packages,
+                            test_workspace: configured_workspace,
+                            ..Config::default()
+                        };
+                        let mut args = RunArgs::default();
+                        if cli_packages {
+                            args.measure.test_packages.push("cli".to_owned());
+                        }
+                        args.measure.test_workspace = cli_workspace;
+                        let result = config.apply(&mut args);
+                        if (configured_packages || cli_packages) && (cli_workspace || configured_workspace == Some(true)) {
+                            let cause = result.expect_err("package and workspace oracle selections both apply");
+                            let package_source = if configured_packages { "gamma.toml" } else { "the command line" };
+                            let workspace_source = if configured_workspace == Some(true) {
+                                "gamma.toml"
+                            } else {
+                                "the command line"
+                            };
+                            assert!(
+                                cause.to_string().starts_with(&format!(
+                                    "`test-packages` from {package_source} and `test-workspace` from {workspace_source} cannot both apply."
+                                )),
+                                "{cause}"
+                            );
+                        } else {
+                            result.expect("only one oracle selection applies");
+                        }
+                    }
+                }
+                for workspace in [false, true] {
+                    let config = Config {
+                        packages: if configured_packages {
+                            vec!["configured".to_owned()]
+                        } else {
+                            Vec::new()
+                        },
+                        ..Config::default()
+                    };
+                    let mut selection = SelectArgs {
+                        workspace,
+                        packages: if cli_packages { vec!["cli".to_owned()] } else { Vec::new() },
+                        ..SelectArgs::default()
+                    };
+                    let result = config.apply_selection(&mut selection);
+                    if workspace && (configured_packages || cli_packages) {
+                        let source = if configured_packages { "gamma.toml" } else { "the command line" };
+                        assert!(
+                            result
+                                .expect_err("package and workspace mutation selections both apply")
+                                .to_string()
+                                .starts_with(&format!(
+                                    "`packages` from {source} and `workspace` from the command line cannot both apply."
+                                ))
+                        );
+                    } else {
+                        result.expect("only one mutation selection applies");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn library_oracle_rejects_every_target_selector_but_not_similar_unrelated_arguments() {
+        for argument in [
+            "--tests",
+            "--all-targets",
+            "--bins",
+            "--bin",
+            "--examples",
+            "--example",
+            "--benches",
+            "--bench",
+            "--test",
+            "--doc",
+            "--bin=tool",
+            "--example=tool",
+            "--bench=tool",
+            "--test=tool",
+        ] {
+            let config = Config {
+                test_lib: Some(true),
+                cargo_args: vec![argument.to_owned()],
+                ..Config::default()
+            };
+            let cause = config
+                .apply(&mut RunArgs::default())
+                .expect_err("target selectors can widen the library oracle");
+            assert_eq!(
+                cause.to_string(),
+                format!(
+                    "`test-lib` cannot be combined with Cargo target selector `{argument}`, which would widen or replace the library-only oracle"
+                )
+            );
+        }
+        for argument in [
+            "--locked",
+            "prefix--bin=",
+            "prefix--example=",
+            "prefix--bench=",
+            "prefix--test=",
+            "xyzzy",
+            "--binary=tool",
+        ] {
+            Config {
+                test_lib: Some(true),
+                cargo_args: vec![argument.to_owned()],
+                ..Config::default()
+            }
+            .apply(&mut RunArgs::default())
+            .expect("this is not a Cargo target selector");
+        }
+    }
+
+    #[test]
+    fn invalid_and_duplicate_effective_resource_capacities_return_usage_errors() {
+        let mut args = RunArgs::default();
+        args.measure.resource_concurrency = vec![
+            crate::exec::ResourceLimit::new("db", 1).expect("db is a valid resource"),
+            crate::exec::ResourceLimit::new("db", 2).expect("db is a valid resource"),
+        ];
+        let cause = Config::default()
+            .apply(&mut args)
+            .expect_err("a CLI capacity may be specified only once");
+        assert!(cause.is_usage());
+        assert!(cause.to_string().contains("`--resource-concurrency` specifies `db` more than once"));
+        let config = Config {
+            resources: BTreeMap::from([("db".to_owned(), 0)]),
+            ..Config::default()
+        };
+        let cause = config
+            .apply(&mut RunArgs::default())
+            .expect_err("the directly constructed resource has zero capacity");
+        assert!(cause.is_usage());
+        assert!(cause.to_string().starts_with("resources.db:"), "{cause}");
+    }
+
+    #[test]
+    fn a_flaky_gate_remains_available_without_kill_confirmations() {
+        let config = Config::parse("max-flaky = 0\n").expect("configuration parses");
+        let mut args = RunArgs::default();
+
+        config
+            .apply(&mut args)
+            .expect("nextest enumeration can still produce flaky outcomes");
+        assert_eq!(args.max_flaky, Some(0));
+    }
+
+    #[test]
+    fn command_line_resource_capacity_overrides_the_file() {
+        let config = Config::parse(
+            r"
+            [resources]
+            cargo-subprocess = 2
+            powershell = 1
+            ",
+        )
+        .expect("resource table parses");
+        let mut args = RunArgs::default();
+        args.measure.resource_concurrency = vec![crate::exec::ResourceLimit::new("cargo-subprocess", 4).expect("valid resource")];
+
+        config.apply(&mut args).expect("resource policies merge");
+
+        assert_eq!(
+            args.measure.resource_concurrency,
+            [
+                crate::exec::ResourceLimit::new("cargo-subprocess", 4).expect("valid resource"),
+                crate::exec::ResourceLimit::new("powershell", 1).expect("valid resource")
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_resource_configuration_is_rejected() {
+        for text in ["[resources]\ncargo = 0", "[resources]\n\"two words\" = 1"] {
+            assert!(Config::parse(text).is_err(), "`{text}` should be rejected");
+        }
+    }
+}
+
+#[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use tempfile::TempDir;
 
@@ -462,6 +819,33 @@ mod tests {
     }
 
     #[test]
+    fn configured_profiles_reach_cargo_and_nextest_without_the_builtin_settings() {
+        for (text, cargo, nextest) in [
+            ("profile = 'test'", vec!["--profile", "test"], vec!["--cargo-profile", "test"]),
+            (
+                "profile = 'gamma-default'",
+                vec!["--profile", "gamma-default"],
+                vec!["--cargo-profile", "gamma-default"],
+            ),
+            (
+                "cargo-args = ['--profile=test']",
+                vec!["--profile=test"],
+                vec!["--cargo-profile=test"],
+            ),
+        ] {
+            let config = Config::parse(text).unwrap();
+            let options = config.cargo_options();
+            let mut actual_cargo = Vec::new();
+            let mut actual_nextest = Vec::new();
+            options.extend_build_args(&mut actual_cargo);
+            options.extend_nextest_args(&mut actual_nextest);
+            assert_eq!(actual_cargo, cargo);
+            assert_eq!(actual_nextest, nextest);
+            assert_eq!(options.profile_config, None);
+        }
+    }
+
+    #[test]
     fn absent_feature_settings_do_not_enable_cargo_features() {
         let mut select = SelectArgs::default();
 
@@ -479,7 +863,27 @@ mod tests {
 
         assert!(!args.measure.nextest);
         assert!(!args.no_baseline);
-        assert!(!args.no_confirm);
+    }
+
+    #[test]
+    fn survivor_absent_library_test_selection_is_not_an_implicit_opt_in() {
+        for (configured, cli, expected) in [
+            (None, false, false),
+            (None, true, true),
+            (Some(false), false, false),
+            (Some(false), true, true),
+            (Some(true), false, true),
+            (Some(true), true, true),
+        ] {
+            let config = Config {
+                test_lib: configured,
+                ..Config::default()
+            };
+            let mut args = RunArgs::default();
+            args.measure.test_lib = cli;
+            config.apply(&mut args).expect("the typed configuration is valid");
+            assert_eq!(args.measure.test_lib, expected, "configured={configured:?}, cli={cli}");
+        }
     }
 
     /// `packages` in the file and `--workspace` on the command line both reach `selected_packages`,
@@ -527,6 +931,8 @@ mod tests {
 
         assert!(text.contains("test-packages"), "{text}");
         assert!(text.contains("test-workspace"), "{text}");
+        assert!(text.contains(RELATIVE_PATH), "{text}");
+        assert!(text.contains("the command line"), "{text}");
     }
 
     /// Neither pair is a contradiction when only one half is stated, which is the ordinary case and
@@ -718,6 +1124,33 @@ mod tests {
     }
 
     #[test]
+    fn obsolete_no_confirm_configuration_is_rejected() {
+        let error = Config::parse("no-confirm = true\n").expect_err("kill confirmation is no longer configurable");
+        assert_eq!(
+            error,
+            concat!(
+                "unknown field `no-confirm`, expected one of `mutators`, `files`, `exclude-files`, ",
+                "`exclude-trait-impls`, `min-score`, `max-flaky`, `jobs`, `resources`, `test-timeout-multiplier`, ",
+                "`incremental`, `no-baseline`, `packages`, `test-packages`, `test-lib`, `test-workspace`, ",
+                "`whole-test-binaries`, `include-tests`, `exclude-tests`, `features`, `all-features`, ",
+                "`no-default-features`, `profile`, `cargo-args`, `cargo-test-args`, `errors`, `minimum-test-timeout`, ",
+                "`nextest`, `memory`, `memory-multiplier`, `memory-headroom`, `memory-limit`, `baseline-memory-limit`, ",
+                "`build-timeout`, `build-timeout-multiplier`, `artifact-dir`, `shard`",
+            )
+        );
+    }
+
+    #[test]
+    fn recovered_whole_test_binaries_remains_disabled_without_an_explicit_request() {
+        for text in ["", "whole-test-binaries = false\n"] {
+            let config = Config::parse(text).unwrap();
+            let mut args = RunArgs::default();
+            config.apply(&mut args).unwrap();
+            assert!(!args.measure.whole_test_binaries);
+        }
+    }
+
+    #[test]
     fn whole_test_binaries_in_the_file_selects_the_same_oracle_as_the_flag() {
         let config = Config::parse("whole-test-binaries = true\n").expect("the documented equivalence must hold");
         let mut args = RunArgs::default();
@@ -739,30 +1172,6 @@ mod tests {
     }
 
     #[test]
-    fn test_execution_optimization_in_the_file_selects_the_same_mode_as_the_flag() {
-        let config = Config::parse("optimize-test-execution = true\n").expect("the documented equivalence must hold");
-        let mut args = RunArgs::default();
-
-        config.apply(&mut args).expect("the settings are compatible");
-
-        assert!(args.measure.optimize_test_execution);
-    }
-
-    #[test]
-    fn whole_binaries_and_test_execution_optimization_are_contradictory() {
-        let config = Config::parse("whole-test-binaries = true\n").expect("parses");
-        let mut args = RunArgs::default();
-        args.measure.optimize_test_execution = true;
-
-        let error = config
-            .apply(&mut args)
-            .expect_err("one mode selects cases and the other forbids doing so");
-
-        assert!(error.to_string().contains("optimize-test-execution"), "{error}");
-        assert!(error.to_string().contains("whole-test-binaries"), "{error}");
-    }
-
-    #[test]
     fn a_memory_size_that_is_not_a_size_is_reported_rather_than_ignored() {
         // A ceiling read as a handful of bytes would report every mutant as caught by tests that
         // could never have started, which is a far more expensive failure than a rejected file.
@@ -776,7 +1185,7 @@ mod tests {
         let config = Config::parse("").expect("an empty file is a valid file");
 
         assert!(config.mutators.is_none());
-        assert!(config.files.is_empty());
+        assert_eq!(config.files.len(), 0);
     }
 
     #[test]
@@ -786,6 +1195,14 @@ mod tests {
         let cause = Config::parse("exclude-file = [\"src/main.rs\"]\n").expect_err("must be rejected");
 
         assert!(cause.contains("unknown field"), "{cause}");
+    }
+
+    #[test]
+    fn removed_test_execution_key_is_rejected_by_full_and_reporting_parsers() {
+        let text = "optimize-test-execution = true";
+        for cause in [Config::parse(text).unwrap_err(), Config::parse_reporting_gates(text).unwrap_err()] {
+            assert!(cause.contains("unknown field `optimize-test-execution`"), "{cause}");
+        }
     }
 
     #[test]
@@ -845,6 +1262,73 @@ mod tests {
             .expect("the merged settings do not contradict one another");
 
         assert_eq!(select.mutators.as_deref(), Some("@arithmetic,!bitwise"));
+    }
+
+    #[test]
+    fn reporting_gate_parsing_ignores_invalid_frozen_execution_settings() {
+        for execution in [
+            "minimum-test-timeout = -1",
+            "jobs = \"not a count\"",
+            "memory-limit = \"not a size\"",
+            "mutators = 12",
+            "[resources]\nshared = -1",
+        ] {
+            let config = Config::parse_reporting_gates(&format!("min-score = 80.0\nmax-flaky = 2\n{execution}\n")).unwrap();
+            assert_eq!(config.min_score, Some(80.0));
+            assert_eq!(config.max_flaky, Some(2));
+            assert_eq!(config.jobs, None);
+            assert!(config.resources.is_empty());
+        }
+    }
+
+    #[test]
+    fn reporting_gate_schema_recognizes_exactly_the_full_configs_top_level_keys() {
+        let full_error = Config::parse("unknown = 0").unwrap_err();
+        let reporting_error = Config::parse_reporting_gates("unknown = 0").unwrap_err();
+        let full_keys: BTreeSet<_> = full_error.split('`').skip(3).step_by(2).collect();
+        let reporting_keys: BTreeSet<_> = reporting_error.split('`').skip(3).step_by(2).collect();
+        assert!(full_keys.contains("min-score"), "{full_error}");
+        assert_eq!(reporting_keys, full_keys);
+        for key in full_keys {
+            if matches!(key, "min-score" | "max-flaky") {
+                continue;
+            }
+            let config = Config::parse_reporting_gates(&format!("min-score = 80.0\n{key} = {{ ignored = [1, 2] }}")).unwrap();
+            assert_eq!(config.min_score, Some(80.0), "{key}");
+        }
+    }
+
+    #[test]
+    fn reporting_gate_parsing_rejects_unknown_keys_and_invalid_syntax() {
+        for key in ["minscore", "max-flakey", "unexpected"] {
+            let error = Config::parse_reporting_gates(&format!("{key} = 80")).unwrap_err();
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
+        Config::parse_reporting_gates("jobs = [").unwrap_err();
+    }
+
+    #[test]
+    fn reporting_gate_parsing_preserves_full_schema_gate_errors() {
+        for text in ["min-score = -1", "min-score = 101", "max-flaky = -1", "max-flaky = \"not a count\""] {
+            assert_eq!(Config::parse_reporting_gates(text).unwrap_err(), Config::parse(text).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn resumed_reporting_gates_preserve_cli_overrides_and_leave_execution_frozen() {
+        let config = Config::parse("min-score = 80.0\nmax-flaky = 2\njobs = 12\n").unwrap();
+        for (minimum, flaky) in [(None, None), (Some(90.0), Some(0))] {
+            let mut args = RunArgs {
+                resume_testing: true,
+                min_score: minimum,
+                max_flaky: flaky,
+                ..RunArgs::default()
+            };
+            config.apply_reporting_gates(&mut args);
+            assert_eq!(args.min_score, Some(minimum.unwrap_or(80.0)));
+            assert_eq!(args.max_flaky, Some(flaky.unwrap_or(2)));
+            assert_eq!(args.measure.jobs, None);
+        }
     }
 
     #[test]
@@ -1055,49 +1539,6 @@ mod tests {
     }
 
     #[test]
-    fn a_foreign_config_file_is_noticed_but_never_read() {
-        // Reading it would mean another tool's settings quietly changing which mutants are
-        // suppressed here. Noticing it is what lets the run say so out loud.
-        let dir = TempDir::new().expect("a temporary directory");
-        let path = Utf8Path::from_path(dir.path()).expect("path is not UTF-8");
-
-        fs::create_dir_all(path.join(".cargo")).expect("could not create .cargo");
-        fs::write(path.join(FOREIGN_PATH), "exclude_re = [\"impl Debug\"]\n").expect("could not write the foreign config");
-
-        assert!(Config::foreign_present(path));
-
-        let config = Config::load(path).expect("the foreign file must not be parsed as ours");
-
-        assert!(config.mutators.is_none());
-    }
-
-    #[test]
-    fn foreign_project_detection_distinguishes_every_marker_combination() {
-        let detected = |foreign: bool, native: bool| {
-            let dir = TempDir::new().expect("a temporary directory");
-            let path = Utf8Path::from_path(dir.path()).expect("path is not UTF-8");
-
-            if foreign {
-                fs::create_dir_all(path.join(".cargo")).expect("could not create .cargo");
-                fs::write(path.join(FOREIGN_PATH), "foreign").expect("could not write the foreign marker");
-            }
-            if native {
-                fs::write(path.join(RELATIVE_PATH), "native").expect("could not write the native marker");
-            }
-
-            Config::foreign_present(path)
-        };
-
-        assert!(!detected(false, false), "no markers are not a foreign configuration");
-        assert!(detected(true, false), "the foreign marker alone must be noticed");
-        assert!(!detected(false, true), "the native marker alone is not foreign");
-        assert!(
-            !detected(true, true),
-            "a native configuration makes the foreign marker non-actionable"
-        );
-    }
-
-    #[test]
     fn a_config_that_cannot_be_read_is_an_error_rather_than_the_defaults() {
         // Only an absent file means "this project has no configuration". Anything else — a
         // directory in its place, a permission problem — has to be reported, because silently
@@ -1116,8 +1557,8 @@ mod tests {
     ///
     /// Sentinel values rather than plausible ones on purpose: an assignment that reached the wrong
     /// field, or that was deleted and left the default behind, has to fail rather than coincide.
-    /// `test_workspace` is left in its non-conflicting state because it and `test-packages` cannot
-    /// both apply — the pair has a test of its own below.
+    /// Mutually exclusive settings are left in their non-conflicting state; each conflicting pair
+    /// has a focused test of its own below.
     fn every_key_set() -> Config {
         Config {
             mutators: Some(vec!["arith".to_owned(), "!arith.add_to_sub".to_owned()]),
@@ -1125,15 +1566,16 @@ mod tests {
             exclude_files: vec!["excluded-file-from-the-file".to_owned()],
             exclude_trait_impls: vec!["TraitFromTheFile".to_owned()],
             min_score: Some(61.5),
+            max_flaky: Some(2),
             jobs: Some(62),
+            resources: BTreeMap::from([("cargo-subprocess".to_owned(), 2)]),
             test_timeout_multiplier: Some(63.5),
             incremental: Some(IncrementalMode::No),
             no_baseline: Some(true),
-            no_confirm: Some(true),
             packages: vec!["package-from-the-file".to_owned()],
             test_packages: vec!["test-package-from-the-file".to_owned()],
+            test_lib: Some(true),
             test_workspace: Some(false),
-            optimize_test_execution: Some(false),
             whole_test_binaries: Some(true),
             include_tests: vec!["included-test-from-the-file".to_owned()],
             exclude_tests: vec!["excluded-test-from-the-file".to_owned()],
@@ -1189,7 +1631,12 @@ mod tests {
         assert_eq!(args.select.shard_index, Some(9));
 
         assert_eq!(args.min_score, Some(61.5));
+        assert_eq!(args.max_flaky, Some(2));
         assert_eq!(args.measure.jobs, Some(62));
+        assert_eq!(
+            args.measure.resource_concurrency,
+            [crate::exec::ResourceLimit::new("cargo-subprocess", 2).expect("valid resource")]
+        );
         assert_eq!(args.measure.test_timeout_multiplier, Some(63.5));
         assert_eq!(args.measure.minimum_test_timeout, Some(64.5));
         assert!(args.measure.nextest);
@@ -1205,13 +1652,12 @@ mod tests {
         assert_eq!(args.measure.cargo_args, ["--cargo-argument-from-the-file"]);
         assert_eq!(args.measure.cargo_test_args, ["--cargo-test-argument-from-the-file"]);
         assert_eq!(args.measure.test_packages, ["test-package-from-the-file"]);
+        assert!(args.measure.test_lib);
         assert!(!args.measure.test_workspace, "the file said false, so nothing may turn it on");
-        assert!(!args.measure.optimize_test_execution);
         assert!(args.measure.whole_test_binaries);
         assert_eq!(args.measure.include_tests, ["included-test-from-the-file"]);
         assert_eq!(args.measure.exclude_tests, ["excluded-test-from-the-file"]);
         assert!(args.no_baseline);
-        assert!(args.no_confirm);
         assert_eq!(args.artifact_dir.as_deref(), Some(Utf8Path::new("artifacts-from-the-file")));
     }
 

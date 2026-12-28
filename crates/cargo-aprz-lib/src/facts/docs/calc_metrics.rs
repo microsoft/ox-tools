@@ -177,7 +177,7 @@ where
             let examples = fences / 2; // Divide by 2 since each codebase block has opening and closing fence
             number_of_examples_in_docs += examples;
 
-            let broken = count_broken_links::<Item::Id>(docs, item.links(), item.name());
+            let broken = count_broken_links::<Item::Id>(docs, item.links());
             broken_doc_links += broken;
 
             if let Some(name) = item.name()
@@ -221,7 +221,7 @@ where
 /// Handles reference-style link definitions where the link text in the docs
 /// (e.g., `` [`anyhow::Error::from_boxed`] ``) is defined to resolve to a different target
 /// (e.g., `Self::from_boxed`) via a line like: `` [`anyhow::Error::from_boxed`]: Self::from_boxed ``
-fn count_broken_links<Id>(docs: &str, resolved_links: &std::collections::HashMap<String, Id>, _item_name: Option<&str>) -> u64 {
+fn count_broken_links<Id>(docs: &str, resolved_links: &std::collections::HashMap<String, Id>) -> u64 {
     let mut broken_count = 0;
     let mut skipped_inline = 0;
     let mut skipped_external = 0;
@@ -270,7 +270,9 @@ fn count_broken_links<Id>(docs: &str, resolved_links: &std::collections::HashMap
         // Check for inline reference-style links like [`text`][target]
         // Extract the target if present (it's in square brackets but WITHOUT backticks)
         let inline_target = (|| {
-            let remainder = docs_to_check.get(match_end..)?.strip_prefix('[')?;
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "match_end is the end of a regex match in this same UTF-8 string and is always a valid slice boundary")]
+            let after_match = docs_to_check.get(match_end..)?;
+            let remainder = after_match.strip_prefix('[')?;
             let end_pos = remainder.find(']')?;
             remainder.get(..end_pos)
         })();
@@ -298,6 +300,8 @@ fn count_broken_links<Id>(docs: &str, resolved_links: &std::collections::HashMap
         // 5. Try without module path if it contains ::
 
         let text_without_parens = text.strip_suffix("()").unwrap_or(text);
+        // #[gamma::skip(literal.str_to_empty, tag = "equivalent", reason = "for unqualified names the suffix lookup repeats the direct and reference-definition lookups already made below, so trying it for every name adds no resolutions")]
+        let has_path = text_without_parens.contains("::");
 
         let is_resolved = resolved_links.contains_key(text)
             || resolved_links.contains_key(text_without_parens)
@@ -308,14 +312,20 @@ fn count_broken_links<Id>(docs: &str, resolved_links: &std::collections::HashMap
             || link_references
                 .get(text_without_parens)
                 .is_some_and(|target| resolved_links.contains_key(*target))
-            || (text_without_parens.contains("::") && {
-                // Try just the last component (e.g., "Error" from "std::error::Error", or "chain" from "Error::chain")
-                let last_component = text_without_parens.rsplit("::").next().unwrap_or("");
-                resolved_links.contains_key(last_component)
-                    || link_references
-                        .get(last_component)
-                        .is_some_and(|target| resolved_links.contains_key(*target))
-            });
+            || (
+                // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "without a module path the suffix equals text_without_parens, whose direct and reference-definition lookups were already tried, so removing this guard adds no resolutions")]
+                has_path && {
+                    // Try just the last component (e.g., "Error" from "std::error::Error", or "chain" from "Error::chain")
+                    let component = text_without_parens.rsplit("::").next();
+                    // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "rsplit always yields at least one component, even for an empty string, so this fallback is unreachable")]
+                    let fallback = "";
+                    let last_component = component.unwrap_or(fallback);
+                    resolved_links.contains_key(last_component)
+                        || link_references
+                            .get(last_component)
+                            .is_some_and(|target| resolved_links.contains_key(*target))
+                }
+            );
 
         if is_resolved {
             skipped_resolved += 1;
@@ -343,7 +353,6 @@ trait ItemLike {
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::process::Command;
@@ -587,6 +596,14 @@ mod tests {
     }
 
     #[test]
+    fn indented_code_fences_count_as_examples() {
+        let json = make_rustdoc_json("my_crate", Some("  ```rust\nlet x = 1;\n  ```\n"), &[]);
+        let reader = serde_json::to_vec(&json).unwrap();
+        let data = calculate_docs_metrics(reader.as_slice(), &crate_spec("my_crate")).unwrap();
+        assert_eq!(data.metrics.examples_in_docs, 1);
+    }
+
+    #[test]
     fn full_coverage_when_all_items_documented() {
         let json = make_rustdoc_json("my_crate", Some("Crate docs"), &[make_public_struct(1, "Foo", Some("Foo docs"))]);
         let reader = serde_json::to_vec(&json).unwrap();
@@ -602,6 +619,8 @@ mod tests {
 
     #[test]
     fn every_supported_format_version_is_parsed() {
+        // This range mirrors every production format-dispatch arm. Update both together whenever
+        // rustdoc JSON support changes.
         for version in 50..=57_u64 {
             let mut json = make_rustdoc_json("my_crate", Some("Crate docs"), &[]);
             json["format_version"] = json!(version);
@@ -631,9 +650,14 @@ mod tests {
 
     #[test]
     fn malformed_document_body_is_an_error() {
-        let bytes = serde_json::to_vec(&json!({ "format_version": 57 })).unwrap();
-        let err = calculate_docs_metrics(bytes.as_slice(), &crate_spec("my_crate")).unwrap_err();
-        assert!(err.to_string().contains("parsing rustdoc JSON"), "{err}");
+        for version in 50..=57 {
+            let bytes = serde_json::to_vec(&json!({ "format_version": version })).unwrap();
+            let err = calculate_docs_metrics(bytes.as_slice(), &crate_spec("my_crate")).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("parsing rustdoc JSON v{version} structure")),
+                "version {version}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -820,106 +844,201 @@ mod tests {
 
     #[test]
     fn unresolved_link_counts_as_broken() {
-        let broken = count_broken_links::<u32>("See [`MissingType`] for details.", &links(&[]), None);
+        let broken = count_broken_links::<u32>("See [`MissingType`] for details.", &links(&[]));
         assert_eq!(broken, 1);
     }
 
     #[test]
+    #[cfg(not(miri))]
     fn link_classification_is_traced() {
         // The per-link trace messages are only formatted when a logger is installed, so
         // install one that evaluates and discards every record.
         crate::facts::test_logging::enable_log_argument_evaluation();
 
-        let broken = count_broken_links::<u32>("See [`MissingType`] and [`KnownType`].", &links(&["KnownType"]), None);
+        let broken = count_broken_links::<u32>("See [`MissingType`] and [`KnownType`].", &links(&["KnownType"]));
         assert_eq!(broken, 1);
     }
 
     #[test]
     fn directly_resolved_link_is_not_broken() {
-        let broken = count_broken_links::<u32>("See [`KnownType`].", &links(&["KnownType"]), None);
+        let broken = count_broken_links::<u32>("See [`KnownType`].", &links(&["KnownType"]));
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn direct_resolution_is_distinct_from_parenthesis_resolution() {
+        let broken = count_broken_links::<u32>("See [`KnownType()`].", &links(&["KnownType()"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn backtick_quoted_key_resolves_link() {
-        let broken = count_broken_links::<u32>("See [`KnownType`].", &links(&["`KnownType`"]), None);
+        let broken = count_broken_links::<u32>("See [`KnownType`].", &links(&["`KnownType`"]));
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn backtick_resolution_is_required_when_no_plain_key_exists() {
+        let broken = count_broken_links::<u32>("See [`QuotedOnly`].", &links(&["`QuotedOnly`"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn method_link_resolves_without_trailing_parens() {
-        let broken = count_broken_links::<u32>("See [`KnownType()`].", &links(&["KnownType"]), None);
+        let broken = count_broken_links::<u32>("See [`KnownType()`].", &links(&["KnownType"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn method_link_resolves_to_backtick_quoted_key_without_trailing_parens() {
-        let broken = count_broken_links::<u32>("See [`KnownType()`].", &links(&["`KnownType`"]), None);
+        let broken = count_broken_links::<u32>("See [`KnownType()`].", &links(&["`KnownType`"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
+    fn a_backtick_quoted_method_key_with_parentheses_resolves_without_a_plain_key() {
+        let resolved = links(&["`call_method()`"]);
+
+        assert_eq!(
+            count_broken_links::<u32>("See [`call_method()`] and [`missing_method()`].", &resolved),
+            1
+        );
+        assert_eq!(count_broken_links::<u32>("See [`call_method`].", &resolved), 1);
+    }
+
+    #[test]
     fn inline_links_are_skipped() {
-        let broken = count_broken_links::<u32>("See [`docs`](https://example.com) here.", &links(&[]), None);
+        let broken = count_broken_links::<u32>("See [`docs`](https://example.com) here.", &links(&[]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn external_links_are_skipped() {
-        let broken = count_broken_links::<u32>("See [`https://example.com/page`].", &links(&[]), None);
+        let broken = count_broken_links::<u32>("See [`https://example.com/page`].", &links(&[]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn very_short_links_are_skipped() {
-        let broken = count_broken_links::<u32>("Compare [`ab`] and [`x`].", &links(&[]), None);
+        let broken = count_broken_links::<u32>("Compare [`ab`] and [`x`].", &links(&[]));
         assert_eq!(broken, 0);
     }
 
     #[test]
+    fn three_character_links_are_not_treated_as_short() {
+        assert_eq!(count_broken_links::<u32>("See [`abc`].", &links(&[])), 1);
+    }
+
+    #[test]
+    fn fenced_code_is_removed_before_broken_links_are_counted() {
+        assert_eq!(
+            count_broken_links::<u32>("```\n[`Hidden`]\n```\nVisible [`Shown`].", &links(&[])),
+            1
+        );
+    }
+
+    #[test]
+    fn unterminated_inline_reference_counts_as_one_broken_link() {
+        assert_eq!(count_broken_links::<u32>("See [`Alias`][unterminated.", &links(&[])), 1);
+    }
+
+    #[test]
+    fn suffix_after_inline_code_counts_as_one_broken_link() {
+        assert_eq!(count_broken_links::<u32>("See [`Alias`]suffix.", &links(&[])), 1);
+    }
+
+    #[test]
     fn inline_reference_target_resolves_link() {
-        let broken = count_broken_links::<u32>("See [`Alias`][real_target].", &links(&["real_target"]), None);
+        let broken = count_broken_links::<u32>("See [`Alias`][real_target].", &links(&["real_target"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn reference_definition_resolves_link() {
         let docs = "See [`anyhow::Error::from_boxed`].\n\n[`anyhow::Error::from_boxed`]: Self::from_boxed\n";
-        let broken = count_broken_links::<u32>(docs, &links(&["Self::from_boxed"]), None);
+        let broken = count_broken_links::<u32>(docs, &links(&["Self::from_boxed"]));
+        assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn final_reference_definition_strategy_resolves_a_link() {
+        let docs = "See [`AliasOnly`].\n\n[`AliasOnly`]: ActualTarget\n";
+        let broken = count_broken_links::<u32>(docs, &links(&["ActualTarget"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn reference_definition_resolves_link_with_trailing_parens() {
         let docs = "See [`Error::chain()`].\n\n[`Error::chain`]: Self::chain\n";
-        let broken = count_broken_links::<u32>(docs, &links(&["Self::chain"]), None);
+        let broken = count_broken_links::<u32>(docs, &links(&["Self::chain"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
+    fn campaign_regression_reference_definition_with_parentheses_resolves_only_that_method_spelling() {
+        let docs = "See [`Alias::call()`] and [`Alias::call`].\n\n[`Alias::call()`]: Self::actual\n";
+        assert_eq!(count_broken_links::<u32>(docs, &links(&["Self::actual"])), 1);
+        assert_eq!(count_broken_links::<u32>(docs, &links(&[])), 3);
+    }
+
+    #[test]
     fn last_path_component_resolves_link() {
-        let broken = count_broken_links::<u32>("See [`std::error::Error`].", &links(&["Error"]), None);
+        let broken = count_broken_links::<u32>("See [`std::error::Error`].", &links(&["Error"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn unresolved_qualified_path_counts_as_broken() {
-        let broken = count_broken_links::<u32>("See [`missing::Type`].", &links(&[]), None);
+        let broken = count_broken_links::<u32>("See [`missing::Type`].", &links(&[]));
         assert_eq!(broken, 1);
     }
 
     #[test]
     fn last_path_component_resolves_through_reference_definition() {
         let docs = "See [`std::error::Error`].\n\n[`Error`]: Self::Error\n";
-        let broken = count_broken_links::<u32>(docs, &links(&["Self::Error"]), None);
+        let broken = count_broken_links::<u32>(docs, &links(&["Self::Error"]));
         assert_eq!(broken, 0);
     }
 
     #[test]
     fn links_inside_code_blocks_are_ignored() {
         let docs = "```rust\nlet x = [`NotALink`];\n```\n";
-        let broken = count_broken_links::<u32>(docs, &links(&[]), None);
+        let broken = count_broken_links::<u32>(docs, &links(&[]));
         assert_eq!(broken, 0);
+    }
+
+    #[test]
+    fn removing_a_code_block_preserves_adjacent_link_syntax() {
+        let docs = "[`Missing```text\nignored\n```Type`]";
+        let broken = count_broken_links::<u32>(docs, &links(&[]));
+        assert_eq!(broken, 1);
+    }
+
+    #[test]
+    fn removing_a_code_block_preserves_resolved_link_names_and_reference_targets() {
+        for docs in [
+            "[`Known```rust\nignored\n```Type`]",
+            "[`KnownType`]",
+            "[`KnownType()`]",
+            "[`Alias`][KnownType]",
+            "[`Alias`]\n[`Alias`]: KnownType",
+            "[`module::KnownType`]",
+        ] {
+            assert_eq!(count_broken_links::<u32>(docs, &links(&["KnownType"])), 0, "{docs}");
+        }
+        assert_eq!(count_broken_links::<u32>("[`AbsentType`]", &links(&["KnownType"])), 1);
+    }
+
+    #[test]
+    fn coverage_for_one_public_element_distinguishes_missing_and_present_documentation() {
+        for docs in [None, Some("Documented root")] {
+            let json = make_rustdoc_json("one_item", docs, &[]);
+            let data = calculate_docs_metrics(&serde_json::to_vec(&json).unwrap(), &crate_spec("one_item")).unwrap();
+            assert_eq!(data.metrics.public_api_elements, 1);
+            assert_eq!(data.metrics.undocumented_elements, u64::from(docs.is_none()));
+            let expected = if docs.is_some() { 100.0 } else { 0.0 };
+            assert!((data.metrics.doc_coverage_percentage - expected).abs() < f64::EPSILON);
+        }
     }
 
     #[test]
@@ -944,7 +1063,6 @@ mod tests {
         let broken = count_broken_links::<u32>(
             docs,
             &links(&["KnownOne", "KnownTwo", "KnownThree", "KnownFour", "KnownFive", "KnownSix"]),
-            None,
         );
         assert_eq!(broken, 2);
     }
@@ -980,7 +1098,6 @@ mod tests {
         let broken = count_broken_links::<u32>(
             docs,
             &links(&["KnownOne", "KnownTwo", "KnownThree", "KnownFour", "KnownFive", "KnownSix"]),
-            None,
         );
         assert_eq!(broken, 2);
 

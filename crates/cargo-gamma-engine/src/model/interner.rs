@@ -76,6 +76,7 @@ impl Interner {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::model::MutantId;
@@ -121,9 +122,10 @@ mod tests {
             replacement_index: 0,
             replacement: "false".to_owned().into(),
             shape: Shape::Expr,
+            confidence: crate::ops::collect::Confidence::Proven,
         };
 
-        let mut mutations = vec![sample("a.rs"), sample("a.rs")];
+        let mut mutations = vec![sample("a.rs"), sample("a.rs"), sample("b.rs")];
         mutations[0].trait_impl = Some(Arc::from("Display for Subject"));
         mutations[1].trait_impl = Some(Arc::from("Display for Subject"));
 
@@ -139,6 +141,10 @@ mod tests {
         let after: Vec<String> = mutations.iter().map(|m| format!("{} {}", m.file, m.mutator)).collect();
 
         assert_eq!(before, after, "sharing changed a value");
+        assert_eq!(
+            mutations[2].trait_impl, None,
+            "free functions must stay outside trait implementations"
+        );
         assert!(Arc::ptr_eq(&mutations[0].file, &mutations[1].file));
         assert!(Arc::ptr_eq(&mutations[0].mutator, &mutations[1].mutator));
         assert!(Arc::ptr_eq(&mutations[0].item_path, &mutations[1].item_path));

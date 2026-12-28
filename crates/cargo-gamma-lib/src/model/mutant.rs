@@ -2,10 +2,12 @@
 // Licensed under the MIT License.
 
 use core::ops::Range;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use camino::Utf8Path;
 use cargo_gamma_engine::model::MutantDefinition;
+use cargo_gamma_engine::ops::collect::Confidence;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +27,19 @@ pub struct Expectation {
 
     /// The stated reason, if any.
     pub reason: Option<String>,
+}
+
+/// Stable identity of the test binary and test that killed a mutant.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct KillerIdentity {
+    /// The package whose test binary caught the mutant.
+    pub package: String,
+
+    /// The Cargo target within that package.
+    pub target: String,
+
+    /// The test name reported by the harness.
+    pub test: String,
 }
 
 /// One mutant: a single change to a single site, with a stable identity.
@@ -95,6 +110,10 @@ pub struct Mutant {
     /// How the site must be guarded when the schema is instrumented.
     pub shape: Shape,
 
+    /// How strongly source-visible evidence supported the candidate compiling.
+    #[serde(skip)]
+    pub confidence: Confidence,
+
     /// The verdict.
     pub outcome: Outcome,
 
@@ -118,6 +137,12 @@ pub struct Mutant {
 
     /// The name of the test that killed it, when one did.
     pub killed_by: Option<String>,
+
+    /// Full identity of the test that killed it.
+    ///
+    /// Older persisted records contain only [`Mutant::killed_by`], so this defaults to absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub killer: Option<KillerIdentity>,
 
     /// Anything else worth saying about the verdict.
     ///
@@ -144,24 +169,56 @@ impl Mutant {
             original: definition.site.original.clone(),
             replacement: definition.replacement,
             shape: definition.shape,
+            confidence: definition.confidence,
             outcome: Outcome::Pending,
             suppression: None,
             expectation: None,
             test_timeout_multiplier: None,
             elapsed_ms: 0,
             killed_by: None,
+            killer: None,
             note: None,
         }
     }
 
-    /// Renders a one-line human description, in the form used by `list` and the console reporter.
+    /// Renders a one-line human description for the console reporter.
     ///
     /// A mutated construct can span many lines. Emitting it verbatim would break the one-line
     /// contract that makes this output greppable, so it is flattened and elided in the middle: the
     /// two ends are what identify the construct, and the middle is what is least informative.
+    /// The plain mutant listing uses `selection_name` to include the item path.
     #[must_use]
     pub fn describe(&self) -> String {
         format!("{}:{}:{}: {} [{}]", self.file, self.line, self.column, self.summary(), self.mutator)
+    }
+
+    /// The complete line used by `list mutants` and `--re`, before control encoding.
+    ///
+    /// Suppressed mutants include the visible suppression marker.
+    #[must_use]
+    pub(crate) fn selection_name(&self) -> String {
+        let mut name = String::new();
+        self.write_selection_name(&mut name);
+        name
+    }
+
+    /// Writes the plain listing name into caller-owned storage.
+    pub(crate) fn write_selection_name(&self, name: &mut String) {
+        write!(
+            name,
+            "{}:{}:{}: {}: {} [{}]",
+            self.file,
+            self.line,
+            self.column,
+            self.item_path,
+            self.summary(),
+            self.mutator
+        )
+        .expect("writing formatted text into a String cannot fail");
+
+        if let Some(suppression) = self.suppression.as_ref().filter(|_| self.outcome == Outcome::Ignored) {
+            write!(name, " [suppressed: {}]", suppression.channel.as_str()).expect("writing formatted text into a String cannot fail");
+        }
     }
 
     /// How long the run spent deciding this mutant.
@@ -187,7 +244,13 @@ impl Mutant {
             // The `Either` wrapper an `IterBlock` splices around both arms is scaffolding the
             // reader never wrote and cannot act on, so the change is reported as the replacement
             // alone, exactly as for any other body.
-            Shape::Expr | Shape::Block | Shape::IterBlock | Shape::Continue | Shape::Break => {
+            Shape::Expr
+            | Shape::Block
+            | Shape::IterBlock
+            | Shape::IterExpr
+            | Shape::IterWrappedBlock { .. }
+            | Shape::Continue
+            | Shape::Break => {
                 format!("replace {} with {}", one_line(&self.original, 40), one_line(&self.replacement, 32))
             }
         }
@@ -216,11 +279,26 @@ pub fn one_line(text: &str, width: usize) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use cargo_gamma_engine::model::MutationSite;
 
     use super::*;
     use crate::fixtures;
+
+    #[test]
+    fn one_line_truncation_preserves_both_ends_and_uses_the_requested_character_budget() {
+        for (text, width, expected) in [
+            ("alpha\n  beta\tgamma", 40, "alpha beta gamma"),
+            ("abcdefghijk", 7, "ab...jk"),
+            ("abcdefghijk", 8, "ab...ijk"),
+            ("界甲乙丙丁戊己庚", 7, "界甲...己庚"),
+            ("abcdefghijk", 3, "..."),
+            ("a b", 3, "a b"),
+        ] {
+            assert_eq!(one_line(text, width), expected, "{text:?} at width {width}");
+        }
+    }
 
     /// A minimal mutant, with only the fields `summary` reads set to something meaningful.
     ///
@@ -269,9 +347,11 @@ mod tests {
         // instrumentation time — the shape only changes how the guard is wrapped, not how the
         // change is described to a human.
         let expr = mutant(Shape::Expr, "a + b", "a - b");
+        let iterator = mutant(Shape::IterExpr, "values.map(f)", "values.filter_map(f)");
         let block = mutant(Shape::Block, "{ a() }", "{ b() }");
 
         assert_eq!(expr.summary(), "replace a + b with a - b");
+        assert_eq!(iterator.summary(), "replace values.map(f) with values.filter_map(f)");
         assert_eq!(block.summary(), "replace { a() } with { b() }");
     }
 
@@ -343,6 +423,7 @@ mod tests {
             replacement_index: 1,
             replacement: "a <= b".to_owned().into(),
             shape: Shape::Expr,
+            confidence: Confidence::Proven,
         };
 
         let mutant = Mutant::from_definition(definition, Arc::from("subject"));

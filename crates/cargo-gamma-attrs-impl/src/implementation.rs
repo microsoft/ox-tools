@@ -1,12 +1,51 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use core::fmt::{self, Display, Formatter};
 use core::mem;
 
-use proc_macro2::{Delimiter, Literal, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Group, Literal, TokenStream, TokenTree};
+use quote::ToTokens as _;
 use syn::parse::Parser as _;
 use syn::punctuated::Punctuated;
 use syn::{Block, Expr, ImplItemFn, ItemFn, Token, TraitItemFn};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResourceError {
+    MalformedName,
+    NonPortableName,
+    NonTestFunction,
+    UnsupportedItem,
+    ExternalModule,
+    ExcessiveArgumentNesting,
+    ExcessiveItemNesting,
+}
+
+impl Display for ResourceError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MalformedName => "expected one string literal, as in `#[gamma::resource(\"cargo-subprocess\")]`",
+            Self::NonPortableName => {
+                "resource name must start with an ASCII letter and contain only ASCII letters, digits, `.`, `_`, or `-`"
+            }
+            Self::NonTestFunction => "resource annotations on functions require a test attribute such as `#[test]` or `#[tokio::test]`",
+            Self::UnsupportedItem => "resource annotations may only be applied to test functions or test modules",
+            Self::ExternalModule => "resource annotations on modules require an inline module body",
+            Self::ExcessiveArgumentNesting => "resource arguments nest too deeply to be safely parsed",
+            Self::ExcessiveItemNesting => "resource item nests too deeply to be safely parsed",
+        })
+    }
+}
+
+enum ResourceTarget {
+    Function { suffix: String, marker_attributes: TokenStream },
+    Module,
+}
+
+/// Private wire-format literals shared conceptually with cargo-gamma's harness-listing decoder.
+const RESOURCE_MARKER_PREFIX: &str = "__cargo_gamma_resource_";
+const RESOURCE_TEST_SEPARATOR: &str = "test_";
+const RESOURCE_BINARY_SUFFIX: &str = "binary";
 
 /// Validates the argument list of `#[gamma::<name>]` and returns the item untouched.
 ///
@@ -23,6 +62,140 @@ pub fn inert(name: &str, attr: TokenStream, item: TokenStream) -> TokenStream {
 #[must_use]
 pub fn inert_timeout(name: &str, attr: &TokenStream, item: TokenStream) -> TokenStream {
     validated_item(name, validate_timeout_multiplier(attr), item)
+}
+
+/// Emits an ignored test marker carrying one test resource name.
+///
+/// The marker is discovered through the test harness's ordinary `--list` output. Encoding both
+/// names into an identifier lets the harness add the enclosing module path, so cargo-gamma learns
+/// the exact fully qualified test name without source-path heuristics or runtime registration.
+#[must_use]
+pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if exceeds_nesting_limit(&attr, NESTING_LIMIT) {
+        return invalid_resource(ResourceError::ExcessiveArgumentNesting, item);
+    }
+    if exceeds_nesting_limit(&item, NESTING_LIMIT) {
+        return invalid_resource(ResourceError::ExcessiveItemNesting, item);
+    }
+
+    let resource = match syn::parse2::<syn::LitStr>(attr) {
+        Ok(resource) => {
+            let resource = resource.value();
+            if !valid_resource_name(&resource) {
+                return invalid_resource(ResourceError::NonPortableName, item);
+            }
+            resource
+        }
+        Err(_cause) => return invalid_resource(ResourceError::MalformedName, item),
+    };
+
+    let target = if let Ok(function) = syn::parse2::<ItemFn>(item.clone()) {
+        let Some(marker_attributes) = test_marker_attributes(&function) else {
+            return invalid_resource(ResourceError::NonTestFunction, item);
+        };
+        ResourceTarget::Function {
+            suffix: format!(
+                "{RESOURCE_TEST_SEPARATOR}{}",
+                hex(function.sig.ident.to_string().trim_start_matches("r#").as_bytes())
+            ),
+            marker_attributes,
+        }
+    } else if syn::parse2::<syn::ItemMod>(item.clone()).is_ok() {
+        ResourceTarget::Module
+    } else {
+        return invalid_resource(ResourceError::UnsupportedItem, item);
+    };
+    let suffix = match &target {
+        ResourceTarget::Function { suffix, .. } => suffix.as_str(),
+        ResourceTarget::Module => RESOURCE_BINARY_SUFFIX,
+    };
+    // These spellings form a private protocol with cargo-gamma's harness-listing decoder.
+    let marker = format!(
+        "#[doc(hidden)] #[test] #[ignore = \"cargo-gamma scheduling metadata\"] fn {RESOURCE_MARKER_PREFIX}{}_{suffix}() {{}}",
+        hex(resource.as_bytes())
+    );
+    let marker: TokenStream = marker
+        .parse()
+        .expect("hex-encoded resource and function names always form a valid Rust item");
+    match target {
+        ResourceTarget::Module => {
+            marker_inside_module(item.clone(), &marker).unwrap_or_else(|| invalid_resource(ResourceError::ExternalModule, item))
+        }
+        ResourceTarget::Function { marker_attributes, .. } => {
+            let mut output = item;
+            output.extend(marker_attributes);
+            output.extend(marker);
+            output
+        }
+    }
+}
+
+fn test_marker_attributes(function: &ItemFn) -> Option<TokenStream> {
+    if !function
+        .attrs
+        .iter()
+        .any(|attribute| attribute.path().segments.last().is_some_and(|segment| segment.ident == "test"))
+    {
+        return None;
+    }
+    Some(
+        function
+            .attrs
+            .iter()
+            .filter(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
+            .fold(TokenStream::new(), |mut tokens, attribute| {
+                attribute.to_tokens(&mut tokens);
+                tokens
+            }),
+    )
+}
+
+fn invalid_resource(error: ResourceError, item: TokenStream) -> TokenStream {
+    validated_item("resource", Err(error.to_string()), item)
+}
+
+fn marker_inside_module(item: TokenStream, marker: &TokenStream) -> Option<TokenStream> {
+    let mut output = TokenStream::new();
+    let mut inserted = false;
+    for token in item {
+        // `resource` has already established that this is an inline module, so its first brace
+        // group is the module body. Inserting there lets sibling modules use the same marker name:
+        // libtest's module path supplies the namespace while the original item tokens are retained.
+        if !inserted
+            && let TokenTree::Group(group) = &token
+            && group.delimiter() == Delimiter::Brace
+        {
+            let mut contents = group.stream();
+            contents.extend(marker.clone());
+            let mut replacement = Group::new(Delimiter::Brace, contents);
+            replacement.set_span(group.span());
+            output.extend([TokenTree::Group(replacement)]);
+            inserted = true;
+        } else {
+            output.extend([token]);
+        }
+    }
+    inserted.then_some(output)
+}
+
+fn valid_resource_name(name: &str) -> bool {
+    // Keep this portable alphabet aligned with cargo-gamma's resource-name validation.
+    let mut bytes = name.bytes();
+    bytes.next().is_some_and(|byte| byte.is_ascii_alphabetic())
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    // #[gamma::skip(literal.int_decrement, literal.int_increment, literal.int_to_zero, reason = "the saturating allocation estimate changes capacity only; every byte still appends its two hex digits")]
+    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
+
+    for byte in bytes {
+        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+
+    encoded
 }
 
 /// Validates the argument of `#[gamma::value(<expr>)]` and returns the item untouched.
@@ -80,6 +253,9 @@ enum Previous {
     Other,
     Expression,
     Operator,
+    Prefix,
+    Break,
+    BreakLabel,
 }
 
 impl Previous {
@@ -99,7 +275,7 @@ impl Previous {
 #[doc(hidden)]
 pub(super) const NESTING_LIMIT: usize = 64;
 
-/// How many expression-path links are allowed per delimiter nesting level.
+/// The expression-path budget per allowed delimiter level, and the cost of entering a group.
 ///
 /// This stays in step with `cargo_gamma_lib::parse::nesting`: operators, casts, calls, indexes,
 /// field and method access, try links, and `else` arms all add recursive expression shape.
@@ -112,20 +288,36 @@ pub(super) const CHAIN_FACTOR: usize = 4;
 /// One token-stream level waiting to be walked.
 struct Frame {
     iter: proc_macro2::token_stream::IntoIter,
-    depth: usize,
     links: usize,
+    base: usize,
+    peak: usize,
     ladders: usize,
     awaiting_else: bool,
+    postfix_group: bool,
     previous: Previous,
 }
 
 impl Frame {
+    fn new(stream: TokenStream, base: usize, postfix_group: bool) -> Self {
+        Self {
+            iter: stream.into_iter(),
+            links: base,
+            base,
+            peak: base,
+            ladders: 0,
+            awaiting_else: false,
+            postfix_group,
+            previous: Previous::Other,
+        }
+    }
+
     fn exceeds_chain_limit(&self, limit: usize) -> bool {
-        self.links > limit || self.ladders > limit
+        self.links > limit || self.base.saturating_add(self.ladders) > limit
     }
 
     fn add_link(&mut self, limit: usize) -> bool {
         self.links += 1;
+        self.peak = self.peak.max(self.links);
         self.exceeds_chain_limit(limit)
     }
 
@@ -133,6 +325,13 @@ impl Frame {
         if mem::take(&mut self.awaiting_else) {
             self.ladders = 0;
         }
+    }
+
+    fn finish_child(&mut self, child: &Self) {
+        let transient = if child.postfix_group { CHAIN_FACTOR } else { 0 };
+        let retained = child.peak.saturating_sub(transient);
+        self.links = self.links.max(retained);
+        self.peak = self.peak.max(retained);
     }
 }
 
@@ -148,7 +347,8 @@ impl Frame {
 /// through to overflow the stack instead of producing this guard's diagnostic. `ladders` counts
 /// every `else` that follows a completed group at the same level, mirroring
 /// `cargo_gamma_engine::parse::nesting`'s `ladders` counter and bounded by the same chain limit
-/// as every other expression-path chain this walk already tracks.
+/// as every other expression-path chain this walk already tracks. Child groups inherit the
+/// enclosing path and return their peak rather than restarting these counters at zero.
 ///
 /// Exposed (hidden from docs) so `cargo-gamma-lib`'s agreement test can drive this scanner with
 /// the same source-text corpus it drives `cargo_gamma_engine::parse::exceeds_nesting_limit` with —
@@ -158,16 +358,9 @@ impl Frame {
 #[must_use]
 pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool {
     let chain_limit = limit.saturating_mul(CHAIN_FACTOR);
-    let mut frames = vec![Frame {
-        iter: stream.clone().into_iter(),
-        depth: 0,
-        links: 0,
-        ladders: 0,
-        awaiting_else: false,
-        previous: Previous::Other,
-    }];
+    let mut frames = vec![Frame::new(stream.clone(), 0, false)];
 
-    while let Some(mut frame) = frames.pop() {
+    'walk: while let Some(mut frame) = frames.pop() {
         while let Some(tree) = frame.iter.next() {
             match tree {
                 TokenTree::Group(group) => {
@@ -180,27 +373,33 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                         return true;
                     }
 
-                    let next_depth = frame.depth + 1;
+                    // Blocks start a sibling body after their condition. Other groups continue
+                    // the enclosing expression path, including prefix operators before them.
+                    let inherited =
+                        if group.delimiter() == Delimiter::Brace && !matches!(frame.previous, Previous::Prefix | Previous::Break) {
+                            frame.base
+                        } else {
+                            frame.links
+                        }
+                        .saturating_add(CHAIN_FACTOR);
 
-                    if next_depth > limit {
+                    // Each nested group spends CHAIN_FACTOR, also enforcing delimiter depth.
+                    if inherited > chain_limit {
                         return true;
                     }
 
                     // A complete group can be the receiver of the next call or index, or the `{ }`
-                    // block an `else` ladder continues from. The child gets a fresh expression
-                    // path because only links at the same token-stream level share one chain.
+                    // block an `else` ladder continues from.
                     frame.awaiting_else = group.delimiter() == Delimiter::Brace;
                     frame.previous = Previous::Expression;
                     frames.push(frame);
-                    frames.push(Frame {
-                        iter: group.stream().into_iter(),
-                        depth: next_depth,
-                        links: 0,
-                        ladders: 0,
-                        awaiting_else: false,
-                        previous: Previous::Other,
-                    });
-                    break;
+                    frames.push(Frame::new(group.stream(), inherited, postfix));
+                    continue 'walk;
+                }
+
+                TokenTree::Ident(_) if frame.previous == Previous::BreakLabel => {
+                    // A break label belongs to its existing prefix, so it spends no extra link.
+                    frame.previous = Previous::Prefix;
                 }
 
                 TokenTree::Ident(ident) if ident == "as" => {
@@ -210,6 +409,17 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                     }
 
                     frame.previous = Previous::Other;
+                }
+
+                TokenTree::Ident(ident) if ident == "return" || ident == "break" || ident == "yield" || ident == "become" => {
+                    frame.end_possible_ladder();
+                    if frame.previous == Previous::Expression {
+                        frame.links = frame.base;
+                    }
+                    if frame.add_link(chain_limit) {
+                        return true;
+                    }
+                    frame.previous = if ident == "break" { Previous::Break } else { Previous::Prefix };
                 }
 
                 TokenTree::Ident(ident) if ident == "else" && frame.awaiting_else => {
@@ -232,7 +442,7 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                         // An operand after an expression begins a new chain across statement and
                         // keyword boundaries. Keep `ladders`: an `else if` condition resets
                         // `links`, while the separate ladder count must span every arm.
-                        frame.links = 0;
+                        frame.links = frame.base;
                     }
 
                     frame.previous = Previous::Expression;
@@ -254,20 +464,27 @@ pub(super) fn exceeds_nesting_limit(stream: &TokenStream, limit: usize) -> bool 
                         return true;
                     }
 
-                    if matches!(punct.as_char(), ',' | ';') {
-                        // #[gamma::skip(assign_value.default, reason = "usize::default() is zero, so replacing this reset is behavior-identical")]
-                        frame.links = 0;
-                        // #[gamma::skip(assign_value.default, reason = "usize::default() is zero, so replacing this reset is behavior-identical")]
+                    let inner_attribute = punct.as_char() == '#'
+                        && matches!(frame.iter.clone().next(), Some(TokenTree::Punct(next)) if next.as_char() == '!');
+                    if matches!(punct.as_char(), ',' | ';') || inner_attribute {
+                        frame.links = frame.base;
                         frame.ladders = 0;
                     }
 
-                    frame.previous = if matches!(punct.as_char(), '?' | '>') {
+                    frame.previous = if punct.as_char() == '\'' && frame.previous == Previous::Break {
+                        Previous::BreakLabel
+                    } else if matches!(punct.as_char(), '?' | '>') {
                         Previous::Operator
+                    } else if matches!(punct.as_char(), '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | '!' | '<' | '=') {
+                        Previous::Prefix
                     } else {
                         Previous::Other
                     };
                 }
             }
+        }
+        if let Some(parent) = frames.last_mut() {
+            parent.finish_child(&frame);
         }
     }
 
@@ -502,7 +719,9 @@ pub(super) const MOST_FACTOR: f64 = 1e6;
 
 /// Checks a multiplier is positive, finite, and small enough to scale a baseline without overflow.
 fn is_bounded_multiplier(value: f64) -> bool {
-    value > 0.0 && value.is_finite() && value <= MOST_FACTOR
+    // #[gamma::skip(logical.and_remove_right, reason = "the following finite upper bound rejects positive infinity, and the positive comparison rejects NaN and negative infinity; removing is_finite cannot change the final result")]
+    let positive_finite = value > 0.0 && value.is_finite();
+    positive_finite && value <= MOST_FACTOR
 }
 
 /// Returns whether an argument is written as a bare number rather than as a key or a selector.
@@ -525,9 +744,9 @@ fn is_positional_multiplier(argument: &[TokenTree]) -> bool {
 ///
 /// The list is split on its top-level commas before any of it is read as a number, because the
 /// comment-directive parser this attribute shares a grammar with splits on them too. Parsing the
-/// whole stream as one `f64` instead refused `2.5,` and `3.0, reason = "slow"` — text the directive
-/// channel accepts — so deleting the `//` in front of a working directive turned it into a compile
-/// error whose message blamed the numeric bound rather than the comma that actually confused it.
+/// whole stream as one `f64` instead refused `3.0, reason = "slow"` — text the directive channel
+/// accepts — so deleting the `//` in front of a working directive turned it into a compile error
+/// whose message blamed the numeric bound rather than the argument shape that actually confused it.
 ///
 /// Position carries no meaning: every argument is classified on its own, exactly as the directive
 /// parser classifies each of its comma-delimited segments, so `arith, 2.5` states a multiplier just
@@ -540,6 +759,8 @@ fn is_positional_multiplier(argument: &[TokenTree]) -> bool {
 /// been stated, so that a second one — in any spelling, in either order — is refused rather than
 /// silently overriding the first.
 fn validate_timeout_multiplier(attr: &TokenStream) -> Result<(), String> {
+    reject_empty_arguments(attr)?;
+
     let mut multiplier = None;
     let mut saw_argument = false;
     let mut current = Vec::new();
@@ -624,6 +845,31 @@ fn validate(attr: TokenStream) -> Result<(), String> {
     validate_shape(attr)
 }
 
+fn reject_empty_arguments(tokens: &TokenStream) -> Result<(), String> {
+    let mut current_is_empty = true;
+    let mut saw_comma = false;
+
+    for token in tokens.clone() {
+        if matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ',') {
+            if current_is_empty {
+                return Err("attribute arguments must not contain an empty comma-delimited segment".to_owned());
+            }
+            current_is_empty = true;
+            saw_comma = true;
+        } else {
+            current_is_empty =
+            // #[gamma::skip(assign_value.default, reason = "Default produces the same concrete false or None value as this assignment.", tag = "equivalent")]
+            false;
+        }
+    }
+
+    if saw_comma && current_is_empty {
+        return Err("attribute arguments must not end with an empty comma-delimited segment".to_owned());
+    }
+
+    Ok(())
+}
+
 /// Checks the structural shape of an argument list.
 ///
 /// Selector *names* are not checked here: the registry lives in the tool, and duplicating it in a
@@ -644,6 +890,8 @@ fn validate(attr: TokenStream) -> Result<(), String> {
 /// level, not just the next token. An attribute argument list is small enough that a hand-rolled
 /// bounded-lookahead cursor would not pay for the churn at every lookahead site below.
 fn validate_shape(attr: TokenStream) -> Result<(), String> {
+    reject_empty_arguments(&attr)?;
+
     let mut multiplier = None;
 
     validate_shape_tokens(attr.into_iter().collect(), false, &mut multiplier)
@@ -777,12 +1025,246 @@ fn error(message: &str) -> TokenStream {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_validation_conditions_do_not_accumulate_closed_call_delimiters() {
+        for count in [32, 40] {
+            let condition = std::iter::repeat_n("!sheet.values.is_empty()", count)
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let text = format!("fn check(sheet: &Sheet) -> bool {{ if {condition} {{ return false; }} true }}");
+            assert!(!exceeds_nesting_limit(&stream(&text), NESTING_LIMIT), "{count} conditions");
+        }
+    }
+
+    #[test]
+    fn inner_attributes_reset_siblings_but_other_hash_punctuation_keeps_prefix_depth() {
+        for attribute in ["#![a]", "# ![a]", "# /* gap */ ![a]", "# // gap\n ![a]"] {
+            assert!(!exceeds_nesting_limit(&stream(&attribute.repeat(8)), 2), "{attribute}");
+        }
+        for prefix in ["!#[a] ", "!#-[a] "] {
+            assert!(exceeds_nesting_limit(&stream(&prefix.repeat(3)), 2), "{prefix}");
+        }
+    }
+
+    #[test]
+    fn cumulative_group_and_unary_paths_share_an_exact_budget() {
+        for (outer, inner, close_inner, close_outer) in [("(", "(", ")", ")"), ("[", "{", "}", "]"), ("{", "(", ")", "}")] {
+            let boundary = format!("!!!!{outer}!!!!{inner}true{close_inner}{close_outer}");
+            let overflow = format!("!{boundary}");
+            assert!(!exceeds_nesting_limit(&stream(&boundary), 4), "{boundary}");
+            assert!(exceeds_nesting_limit(&stream(&overflow), 4), "{overflow}");
+        }
+        for separator in [",", ";"] {
+            let boundary = format!("!!!!(!!!!true{separator}!!!!false)");
+            let overflow = format!("!!!!(!!!!true{separator}!!!!!false)");
+            assert!(!exceeds_nesting_limit(&stream(&boundary), 3), "{boundary}");
+            assert!(exceeds_nesting_limit(&stream(&overflow), 3), "{overflow}");
+        }
+        assert!(!exceeds_nesting_limit(&stream("(!!!!true).field"), 3));
+        assert!(exceeds_nesting_limit(&stream("(!!!!!!!!true).field"), 3));
+    }
+
+    #[test]
+    fn cumulative_paths_are_rejected_before_stated_or_resource_parsing() {
+        // Group depth stays below NESTING_LIMIT, but each level contributes both its unary run
+        // and CHAIN_FACTOR for the delimiter. Their combined cost exceeds the public path
+        // allowance NESTING_LIMIT * CHAIN_FACTOR, isolating cumulative rather than depth rejection.
+        let expression = format!("{}true{}", "!!!!!!!!!!!!!(".repeat(16), ")".repeat(16));
+        let output = value(stream(&expression), stream("fn fixture() -> bool { true }")).to_string();
+        assert!(output.contains("expression nests too deeply to be safely parsed"), "{output}");
+        assert!(output.ends_with("fn fixture () -> bool { true }"), "{output}");
+
+        let output = resource(stream(&expression), stream("#[test] fn fixture() {}")).to_string();
+        assert!(
+            output.contains("resource arguments nest too deeply to be safely parsed"),
+            "{output}"
+        );
+        let item = format!("#[test] fn fixture() {{ {expression}; }}");
+        let output = resource(stream("\"cargo\""), stream(&item)).to_string();
+        assert!(output.contains("resource item nests too deeply to be safely parsed"), "{output}");
+        let output = value(stream("true"), stream(&item)).to_string();
+        assert!(output.contains("item nests too deeply to be safely parsed"), "{output}");
+
+        let item = stream("fn fixture() -> bool { !!(!!{ !!(true) }) }");
+        let expected = item.to_string();
+        assert_eq!(value(stream("!!(!!{ !!(true) })"), item).to_string(), expected);
+        let output = resource(stream("\"cargo\""), stream("#[test] fn fixture() { !!(!!{ !!(true) }); }")).to_string();
+        assert!(!output.contains("compile_error"), "{output}");
+        assert!(output.contains("__cargo_gamma_resource_636172676f_test_"), "{output}");
+    }
+
+    #[test]
+    fn completed_group_peaks_reach_enclosing_postfix_expressions() {
+        for (source, limit, exceeds) in [
+            ("((value.a.b.c)).d", 3, false),
+            ("((value.a.b.c.d)).e", 3, true),
+            ("(((value.a.b.c))).d", 4, false),
+            ("(((value.a.b.c.d))).e", 4, true),
+        ] {
+            assert_eq!(exceeds_nesting_limit(&stream(source), limit), exceeds, "{source}");
+        }
+    }
+
+    #[test]
+    fn statement_prefixes_carry_their_path_into_a_returned_block() {
+        assert!(!exceeds_nesting_limit(&stream("return { !!!!!!!true }"), 3));
+        assert!(exceeds_nesting_limit(&stream("return { !!!!!!!!true }"), 3));
+    }
+
+    #[test]
+    fn labelled_breaks_preserve_the_exact_operand_budget() {
+        let limit = 2;
+        let chain_limit = limit * CHAIN_FACTOR;
+        for prefix in [
+            "break ",
+            "break 'out ",
+            "break 'r#a ",
+            "break 'r#out ",
+            "break /* label */ 'out /* value */ ",
+        ] {
+            for operand in ["1", "'q'", "{}"] {
+                let boundary = chain_limit - if operand == "{}" { CHAIN_FACTOR } else { 0 };
+                for (count, exceeds) in [(boundary, false), (boundary + 1, true)] {
+                    let source = format!("{}{operand}", prefix.repeat(count));
+                    assert_eq!(exceeds_nesting_limit(&stream(&source), limit), exceeds, "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_break_apostrophes_consume_a_label_in_opaque_tokens() {
+        for keyword in ["return", "yield", "become"] {
+            let source = format!("!!!!!!!{keyword} 'out value +");
+            assert!(!exceeds_nesting_limit(&stream(&source), 2), "{source}");
+        }
+        assert!(!exceeds_nesting_limit(&stream("break + break + 1"), 1));
+        assert!(exceeds_nesting_limit(&stream("break + break + break 1"), 1));
+    }
+
+    #[test]
+    fn a_prefix_after_a_ladder_does_not_turn_a_syntax_error_into_a_depth_error() {
+        let expression = format!(
+            "if true {{}} {} return else if true {{}}",
+            "else if true {}".repeat(NESTING_LIMIT * CHAIN_FACTOR)
+        );
+        assert!(!exceeds_nesting_limit(&stream(&expression), NESTING_LIMIT));
+        let output = value(stream(&expression), stream("fn fixture() -> bool { true }")).to_string();
+        assert!(output.contains("compile_error"), "{output}");
+        assert!(!output.contains("nests too deeply"), "{output}");
+    }
+
+    #[test]
+    fn resource_diagnostics_keep_exact_reason_and_attribute_name() {
+        for (arguments, expected) in [
+            ("7", "expected one string literal, as in `#[gamma::resource(\"cargo-subprocess\")]`"),
+            (
+                "\"7invalid\"",
+                "resource name must start with an ASCII letter and contain only ASCII letters, digits, `.`, `_`, or `-`",
+            ),
+        ] {
+            let item = stream("#[test] fn fixture() {}");
+            assert_diagnostic_payload(resource(stream(arguments), item.clone()), "resource", expected, &item);
+        }
+    }
+
+    #[test]
+    fn resource_nesting_limits_distinguish_the_boundary_from_one_group_too_many() {
+        for depth in [NESTING_LIMIT - 1, NESTING_LIMIT, NESTING_LIMIT + 1] {
+            let attr = stream(&format!("{}\"cargo\"{}", "(".repeat(depth), ")".repeat(depth)));
+            let output = resource(attr, stream("#[test] fn fixture() {}")).to_string();
+            let expected = if depth > NESTING_LIMIT {
+                "resource arguments nest too deeply to be safely parsed"
+            } else {
+                "expected one string literal"
+            };
+            assert!(output.contains(expected), "depth {depth}: {output}");
+
+            let body_depth = depth - 1;
+            let item = stream(&format!(
+                "#[test] fn fixture() {{ {}1{}; }}",
+                "(".repeat(body_depth),
+                ")".repeat(body_depth)
+            ));
+            let output = resource(stream("\"cargo\""), item).to_string();
+            if depth > NESTING_LIMIT {
+                assert!(output.contains("resource item nests too deeply to be safely parsed"), "{output}");
+            } else {
+                assert!(!output.contains("compile_error"), "depth {depth}: {output}");
+            }
+        }
+    }
+
+    #[test]
+    fn expression_chain_budget_is_exact_and_resets_between_operands() {
+        for (source, exceeds) in [
+            ("a + b + c + d + e", false),
+            ("a + b + c + d + e + f", true),
+            ("(a + b + c + d + e)", true),
+            ("a.b.c.d.e", false),
+            ("a.b.c.d.e.f", true),
+            ("a[a][b][c][d]", true),
+            ("a[a][b][c][d][e]", true),
+            ("a b c d e", false),
+            ("a + b + c + d + e; f + g + h + i + j", false),
+            ("a + b + c + d + e, f + g + h + i + j", false),
+            ("a as A as B as C as D", false),
+            ("a as A as B as C as D as E", true),
+        ] {
+            assert_eq!(exceeds_nesting_limit(&stream(source), 1), exceeds, "{source}");
+        }
+    }
+
+    #[test]
+    fn fractional_timeout_multipliers_and_const_trait_methods_obey_the_contract() {
+        for value in [0.01, 0.5, 1.0, MOST_FACTOR] {
+            assert!(is_bounded_multiplier(value), "{value}");
+        }
+        for value in [0.0, -0.5, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, MOST_FACTOR + 1.0] {
+            assert!(!is_bounded_multiplier(value), "{value}");
+        }
+        assert!(validate_value(stream("1"), &stream("fn method(&self) -> u32;")).is_err());
+        let error = validate_value(stream("1"), &stream("const fn method(&self) -> u32 { 2 }"))
+            .expect_err("const trait methods cannot contain a runtime guard");
+        assert!(error.contains("expected a function that can carry a mutant"), "{error}");
+    }
+
+    #[test]
+    fn empty_argument_segments_preserve_the_exact_diagnostic() {
+        for (arguments, position) in [
+            (",", "contain"),
+            ("arith,", "end with"),
+            (",arith", "contain"),
+            ("arith,,literal", "contain"),
+        ] {
+            assert_eq!(
+                validate(stream(arguments)),
+                Err(format!("attribute arguments must not {position} an empty comma-delimited segment")),
+                "{arguments}"
+            );
+        }
+    }
 
     /// Parses test input the way `rustc` would hand it to a proc macro.
     fn stream(source: &str) -> TokenStream {
         source.parse().expect("test input is valid Rust tokens")
+    }
+
+    #[track_caller]
+    fn assert_diagnostic_payload(output: TokenStream, name: &str, reason: &str, item: &TokenStream) {
+        let syntax = syn::parse2::<syn::File>(output).expect("diagnostic output is valid Rust items");
+        let [syn::Item::Macro(error), preserved] = syntax.items.as_slice() else {
+            panic!("the rejected expansion must contain one error and the input item");
+        };
+        let expected_path: syn::Path = syn::parse_quote!(::core::compile_error);
+        assert_eq!(error.mac.path, expected_path);
+        let message = syn::parse2::<syn::LitStr>(error.mac.tokens.clone()).expect("compile_error contains one literal");
+        assert_eq!(message.value(), format!("#[gamma::{name}]: {reason}"));
+        assert_eq!(preserved.to_token_stream().to_string(), item.to_string());
     }
 
     /// The overwhelmingly common case: a well-formed attribute must expand to the item and to
@@ -792,6 +1274,94 @@ mod tests {
         let out = inert("skip", stream("arith, reason = \"checked by proptest\""), stream("fn f() {}"));
 
         assert_eq!(out.to_string(), "fn f () { }");
+    }
+
+    #[test]
+    fn a_resource_attribute_emits_an_ignored_harness_marker() {
+        let out = resource(stream("\"cargo-subprocess\""), stream("#[test] fn resolves_metadata() {}")).to_string();
+
+        assert!(out.contains("# [test] fn resolves_metadata"));
+        assert!(out.contains("# [ignore = \"cargo-gamma scheduling metadata\"]"));
+        assert!(out.contains("__cargo_gamma_resource_636172676f2d73756270726f63657373_test_7265736f6c7665735f6d65746164617461"));
+    }
+
+    #[test]
+    fn a_resource_marker_inherits_conditional_compilation() {
+        let out = resource(
+            stream("\"network\""),
+            stream("#[cfg(unix)] #[cfg_attr(target_os = \"linux\", ignore)] #[test] fn downloads() {}"),
+        )
+        .to_string();
+
+        assert_eq!(out.matches("cfg (unix)").count(), 2, "{out}");
+        assert_eq!(out.matches("cfg_attr (target_os = \"linux\" , ignore)").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn a_resource_name_must_be_one_portable_literal() {
+        for invalid in ["", "\"\"", "\"two words\"", "\"2cpu\"", "\"cargo\", \"network\""] {
+            let out = resource(stream(invalid), stream("#[test] fn test() {}")).to_string();
+
+            assert!(out.contains("compile_error"), "`{invalid}` should be rejected: {out}");
+            assert!(out.contains("# [test] fn test"), "the annotated test must survive: {out}");
+        }
+    }
+
+    #[test]
+    fn a_resource_attribute_rejects_non_functions() {
+        let item = stream("struct Fixture;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations may only be applied to test functions or test modules",
+            &item,
+        );
+    }
+
+    #[test]
+    fn a_function_resource_requires_a_test_attribute() {
+        let item = stream("fn helper() {}");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on functions require a test attribute such as `#[test]` or `#[tokio::test]`",
+            &item,
+        );
+    }
+
+    #[test]
+    fn a_function_resource_accepts_a_qualified_test_attribute() {
+        let out = resource(stream("\"cargo\""), stream("#[tokio::test] async fn asynchronous() {}")).to_string();
+
+        assert!(!out.contains("compile_error"));
+        assert!(out.contains("__cargo_gamma_resource_636172676f_test_6173796e6368726f6e6f7573"));
+    }
+
+    #[test]
+    fn a_resource_module_emits_a_binary_wide_marker() {
+        let out = resource(stream("\"cargo\""), stream("mod cargo_resource {}")).to_string();
+
+        assert!(out.contains("__cargo_gamma_resource_636172676f_binary"));
+        assert!(out.find("__cargo_gamma_resource_636172676f_binary").unwrap() < out.rfind('}').unwrap());
+    }
+
+    #[test]
+    fn sibling_resource_modules_keep_their_markers_in_separate_scopes() {
+        let mut out = resource(stream("\"cargo\""), stream("mod alpha {}"));
+        out.extend(resource(stream("\"cargo\""), stream("mod beta {}")));
+
+        syn::parse2::<syn::File>(out).expect("sibling modules with the same resource compose");
+    }
+
+    #[test]
+    fn a_resource_module_requires_an_inline_body() {
+        let item = stream("mod external;");
+        assert_diagnostic_payload(
+            resource(stream("\"cargo\""), item.clone()),
+            "resource",
+            "resource annotations on modules require an inline module body",
+            &item,
+        );
     }
 
     /// No arguments at all means every mutator, and is the shortest thing a user can write, so it
@@ -825,24 +1395,14 @@ mod tests {
     /// A malformed attribute must still leave the item behind. Swallowing it would turn one
     /// diagnostic about the attribute into a pile of diagnostics about the missing function.
     #[test]
-    fn a_malformed_attribute_keeps_the_item_and_adds_one_error() {
-        let out = inert("skip", stream("reason = performance"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
-    }
-
-    /// The message names the macro that was misused, because a file can carry all three and the
-    /// user needs to know which line to look at.
-    #[test]
-    fn the_message_names_the_macro_that_was_misused() {
-        for name in ["skip", "expect_survived", "expect_killed"] {
-            let out = inert(name, stream("reason = performance"), stream("fn f() {}")).to_string();
-
-            assert!(
-                out.contains(&format!("#[gamma::{name}]")),
-                "expected `{name}` to be named in `{out}`"
-            );
+    fn malformed_inert_attributes_keep_the_item_and_name_the_macro_in_one_error() {
+        let item = stream("fn f() {}");
+        for (name, arguments, reason) in [
+            ("skip", "reason = performance", "`reason` must be a string literal"),
+            ("expect_survived", "tag = 7", "`tag` must be a string literal"),
+            ("expect_killed", "reason = 5", "`reason` must be a string literal"),
+        ] {
+            assert_diagnostic_payload(inert(name, stream(arguments), item.clone()), name, reason, &item);
         }
     }
 
@@ -1355,10 +1915,13 @@ mod tests {
     /// does: one diagnostic about the attribute beats a pile about the missing function.
     #[test]
     fn a_rejected_value_keeps_the_item_and_names_the_macro() {
-        let out = value(stream(""), stream("fn f() -> u32 { 1 }")).to_string();
-
-        assert!(out.contains("#[gamma::value]"), "expected the macro to be named in `{out}`");
-        assert!(out.ends_with("fn f () -> u32 { 1 }"), "expected the item to survive in `{out}`");
+        let item = stream("fn f() -> u32 { 1 }");
+        assert_diagnostic_payload(
+            value(stream(""), item.clone()),
+            "value",
+            "expected one expression, as in `#[gamma::value(0)]`",
+            &item,
+        );
     }
 
     /// An accepted timeout multiplier expands to the item alone, with no `compile_error!` added —
@@ -1378,15 +1941,16 @@ mod tests {
     /// returned the item unchanged from the `Err` arm (dropping the `compile_error!`) would let a
     /// malformed multiplier compile clean.
     #[test]
-    fn a_rejected_timeout_multiplier_keeps_the_item_and_names_the_macro() {
-        let out = inert_timeout("test_timeout_multiplier", &stream("inf"), stream("fn f() {}")).to_string();
-
-        assert!(out.contains("compile_error"), "expected a compile_error in `{out}`");
-        assert!(
-            out.contains("#[gamma::test_timeout_multiplier]"),
-            "expected the macro to be named in `{out}`"
-        );
-        assert!(out.ends_with("fn f () { }"), "expected the item to survive in `{out}`");
+    fn rejected_timeout_multipliers_keep_the_item_and_name_each_alias() {
+        let item = stream("fn f() {}");
+        for name in ["test_timeout_multiplier", "timeout_multiplier", "gamma"] {
+            assert_diagnostic_payload(
+                inert_timeout(name, &stream("\"fast\""), item.clone()),
+                name,
+                "timeout multiplier must be a positive number no greater than 1000000",
+                &item,
+            );
+        }
     }
 
     /// A timeout multiplier must be a positive, bounded number when written with `key = value`.
@@ -1466,24 +2030,22 @@ mod tests {
         // stating nothing at all.
         assert_eq!(
             validate_timeout_multiplier(&stream(",")),
-            Err("expected a timeout multiplier, as in `#[gamma::test_timeout_multiplier(2.0)]`".to_owned())
+            Err("attribute arguments must not contain an empty comma-delimited segment".to_owned())
         );
     }
 
     /// The attribute and the comment directive are deliberately the same text with `//` in front,
     /// so an argument list one accepts must not be a compile error to the other. Reading the whole
-    /// token stream as one `f64` made both of these one: `2.5 ,` and `3.0 , reason = "slow"` parse
-    /// as no number at all, and the message blamed the numeric bound rather than the comma.
+    /// token stream as one `f64` made `3.0 , reason = "slow"` parse as no number at all, and the
+    /// message blamed the numeric bound rather than the argument shape.
     ///
     /// `cargo-gamma-lib`'s agreement test drives both channels with this same argument text; this
     /// pins the attribute side on its own, so a regression here is reported by the crate that owns
     /// the parser rather than only by the crate that compares the two.
     #[test]
-    fn a_positional_multiplier_may_be_followed_by_a_comma_and_by_further_arguments() {
+    fn a_positional_multiplier_may_be_followed_by_further_arguments() {
         for arguments in [
-            "2.5,",
             "3.0, reason = \"slow\"",
-            "3.0, reason = \"slow\",",
             "2.5, tag = \"integration\"",
             "2.5, arith",
             "2.5, arith, reason = \"complex math\"",
@@ -1491,7 +2053,6 @@ mod tests {
             // directive as one stated before them, and the tool's own test suite has read
             // `#[gamma::test_timeout_multiplier(arith, 4.0)]` that way all along.
             "arith, 2.5",
-            "arith, 2.5,",
             "arith, 2.5, reason = \"complex math\"",
             "reason = \"slow\", 2.5",
             "arith, literal, 2.5",
@@ -1500,6 +2061,17 @@ mod tests {
                 validate_timeout_multiplier(&stream(arguments)),
                 Ok(()),
                 "`{arguments}` should have been accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_comma_delimited_arguments_are_rejected() {
+        for arguments in [",arith", "arith,,reason = \"covered\"", "arith,", ","] {
+            assert!(validate(stream(arguments)).is_err(), "selector attribute accepted `{arguments}`");
+            assert!(
+                validate_timeout_multiplier(&stream(arguments)).is_err(),
+                "timeout attribute accepted `{arguments}`"
             );
         }
     }
@@ -1513,7 +2085,7 @@ mod tests {
             "-1.0, reason = \"slow\"",
             "0, reason = \"slow\"",
             "inf, reason = \"slow\"",
-            "1e300,",
+            "1e300",
             // Late, too: a bad multiplier is a bad multiplier wherever in the list it sits, and
             // the arguments before it neither excuse it nor change the message.
             "arith, -1.0",
@@ -1602,27 +2174,77 @@ mod tests {
     }
 
     #[test]
+    fn a_value_on_an_item_one_level_beyond_the_nesting_limit_is_rejected() {
+        // The enclosing function body adds one group beyond the expression's limit.
+        let item = format!("fn f() -> u32 {{ {}1{} }}", "(".repeat(NESTING_LIMIT), ")".repeat(NESTING_LIMIT));
+        assert_eq!(
+            validate_value(stream("1"), &stream(&item)),
+            Err("item nests too deeply to be safely parsed".to_owned())
+        );
+    }
+
+    #[test]
     fn each_chain_counter_accepts_the_exact_limit() {
         let empty = TokenStream::new();
         let at_links_limit = Frame {
             iter: empty.clone().into_iter(),
-            depth: 0,
             links: 7,
+            base: 0,
+            peak: 7,
             ladders: 0,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
         let at_ladders_limit = Frame {
             iter: empty.into_iter(),
-            depth: 0,
             links: 0,
+            base: 0,
+            peak: 0,
             ladders: 7,
             awaiting_else: false,
+            postfix_group: false,
             previous: Previous::Other,
         };
 
         assert!(!at_links_limit.exceeds_chain_limit(7));
         assert!(!at_ladders_limit.exceeds_chain_limit(7));
+    }
+
+    #[test]
+    fn completing_an_else_ladder_resets_its_counter_to_zero() {
+        let mut frame = Frame {
+            iter: TokenStream::new().into_iter(),
+            links: 0,
+            base: 0,
+            peak: 0,
+            ladders: 7,
+            awaiting_else: true,
+            postfix_group: false,
+            previous: Previous::Other,
+        };
+
+        frame.end_possible_ladder();
+
+        assert_eq!(frame.ladders, 0);
+        assert!(!frame.awaiting_else);
+    }
+
+    #[test]
+    fn survivor_new_frames_preserve_the_callers_state_and_start_no_else_ladder() {
+        let frame = Frame::new(TokenStream::new(), 13, false);
+        assert_eq!((frame.links, frame.base, frame.peak, frame.ladders), (13, 13, 13, 0));
+        assert!(!frame.awaiting_else);
+        assert!(frame.previous == Previous::Other);
+        let over = format!("{}1{}", "(".repeat(NESTING_LIMIT + 1), ")".repeat(NESTING_LIMIT + 1));
+        assert_eq!(
+            validate_value(stream(&over), &stream("fn f() -> u32 { 1 }")),
+            Err("expression nests too deeply to be safely parsed".to_owned())
+        );
+        assert!(!exceeds_nesting_limit(&stream("call()"), 2));
+        assert!(!exceeds_nesting_limit(&stream("call()()()()"), 2));
+        assert!(exceeds_nesting_limit(&stream("call()()()()()"), 2));
+        assert!(!exceeds_nesting_limit(&stream(&"else ".repeat(17)), 4));
     }
 
     #[test]
@@ -1634,6 +2256,26 @@ mod tests {
     }
 
     #[test]
+    fn operand_keyword_chains_spend_one_link_per_prefix() {
+        let limit = 4;
+        let links = limit * CHAIN_FACTOR;
+        for keyword in ["return ", "break ", "yield ", "become "] {
+            assert!(
+                !exceeds_nesting_limit(&stream(&format!("{}1", keyword.repeat(links))), limit),
+                "{keyword}"
+            );
+            assert!(
+                exceeds_nesting_limit(&stream(&format!("{}1", keyword.repeat(links + 1))), limit),
+                "{keyword}"
+            );
+        }
+        assert!(!exceeds_nesting_limit(
+            &stream(&"return_value; break_value; yield_value; become_value;".repeat(links)),
+            limit
+        ));
+    }
+
+    #[test]
     fn postfix_punctuation_uses_the_exact_chain_boundary() {
         let chain_limit = NESTING_LIMIT * CHAIN_FACTOR;
         let at_limit = format!("value{}", ".field".repeat(chain_limit));
@@ -1641,6 +2283,34 @@ mod tests {
 
         assert!(!exceeds_nesting_limit(&stream(&at_limit), NESTING_LIMIT));
         assert!(exceeds_nesting_limit(&stream(&over_limit), NESTING_LIMIT));
+    }
+
+    #[test]
+    fn block_arguments_do_not_add_a_postfix_call_link() {
+        for expression in ["if value.field.field.field.field {}", "if value.field.field.field.field { body }"] {
+            assert!(!exceeds_nesting_limit(&stream(expression), 1), "{expression}");
+        }
+        assert!(exceeds_nesting_limit(&stream("if value.field.field.field.field() {}"), 1));
+    }
+
+    #[test]
+    fn new_operands_restart_with_the_whole_chain_budget() {
+        for keyword in ["return", "break", "yield", "become"] {
+            let at_limit = format!("{keyword} value.a.b.c");
+            let over_limit = format!("{keyword} value.a.b.c.d");
+            assert!(!exceeds_nesting_limit(&stream(&at_limit), 1), "{at_limit}");
+            assert!(exceeds_nesting_limit(&stream(&over_limit), 1), "{over_limit}");
+            let sibling = format!("if value.a.b.c.d {{}} {at_limit}");
+            assert!(!exceeds_nesting_limit(&stream(&sibling), 1), "{sibling}");
+        }
+    }
+
+    #[test]
+    fn punctuation_without_a_receiver_does_not_spend_a_postfix_link() {
+        for expression in ["value.a.b.c = .other", "value.a.b.c + ?other"] {
+            assert!(!exceeds_nesting_limit(&stream(expression), 1), "{expression}");
+        }
+        assert!(exceeds_nesting_limit(&stream("value.a.b.c.d.other"), 1));
     }
 
     #[test]
@@ -1673,6 +2343,23 @@ mod tests {
     }
 
     #[test]
+    fn survivor_postfix_and_nonprefix_punctuation_have_distinct_exact_budgets() {
+        // Each pair retains two links; only the open argument group costs CHAIN_FACTOR.
+        for operator in ["?", ">"] {
+            for (groups, expected) in [(6, false), (7, true)] {
+                let source = format!("value{}", format!("{operator}()").repeat(groups));
+                assert_eq!(exceeds_nesting_limit(&stream(&source), 4), expected, "{source}");
+            }
+        }
+        // Eleven binary links fit the twelve-link budget. A block after `.` resets its
+        // inherited budget; prefix `+` instead carries that budget into the block.
+        let source = format!("value{}.{{}}", " + value".repeat(11));
+        assert!(!exceeds_nesting_limit(&stream(&source), 3), "{source}");
+        let prefix = format!("value{} + {{}}", " + value".repeat(11));
+        assert!(exceeds_nesting_limit(&stream(&prefix), 3), "{prefix}");
+    }
+
+    #[test]
     fn only_expression_ending_punctuation_makes_a_following_group_postfix() {
         let links = NESTING_LIMIT * CHAIN_FACTOR / 2 + 1;
 
@@ -1684,7 +2371,7 @@ mod tests {
             );
         }
 
-        let assignment_groups = format!("value{}", " = ()".repeat(links));
+        let assignment_groups = format!("value{}", " = value".repeat(links));
         assert!(
             !exceeds_nesting_limit(&stream(&assignment_groups), NESTING_LIMIT),
             "non-postfix punctuation made following groups part of the expression chain"
@@ -1806,5 +2493,115 @@ mod tests {
                 "{tokens} must remain shallow"
             );
         }
+    }
+
+    #[test]
+    fn campaign_regression_macro_token_fragments_end_previous_else_ladders() {
+        // Macro bodies are opaque token fragments, not necessarily complete Rust expressions.
+        let ladder = format!(
+            "if condition {{}}{}",
+            " else if condition {}".repeat(NESTING_LIMIT * CHAIN_FACTOR - 5)
+        );
+        let item = stream("fn fixture() -> u8 { 1 }");
+        for separator in ["{}", "as", "next", "=>"] {
+            let expression = stream(&format!("tokens! {{ {ladder} {separator} else {{}} }}"));
+            assert!(matches!(syn::parse2::<Expr>(expression.clone()).unwrap(), Expr::Macro(_)));
+            assert_eq!(validate_value(expression, &item), Ok(()), "{separator}");
+        }
+        let overflow = stream(&format!("tokens! {{ {ladder} else {{}} }}"));
+        assert_eq!(
+            validate_value(overflow, &item),
+            Err("expression nests too deeply to be safely parsed".to_owned())
+        );
+    }
+
+    #[test]
+    fn campaign_regression_macro_fragment_commas_restart_an_incomplete_else_ladder() {
+        let ladder = format!(
+            "if condition {{}}{}",
+            " else if condition {}".repeat(NESTING_LIMIT * CHAIN_FACTOR - 6)
+        );
+        let expression = stream(&format!("tokens! {{ {ladder} else , {{}} else {{}} }}"));
+        assert!(matches!(syn::parse2::<Expr>(expression.clone()).unwrap(), Expr::Macro(_)));
+        assert_eq!(validate_value(expression, &stream("fn fixture() -> u8 { 1 }")), Ok(()));
+    }
+
+    #[test]
+    fn campaign_regression_else_does_not_make_a_macro_fragment_group_postfix() {
+        let at_limit = format!(
+            "tokens! {{ if condition {{ {}value }} else (value) }}",
+            "!".repeat(NESTING_LIMIT * CHAIN_FACTOR - 14)
+        );
+        let over_limit = format!(
+            "tokens! {{ if condition {{ {}value }} else (value) }}",
+            "!".repeat(NESTING_LIMIT * CHAIN_FACTOR - 13)
+        );
+        let item = stream("fn fixture() -> u8 { 1 }");
+        let expression = stream(&at_limit);
+        assert!(matches!(syn::parse2::<Expr>(expression.clone()).unwrap(), Expr::Macro(_)));
+        assert_eq!(validate_value(expression, &item), Ok(()));
+        assert_eq!(
+            validate_value(stream(&over_limit), &item),
+            Err("expression nests too deeply to be safely parsed".to_owned())
+        );
+    }
+
+    #[test]
+    fn module_resource_replacement_preserves_source_span_and_untouched_tokens() {
+        let item = stream("\n\nmod fixture {\n    fn retained() {}\n}\n");
+        let original = item
+            .clone()
+            .into_iter()
+            .find_map(|token| match token {
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(group.span()),
+                _ => None,
+            })
+            .expect("the inline module has a body");
+        let output = marker_inside_module(item, &stream("const MARKER: () = ();")).expect("an inline body accepts a marker");
+        let body = output
+            .into_iter()
+            .find_map(|token| match token {
+                TokenTree::Group(group) if group.delimiter() == Delimiter::Brace => Some(group),
+                _ => None,
+            })
+            .expect("the replacement keeps the module body");
+        assert_eq!(body.span().start(), original.start());
+        assert_eq!(body.span().end(), original.end());
+        assert!(body.stream().to_string().starts_with("fn retained"));
+        assert!(body.stream().to_string().ends_with("const MARKER : () = () ;"));
+    }
+
+    #[test]
+    fn malformed_attribute_prefixes_do_not_hide_a_later_value_attribute() {
+        assert!(states_a_value(&stream("# # [gamma::value(1)] fn f() { 2 }")));
+        for source in ["# (gamma::value(1)) fn f() { 2 }", "# {gamma::value(1)} fn f() { 2 }"] {
+            assert!(!states_a_value(&stream(source)), "{source}");
+        }
+        for constant in [false, true] {
+            let source = if constant {
+                "const fn method(&self) -> u32;"
+            } else {
+                "fn method(&self) -> u32;"
+            };
+            let parsed = parse_function(&stream(source)).expect("trait declarations parse");
+            assert_eq!(parsed.constant, constant);
+            assert!(!parsed.has_a_body());
+        }
+    }
+
+    #[test]
+    fn nested_expression_frames_inherit_the_enclosing_path_budget() {
+        let limit = 2;
+        let links = limit * CHAIN_FACTOR;
+        let chain = format!("receiver{}", ".field".repeat(links - CHAIN_FACTOR));
+        assert!(!exceeds_nesting_limit(&stream(&format!("({chain})")), limit));
+        assert!(!exceeds_nesting_limit(&stream(&format!("({chain}), ({chain})")), limit));
+        assert!(exceeds_nesting_limit(&stream(&format!("({chain}.extra)")), limit));
+        assert!(!exceeds_nesting_limit(&stream("(receiver) else receiver"), limit));
+        let leading_else = "(else if false {} else {})";
+        assert!(
+            !exceeds_nesting_limit(&stream(leading_else), limit + 1),
+            "a child's leading else is not attached to a parent brace"
+        );
     }
 }

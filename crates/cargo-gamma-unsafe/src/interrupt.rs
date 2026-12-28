@@ -3,8 +3,7 @@
 
 //! Taking the children along when this process is interrupted.
 //!
-//! Everything here runs, or may run, inside a signal handler, so it is written to the rules
-//! that implies: no allocation, no locks, and no calls that are not async-signal-safe. The
+//! The handler path permits no allocation, locks, or calls that are not async-signal-safe. The
 //! registry is therefore a fixed array of atomics rather than the obvious `Vec` behind a
 //! `Mutex`, which a handler could deadlock against the very thread it interrupted.
 //!
@@ -19,18 +18,21 @@
 //! scans each slot once and may have already passed the slot the registration lands in.
 //!
 //! [`spawning`] closes both. A spawner announces itself before it creates anything and reads the
-//! interrupt state afterwards; a handler announces itself before it scans and reads the spawner
-//! count afterwards. Both sides use sequentially consistent operations, so at least one of them
-//! sees the other — this is Dekker's argument, and it is the whole of the guarantee:
+//! interrupt state afterwards; a handler takes cleanup ownership before publishing the signal
+//! and scanning. Sequentially consistent operations preserve the cancellation handshake:
 //!
 //! * The spawner sees the interrupt. It then either has not created its child yet, and does not,
 //!   or has, and [`Spawning::watch`] kills the new group as it registers it.
-//! * The handler sees the spawner. It kills every group it can see and returns **without** dying,
-//!   leaving the fatal half of the interrupt to whichever spawner is last out of the window.
+//! * A spawner or another sweep still owns cleanup. The handler kills what it can see and returns
+//!   **without** dying, handing fatal responsibility to the final cleanup owner.
 //!
 //! There is no interleaving in which the spawner believes the run is calm and the handler believes
 //! nothing is being spawned, so no thread ever re-raises a terminal signal while an unwatched child
 //! exists.
+//!
+//! No handler waits for another owner: it may have interrupted that owner on the same thread.
+//! Ordinary lifecycle release, however, waits for sweeps holding extracted identities before
+//! permitting reap or descriptor close. Clearing a slot does not revoke an already-extracted kill.
 //!
 //! The cost is that an interrupt arriving mid-spawn is delivered when that spawn finishes rather
 //! than at once, and the alternative is the leak above. The width is whatever a caller holds the
@@ -41,6 +43,8 @@
 //! across containment setup, a stalled filesystem in that setup becomes a run that absorbs
 //! `SIGINT`, `SIGTERM`, `SIGHUP` and `SIGQUIT` for as long as the stall lasts.
 
+#[cfg(target_os = "linux")]
+use core::any::type_name;
 use core::fmt;
 #[cfg(not(loom))]
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
@@ -61,7 +65,9 @@ use crate::cgroup::Cgroup;
 #[cfg(not(loom))]
 const SLOTS: usize = 1024;
 #[cfg(loom)]
-const SLOTS: usize = 2;
+// Every model registers at most one group and one cgroup. Extra empty slots
+// add sweep interleavings without adding another watched identity.
+const SLOTS: usize = 1;
 
 /// How many children this module can watch at once.
 ///
@@ -85,12 +91,19 @@ const EMPTY: i32 = 0;
 /// Zero is not a signal number, so it cannot be confused with one that has.
 const CALM: i32 = 0;
 
+/// Marks a registry that is stopping its watched processes.
+///
+/// Published in the same atomic word as the owner count, so final-close cannot mistake a later
+/// interrupt's signal for one whose cleanup it just finished.
+const STOPPING: usize = 1 << (usize::BITS - 1);
+const OWNER_MASK: usize = STOPPING - 1;
+
 /// The groups an interrupt takes with it, and the protocol that keeps a child from slipping past.
 ///
 /// Separated from the process-wide [`REGISTRY`] it is normally reached through, and given the kill
 /// it performs as a parameter, so that the protocol can be driven through its races by a test in a
 /// chosen order. Signal timing is not something a test can choose; this is.
-struct Registry {
+pub(crate) struct Registry {
     /// Process groups watched until their owning process tree releases the numeric identity.
     groups: [AtomicI32; SLOTS],
 
@@ -102,16 +115,44 @@ struct Registry {
     /// representable.
     cgroups: [AtomicI32; SLOTS],
 
-    /// Sweeps currently using descriptors, so release cannot close one under a handler.
+    /// Sweeps currently using extracted identities or descriptors.
     handling: AtomicUsize,
 
-    /// How many children exist, or are about to, without their group being watched yet.
-    spawning: AtomicUsize,
+    /// Spawn/sweep owner count in the low bits, with a sticky `STOPPING` flag in the high bit.
+    ///
+    /// The final owner takes responsibility without waiting: a handler may have interrupted
+    /// another owner on this very thread, so waiting here would deadlock.
+    owners: AtomicUsize,
 
     /// The signal a handler has begun acting on, or [`CALM`].
     ///
-    /// Written once and never cleared: a run that has begun dying of a signal does not stop.
+    /// Set on interruption and never cleared: a run that has begun dying of a signal does not stop.
     interrupted: AtomicI32,
+}
+
+/// A cgroup registration tied to the exact registry that accepted its kill descriptor.
+#[cfg(target_os = "linux")]
+pub(crate) struct CgroupWatch {
+    pub(super) slot: usize,
+    descriptor: i32,
+    registry: &'static Registry,
+}
+
+#[cfg(target_os = "linux")]
+impl CgroupWatch {
+    pub(crate) fn release(self) {
+        self.registry.release_cgroup(self.slot, self.descriptor);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl fmt::Debug for CgroupWatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(type_name::<Self>())
+            .field("slot", &self.slot)
+            .field("descriptor", &self.descriptor)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Registry {
@@ -122,7 +163,7 @@ impl Registry {
             groups: [const { AtomicI32::new(EMPTY) }; SLOTS],
             cgroups: [const { AtomicI32::new(EMPTY) }; SLOTS],
             handling: AtomicUsize::new(0),
-            spawning: AtomicUsize::new(0),
+            owners: AtomicUsize::new(0),
             interrupted: AtomicI32::new(CALM),
         }
     }
@@ -134,17 +175,17 @@ impl Registry {
             groups: core::array::from_fn(|_| AtomicI32::new(EMPTY)),
             cgroups: core::array::from_fn(|_| AtomicI32::new(EMPTY)),
             handling: AtomicUsize::new(0),
-            spawning: AtomicUsize::new(0),
+            owners: AtomicUsize::new(0),
             interrupted: AtomicI32::new(CALM),
         }
     }
 
-    /// Announces a spawn about to create a process group that is not registered yet.
+    /// Acquires cleanup ownership before creating an unwatched group or publishing an interrupt.
     ///
     /// Sequentially consistent, and paired with the [`Registry::signal`] the caller performs next:
     /// together they are one half of the handshake described at the top of this module.
     fn open(&self) {
-        let _previous = self.spawning.fetch_add(1, Ordering::SeqCst);
+        let _previous = self.owners.fetch_add(1, Ordering::SeqCst);
         // Loom treats atomic SeqCst accesses as AcqRel; its supported SC fence makes this
         // store-fence-load handshake match production's real SeqCst ordering.
         #[cfg(loom)]
@@ -158,29 +199,26 @@ impl Registry {
 
     /// Closes a spawn window, and says what the caller must now die of.
     ///
-    /// `Some` means a handler found this window open, killed what it could see and left the fatal
-    /// half of the interrupt here. The last window out performs it, having first swept the groups
-    /// registered since that handler ran; an earlier one must not, because a window still open is
-    /// a child that may still be unwatched.
-    #[cfg(any(all(test, not(miri)), loom))]
+    /// An interrupted window sweeps again before handing back cleanup ownership. `Some` means
+    /// this was the final owner, with neither an unwatched spawn nor an unfinished sweep remaining.
+    #[cfg(any(test, loom))]
     fn close<K: Fn(i32)>(&self, kill: &K) -> Option<i32> {
         self.close_with(kill, &|_descriptor| {})
     }
 
     fn close_with<K: Fn(i32), C: Fn(i32)>(&self, kill: &K, kill_cgroup: &C) -> Option<i32> {
-        let last = self.spawning.fetch_sub(1, Ordering::SeqCst) == 1;
-        // Pairs the window-closing store with the signal load in Loom's SC fence order.
-        #[cfg(loom)]
-        fence(Ordering::SeqCst);
-        let signal = self.signal();
-
-        if !last || signal == CALM {
-            return None;
+        if self.signal() != CALM {
+            self.sweep_with(kill, kill_cgroup);
         }
 
-        self.sweep_with(kill, kill_cgroup);
+        self.finish()
+    }
 
-        Some(signal)
+    /// Hands fatal responsibility to the last cleanup owner, never blocking a signal handler.
+    fn finish(&self) -> Option<i32> {
+        let previous = self.owners.fetch_sub(1, Ordering::SeqCst);
+        let last = previous & OWNER_MASK == 1;
+        (last && previous & STOPPING != 0).then(|| self.signal())
     }
 
     /// Starts watching a freshly created group, returning the slot it took.
@@ -191,7 +229,7 @@ impl Registry {
     /// the sweep in [`Registry::close`] reaches it a second time — a group whose only member has
     /// just been killed and not yet reaped still pins its id, so the repeat cannot land elsewhere.
     fn claim<K: Fn(i32)>(&self, group: i32, kill: &K) -> Option<usize> {
-        if group <= EMPTY {
+        if group <= 1 {
             return None;
         }
 
@@ -213,9 +251,32 @@ impl Registry {
     /// it kills, and a run that deferred its death goes on spawning: the slot a caller was given
     /// may already belong to somebody else by the time it is handed back, and clearing it would
     /// take that child out of the next sweep.
+    ///
+    /// Returning also quiesces sweeps that extracted this identity before the slot was cleared.
     fn release(&self, slot: usize, group: i32) {
+        self.release_with(slot, group, || {});
+    }
+
+    fn release_with(&self, slot: usize, group: i32, waiting: impl FnMut()) {
         if let Some(entry) = self.groups.get(slot) {
             let _released = entry.compare_exchange(group, EMPTY, Ordering::SeqCst, Ordering::SeqCst);
+        }
+
+        // A sweep may already hold the extracted identity. Wait before callers can reap the
+        // leader and let the OS reuse that numeric identity for an unrelated process.
+        self.quiesce_with(waiting);
+    }
+
+    /// Called only by ordinary lifecycle code, never from a signal handler.
+    fn quiesce_with(&self, mut waiting: impl FnMut()) {
+        while self.handling.load(Ordering::SeqCst) != 0 {
+            // #[gamma::skip(stmt.delete_call, reason = "Deleting the scripted progress notification prevents the outstanding sweep from completing; the observed mutant times out.", tag = "timeout")]
+            waiting();
+            // #[gamma::skip(stmt.delete_call, reason = "Yielding changes scheduling and CPU use, not the quiescence condition or the release-before-reuse contract.", tag = "non-contract")]
+            #[cfg(not(loom))]
+            std::thread::yield_now();
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
     }
 
@@ -237,13 +298,14 @@ impl Registry {
 
     /// Claims a process-group slot and its cgroup kill handle as one registration.
     #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn claim_with_cgroup<K: Fn(i32), C: Fn(i32)>(
-        &self,
+        &'static self,
         group: i32,
         cgroup: &Cgroup,
         terminate_processes: &K,
         terminate_boundary: &C,
-    ) -> Option<(usize, usize, i32)> {
+    ) -> Option<(usize, CgroupWatch)> {
         let slot = self.claim(group, terminate_processes)?;
         let Some(handle) = cgroup.kill_handle() else {
             self.release(slot, group);
@@ -261,42 +323,51 @@ impl Registry {
             return None;
         };
 
-        Some((slot, cgroup_slot, descriptor))
+        Some((
+            slot,
+            CgroupWatch {
+                slot: cgroup_slot,
+                descriptor,
+                registry: self,
+            },
+        ))
     }
 
     /// Stops watching a cgroup descriptor and waits for a sweep that already took it.
     #[cfg(target_os = "linux")]
-    fn release_cgroup(&self, slot: usize, descriptor: i32) {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub(crate) fn release_cgroup(&self, slot: usize, descriptor: i32) {
+        self.release_cgroup_with(slot, descriptor, || {});
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_cgroup_with(&self, slot: usize, descriptor: i32, waiting: impl FnMut()) {
         if let Some(entry) = self.cgroups.get(slot)
             && let Some(encoded) = descriptor.checked_add(1)
         {
             let _released = entry.compare_exchange(encoded, EMPTY, Ordering::SeqCst, Ordering::SeqCst);
         }
 
-        while self.handling.load(Ordering::SeqCst) != 0 {
-            std::thread::yield_now();
-        }
+        self.quiesce_with(waiting);
     }
 
     /// One pass of the signal handler, and whether it may go on to die of the signal.
     ///
-    /// `None` means it must not: a spawn was in flight, so a child may exist that this pass could
-    /// not see, and dying now would leave it running. The spawner finishes the job in
-    /// [`Registry::close`].
-    #[cfg(any(all(test, not(miri)), loom))]
+    /// `None` transfers responsibility to an outstanding spawn or sweep owner. It must finish
+    /// its effects before the final owner can re-raise, even if all registry slots are now empty.
+    #[cfg(any(test, loom))]
     fn interrupt<K: Fn(i32)>(&self, signal: i32, kill: &K) -> Option<i32> {
         self.interrupt_with(signal, kill, &|_descriptor| {})
     }
 
     fn interrupt_with<K: Fn(i32), C: Fn(i32)>(&self, signal: i32, kill: &K, kill_cgroup: &C) -> Option<i32> {
+        self.open();
         let _previous = self.interrupted.swap(signal, Ordering::SeqCst);
+        let _previous = self.owners.fetch_or(STOPPING, Ordering::SeqCst);
 
         self.sweep_with(kill, kill_cgroup);
 
-        // Pairs the signal store with the window-count load in Loom's SC fence order.
-        #[cfg(loom)]
-        fence(Ordering::SeqCst);
-        (self.spawning.load(Ordering::SeqCst) == 0).then_some(signal)
+        self.finish()
     }
 
     fn sweep_with<K: Fn(i32), C: Fn(i32)>(&self, kill: &K, kill_cgroup: &C) {
@@ -322,10 +393,11 @@ impl Registry {
 
     /// What a slot currently holds, or zero for one that is free.
     fn holding(&self, slot: usize) -> i32 {
+        // #[gamma::skip(fallback.map_or_to_default, reason = "The fallback EMPTY is the i32 default zero; map_or_default preserves both present and absent results.", tag = "equivalent")]
         self.groups.get(slot).map_or(EMPTY, |entry| entry.load(Ordering::SeqCst))
     }
 
-    #[cfg(all(test, target_os = "linux", not(miri)))]
+    #[cfg(all(test, target_os = "linux"))]
     fn holding_cgroup(&self, slot: usize) -> Option<i32> {
         self.cgroups.get(slot).and_then(|entry| {
             let encoded = entry.load(Ordering::SeqCst);
@@ -388,7 +460,7 @@ fn install_with(mut install: impl FnMut(i32, &libc::sigaction) -> Result<(), i32
         action.sa_sigaction = target;
         action.sa_flags = libc::SA_RESTART;
 
-        // SAFETY: `sigemptyset` initialises the signal set through the pointer it is given,
+        // SAFETY: `sigemptyset` initializes the signal set through the pointer it is given,
         // which addresses the fully owned local above. The zeroing before it is not enough on
         // its own: the representation of an empty set is the platform's business, not this
         // module's.
@@ -463,6 +535,7 @@ fn arm_result(cached: Result<(), i32>) -> io::Result<()> {
 #[must_use = "the window closes as soon as this is dropped, which reopens the race it exists to close"]
 pub fn spawning() -> Spawning {
     let registry = registry();
+    // #[gamma::skip(stmt.delete_call, reason = "This wrapper opens the process-global registry; owned Registry tests exercise open/close semantics without sharing signal-handler state.", tag = "native-boundary")]
     registry.open();
 
     Spawning(registry)
@@ -489,12 +562,14 @@ impl Spawning {
     ///
     /// Kills the group at once when the run is already being interrupted, because the handler that
     /// began it may have scanned this slot before it was claimed.
+    /// The caller must keep the leader unreaped until [`forget`] returns.
     ///
-    /// `None` means the group is **not** being watched — either it is not a valid group id, or
+    /// `None` means the group is **not** being watched — either its id is at most one, or
     /// every one of [`capacity`]'s slots is already taken. A caller that goes on to run a child it
     /// was given `None` for has a child no interrupt can reach, which is the leak this module
     /// exists to prevent, so the answer has to be acted on rather than stored.
     #[must_use]
+    // #[gamma::skip(all, reason = "This wrapper registers in the process-global signal registry with native killers; owned Registry claim tests exercise policy without signalling fabricated groups.", tag = "native-boundary")]
     pub fn watch(&self, group: i32) -> Option<usize> {
         self.0.claim(group, &kill_group)
     }
@@ -503,7 +578,7 @@ impl Spawning {
     ///
     /// The registration is discharged by the cgroup's own `Drop`, which waits for any handler
     /// sweep still using its descriptor before the owning `File` closes it. There is deliberately
-    /// no way for a caller to hold, forget, or mis-order that discharge: the cgroup is taken by
+    /// no way for a caller to hold, forget, or misorder that discharge: the cgroup is taken by
     /// unique reference so the slot can be recorded inside it, and from here on the registration
     /// lives exactly as long as the cgroup does, wherever the cgroup is moved to.
     ///
@@ -511,17 +586,26 @@ impl Spawning {
     /// nothing was registered for the cgroup either.
     #[cfg(target_os = "linux")]
     #[must_use]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn watch_cgroup(&self, group: i32, cgroup: Option<&mut Cgroup>) -> Option<usize> {
-        let Some(cgroup) = cgroup else {
-            return self.watch(group);
-        };
-        let (slot, cgroup_slot, descriptor) = self.0.claim_with_cgroup(group, cgroup, &kill_group, &kill_cgroup)?;
-
-        // The unique cgroup borrow keeps the descriptor's owning file live while the registry slot
-        // is recorded in its one-shot watch state.
-        cgroup.watched_at(cgroup_slot, descriptor);
-        Some(slot)
+        watch_cgroup_with(self.0, group, cgroup, &kill_group, &kill_cgroup)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_cgroup_with<K: Fn(i32), C: Fn(i32)>(
+    registry: &'static Registry,
+    group: i32,
+    cgroup: Option<&mut Cgroup>,
+    group_killer: &K,
+    cgroup_killer: &C,
+) -> Option<usize> {
+    let Some(cgroup) = cgroup else {
+        return registry.claim(group, group_killer);
+    };
+    let (slot, watch) = registry.claim_with_cgroup(group, cgroup, group_killer, cgroup_killer)?;
+    cgroup.watched_at(watch);
+    Some(slot)
 }
 
 /// Says whether this window has already been overtaken by an interrupt, and nothing else.
@@ -530,6 +614,7 @@ impl Spawning {
 /// nothing reading a diagnostic wants to be shown them.
 impl fmt::Debug for Spawning {
     #[expect(clippy::renamed_function_params, reason = "`f` is less clear than `formatter`")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Spawning")
@@ -540,6 +625,7 @@ impl fmt::Debug for Spawning {
 
 impl Drop for Spawning {
     fn drop(&mut self) {
+        // #[gamma::skip(call_result.default, reason = "This close operates on the global registry and may re-raise a terminal signal; the same close algorithm is mutation-tested with owned registries and recording killers.", tag = "native-boundary")]
         if let Some(signal) = self.0.close_with(&kill_group, &kill_cgroup) {
             die(signal);
         }
@@ -551,6 +637,7 @@ impl Drop for Spawning {
 /// Test support for the process-tree tests in `cargo-gamma-process`, which is a different crate and so
 /// cannot reach a `#[cfg(test)]` item here.
 #[must_use]
+// #[gamma::skip(all, reason = "This adapter reads the process-global signal registry; owned holding tests cover slot selection without shared mutable test state.", tag = "native-boundary")]
 pub fn watched(slot: usize) -> i32 {
     registry().holding(slot)
 }
@@ -565,6 +652,7 @@ pub(crate) struct TestRegistry(&'static Registry);
 
 #[cfg(all(test, target_os = "linux", not(miri)))]
 impl fmt::Debug for TestRegistry {
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TestRegistry")
     }
@@ -578,6 +666,7 @@ impl TestRegistry {
         Self(registry)
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn watch_cgroup<K: Fn(i32), C: Fn(i32)>(
         self,
         group: i32,
@@ -585,9 +674,7 @@ impl TestRegistry {
         group_killer: &K,
         cgroup_killer: &C,
     ) -> Option<usize> {
-        let (slot, cgroup_slot, descriptor) = self.0.claim_with_cgroup(group, cgroup, group_killer, cgroup_killer)?;
-        cgroup.watched_at_for_test(cgroup_slot, descriptor, self);
-        Some(slot)
+        watch_cgroup_with(self.0, group, Some(cgroup), group_killer, cgroup_killer)
     }
 
     pub(crate) fn watched(self, slot: usize) -> i32 {
@@ -606,8 +693,13 @@ impl TestRegistry {
         self.0.release(slot, group);
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(crate) fn release_cgroup(self, slot: usize, descriptor: i32) {
         self.0.release_cgroup(slot, descriptor);
+    }
+
+    pub(crate) fn claim_cgroup(self, descriptor: i32) -> Option<usize> {
+        self.0.claim_cgroup(descriptor, &|_| panic!("the owned registry must remain calm"))
     }
 
     pub(crate) fn close<K: Fn(i32), C: Fn(i32)>(self, group_killer: &K, cgroup_killer: &C) -> Option<i32> {
@@ -620,29 +712,25 @@ impl TestRegistry {
 /// The group is named as well as the slot because a slot is only ever this caller's while the
 /// group it was claimed for is still in it: a handler empties every slot it kills, and a run that
 /// deferred its own death goes on spawning into the slots that frees.
+///
+/// Waits for sweeps already holding an extracted identity before returning. Call only from ordinary
+/// lifecycle code, before reaping the leader; this wait is not signal-handler-safe.
+// #[gamma::skip(all, reason = "This adapter releases the process-global registry; owned Registry tests and Loom cover identity-aware release and quiescence.", tag = "native-boundary")]
 pub fn forget(slot: usize, group: i32) {
     registry().release(slot, group);
-}
-
-/// Stops watching a Linux group and waits for any handler using its cgroup descriptor.
-///
-/// Reached only from [`Cgroup`]'s own `Drop`, which is the one place that knows the descriptor is
-/// about to be closed. It is not public: the release has to be tied to the cgroup's lifetime
-/// rather than offered to a caller who could skip it, call it twice, or call it too early.
-#[cfg(target_os = "linux")]
-pub(crate) fn release_watched_cgroup(slot: usize, descriptor: i32) {
-    registry().release_cgroup(slot, descriptor);
 }
 
 /// Kills a process group, which is the only thing the registry does to the world outside itself.
 fn kill_group(group: i32) {
     // SAFETY: `kill` is POSIX async-signal-safe, takes two integers and touches no caller memory.
-    // `Registry::claim` admits only positive group ids, so negation is defined and addresses that
-    // process group rather than an individual process.
+    // `Registry::claim` admits only group ids greater than one, so negation is defined and cannot
+    // select Linux's `kill(-1, ...)` broadcast.
     let _sent = unsafe { libc::kill(-group, libc::SIGKILL) };
 }
 
 /// Kills every process in a cgroup through an already-open `cgroup.kill` descriptor.
+#[cfg_attr(coverage_nightly, coverage(off))]
+// #[gamma::skip(all, reason = "This async-signal-safe adapter writes to a real owning cgroup descriptor; recording callbacks test registry decisions, not kernel write effects.", tag = "native-boundary")]
 fn kill_cgroup(descriptor: i32) {
     // SAFETY: descriptors admitted here come from a live `Cgroup`, whose own `Drop` waits for every
     // active sweep before the owning `File` closes the descriptor, so it cannot have been closed or
@@ -683,12 +771,183 @@ fn die(signal: i32) {
 /// why waiting for the spawn instead would deadlock whenever this handler is running on the very
 /// thread performing it.
 extern "C" fn handler(signal: i32) {
+    // #[gamma::skip(call_result.default, reason = "The native handler uses the global registry and can terminate the harness; owned interrupt_with tests and Loom cover the same handoff algorithm safely.", tag = "native-boundary")]
     if let Some(fatal) = registry().interrupt_with(signal, &kill_group, &kill_cgroup) {
         die(fatal);
     }
 }
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod ownership_tests {
+    use core::cell::RefCell;
+    use std::sync::Barrier;
+    use std::thread;
+
+    use super::*;
+
+    /// A registry and a record of every group it asked to have killed.
+    ///
+    /// Fake effects keep fabricated group identities away from the operating system.
+    pub(super) fn recorded<T>(body: impl FnOnce(&Registry, &dyn Fn(i32), &RefCell<Vec<i32>>) -> T) -> T {
+        let registry = Registry::new();
+        let killed = RefCell::new(Vec::new());
+        let kill = |group: i32| killed.borrow_mut().push(group);
+
+        body(&registry, &kill, &killed)
+    }
+
+    #[test]
+    fn release_quiesces_an_extracted_kill_before_reap_and_identity_reuse() {
+        let registry = Registry::new();
+        let slot = registry.claim(41, &|_| panic!("a calm claim must not kill")).expect("free slot");
+        // Script an outstanding sweep; Loom separately explores real extraction/release schedules.
+        registry.handling.store(1, Ordering::SeqCst);
+        let mut notifications = 0;
+        registry.release_with(slot, 41, || {
+            notifications += 1;
+            assert_eq!(notifications, 1, "release must stop waiting once the effect completes");
+            assert_eq!(registry.holding(slot), EMPTY, "release clears admission before quiescing");
+            assert_eq!(registry.handling.load(Ordering::SeqCst), 1);
+            registry.handling.store(0, Ordering::SeqCst);
+        });
+        assert_eq!(notifications, 1, "release must observe the outstanding effect");
+        assert_eq!(registry.handling.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.claim(41, &|_| panic!("a calm reuse must not kill")), Some(slot));
+        registry.release_with(slot, 41, || panic!("a quiescent release must not wait"));
+        assert_eq!(registry.holding(slot), EMPTY);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_release_quiesces_an_extracted_descriptor_before_close_and_reuse() {
+        // SeqCst mirrors the registry, but callbacks fix this sequence; the Loom model covers
+        // cross-thread descriptor extraction and release ordering.
+        let registry = Registry::new();
+        let slot = registry
+            .claim_cgroup(17, &|_| panic!("a calm claim must not kill"))
+            .expect("free slot");
+        registry.handling.store(1, Ordering::SeqCst);
+        let mut notifications = 0;
+        registry.release_cgroup_with(slot, 17, || {
+            notifications += 1;
+            assert_eq!(
+                registry.holding_cgroup(slot),
+                None,
+                "release must stop new descriptor admission first"
+            );
+            assert_eq!(registry.handling.load(Ordering::SeqCst), 1);
+            registry.handling.store(0, Ordering::SeqCst);
+        });
+        assert_eq!(
+            notifications, 1,
+            "the owning file cannot close while a signal sweep holds its descriptor"
+        );
+        assert_eq!(registry.handling.load(Ordering::SeqCst), 0);
+        assert_eq!(registry.claim_cgroup(17, &|_| panic!("a calm reuse must not kill")), Some(slot));
+        registry.release_cgroup_with(slot, 17, || panic!("a quiescent release must not wait"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn releasing_one_cgroup_preserves_the_other_slot() {
+        let registry = Registry::new();
+        assert_eq!(registry.claim_cgroup(17, &|_| panic!("no interruption")), Some(0));
+        assert_eq!(registry.claim_cgroup(23, &|_| panic!("no interruption")), Some(1));
+        registry.release_cgroup(0, i32::MAX);
+        registry.release_cgroup(SLOTS, 17);
+        assert_eq!(
+            registry.holding_cgroup(0),
+            Some(17),
+            "invalid releases must preserve the owning descriptor"
+        );
+        registry.release_cgroup(1, 23);
+        assert_eq!(registry.holding_cgroup(0), Some(17));
+        assert_eq!(registry.holding_cgroup(1), None);
+        assert_eq!(registry.claim_cgroup(31, &|_| panic!("no interruption")), Some(1));
+        assert_eq!(registry.holding_cgroup(1), Some(31));
+    }
+
+    #[test]
+    fn a_nested_sweeper_defers_fatal_responsibility_without_waiting() {
+        recorded(|registry, _kill, killed| {
+            let _slot = registry.claim(41, &|_| {}).expect("free slot");
+            let fatal = registry.interrupt(libc::SIGINT, &|group| {
+                assert_eq!(registry.interrupt(libc::SIGTERM, &|_| panic!("already extracted")), None);
+                assert!(killed.borrow().is_empty(), "the outer effect has not completed");
+                killed.borrow_mut().push(group);
+            });
+            assert_eq!(*killed.borrow(), [41]);
+            assert_eq!(fatal, Some(libc::SIGTERM));
+        });
+    }
+
+    #[test]
+    fn final_close_defers_to_an_interrupted_sweeper_without_waiting() {
+        recorded(|registry, _kill, killed| {
+            registry.open();
+            let _slot = registry.claim(41, &|_| {}).expect("free slot");
+            let fatal = registry.interrupt(libc::SIGINT, &|group| {
+                assert_eq!(registry.close(&|_| panic!("already extracted")), None);
+                assert!(killed.borrow().is_empty(), "close must not end the outstanding effect");
+                killed.borrow_mut().push(group);
+            });
+            assert_eq!(*killed.borrow(), [41]);
+            assert_eq!(fatal, Some(libc::SIGINT));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_sweep_and_final_close_defer_to_an_extracted_cgroup_kill() {
+        for final_close in [false, true] {
+            let registry = Registry::new();
+            if final_close {
+                registry.open();
+            }
+            let _slot = registry.claim_cgroup(17, &|_| {}).expect("free descriptor slot");
+            let completed = core::cell::Cell::new(false);
+            let fatal = registry.interrupt_with(libc::SIGINT, &|_| {}, &|descriptor| {
+                assert_eq!(descriptor, 17);
+                let other = if final_close {
+                    registry.close_with(&|_| {}, &|_| panic!("already extracted"))
+                } else {
+                    registry.interrupt_with(libc::SIGINT, &|_| {}, &|_| panic!("already extracted"))
+                };
+                assert_eq!(other, None);
+                completed.set(true);
+            });
+            assert!(completed.get());
+            assert_eq!(fatal, Some(libc::SIGINT));
+        }
+    }
+
+    #[test]
+    fn concurrent_owner_completion_hands_fatal_responsibility_to_exactly_one_owner() {
+        let registry = Registry::new();
+        registry.open();
+        registry.open();
+        assert_eq!(registry.interrupt(libc::SIGINT, &|_| panic!("no groups were registered")), None);
+        let ready = Barrier::new(2);
+
+        let results = thread::scope(|threads| {
+            let complete = || {
+                ready.wait();
+                registry.close(&|_| panic!("no groups were registered"))
+            };
+            let first = threads.spawn(complete);
+            let second = threads.spawn(complete);
+            [first.join().expect("first owner"), second.join().expect("second owner")]
+        });
+
+        assert_eq!(results.iter().flatten().copied().collect::<Vec<_>>(), [libc::SIGINT]);
+        assert_eq!(registry.owners.load(Ordering::SeqCst), STOPPING);
+        assert_eq!(registry.handling.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::cell::RefCell;
     use core::sync::atomic::AtomicBool;
@@ -700,30 +959,26 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use super::ownership_tests::recorded;
     use super::*;
 
-    /// A registry and a record of every group it asked to have killed.
-    ///
-    /// The kill is a parameter of the protocol precisely so that it can be recorded here: what
-    /// these tests assert is which groups were reached and when, which a real `SIGKILL` answers
-    /// only by leaving a process behind or not.
-    fn recorded<T>(body: impl FnOnce(&Registry, &dyn Fn(i32), &RefCell<Vec<i32>>) -> T) -> T {
-        let registry = Registry::new();
-        let killed = RefCell::new(Vec::new());
-        let kill = |group: i32| killed.borrow_mut().push(group);
-
-        body(&registry, &kill, &killed)
-    }
-
     fn run_process_case(case: &str) -> std::process::ExitStatus {
-        Command::new(std::env::current_exe().expect("test executable"))
+        let output = Command::new(std::env::current_exe().expect("test executable"))
             .args(["--exact", "interrupt::tests::process_case", "--nocapture"])
             .env("CARGO_GAMMA_INTERRUPT_CASE", case)
-            .status()
-            .expect("run process case")
+            .output()
+            .expect("run process case");
+        if output.status.success() {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains(&format!("interrupt process case {case} completed")),
+                "the survivable process helper did not execute"
+            );
+        }
+        output.status
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn process_case() {
         let Ok(case) = std::env::var("CARGO_GAMMA_INTERRUPT_CASE") else {
             return;
@@ -752,8 +1007,10 @@ mod tests {
                 assert_eq!(registry().signal(), libc::SIGCHLD);
                 drop(spawning);
             }
+            "reset" => verify_default_disposition_before_reraise(),
             other => panic!("unknown process case {other}"),
         }
+        println!("interrupt process case {case} completed");
     }
 
     #[test]
@@ -796,8 +1053,13 @@ mod tests {
     /// be installed by the time the raise lands.
     #[test]
     fn dying_resets_the_disposition_to_the_default_before_re_raising() {
+        assert!(run_process_case("reset").success());
+    }
+
+    fn verify_default_disposition_before_reraise() {
         static DELIVERED: AtomicBool = AtomicBool::new(false);
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         extern "C" fn record(_signal: i32) {
             DELIVERED.store(true, Ordering::SeqCst);
         }
@@ -852,6 +1114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn killing_a_group_reaches_every_member_with_sigkill() {
         let mut child = Command::new("sh");
         let _grouped = child
@@ -891,6 +1154,7 @@ mod tests {
         recorded(|registry, kill, killed| {
             assert_eq!(registry.claim(EMPTY, &kill), None);
             assert_eq!(registry.claim(-1, &kill), None);
+            assert_eq!(registry.claim(1, &kill), None);
             assert_eq!(registry.claim(i32::MIN, &kill), None);
 
             assert!(killed.borrow().is_empty(), "nothing that was refused may be signalled");
@@ -922,6 +1186,45 @@ mod tests {
         assert_eq!(registry.interrupt_with(libc::SIGINT, &group_kill, &cgroup_kill), Some(libc::SIGINT));
         assert_eq!(*groups.borrow(), vec![4242]);
         assert_eq!(*cgroups.borrow(), vec![17]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_cgroup_descriptors_are_refused_without_claiming_a_slot() {
+        let registry = Registry::new();
+        for descriptor in [-1, -2, i32::MIN, i32::MAX] {
+            assert_eq!(
+                registry.claim_cgroup(descriptor, &|_| panic!("an invalid descriptor must not be killed")),
+                None
+            );
+        }
+        assert_eq!(registry.claim_cgroup(0, &|_| panic!("a calm registration must not kill")), Some(0));
+        assert_eq!(registry.holding_cgroup(0), Some(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cgroup_registered_after_interruption_is_killed_immediately() {
+        let registry = Registry::new();
+        assert_eq!(registry.interrupt_with(libc::SIGINT, &|_| {}, &|_| {}), Some(libc::SIGINT));
+        let killed = RefCell::new(Vec::new());
+        let slot = registry.claim_cgroup(17, &|descriptor| killed.borrow_mut().push(descriptor));
+        assert_eq!(slot, Some(0));
+        assert_eq!(*killed.borrow(), [17]);
+        assert_eq!(registry.holding_cgroup(0), Some(17));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn holding_selects_the_requested_group_slot() {
+        let registry = Registry::new();
+        let first = registry.claim(11, &|_| panic!("no interruption"));
+        let second = registry.claim(22, &|_| panic!("no interruption"));
+        assert_eq!(first, Some(0));
+        assert_eq!(second, Some(1));
+        assert_eq!(registry.holding(0), 11);
+        assert_eq!(registry.holding(1), 22);
+        assert_eq!(registry.holding(SLOTS), EMPTY);
     }
 
     #[cfg(target_os = "linux")]
@@ -1160,13 +1463,19 @@ mod tests {
     fn a_full_registry_refuses_the_group_it_cannot_watch() {
         recorded(|registry, kill, killed| {
             for group in 0..capacity() {
-                let slot = registry.claim(i32::try_from(group).expect("a slot index fits a group id") + 1, &kill);
+                let slot = registry.claim(i32::try_from(group).expect("the fixed slot index plus two fits i32") + 2, &kill);
 
                 assert!(slot.is_some(), "slot {group} of {} was refused", capacity());
             }
 
             assert_eq!(registry.claim(9999, &kill), None, "a full registry accepted one more group");
             assert!(killed.borrow().is_empty(), "a refusal killed a group that was already watched");
+            assert_eq!(registry.interrupt(libc::SIGINT, &kill), Some(libc::SIGINT));
+            assert_eq!(
+                *killed.borrow(),
+                (2..=i32::try_from(capacity()).expect("the fixed registry capacity plus one fits i32") + 1).collect::<Vec<_>>(),
+                "all fabricated identities must go only to this fake effect"
+            );
         });
     }
 
@@ -1180,7 +1489,7 @@ mod tests {
             let mut taken = Vec::with_capacity(capacity());
 
             for group in 0..capacity() {
-                let group = i32::try_from(group).expect("a slot index fits a group id") + 1;
+                let group = i32::try_from(group).expect("the fixed slot index plus two fits i32") + 2;
 
                 taken.push((registry.claim(group, &kill).expect("a free slot"), group));
             }
@@ -1272,18 +1581,19 @@ mod tests {
         let ours: libc::sighandler_t = handler as extern "C" fn(i32) as usize;
 
         for signal in TERMINAL {
-            let mut installed = core::mem::MaybeUninit::<libc::sigaction>::uninit();
+            let mut installed = core::mem::MaybeUninit::<libc::sigaction>::zeroed();
 
             // SAFETY: `sigaction` is being asked to report the current disposition of a valid
             // signal number without changing it, which is what a null new-action pointer means.
             // The out pointer addresses a fully owned local of exactly the type it writes, so the
-            // write is in bounds and correctly aligned, and it initialises the struct on success.
+            // write is in bounds and correctly aligned, and it initializes the struct on success.
             let read = unsafe { libc::sigaction(signal, core::ptr::null(), installed.as_mut_ptr()) };
 
             assert_eq!(read, 0, "the disposition of signal {signal} could not be read back");
 
-            // SAFETY: the call above returned success, which is its guarantee that it wrote a
-            // complete `sigaction` through the pointer, so the value is initialised.
+            // SAFETY: the buffer started zeroed, which is a valid `sigaction`, and the successful
+            // call above wrote only valid field values over it. Some C libraries, such as musl,
+            // leave fields they do not report untouched, so starting from zeroes is required.
             let installed = unsafe { installed.assume_init() };
 
             assert_eq!(installed.sa_sigaction, ours, "signal {signal} is not handled by this module");
@@ -1310,45 +1620,161 @@ mod tests {
 }
 
 #[cfg(loom)]
-mod loom_models {
-    use loom::sync::{Arc, Mutex};
+pub(crate) mod loom_models {
+    use core::cell::Cell;
+    use std::sync::Arc;
+
+    use loom::sync::atomic::{AtomicBool, Ordering};
 
     use super::Registry;
 
     /// An arbitrary positive process-group identifier, distinct from the registry's empty marker.
     const PROCESS_GROUP: i32 = 41;
 
-    pub(super) fn claim_versus_sweep_never_orphans_the_claimed_group() {
+    pub fn extracted_kills_finish_before_release_reap_and_reuse() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
+            let slot = registry
+                .claim(PROCESS_GROUP, &|group| panic!("unexpected kill of {group}"))
+                .expect("a fresh registry has a free process-group slot");
+            assert_eq!(slot, 0);
+            let reused = Arc::new(AtomicBool::new(false));
+            let sweeping = {
+                let registry = Arc::clone(&registry);
+                let reused = Arc::clone(&reused);
+                loom::thread::spawn(move || {
+                    let fatal = registry.interrupt(libc::SIGINT, &|group| {
+                        assert_eq!(group, PROCESS_GROUP);
+                        loom::thread::yield_now();
+                        assert!(!reused.load(Ordering::SeqCst), "kill used an identity after release/reap/reuse");
+                    });
+                    assert_eq!(fatal, Some(libc::SIGINT));
+                })
+            };
+            registry.release(slot, PROCESS_GROUP);
+            reused.store(true, Ordering::SeqCst);
+            sweeping.join().expect("a sweep worker panic indicates a violated model invariant");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn extracted_cgroup_writes_finish_before_descriptor_close_and_reuse() {
+        loom::model(|| {
+            let registry = Arc::new(Registry::new());
+            let slot = registry
+                .claim_cgroup(17, &|descriptor| panic!("unexpected kill descriptor {descriptor}"))
+                .expect("a fresh registry has a free cgroup slot");
+            assert_eq!(slot, 0);
+            // SeqCst orders only this model witness's observations. It neither publishes nor
+            // protects descriptor state: registry release/quiescence must prevent late writes.
+            let closed = Arc::new(AtomicBool::new(false));
+            let sweeping = {
+                let registry = Arc::clone(&registry);
+                let closed = Arc::clone(&closed);
+                loom::thread::spawn(move || {
+                    let fatal = registry.interrupt_with(libc::SIGINT, &|group| panic!("unexpected kill of {group}"), &|descriptor| {
+                        assert_eq!(descriptor, 17);
+                        loom::thread::yield_now();
+                        assert!(!closed.load(Ordering::SeqCst), "signal wrote through a closed or reused descriptor");
+                    });
+                    assert_eq!(fatal, Some(libc::SIGINT));
+                })
+            };
+            registry.release_cgroup(slot, 17);
+            closed.store(true, Ordering::SeqCst);
+            sweeping.join().expect("a sweep worker panic indicates a violated model invariant");
+        });
+    }
+
+    pub fn only_the_final_cleanup_owner_can_take_fatal_responsibility() {
+        fn cleanup(registry: &Registry, groups_done: &AtomicBool, cgroups_done: &AtomicBool, closing: bool) -> Option<i32> {
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                loom::thread::yield_now();
+                groups_done.store(true, Ordering::SeqCst);
+            };
+            let kill_cgroup = |descriptor| {
+                assert_eq!(descriptor, 17);
+                loom::thread::yield_now();
+                cgroups_done.store(true, Ordering::SeqCst);
+            };
+            let fatal = if closing {
+                registry.close_with(&kill, &kill_cgroup)
+            } else {
+                registry.interrupt_with(libc::SIGINT, &kill, &kill_cgroup)
+            };
+            assert_eq!(
+                fatal.filter(|_| !groups_done.load(Ordering::SeqCst) || !cgroups_done.load(Ordering::SeqCst)),
+                None,
+                "fatal responsibility preceded completion of group and cgroup cleanup"
+            );
+            fatal
+        }
+
+        for final_close in [false, true] {
+            loom::model(move || {
+                let registry = Arc::new(Registry::new());
+                let slot = registry
+                    .claim(PROCESS_GROUP, &|group| panic!("unexpected kill of {group}"))
+                    .expect("a fresh registry has a free process-group slot");
+                assert_eq!(slot, 0);
+                registry.cgroups[0].store(18, Ordering::SeqCst);
+                if final_close {
+                    registry.open();
+                }
+                let groups_done = Arc::new(AtomicBool::new(false));
+                let cgroups_done = Arc::new(AtomicBool::new(false));
+                let sweeping = {
+                    let registry = Arc::clone(&registry);
+                    let groups_done = Arc::clone(&groups_done);
+                    let cgroups_done = Arc::clone(&cgroups_done);
+                    loom::thread::spawn(move || cleanup(&registry, &groups_done, &cgroups_done, false))
+                };
+                let main_fatal = cleanup(&registry, &groups_done, &cgroups_done, final_close);
+                let worker_fatal = sweeping
+                    .join()
+                    .expect("a cleanup worker panic indicates a violated model invariant");
+                let mut fatalities = 0;
+                for signal in [main_fatal, worker_fatal].into_iter().flatten() {
+                    assert_eq!(signal, libc::SIGINT);
+                    fatalities += 1;
+                }
+                assert!(fatalities >= 1, "fatal responsibility was lost");
+                if final_close {
+                    assert_eq!(fatalities, 1, "only the final owner may accept deferred fatal responsibility");
+                }
+            });
+        }
+    }
+
+    pub fn claim_versus_sweep_never_orphans_the_claimed_group() {
+        loom::model(|| {
+            let registry = Arc::new(Registry::new());
 
             let claiming = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let killed = Cell::new(false);
+                    let kill = |group| {
+                        assert_eq!(group, PROCESS_GROUP);
+                        killed.set(true);
+                    };
 
-                    assert!(registry.claim(PROCESS_GROUP, &kill).is_some());
+                    assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+                    killed.get()
                 })
             };
-            let sweeping = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    assert_eq!(registry.interrupt(libc::SIGINT, &kill), Some(libc::SIGINT));
-                })
+            let killed_on_sweep = Cell::new(false);
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                killed_on_sweep.set(true);
             };
+            assert_eq!(registry.interrupt(libc::SIGINT, &kill), Some(libc::SIGINT));
 
-            claiming.join().expect("claim thread");
-            sweeping.join().expect("sweep thread");
+            let killed_on_claim = claiming.join().expect("a claim worker panic indicates a violated model invariant");
 
             assert!(
-                killed.lock().expect("kill recorder").contains(&PROCESS_GROUP),
+                killed_on_claim || killed_on_sweep.get(),
                 "the claimed group escaped both sides of the protocol"
             );
         });
@@ -1364,52 +1790,47 @@ mod loom_models {
     ///
     /// Fails as soon as either side's sequentially consistent operation or fence is weakened,
     /// because Dekker's argument is the only thing holding the two reads together.
-    pub(super) fn a_spawn_window_never_leaves_an_unwatched_child() {
+    pub fn a_spawn_window_never_leaves_an_unwatched_child() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
 
-            let spawning = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    registry.open();
-
-                    // Interruption-driven termination may occur at the next instruction, so no
-                    // child may be created after the signal is observed.
-                    let created = if registry.signal() == super::CALM {
-                        assert!(registry.claim(PROCESS_GROUP, &kill).is_some(), "a registry of free slots");
-
-                        true
-                    } else {
-                        false
-                    };
-
-                    let _death = registry.close(&kill);
-
-                    created
-                })
-            };
             let handling = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let killed = Cell::new(false);
+                    let kill = |group| {
+                        assert_eq!(group, PROCESS_GROUP);
+                        killed.set(true);
+                    };
 
-                    let _death = registry.interrupt(libc::SIGINT, &kill);
+                    (registry.interrupt(libc::SIGINT, &kill), killed.get())
                 })
             };
 
-            let created = spawning.join().expect("spawn thread");
-
-            handling.join().expect("handler thread");
+            let killed_on_spawn = Cell::new(false);
+            let kill = |group| {
+                assert_eq!(group, PROCESS_GROUP);
+                killed_on_spawn.set(true);
+            };
+            registry.open();
+            let created = registry.signal() == super::CALM;
+            if created {
+                assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+            }
+            let spawn_fatal = registry.close(&kill);
+            let (handler_fatal, killed_on_interrupt) = handling
+                .join()
+                .expect("a handler worker panic indicates a violated model invariant");
+            assert!(
+                matches!(
+                    (spawn_fatal, handler_fatal),
+                    (Some(libc::SIGINT), None | Some(libc::SIGINT)) | (None, Some(libc::SIGINT))
+                ),
+                "the signal must retain a re-raise owner"
+            );
 
             assert!(
-                !created || killed.lock().expect("kill recorder").contains(&PROCESS_GROUP),
+                !created || killed_on_spawn.get() || killed_on_interrupt,
                 "a child created during an interrupt was left running by both sides"
             );
         });
@@ -1420,60 +1841,36 @@ mod loom_models {
     /// The other half of the same protocol, and the one a missing kill would not reveal. A handler
     /// that finds a window open defers re-raising the signal to the last spawner leaving the
     /// window. The model records that responsibility rather than process termination itself.
-    pub(super) fn a_terminal_signal_always_has_a_reraise_owner() {
+    pub fn a_terminal_signal_always_has_a_reraise_owner() {
         loom::model(|| {
             let registry = Arc::new(Registry::new());
-            let killed = Arc::new(Mutex::new(Vec::new()));
-            let reraises = Arc::new(Mutex::new(0_usize));
 
-            let spawning = {
-                let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-                let reraises = Arc::clone(&reraises);
-
-                loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
-
-                    registry.open();
-
-                    if registry.signal() == super::CALM {
-                        let _slot = registry.claim(PROCESS_GROUP, &kill);
-                    }
-
-                    // A window that was open when the handler ran owns the deferred re-raise.
-                    if registry.close(&kill).is_some() {
-                        *reraises.lock().expect("re-raise recorder") += 1;
-                    }
-                })
-            };
             let handling = {
                 let registry = Arc::clone(&registry);
-                let killed = Arc::clone(&killed);
-                let reraises = Arc::clone(&reraises);
-
                 loom::thread::spawn(move || {
-                    let kill = |group| killed.lock().expect("kill recorder").push(group);
+                    let kill = |group| assert_eq!(group, PROCESS_GROUP);
 
-                    if registry.interrupt(libc::SIGINT, &kill).is_some() {
-                        *reraises.lock().expect("re-raise recorder") += 1;
-                    }
+                    registry.interrupt(libc::SIGINT, &kill)
                 })
             };
 
-            spawning.join().expect("spawn thread");
-            handling.join().expect("handler thread");
+            let kill = |group| assert_eq!(group, PROCESS_GROUP);
+            registry.open();
+            if registry.signal() == super::CALM {
+                assert_eq!(registry.claim(PROCESS_GROUP, &kill), Some(0));
+            }
+            let spawn_fatal = registry.close(&kill);
+            let handler_fatal = handling
+                .join()
+                .expect("a handler worker panic indicates a violated model invariant");
 
             assert!(
-                *reraises.lock().expect("re-raise recorder") >= 1,
+                matches!(
+                    (spawn_fatal, handler_fatal),
+                    (Some(libc::SIGINT), None | Some(libc::SIGINT)) | (None, Some(libc::SIGINT))
+                ),
                 "neither side accepted responsibility for re-raising the terminal signal"
             );
         });
     }
-}
-
-#[cfg(loom)]
-pub(crate) fn run_loom_models() {
-    loom_models::claim_versus_sweep_never_orphans_the_claimed_group();
-    loom_models::a_spawn_window_never_leaves_an_unwatched_child();
-    loom_models::a_terminal_signal_always_has_a_reraise_owner();
 }

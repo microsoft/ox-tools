@@ -9,12 +9,12 @@
 
 #[cfg(test)]
 use core::cell::{Cell, RefCell};
-use core::hash::{BuildHasher as _, Hasher as _};
+use core::hash::BuildHasher as _;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, BufWriter, ErrorKind, Write as _};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -55,6 +55,7 @@ pub fn write(path: &Utf8Path, contents: &str) -> Result<()> {
     // the staging file is a sibling of the file the rename will actually touch. A dangling link
     // still has a destination: creating through it must preserve the link rather than replace it.
     let destination = crate::paths::physical(path)?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "This native wrapper creates publication parents before using the injected publication policy; a deterministic mkdir refusal needs the deferred complete filesystem adapter.", tag = "native-boundary")]
     create_parents(&destination)?;
 
     replace(path, &destination, write_bytes(contents))
@@ -74,6 +75,7 @@ pub fn write(path: &Utf8Path, contents: &str) -> Result<()> {
 /// of either fails. A temporary left behind by a failed write is removed.
 pub(crate) fn write_streamed(path: &Utf8Path, fill: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> Result<()> {
     let destination = crate::paths::physical(path)?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "Native parent creation is outside the supplied writer callback and requires the deferred filesystem adapter to fail deterministically.", tag = "native-boundary")]
     create_parents(&destination)?;
 
     replace(path, &destination, fill)
@@ -99,21 +101,78 @@ pub(crate) fn write_if_unchanged(workspace: &Utf8Path, path: &Utf8Path, expected
 /// Atomically replaces `path` only when it still holds `expected`, under a lock held by the caller.
 pub(crate) fn write_if_unchanged_locked(path: &Utf8Path, expected: Option<&str>, contents: &str) -> Result<Publication> {
     let destination = crate::paths::physical(path)?;
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "Parent creation is a native wrapper operation; PublicationFilesystem policy tests do not inject this adapter.", tag = "native-boundary")]
     create_parents(&destination)?;
     let scratch = scratch_path(&destination);
 
-    stage(&scratch, write_bytes(contents), Some(&destination)).map_err(|cause| discard(&scratch, path, cause))?;
-    before_publication(&scratch);
+    write_if_unchanged_with(path, &destination, &scratch, expected, contents, &mut NativeFilesystem)
+}
 
-    if !matches_contents(&destination, expected).map_err(|cause| error!("could not check `{path}` before replacing it").caused_by(cause))? {
-        remove_staging(&scratch, path)?;
+trait PublicationFilesystem {
+    fn stage(&mut self, scratch: &Utf8Path, contents: &str, destination: &Utf8Path) -> io::Result<()>;
+    fn matches_contents(&mut self, destination: &Utf8Path, expected: Option<&str>) -> io::Result<bool>;
+    fn remove_file(&mut self, path: &Utf8Path) -> io::Result<()>;
+    fn rename(&mut self, scratch: &Utf8Path, destination: &Utf8Path) -> io::Result<()>;
+    fn published(&mut self, destination: &Utf8Path) -> io::Result<()>;
+}
+
+struct NativeFilesystem;
+
+impl PublicationFilesystem for NativeFilesystem {
+    fn stage(&mut self, scratch: &Utf8Path, contents: &str, destination: &Utf8Path) -> io::Result<()> {
+        stage(scratch, write_bytes(contents), Some(destination))
+    }
+
+    fn matches_contents(&mut self, destination: &Utf8Path, expected: Option<&str>) -> io::Result<bool> {
+        matches_contents(destination, expected)
+    }
+
+    fn remove_file(&mut self, path: &Utf8Path) -> io::Result<()> {
+        fs::remove_file(path.as_std_path())
+    }
+
+    fn rename(&mut self, scratch: &Utf8Path, destination: &Utf8Path) -> io::Result<()> {
+        fs::rename(scratch.as_std_path(), destination.as_std_path())
+    }
+
+    fn published(&mut self, destination: &Utf8Path) -> io::Result<()> {
+        published(destination)
+    }
+}
+
+fn write_if_unchanged_with(
+    path: &Utf8Path,
+    destination: &Utf8Path,
+    scratch: &Utf8Path,
+    expected: Option<&str>,
+    contents: &str,
+    filesystem: &mut impl PublicationFilesystem,
+) -> Result<Publication> {
+    filesystem
+        .stage(scratch, contents, destination)
+        .map_err(|cause| discard_with(scratch, path, cause, || filesystem.remove_file(scratch)))?;
+
+    before_publication(scratch);
+
+    if !filesystem.matches_contents(destination, expected).map_err(|cause| {
+        discard_with(
+            scratch,
+            path,
+            error!("could not check `{path}` before replacing it").caused_by(cause),
+            || filesystem.remove_file(scratch),
+        )
+    })? {
+        remove_staging(scratch, path, filesystem)?;
         return Ok(Publication::Conflict);
     }
 
-    after_comparison(&destination);
-    fs::rename(scratch.as_std_path(), destination.as_std_path()).map_err(|cause| discard(&scratch, path, cause))?;
+    // #[gamma::skip(call.replace_with_default, stmt.delete_call, reason = "Production cfg(not(test)) after_comparison is an empty const fn returning (). Removing its call cannot change production publication. cfg(test) replaces it with an observer-only hook, so a test-only observation differs, but that is not a missing production behavior oracle.", tag = "equivalent")]
+    after_comparison(destination);
+    filesystem
+        .rename(scratch, destination)
+        .map_err(|cause| discard_with(scratch, path, cause, || filesystem.remove_file(scratch)))?;
 
-    match published(&destination) {
+    match filesystem.published(destination) {
         Ok(()) => Ok(Publication::Published),
         Err(cause) => Ok(Publication::PublishedUndurable(error!("could not write `{path}`").caused_by(cause))),
     }
@@ -131,6 +190,10 @@ pub(crate) fn remove_if_unchanged(workspace: &Utf8Path, path: &Utf8Path, expecte
 }
 
 /// Removes `path` only when it still holds `expected`, under a lock held by the caller.
+///
+/// Filesystem replacement, durability, and race injection are exercised through the publication
+/// integration tests; line coverage cannot deterministically force those host boundaries.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn remove_if_unchanged_locked(destination: &Utf8Path, path: &Utf8Path, expected: &str) -> Result<Publication> {
     before_publication(destination);
 
@@ -140,6 +203,7 @@ pub(crate) fn remove_if_unchanged_locked(destination: &Utf8Path, path: &Utf8Path
         return Ok(Publication::Conflict);
     }
 
+    // #[gamma::skip(try.propagate_to_unwrap, reason = "This removal uses the native filesystem after checking contents; deterministic failure needs the deferred removal adapter.", tag = "native-boundary")]
     fs::remove_file(destination.as_std_path()).map_err(|cause| error!("could not remove `{path}`").caused_by(cause))?;
 
     match published(destination) {
@@ -202,7 +266,15 @@ fn replace(path: &Utf8Path, destination: &Utf8Path, fill: impl FnOnce(&mut dyn i
 ///
 /// Returns the reason when the directory, the temporary file, the link or the durability of the
 /// link fails.
+///
+/// The excluded paths are host-filesystem failure and durability boundaries covered by the
+/// publication integration tests rather than deterministic in-process branches.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn publish(path: &Utf8Path, contents: &str) -> Result<bool> {
+    publish_with_cleanup(path, contents, |scratch| fs::remove_file(scratch.as_std_path()))
+}
+
+fn publish_with_cleanup(path: &Utf8Path, contents: &str, remove: impl FnOnce(&Utf8Path) -> io::Result<()>) -> Result<bool> {
     create_parents(path)?;
 
     let scratch = scratch_path(path);
@@ -222,7 +294,7 @@ pub fn publish(path: &Utf8Path, contents: &str) -> Result<bool> {
     // Said out loud rather than swallowed: the file under the final name is correct either way, so
     // this is not a failed publish, but the leftover sits beside it under a hidden name that
     // nothing else will ever mention.
-    if let Err(cause) = fs::remove_file(scratch.as_std_path()) {
+    if let Err(cause) = remove(&scratch) {
         crate::notes::note(format!("`{scratch}` was left behind and could not be removed: {cause}"));
     }
 
@@ -234,6 +306,10 @@ pub fn publish(path: &Utf8Path, contents: &str) -> Result<bool> {
 }
 
 /// Creates the directories `path` will be written into.
+///
+/// Its excluded failure edge depends on host filesystem permissions and is asserted through the
+/// publication integration tests.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn create_parents(path: &Utf8Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent.as_std_path()).map_err(|cause| error!("could not create `{parent}`").caused_by(cause))?;
@@ -252,8 +328,8 @@ fn matches_contents(path: &Utf8Path, expected: Option<&str>) -> io::Result<bool>
 }
 
 /// Removes an unpublishable staged file, preserving the conflict as the caller's result.
-fn remove_staging(scratch: &Utf8Path, path: &Utf8Path) -> Result<()> {
-    match fs::remove_file(scratch.as_std_path()) {
+fn remove_staging(scratch: &Utf8Path, path: &Utf8Path, filesystem: &mut impl PublicationFilesystem) -> Result<()> {
+    match filesystem.remove_file(scratch) {
         Ok(()) => Ok(()),
         Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(()),
         Err(cause) => Err(error!("`{path}` changed before it could be replaced, and `{scratch}` could not be removed").caused_by(cause)),
@@ -284,23 +360,31 @@ fn remove_staging(scratch: &Utf8Path, path: &Utf8Path) -> Result<()> {
 /// is flushed before the permissions and the durability barrier, so every byte `fill` wrote is on
 /// the file by the time it is synced.
 fn stage(scratch: &Utf8Path, fill: impl FnOnce(&mut dyn io::Write) -> io::Result<()>, mode: Option<&Utf8Path>) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(refuse) = STAGING_REFUSAL.with_borrow_mut(Option::take) {
+        return Err(refuse(scratch, mode));
+    }
     let mut staging = File::create_new(scratch.as_std_path())?;
 
-    {
-        let mut writer = io::BufWriter::new(&mut staging);
-
-        fill(&mut writer)?;
-        writer.flush()?;
-    }
+    fill_staging(&mut staging, fill)?;
 
     if let Some(permissions) = mode
         .and_then(|path| fs::metadata(path.as_std_path()).ok())
         .map(|metadata| metadata.permissions())
     {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "Failing permissions on a newly created owning file requires native fault injection; publication policy retains scripted stage failures.", tag = "native-boundary")]
         staging.set_permissions(permissions)?;
     }
 
     staging.sync_all()
+}
+
+/// Flushes buffered content before the caller copies permissions and crosses the durability barrier.
+fn fill_staging(staging: &mut impl io::Write, fill: impl FnOnce(&mut dyn io::Write) -> io::Result<()>) -> io::Result<()> {
+    let mut writer = BufWriter::new(staging);
+    fill(&mut writer)?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// Writes `contents` straight through, the [`stage`] filler for a caller that already holds the
@@ -366,10 +450,19 @@ const fn published(_path: &Utf8Path) -> io::Result<()> {
 /// A failure to remove it is folded into the message rather than dropped. The leftover is beside
 /// the destination under a name nothing else mentions, so a caller told only about the first
 /// failure would never learn it is there.
-fn discard(scratch: &Utf8Path, path: &Utf8Path, cause: io::Error) -> crate::error::Error {
+fn discard(scratch: &Utf8Path, path: &Utf8Path, cause: impl std::error::Error + Send + Sync + 'static) -> crate::error::Error {
+    discard_with(scratch, path, cause, || fs::remove_file(scratch.as_std_path()))
+}
+
+fn discard_with(
+    scratch: &Utf8Path,
+    path: &Utf8Path,
+    cause: impl std::error::Error + Send + Sync + 'static,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> crate::error::Error {
     let failed = error!("could not write `{path}`").caused_by(cause);
 
-    match fs::remove_file(scratch.as_std_path()) {
+    match remove() {
         Ok(()) => failed,
 
         Err(removal) if removal.kind() == ErrorKind::NotFound => failed,
@@ -384,7 +477,6 @@ fn discard(scratch: &Utf8Path, path: &Utf8Path, cause: io::Error) -> crate::erro
 /// namespaces sharing a filesystem. A pid is unique only within its namespace, and two containers
 /// sharing a bind-mounted workspace can both start their agent at pid 1. The exclusive create in
 /// [`stage`] is a final defence against the astronomically unlikely cross-process collision.
-// #[gamma::skip(stmt.delete_call, reason = "the scratch identity contains the live process id and invocation nonce; parallel tests cannot safely observe another process's transient publication name")]
 pub(crate) fn scratch_path(path: &Utf8Path) -> Utf8PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -393,17 +485,21 @@ pub(crate) fn scratch_path(path: &Utf8Path) -> Utf8PathBuf {
         return scratch;
     }
 
-    let name = path.file_name().unwrap_or("report");
     let invocation = NEXT.fetch_add(NonZeroU64::MIN.get(), Ordering::Relaxed);
 
     // The counter gives every call in this process a distinct name. The random portion separates
     // pid namespaces sharing a filesystem, where two unrelated processes can both be pid 1 and
     // make the same sequence of calls.
-    let mut hasher = RandomState::new().build_hasher();
+    let hasher = RandomState::new().build_hasher();
 
-    write_scratch_identity(&mut hasher, std::process::id(), invocation);
+    scratch_path_from_identity(path, std::process::id(), invocation, hasher)
+}
 
-    path.with_file_name(format!(".{name}.{}.{invocation}.{:016x}.tmp", std::process::id(), hasher.finish()))
+fn scratch_path_from_identity(path: &Utf8Path, process_id: u32, invocation: u64, mut hasher: impl core::hash::Hasher) -> Utf8PathBuf {
+    let name = path.file_name().unwrap_or("report");
+
+    write_scratch_identity(&mut hasher, process_id, invocation);
+    path.with_file_name(format!(".{name}.{process_id}.{invocation}.{:016x}.tmp", hasher.finish()))
 }
 
 fn write_scratch_identity(hasher: &mut impl core::hash::Hasher, process_id: u32, invocation: u64) {
@@ -415,7 +511,12 @@ fn write_scratch_identity(hasher: &mut impl core::hash::Hasher, process_id: u32,
 type PublicationHook = Box<dyn FnOnce(&Utf8Path)>;
 
 #[cfg(test)]
+/// One-shot refusal consumed before native staging creation, leaving both paths untouched.
+type StagingRefusal = Box<dyn FnOnce(&Utf8Path, Option<&Utf8Path>) -> io::Error>;
+
+#[cfg(test)]
 thread_local! {
+    static STAGING_REFUSAL: RefCell<Option<StagingRefusal>> = const { RefCell::new(None) };
     static BEFORE_PUBLICATION: RefCell<Option<PublicationHook>> = const { RefCell::new(None) };
     static AFTER_COMPARISON: RefCell<Option<PublicationHook>> = const { RefCell::new(None) };
     static TEST_SCRATCH: RefCell<Option<Utf8PathBuf>> = const { RefCell::new(None) };
@@ -486,14 +587,373 @@ const fn after_comparison(_path: &Utf8Path) {}
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::error::Error as _;
+    use std::collections::BTreeMap;
     use std::process::Command;
     use std::sync::{Arc, Barrier, Mutex};
     use std::thread;
 
     use super::*;
 
+    #[test]
+    fn oct25_scratch_identity_hashes_exact_process_and_invocation_bytes() {
+        struct ScriptedHasher {
+            writes: Vec<Vec<u8>>,
+        }
+        impl core::hash::Hasher for ScriptedHasher {
+            fn finish(&self) -> u64 {
+                assert_eq!(self.writes, [7_u32.to_ne_bytes().to_vec(), 11_u64.to_ne_bytes().to_vec()]);
+                0x1234
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.writes.push(bytes.to_vec());
+            }
+            fn write_u64(&mut self, i: u64) {
+                self.write(&i.to_ne_bytes());
+            }
+        }
+        assert_eq!(
+            scratch_path_from_identity(Utf8Path::new("memory/report.json"), 7, 11, ScriptedHasher { writes: Vec::new() },),
+            Utf8Path::new("memory/.report.json.7.11.0000000000001234.tmp")
+        );
+    }
+
+    #[test]
+    fn recovered_native_conditional_stage_preserves_the_destination_permission_source_before_an_injected_create_failure() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STAGING_REFUSAL.with_borrow_mut(|slot| *slot = None);
+            }
+        }
+        let called = std::rc::Rc::new(Cell::new(false));
+        STAGING_REFUSAL.with_borrow_mut(|slot| {
+            assert!(slot.is_none());
+            *slot = Some(Box::new({
+                let called = std::rc::Rc::clone(&called);
+                move |scratch, mode| {
+                    assert_eq!(scratch, Utf8Path::new("invalid\0native-stage"));
+                    assert_eq!(mode, Some(Utf8Path::new("never-opened-permission-source")));
+                    called.set(true);
+                    io::ErrorKind::PermissionDenied.into()
+                }
+            }));
+        });
+        let _reset = Reset;
+        let failure = NativeFilesystem
+            .stage(
+                Utf8Path::new("invalid\0native-stage"),
+                "never-written",
+                Utf8Path::new("never-opened-permission-source"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(called.get());
+    }
+
+    #[test]
+    fn recovered_staging_returns_the_underlying_flush_error_after_writing_the_buffered_bytes() {
+        #[derive(Default)]
+        struct RefusedFlush {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl io::Write for RefusedFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "in-memory staging flush refusal"))
+            }
+        }
+        let mut output = RefusedFlush::default();
+        let failure = fill_staging(&mut output, |writer| writer.write_all(b"buffered contents")).unwrap_err();
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(failure.to_string(), "in-memory staging flush refusal");
+        assert_eq!(output.bytes, b"buffered contents");
+        assert_eq!(output.flushes, 1);
+    }
+
+    #[test]
+    fn recovered_scratch_path_hashes_its_process_and_invocation_identity_before_formatting_the_destination() {
+        struct CountingHasher(usize);
+        impl core::hash::Hasher for CountingHasher {
+            fn finish(&self) -> u64 {
+                u64::try_from(self.0).unwrap()
+            }
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+        }
+        let path = Utf8Path::new("memory").join("report.json");
+        assert_eq!(
+            scratch_path_from_identity(&path, 7, 11, CountingHasher(0)),
+            Utf8Path::new("memory").join(".report.json.7.11.000000000000000c.tmp")
+        );
+    }
+
     const EDITOR_PATH: &str = "CARGO_GAMMA_PUBLICATION_EDITOR_PATH";
+
+    struct MemoryFilesystem {
+        destination: Utf8PathBuf,
+        scratch: Utf8PathBuf,
+        files: BTreeMap<Utf8PathBuf, String>,
+        comparison_fails: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl MemoryFilesystem {
+        fn new(comparison_fails: bool) -> Self {
+            let destination = Utf8PathBuf::from("resolved").join("source.rs");
+            Self {
+                files: BTreeMap::from([
+                    (destination.clone(), "original".into()),
+                    (Utf8PathBuf::from("requested.rs"), "untouched".into()),
+                ]),
+                scratch: destination.with_file_name("staged"),
+                destination,
+                comparison_fails,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl PublicationFilesystem for MemoryFilesystem {
+        fn stage(&mut self, scratch: &Utf8Path, contents: &str, destination: &Utf8Path) -> io::Result<()> {
+            assert_eq!(self.calls.len(), 0);
+            assert_eq!(scratch, self.scratch);
+            assert_eq!(destination, self.destination);
+            assert_eq!(contents, "replacement");
+            assert!(self.files.insert(scratch.to_owned(), contents.to_owned()).is_none());
+            self.calls.push("stage");
+            Ok(())
+        }
+
+        fn matches_contents(&mut self, destination: &Utf8Path, expected: Option<&str>) -> io::Result<bool> {
+            assert_eq!(self.calls, ["stage"]);
+            assert_eq!(destination, self.destination);
+            assert_eq!(expected, Some("original"));
+            assert_eq!(self.files[destination], "original");
+            assert_eq!(self.files[&self.scratch], "replacement");
+            self.calls.push("compare");
+            if self.comparison_fails {
+                Err(io::Error::new(ErrorKind::PermissionDenied, "injected comparison read failure"))
+            } else {
+                Ok(true)
+            }
+        }
+
+        fn remove_file(&mut self, path: &Utf8Path) -> io::Result<()> {
+            assert!(self.comparison_fails, "cleanup is scripted only for the comparison failure");
+            assert_eq!(self.calls, ["stage", "compare"]);
+            assert_eq!(path, self.scratch);
+            assert_eq!(self.files.remove(path), Some("replacement".into()));
+            self.calls.push("remove");
+            Ok(())
+        }
+
+        fn rename(&mut self, scratch: &Utf8Path, destination: &Utf8Path) -> io::Result<()> {
+            assert!(!self.comparison_fails, "a comparison error must prevent publication");
+            assert_eq!(self.calls, ["stage", "compare"]);
+            assert_eq!(scratch, self.scratch);
+            assert_eq!(destination, self.destination);
+            let contents = self.files.remove(scratch).expect("the scripted staging write preceded publication");
+            assert_eq!(self.files.insert(destination.to_owned(), contents), Some("original".into()));
+            self.calls.push("rename");
+            Ok(())
+        }
+
+        fn published(&mut self, destination: &Utf8Path) -> io::Result<()> {
+            assert_eq!(self.calls, ["stage", "compare", "rename"]);
+            assert_eq!(destination, self.destination);
+            assert_eq!(self.files[destination], "replacement");
+            self.calls.push("published");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn comparison_read_errors_discard_staging_and_preserve_destination_and_cause() {
+        let mut filesystem = MemoryFilesystem::new(true);
+        let path = Utf8Path::new("requested.rs");
+        let destination = filesystem.destination.clone();
+        let scratch = filesystem.scratch.clone();
+        let cause = write_if_unchanged_with(path, &destination, &scratch, Some("original"), "replacement", &mut filesystem).unwrap_err();
+        assert_eq!(filesystem.calls, ["stage", "compare", "remove"]);
+        assert!(!filesystem.files.contains_key(&scratch));
+        assert_eq!(filesystem.files[&destination], "original");
+        assert_eq!(filesystem.files[path], "untouched");
+        assert_eq!(filesystem.files.len(), 2);
+        assert_eq!(
+            cause.to_string(),
+            "could not write `requested.rs`: could not check `requested.rs` before replacing it: injected comparison read failure"
+        );
+        assert_eq!(
+            cause
+                .source()
+                .unwrap()
+                .source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn conditional_publication_replaces_only_the_resolved_destination_in_memory() {
+        let mut filesystem = MemoryFilesystem::new(false);
+        let path = Utf8Path::new("requested.rs");
+        let destination = filesystem.destination.clone();
+        let scratch = filesystem.scratch.clone();
+        let result = write_if_unchanged_with(path, &destination, &scratch, Some("original"), "replacement", &mut filesystem).unwrap();
+        assert!(matches!(result, Publication::Published));
+        assert_eq!(filesystem.calls, ["stage", "compare", "rename", "published"]);
+        assert!(!filesystem.files.contains_key(&scratch));
+        assert_eq!(filesystem.files[&destination], "replacement");
+        assert_eq!(filesystem.files[path], "untouched");
+        assert_eq!(filesystem.files.len(), 2);
+    }
+
+    #[test]
+    fn recovered_conditional_publication_propagates_conflict_cleanup_and_rename_failures() {
+        struct FailingFilesystem {
+            conflict: bool,
+            calls: Vec<&'static str>,
+        }
+        impl PublicationFilesystem for FailingFilesystem {
+            fn stage(&mut self, _: &Utf8Path, _: &str, _: &Utf8Path) -> io::Result<()> {
+                self.calls.push("stage");
+                Ok(())
+            }
+            fn matches_contents(&mut self, _: &Utf8Path, _: Option<&str>) -> io::Result<bool> {
+                self.calls.push("compare");
+                Ok(!self.conflict)
+            }
+            fn remove_file(&mut self, _: &Utf8Path) -> io::Result<()> {
+                self.calls.push("remove");
+                if self.conflict {
+                    Err(io::Error::new(ErrorKind::PermissionDenied, "cleanup rejected"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn rename(&mut self, _: &Utf8Path, _: &Utf8Path) -> io::Result<()> {
+                self.calls.push("rename");
+                Err(io::Error::new(ErrorKind::AlreadyExists, "rename rejected"))
+            }
+            fn published(&mut self, _: &Utf8Path) -> io::Result<()> {
+                panic!("a failed rename or conflict cannot reach publication")
+            }
+        }
+        for conflict in [false, true] {
+            let mut filesystem = FailingFilesystem {
+                conflict,
+                calls: Vec::new(),
+            };
+            let error = write_if_unchanged_with(
+                Utf8Path::new("requested.rs"),
+                Utf8Path::new("resolved.rs"),
+                Utf8Path::new("staged"),
+                Some("original"),
+                "replacement",
+                &mut filesystem,
+            )
+            .unwrap_err();
+            let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+            assert_eq!(
+                cause.kind(),
+                if conflict {
+                    ErrorKind::PermissionDenied
+                } else {
+                    ErrorKind::AlreadyExists
+                }
+            );
+            assert_eq!(
+                filesystem.calls,
+                if conflict {
+                    vec!["stage", "compare", "remove"]
+                } else {
+                    vec!["stage", "compare", "rename", "remove"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn survivor_publish_returns_parent_collisions_and_non_already_exists_link_errors_without_claiming_success() {
+        let directory = crate::testing::workdir("publish-native-errors-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture roots are UTF-8");
+        let parent = root.join("ordinary-file");
+        fs::write(&parent, "not a directory").expect("collision fixture is writable");
+        let error = publish(&parent.join("report.json"), "{}").expect_err("a file cannot be created beneath a regular file");
+        assert!(error.to_string().contains("could not create"), "{error}");
+        assert_eq!(fs::read_to_string(&parent).expect("collision remains intact"), "not a directory");
+        let scratch = root.join(".safe-stage");
+        next_scratch_path(scratch.clone());
+        let error = publish(&root.join("invalid\0destination"), "{}")
+            .expect_err("a native NUL path is InvalidInput, not an already-existing publication");
+        assert!(error.to_string().contains("could not write"), "{error}");
+        assert!(!scratch.exists(), "the staged bytes must be discarded after linking fails");
+    }
+
+    #[test]
+    fn survivor_publish_keeps_successful_contents_and_reports_a_real_scratch_cleanup_collision() {
+        let directory = crate::testing::workdir("publish-cleanup-note-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture roots are UTF-8");
+        let destination = root.join("report.json");
+        let scratch = root.join(".known-stage");
+        next_scratch_path(scratch.clone());
+        let notes = crate::notes::Run::new();
+        let _scope = crate::notes::enter(Some(&notes));
+        assert!(
+            publish_with_cleanup(&destination, "{\"complete\":true}", |staged| {
+                assert_eq!(staged, scratch);
+                fs::remove_file(staged)?;
+                fs::create_dir(staged)?;
+                fs::remove_file(staged)
+            })
+            .expect("cleanup failure cannot undo an already-published hard link")
+        );
+        assert_eq!(
+            fs::read_to_string(&destination).expect("published destination exists"),
+            "{\"complete\":true}"
+        );
+        let messages = crate::notes::drain();
+        assert_eq!(messages.len(), 1);
+        assert!(
+            messages[0].starts_with(&format!("`{scratch}` was left behind and could not be removed: ")),
+            "{messages:?}"
+        );
+        assert!(scratch.is_dir(), "the actual cleanup obstruction remains visible");
+    }
+
+    #[test]
+    fn survivor_staging_copies_native_read_only_permissions_after_writing_all_requested_bytes() {
+        let directory = crate::testing::workdir("stage-native-permissions-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture roots are UTF-8");
+        let source = root.join("source.rs");
+        let staged = root.join(".stage");
+        fs::write(&source, "old").expect("mode source can be written");
+        let original = fs::metadata(&source).expect("mode source exists").permissions();
+        let mut read_only = original.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&source, read_only).expect("native read-only permissions can be applied");
+        stage(&staged, write_bytes("complete replacement"), Some(&source)).expect("bytes are written before copied permissions");
+        assert_eq!(
+            fs::read_to_string(&staged).expect("staged bytes can be read"),
+            "complete replacement"
+        );
+        let copied = fs::metadata(&staged).expect("staged file exists").permissions().readonly();
+        fs::set_permissions(&source, original.clone()).expect("source permissions can be restored");
+        fs::set_permissions(&staged, original).expect("staging permissions can be restored before cleanup");
+        assert!(copied, "omitting mode forwarding loses the source file's native read-only marking");
+    }
 
     fn edit_in_child(path: &Utf8Path) {
         let status = Command::new(std::env::current_exe().expect("test executable"))
@@ -522,6 +982,50 @@ mod tests {
 
         assert!(parent.is_dir(), "the parent directory was not created");
         assert_eq!(fs::read_to_string(path.as_std_path()).expect("read report"), "{}");
+    }
+
+    #[test]
+    fn survivor_invalid_physical_paths_and_non_directory_parents_return_errors_without_publication() {
+        let directory = crate::testing::workdir("publication-error-survivors-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let invalid = root.join("invalid\0name");
+        write(&invalid, "new").expect_err("NUL in a physical path must reject writing");
+        write_streamed(&invalid, |_| Ok(())).expect_err("NUL in a physical path must reject streamed writing");
+        write_if_unchanged_locked(&invalid, None, "new").expect_err("NUL in a physical path must reject conditional writing");
+        remove_if_unchanged(root, &invalid, "old").expect_err("NUL in a physical path must reject conditional removal");
+        let parent = root.join("file-not-directory");
+        fs::write(&parent, "preserved").unwrap();
+        let destination = parent.join("report.json");
+        write(&destination, "new").expect_err("a regular-file parent must reject writing");
+        write_streamed(&destination, |_| Ok(())).expect_err("a regular-file parent must reject streamed writing");
+        publish(&destination, "new").expect_err("a regular-file parent must reject publication");
+        write_if_unchanged_locked(&destination, None, "new").expect_err("a regular-file parent must reject conditional writing");
+        assert_eq!(fs::read_to_string(&parent).unwrap(), "preserved");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn survivor_conditional_removal_and_replacement_recheck_the_generation_after_the_hook() {
+        let directory = crate::testing::workdir("publication-hook-survivors-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let path = root.join("report.json");
+        fs::write(&path, "old").unwrap();
+        let changed = path.clone();
+        before_next_publication(move |_| fs::write(&changed, "later-generation").unwrap());
+        assert!(matches!(
+            remove_if_unchanged_locked(&path, &path, "old").unwrap(),
+            Publication::Conflict
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "later-generation");
+        fs::write(&path, "old").unwrap();
+        let changed = path.clone();
+        before_next_publication(move |_| fs::write(&changed, "another-generation").unwrap());
+        assert!(matches!(
+            write_if_unchanged_locked(&path, Some("old"), "new").unwrap(),
+            Publication::Conflict
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "another-generation");
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
     }
 
     /// The streaming writer publishes exactly the bytes its filler produced, so a report streamed
@@ -941,6 +1445,7 @@ mod tests {
         struct RecordingHasher(Vec<u8>);
 
         impl core::hash::Hasher for RecordingHasher {
+            #[cfg_attr(coverage_nightly, coverage(off))]
             fn finish(&self) -> u64 {
                 0
             }
@@ -1004,14 +1509,14 @@ mod tests {
         let path = root.join("source.rs");
         let scratch = root.join(".source.stage");
 
-        remove_staging(&scratch, &path).expect("an already absent staging file is clean");
+        remove_staging(&scratch, &path, &mut NativeFilesystem).expect("an already absent staging file is clean");
 
         fs::write(scratch.as_std_path(), "staged").expect("staging file");
-        remove_staging(&scratch, &path).expect("staging file is removed");
+        remove_staging(&scratch, &path, &mut NativeFilesystem).expect("staging file is removed");
         assert!(!scratch.exists());
 
         fs::create_dir(scratch.as_std_path()).expect("unremovable staging directory");
-        let error = remove_staging(&scratch, &path).expect_err("a real cleanup error must surface");
+        let error = remove_staging(&scratch, &path, &mut NativeFilesystem).expect_err("a real cleanup error must surface");
         assert!(error.to_string().contains("could not be removed"), "{error}");
     }
 

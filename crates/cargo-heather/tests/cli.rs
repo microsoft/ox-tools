@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
 //! End-to-end integration tests for the `cargo-heather` binary.
 //!
 //! These tests build the real binary via `assert_cmd` and exercise the
@@ -830,7 +833,7 @@ fn cargo_script_processed_when_scripts_default_true() {
 /// A multi-line, fully custom header that does not match any SPDX
 /// identifier or any header text in the registered license registry.
 /// It contains the word "Copyright" so the header-detection heuristic
-/// recognises it as a license header (see
+/// recognizes it as a license header (see
 /// `looks_like_license_header` in `src/checker/extract.rs`).
 const CUSTOM_HEADER_TOML: &str = "header = \"Copyright (c) Acme Corp 2026.\\nAll rights reserved. Proprietary - internal use only.\"\n";
 

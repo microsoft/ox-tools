@@ -7,11 +7,21 @@ use crate::{HashSet, Result};
 /// The mutator that consumes caller-supplied error values.
 const ERR_WITH: &str = "fn_value.err_with";
 
+/// Returns whether optimistic sites for a mutator require an explicit selector.
+#[must_use]
+pub fn optimistic_requires_explicit(name: &str) -> bool {
+    matches!(
+        name,
+        "literal.int_decrement" | "expr.increment" | "expr.decrement" | "iter.remove_filter"
+    )
+}
+
 /// A resolved set of mutator names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     names: HashSet<&'static str>,
     errors: Vec<String>,
+    optimistic: HashSet<&'static str>,
 }
 
 impl Selection {
@@ -21,6 +31,7 @@ impl Selection {
         Self {
             names: REGISTRY.iter().filter(|m| m.default_on).map(|m| m.name).collect(),
             errors: Vec::new(),
+            optimistic: HashSet::default(),
         }
     }
 
@@ -30,11 +41,13 @@ impl Selection {
         Self {
             names: REGISTRY.iter().map(|m| m.name).collect(),
             errors: Vec::new(),
+            optimistic: REGISTRY.iter().map(|m| m.name).collect(),
         }
     }
 
     /// An empty set.
     #[must_use]
+    // #[gamma::skip(fn_value.default, reason = "Self is Selection, so both spellings call the same derived Default implementation")]
     pub fn empty() -> Self {
         Self::default()
     }
@@ -70,6 +83,12 @@ impl Selection {
         self.names.contains(name)
     }
 
+    /// Returns whether unresolved semantic guesses were explicitly requested.
+    #[must_use]
+    pub fn includes_optimistic(&self, name: &str) -> bool {
+        self.optimistic.contains(name)
+    }
+
     /// Returns whether any mutator of a family is selected.
     ///
     /// A family is the part of a name before the dot. Asked by the collector, which builds some of
@@ -92,9 +111,12 @@ impl Selection {
     }
 
     /// Adds every mutator matched by one selector.
-    fn add(&mut self, selector: &str) -> Result<()> {
+    fn add(&mut self, selector: &str, admit_optimistic: bool) -> Result<()> {
         for name in resolve(selector)? {
             let _ = self.names.insert(name);
+            if admit_optimistic {
+                let _ = self.optimistic.insert(name);
+            }
         }
 
         Ok(())
@@ -104,6 +126,7 @@ impl Selection {
     fn remove(&mut self, selector: &str) -> Result<()> {
         for name in resolve(selector)? {
             let _ = self.names.remove(name);
+            let _ = self.optimistic.remove(name);
         }
 
         Ok(())
@@ -126,7 +149,14 @@ impl Selection {
             if let Some(rest) = selector.strip_prefix('!') {
                 self.remove(rest.trim())?;
             } else {
-                self.add(selector)?;
+                self.add(
+                    selector,
+                    // #[gamma::skip(logical.and_remove_right, reason = "Selection::add resolves the selector before consulting admit_optimistic. Bare default and xyzzy are rejected by resolve, and empty selectors are skipped by apply. Only invalid/skipped selectors observe a changed admission expression, so neither the resulting selection nor errors change.", tag = "equivalent")]
+                    selector != "@default"
+                        && selector !=
+                // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "Selection::add resolves the selector before consulting admit_optimistic. Bare default and xyzzy are rejected by resolve, and empty selectors are skipped by apply. Only invalid/skipped selectors observe a changed admission expression, so neither the resulting selection nor errors change.", tag = "equivalent")]
+                "default",
+                )?;
             }
         }
 
@@ -143,8 +173,44 @@ impl Selection {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn family_queries_accept_mixed_families_but_not_the_family_name_prefix_alone() {
+        let selection = Selection::parse("literal.bool_flip,arith.add_to_sub").unwrap();
+        assert!(selection.any_in_family("literal"));
+        assert!(selection.any_in_family("arith"));
+        assert!(!selection.any_in_family("lit"));
+        assert!(!selection.any_in_family("literal.bool_flip"));
+        assert!(!Selection::empty().any_in_family("literal"));
+    }
+
+    #[test]
+    fn selector_lists_preserve_order_errors_and_preset_provenance() {
+        let selection = Selection::parse(", , relational.eq_to_ne, , !relational.eq_to_ne, literal.bool_flip,").unwrap();
+        assert_eq!(selection.sorted(), ["literal.bool_flip"]);
+        assert!(selection.includes_optimistic("literal.bool_flip"));
+        assert!(!selection.includes_optimistic("relational.eq_to_ne"));
+
+        for selectors in ["unknown", "!unknown", "literal.bool_flip,unknown", "literal.bool_flip,!unknown"] {
+            assert!(Selection::parse(selectors).is_err(), "{selectors}");
+        }
+        assert_eq!(
+            Selection::parse("default").unwrap_err().to_string(),
+            "unknown mutator selector `default`; did you mean `@default`?"
+        );
+        let selection = Selection::parse("@default").unwrap();
+        assert_eq!(selection.sorted(), Selection::default_preset().sorted());
+        assert!(selection.optimistic.is_empty());
+        let mut selection = Selection::empty();
+        selection.set_errors(Vec::new());
+        assert!(!selection.contains(ERR_WITH));
+        selection.set_errors(vec!["first".into(), "second".into()]);
+        assert!(selection.contains(ERR_WITH));
+        assert_eq!(selection.errors(), ["first", "second"]);
+    }
 
     #[test]
     fn unknown_selectors_are_errors_not_silent_no_ops() {
@@ -192,6 +258,60 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_selection_admits_optimistic_candidates() {
+        assert!(optimistic_requires_explicit("literal.int_decrement"));
+        assert!(optimistic_requires_explicit("expr.increment"));
+        assert!(optimistic_requires_explicit("expr.decrement"));
+        assert!(optimistic_requires_explicit("iter.remove_filter"));
+        assert!(!optimistic_requires_explicit("fn_value.default"));
+        assert!(!Selection::default_preset().includes_optimistic("literal.int_decrement"));
+        assert!(!Selection::parse("@default").unwrap().includes_optimistic("literal.int_decrement"));
+        assert!(
+            Selection::parse("literal.int_decrement")
+                .unwrap()
+                .includes_optimistic("literal.int_decrement")
+        );
+        assert!(
+            !Selection::parse("literal.int_decrement")
+                .unwrap()
+                .includes_optimistic("fn_value.default")
+        );
+        assert!(Selection::parse("@all").unwrap().includes_optimistic("literal.int_decrement"));
+        assert!(Selection::everything().includes_optimistic("literal.int_decrement"));
+    }
+
+    #[test]
+    fn changed_presets_have_exact_membership() {
+        assert_eq!(
+            Selection::parse("@numeric").unwrap().sorted(),
+            [
+                "expr.decrement",
+                "expr.increment",
+                "literal.float_negate",
+                "literal.float_to_one",
+                "literal.float_to_zero",
+                "literal.int_decrement",
+                "literal.int_increment",
+                "literal.int_to_one",
+                "literal.int_to_zero",
+            ]
+        );
+        assert_eq!(
+            Selection::parse("@removal").unwrap().sorted(),
+            [
+                "call.replace_with_default",
+                "collection.omit_element",
+                "match_arm.never_matches",
+                "stmt.delete_assign",
+                "stmt.delete_call",
+                "struct_field.omit",
+                "unary.remove_neg",
+                "unary.remove_not",
+            ]
+        );
+    }
+
+    #[test]
     fn the_noisier_families_are_still_on() {
         let default = Selection::default_preset();
 
@@ -228,7 +348,7 @@ mod tests {
         selection.drop_errors();
 
         assert!(!selection.contains(ERR_WITH));
-        assert!(selection.errors().is_empty());
+        assert_eq!(selection.errors().len(), 0);
     }
 
     #[test]
@@ -239,6 +359,6 @@ mod tests {
         selection.set_errors(Vec::new());
 
         assert!(selection.contains(ERR_WITH));
-        assert!(selection.errors().is_empty());
+        assert_eq!(selection.errors().len(), 0);
     }
 }

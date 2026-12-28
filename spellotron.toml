@@ -1,0 +1,52 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Spelling policy for this repository, checked by `just anvil-spellcheck`. The built-in technical
+# vocabularies are enabled in the root Cargo.toml.
+
+[vocabulary]
+word-files = ["words.txt"]
+
+[files]
+# The domain vocabulary sources are vocabulary, not prose: every line in them is a word a
+# dictionary does not know, which is the whole reason they exist.
+exclude = [
+    "target/**",
+    "mutants.out/**",
+    "mutants.out.old/**",
+    "crates/cargo-spellotron-lib/src/domain-vocabularies/*.txt",
+    "crates/cargo-spellotron-lib/dictionaries/**",
+    # The corpus of known misspellings is 95,000 misspellings on purpose.
+    "crates/cargo-spellotron-lib/corrections/**",
+    # Deliberately malformed input for hunspell-dictgen's error handling.
+    "crates/hunspell-dictgen/src/test_data/invalid-utf8.txt",
+    # Release tooling writes changelogs from commit messages; they are not edited by hand.
+    "**/CHANGELOG.md",
+    # Spellotron's own test inputs are misspelled on purpose.
+    "crates/cargo-spellotron/tests/fixtures/**",
+    "crates/cargo-spellotron-lib/tests/fixtures/**",
+    "spellotron/editors/tests/fixtures/**",
+]
+
+
+# The configuration template documents replacements with words the dictionary does not know, and
+# its commented-out settings use lowercase language and syntax names as keys and values.
+[[overrides]]
+paths = ["crates/cargo-spellotron-lib/src/config/template.toml"]
+
+[overrides.vocabulary]
+words = ["whitelist", "behaviour", "recieve", "aache", "english", "javascript", "xml"]
+
+# Spellotron's own tests describe misspellings and spelling variants they feed the checker.
+[[overrides]]
+paths = ["crates/cargo-spellotron-lib/src/run.rs"]
+
+[overrides.vocabulary]
+words = ["qiuck", "catalogue"]
+
+# Agents must not edit the crate principles, so its tool names stay as written.
+[[overrides]]
+paths = ["crates/cargo-anvil/docs/principles.md"]
+
+[overrides.vocabulary]
+words = ["powershell"]

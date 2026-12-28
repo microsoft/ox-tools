@@ -4,7 +4,7 @@
 [package]
 name = "cargo-coverage-gate"
 description = "A cargo subcommand that gates pull requests on per-package line coverage measured by cargo-llvm-cov"
-version = "0.6.0"
+version = "0.7.6"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "subcommand", "coverage", "ci"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
@@ -18,6 +18,9 @@ repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-cover
 
 [package.metadata.docs.rs]
 all-features = true
+
+[package.metadata.anvil]
+catalog-tool = "cargo-coverage-gate"
 
 [package.metadata.cargo_check_external_types]
 # The `#[ohno::error]` attribute on `CoverageGateError` implements
@@ -34,13 +37,12 @@ path = "src/bin/cargo-coverage-gate/main.rs"
 cargo-platform = { workspace = true }
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
+glob = { workspace = true }
 lcov = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
+ra_ap_syntax = { workspace = true }
 semver = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
-
-[target.'cfg(windows)'.dependencies]
-mutants = { workspace = true }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }

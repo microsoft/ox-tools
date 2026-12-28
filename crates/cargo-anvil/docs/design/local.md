@@ -1,900 +1,493 @@
 # Local Recipe Surface
 
-This document describes the `justfiles/anvil/` tree that anvil writes into a repo, how the
-recipes are organized, and how local invocations differ from cloud workflows invocations (spoiler: they
-don't — that's the design).
+Anvil generates `just` recipes used both locally and in CI. Start with
+`just anvil-pr` for PR checks, or select a group or individual check.
+See [checks.md](./checks.md) for the catalog and
+[updates.md](./updates.md) for generated-file ownership.
 
-See also:
+## Requirements
 
-- [README.md](./README.md) for the overall principles.
-- [checks.md](./checks.md) for the catalog the recipes implement.
-- [updates.md](./updates.md) for how these files are tracked / regenerated.
+The supported floor for repositories using the recipes is **Rust and Cargo
+1.95 or newer**. The selected compiler must also satisfy the repository and
+installed tools' own requirements. Building cargo-anvil from this source tree
+requires the workspace's declared Rust version, currently 1.97.
+
+The recipe validators currently check toolchain availability and workspace MSRV
+compatibility, not a universal Rust/Cargo 1.95 minimum. Passing prerequisite
+validation with an older compiler does not make that configuration supported.
+
+Local execution also requires rustup and **just 1.53.0+**. PowerShell 7+
+(`pwsh`) is needed for container commands and as the recipe interpreter on
+Windows.
+Non-container recipes use portable Just logic and Cargo tools. Impact analysis
+uses cargo-delta. Setup installs catalog tools and Rust components; install the
+prerequisites needed by the selected recipes before invoking them.
+
+When adopting Anvil 0.34.0, check `just --version` in the same environment
+that runs the recipes. If it reports 1.51.x or 1.52.x, upgrade Just before
+running the regenerated recipes. For a Cargo installation, use
+`cargo install --locked --version ">=1.53.0" just`.
 
 ## 1. File layout
 
-```text
-repo/
-├── Justfile                                       managed-region: anvil-imports
-│   # >>> anvil-managed: anvil-imports
-│   import 'justfiles/anvil/mod.just'
-│   # <<< anvil-managed: anvil-imports
-│   …user content…
-│
-├── justfiles/anvil/                               owned (one checksum per file)
-│   ├── mod.just            entry point: imports the sibling files and defines
-│   │                       `alias anvil := anvil-pr`. The user's Justfile
-│   │                       region pulls in this single file; everything else is
-│   │                       reached transitively.
-│   ├── helpers.just        the shared helper recipe _anvil-base-ref (resolve the
-│   │                       PR base ref), reused across the impact recipe, the
-│   │                       cloud impact steps, and anvil-mutants-diff.
-│   ├── impact.just         the single `anvil-impact` building block: snapshots the
-│   │                       base ref and working tree (two independent cache keys),
-│   │                       runs `cargo delta impact`, and writes the
-│   │                       target/anvil/impact/ artifacts that scoped checks read
-│   │                       via _anvil-impact-include. Also owns _anvil-impact-format
-│   │                       (project a cargo-delta report into the per-tier
-│   │                       `--package name@version` include list). Same recipe
-│   │                       locally and in CI.
-│   ├── checks/             one file per check: checks/<check>.just holds the
-│   │                       `anvil-<check>` recipe plus its paired `*-setup` and
-│   │                       `*-validate-prereqs` recipes (anvil-fmt, anvil-clippy,
-│   │                       anvil-llvm-cov, anvil-miri, …).
-│   ├── groups/             one file per group: groups/<group>.just holds the
-│   │                       `anvil-<group>` recipe plus its `*-setup` /
-│   │                       `*-validate-prereqs` (anvil-pr-fast, anvil-pr-test,
-│   │                       anvil-pr-msrv, anvil-pr-runtime-analysis, anvil-pr-mutants,
-│   │                       anvil-scheduled-test, …). `anvil-pr-slow` is a
-│   │                       convenience umbrella over the pr-slow groups.
-│   ├── container.just      containerized execution (`anvil-container`). See containers.md.
-│   ├── tiers.just          tier aggregators (anvil-pr, anvil-scheduled, anvil-full).
-│   ├── tools.just          tool/component/toolchain install + validate-prereqs recipes,
-│   │                       plus the cargo-spellcheck source-deps check and
-│   │                       anvil-validate-prereqs.
-│   └── versions.just       catalog nightly toolchains and cargo-subcommand minimum versions,
-│                           plus the lazy stable-toolchain argument selector, as
-│                           non-exported just variables. See §3.
-│
-└── .anvil/container/                              the container image definition
-    ├── Dockerfile                                 composed: anvil-managed regions, your content between
-    ├── Dockerfile.dockerignore
-    └── hooks.ps1                                  optional; credentials, not emitted by default
-```
+| Path | Purpose |
+|------|---------|
+| `Justfile` | Imports `.anvil/anvil.just` through a managed region; other content belongs to the repository. |
+| `.anvil/anvil.just` | Recipe entry point and `anvil` alias for `anvil-pr`. |
+| `.anvil/checks.just` | Individual checks, impact analysis, and developer commands. |
+| `.anvil/groups.just` | Check groups and PR/scheduled/full tiers. |
+| `.anvil/helpers.just` | Private recipes and shared definitions. |
+| `.anvil/setup.just` | Cargo tool minimums, nightly pins, setup recipes, and prerequisite validation. |
+| `.anvil/container.just` | Container commands and helpers; optional when a derived catalog removes container support. |
+| `.anvil/container/` | Container image definition. |
 
-The Justfile region is not the only file anvil adds to that the user co-owns: the
-container `Dockerfile` is composed the same way, from five managed regions with
-the repository's own instructions in the gaps between them (see
-[containers.md](./containers.md)). Generated recipes live inside `justfiles/anvil/`;
-the container image definition lives inside `.anvil/container/`. Generated files in
-both directories are tool-owned (tracked by full-file checksum in the sidecar
-manifest), except the composed `Dockerfile`, whose regions are tracked
-individually. If the user wants to add project-specific recipes, they add them to
-the top-level `Justfile` outside the managed region, or to their own additional
-imported `.just` files. The alias `anvil := anvil-pr` lives in `mod.just`, not in
-the user's `Justfile`, so renaming or retargeting the alias is a template update
-with no managed-region churn.
-
-Recipes in the `groups/`, `tiers.just`, and `checks/` files that actually *run* checks
-are annotated with `[group("anvil")]`. The install/validate-prereqs/setup recipes
-in `tools.just` (and the per-check/group/tier setup recipes colocated in the same
-files) are annotated with `[group("anvil-setup")]`. `just --groups` therefore shows
-two clean clusters: one for "run checks", one for "install prereqs".
-
-> **Containerized execution.** `justfiles/anvil/container.just` adds the
-> `anvil-container <command…>` recipe, which runs the given argv inside a pinned
-> Linux image instead of against the host toolchain (Linux-on-Windows parity,
-> toolchain pinning). Anvil recipes are reached by naming `just`
-> (`just anvil-container just anvil-pr`); with no argument it opens a shell. It
-> is explicit: the tiers themselves always run natively.
-> The recipe bodies are unchanged; see [containers.md](./containers.md).
+Generated recipe files are tool-owned. The top-level `Justfile` and container
+`Dockerfile` have managed regions, leaving room for repository-specific content.
+See [containers.md](./containers.md) for container configuration.
 
 ## 2. Recipe layers
 
-`justfiles/anvil/` is structured to make all three levels (check, group, tier) addressable
-from the command line.
-
-### checks/
-
-One file per individual check, `checks/<check>.just`, defining `anvil-<check>` (plus its
-paired `*-setup` / `*-validate-prereqs`). Recipes are usually a single
-`cargo …` line; a handful (license-headers, ensure-no-cyclic-deps,
-ensure-no-default-features, pr-title, the bench smoke loop) are short `[script]` blocks.
-Every check recipe depends on its `*-validate-prereqs` recipe:
-
-```just
-anvil-clippy: anvil-clippy-validate-prereqs
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+```console
+just --list
+just anvil-clippy
+just anvil-pr-fast
+just anvil-pr-slow
+just anvil-pr
+just anvil-scheduled
+just anvil-full
 ```
 
-The per-check `*-validate-prereqs` recipe (in the `anvil-setup` group) chains the
-relevant atomic validators -- e.g. `anvil-component-default-clippy-validate-prereqs`
-for clippy, plus `anvil-tool-rustc-validate-prereqs` for the toolchain pin -- each of
-which calls `cargo install --list` / `rustup component list` / `rustc --version` to
-confirm the tool meets the catalog's pin. Missing or below-pin tools fail with a
-one-line install hint pointing at the matching `anvil-tool-<name>-install` recipe.
-The cost is a handful of cheap lookups per check, well under a second on a warm cache.
+Individual checks compose into groups, then tiers. `anvil-pr-slow` runs the
+test, MSRV, fuzzing, mutation, and conditional Miri groups sequentially.
+CI can run those groups in parallel. Scheduled groups and the scheduled/full
+tiers always cover the full workspace; expensive PR checks use impact scoping.
+Lightweight formatting, manifest sorting, license-header checks, and
+unique-target collision detection always run over their full workspace/input
+domain, including for an empty impact set. Collision detection needs unchanged
+packages because their targets can collide with a target in a changed package.
 
-Setup and validation have separate dependency graphs. Every setup path that
-uses stable Cargo/Rust or installs a Cargo tool reaches
-`anvil-toolchain-stable-install` first. The shared Cargo-tool installer and
-default-toolchain component installers own that prerequisite, while checks
-that need only built-in stable Cargo (bench, doc-build, doc-test, examples,
-and loom) depend on it directly. Just deduplicates the primitive when a group,
-tier, or full setup fans out across many checks. The corresponding
-`*-validate-prereqs` graph never depends on an install recipe and never mutates
-the environment.
+`just --list` shows checks, groups, tiers, development commands, setup, and
+container commands. Scoped setup and validation recipes are hidden from the
+listing but callable:
 
-### groups/
-
-One file per cloud-workflow-visible group, `groups/<group>.just`, defining
-`anvil-<tier>-<group>`. The check-recipe and group-recipe
-namespaces are kept disjoint by naming choice: no check is named `<tier>-<group>` for
-any tier × group combination (e.g. the coverage-instrumented test check is named
-`llvm-cov`, not `test`, so that group names like `anvil-pr-test` unambiguously refer to a group recipe).
-
-The `pr-slow` work is split into independent cloud-workflow-visible groups
-(`pr-test`, `pr-msrv`, `pr-runtime-analysis`, `pr-mutants`) so they run as parallel cloud-workflow jobs/stages.
-A convenience umbrella `anvil-pr-slow` recipe is also provided for local
-use; it invokes those groups sequentially. `pr-mutants` (mutants) is
-diff-scoped against the PR base; `scheduled-exhaustive` runs the
-full-workspace mutants recipe:
-
-```just
-anvil-pr-fast: anvil-unique-target-names anvil-fmt anvil-clippy anvil-cargo-sort anvil-license-headers \
-               anvil-ensure-no-cyclic-deps anvil-ensure-no-default-features \
-               anvil-doc-build anvil-readme-check anvil-spellcheck anvil-pr-title \
-               anvil-deny anvil-audit anvil-udeps anvil-semver-check \
-               anvil-external-types anvil-aprz
-
-anvil-pr-slow: anvil-pr-test anvil-pr-msrv anvil-pr-runtime-analysis anvil-pr-mutants
-anvil-pr-test: anvil-llvm-cov anvil-doc-test anvil-examples
-anvil-pr-msrv: anvil-msrv-test
-anvil-pr-runtime-analysis: anvil-miri anvil-careful anvil-loom anvil-bolero
-anvil-pr-mutants: anvil-mutants-diff
-
-anvil-scheduled-test: anvil-llvm-cov anvil-doc-test anvil-examples
-anvil-scheduled-advisories: anvil-deny anvil-audit anvil-aprz anvil-clippy
-anvil-scheduled-runtime-analysis: anvil-miri anvil-miri-tree-borrows \
-                                  anvil-miri-strict-provenance anvil-miri-race-coverage
-anvil-scheduled-exhaustive: anvil-mutants-full anvil-cargo-hack anvil-bench
+```console
+just anvil-clippy-setup
+just anvil-pr-fast-setup binstall
+just anvil-pr-validate-prereqs
+just --show anvil-clippy-setup
 ```
 
-### tiers.just
+Required groups and tiers validate their prerequisites up front. Validation
+is read-only and reports how to install missing tools; it does not run setup
+automatically. Release observation prerequisites are not part of that gate.
 
-Three tier aggregators. Each tier is a recipe that depends on the appropriate set of groups
-in a deterministic order:
+Tiers execute natively. To use the generated Linux container explicitly:
 
-```just
-anvil-pr: anvil-pr-validate-prereqs anvil-pr-fast anvil-pr-slow
-anvil-scheduled: anvil-scheduled-validate-prereqs anvil-scheduled-test \
-                 anvil-scheduled-advisories anvil-scheduled-runtime-analysis \
-                 anvil-scheduled-exhaustive
-anvil-full: anvil-pr anvil-scheduled
+```console
+just anvil-container just anvil-pr
 ```
-
-### tools.just
-
-`tools.just` houses six layers of recipes:
-
-1. **`anvil-tool-cargo-spellcheck-source-deps-check`** — probe for `libclang`, which
-   `cargo-spellcheck` needs when built from source. Best-effort presence check; on
-   missing deps emits per-OS install hints and exits non-zero. No auto-install. See
-   §3.3.1.
-2. **Private helpers** (`_install-tool`, `_check-tool`, `_install-toolchain`,
-   `_check-toolchain`, `_install-component`, `_check-component`) — the single
-   implementation point for "install this thing at the pinned version" and
-   "verify this thing is installed at >= the pinned version".
-3. **Per-toolchain recipes** — `anvil-toolchain-<symbolic>-install` and
-   `anvil-toolchain-<symbolic>-validate-prereqs`. Symbolic names are `nightly` and
-   `nightly-external-types`, mapped to the pinned version strings in `versions.just`.
-4. **Per-component recipes** — `anvil-component-<toolchain>-<component>-install`
-   and `-validate-prereqs` (e.g. `anvil-component-nightly-miri-install`).
-   Component installs depend on the matching toolchain install.
-5. **Per-tool recipes** — `anvil-tool-<bin>-install installer="install"` and
-   `anvil-tool-<bin>-validate-prereqs` for every cargo subcommand the catalog needs
-   (`cargo-nextest`, `cargo-llvm-cov`, `cargo-mutants`, …) plus `rustc` and `pwsh`.
-   `installer` selects `cargo install` vs `cargo binstall`.
-6. **Per-check / per-group / per-tier / global setup** — composition layer; see §3.3.
-
-All atomic install recipes are idempotent: they early-skip when the tool is already
-present at or above the pinned version (`_install-tool` uses `cargo install --list`
-plus a `[version]` comparison in pwsh). So calling any composition layer on every cloud workflows
-run costs nothing on a cache hit.
-
-The full tool-version policy these recipes implement is detailed in §3 below.
 
 ## 3. Tool versions, toolchains, and installation
 
-### 3.1 Policy
+### Setup and version policy
 
-The catalog records, for each cargo subcommand, a **catalog version** (e.g.
-`cargo_nextest_version := "0.9.137"`). The pin is used two different ways:
-
-- **On install** (`anvil-tool-<bin>-install` writing into `~/.cargo/bin`): the recipe
-  installs *exactly* that version (`--version '={{ pin }}'`), never `>=`. Pulling
-  latest-matching at install time is a cloud-workflow reproducibility risk -- an upstream release
-  between yesterday's green build and today's PR can break things, even though the
-  catalog hasn't moved. Exact pins let the catalog accommodate behavior changes before
-  upgrading; for example, cargo-spellcheck 0.15.7 is paired with the explicit
-  `tokenization_splitchars` boundary list in `spellcheck.toml` rather than being selected
-  implicitly by a range.
-- **On runtime check** (`anvil-tool-<bin>-validate-prereqs`): the recipe enforces
-  `installed >= pin`. A local developer who has manually upgraded a tool for their own
-  reasons (e.g. needing a bugfix the catalog hasn't pinned yet) is not downgraded by
-  setup. Their newer version still satisfies the gate; recipes run against it.
-
-This asymmetry -- "install exact, accept newer if already present" -- gives cloud workflows
-reproducibility *and* leaves the user in control. Bumping a pin is a deliberate
-catalog edit (changing a variable in `versions.just`), not an upstream-release-triggered
-surprise.
-
-`cargo-binstall` and `just` are bootstrap utilities rather than catalog checks.
-When absent, setup installs the latest compatible release available at that time;
-when present, setup accepts it. They are intentionally outside the catalog's exact
-installation guarantee so the bootstrap does not recursively require a versioned
-installer. Their versions can therefore vary across cold environments, while every
-tool that determines a catalog check's verdict remains catalog-controlled.
-
-### 3.2 Detecting installed versions
-
-The atomic `_check-tool` helper (a private recipe in `tools.just`) uses
-`cargo install --list` to enumerate currently-installed cargo subcommands and their
-versions, then checks `installed >= pin` via pwsh's `[version]` cast. This avoids the
-problem of tools without a stable `--version` flag, is fast, and works uniformly for
-everything the catalog cares about. For non-cargo dependencies (`just` itself, `rustc`,
-`pwsh`), there are dedicated `anvil-tool-<name>-validate-prereqs` recipes that fall
-back to `tool --version` and a known parser.
-
-### 3.3 Installing tools (and toolchains, and components)
-
-Installation is layered. The bottom layer is a per-tool / per-component / per-toolchain
-install recipe (one per atomic resource); composition layers chain those.
-
-**Atomic layer** (in `tools.just`):
-
-- `anvil-tool-<bin>-install installer="install"` — install one cargo subcommand
-  (e.g. `cargo-nextest`) at its pinned version using either `cargo install --locked`
-  (the default, `installer="install"`) or `cargo binstall --locked`
-  (`installer="binstall"`).
-- `anvil-toolchain-<symbolic>-install` — `rustup toolchain install` for a pinned
-  nightly (e.g. `nightly-2026-02-10`).
-- `anvil-component-<toolchain>-<component>-install` — `rustup component add`
-  on a specific toolchain. Stable components explicitly target the toolchain
-  selected by an override, repository toolchain file, or MSRV fallback. Depends
-  on the matching toolchain-install recipe.
-
-Each has a matching `*-validate-prereqs` recipe that exits 0 when the resource is
-already present at or above its pin and fails with a one-line install hint otherwise.
-
-**Composition layer** (per check, per group, per tier, global):
-
-- `anvil-<check>-setup installer="install"` — depends on every atomic-layer
-  install recipe that this check needs. So `anvil-clippy-setup` brings up
-  `cargo-clippy` (a default-toolchain component) and `rustc`, and nothing else.
-- `anvil-<group>-setup installer="install"` — depends on every per-check setup
-  in the group. cloud workflows matrix jobs call this so a `pr-fast` leg never installs
-  cargo-mutants.
-- `anvil-<tier>-setup installer="install"` — depends on every per-group setup
-  in the tier. Local "I want to run the whole PR tier" convenience.
-- `anvil-setup installer="install"` — depends on every per-tier setup. The
-  catch-all that brings an empty environment up to where any catalog recipe runs.
-  This is what `cargo anvil` adopters get when they run "the global one".
-
-Every composition recipe takes the same `installer` parameter and threads it
-through to the atomic-layer installs.
-
-Mirror `*-validate-prereqs` recipes exist at every composition layer
-(`anvil-<x>-validate-prereqs`), so it's possible to verify a group's
-prerequisites without installing them.
-
-The atomic installs are fully idempotent (early-skip on installed >= pin), so calling
-any composition layer on every cloud-workflow run is cheap on a cache hit. There is intentionally
-no separate "install-missing" variant: every install recipe IS the install-missing
-recipe.
-
-The `installer` argument:
-
-- `install` (default) -- `cargo install --locked <tool> --version '=<pin>'`. Pure
-  source builds; works in any cargo environment with no extra runtime dependency.
-  Slow on a cold runner (~30 min for the full catalog) because every tool
-  re-compiles common deps (`clap`, `syn`, `quote`, ...) from scratch independently.
-- `binstall` -- `cargo binstall --no-confirm --locked <tool> --version '=<pin>'`.
-  This selects an ordered strategy, not a binary-only backend. Anvil first asks
-  cargo-binstall to install the exact pin. Tools without a source prerequisite retain
-  cargo-binstall's compile strategy. For tools that declare a source prerequisite,
-  Anvil disables that compile strategy so compilation cannot bypass the check. Any
-  nonzero binstall result then falls back to Anvil's exact-pin `cargo install`; the
-  declared prerequisite, when present, runs immediately before that fallback.
-  A successful binary path cuts the cold-runner install phase from ~30 min to ~1 min.
-  `cargo-binstall` itself needs to be on PATH; the GH setup composite arranges this.
-
-The GitHub composite setup action calls `just anvil-<group>-setup binstall`
-(or just `anvil-setup binstall` when no group is scoped). The ADO setup step
-template uses the default `install` backend because cargo-binstall has unresolved
-compliance issues for internal ADO pipelines (the binary registry it pulls from
-isn't on the standard allow-list), so the slower pure-cargo path is the
-conservative choice there. Locally, users pick whichever matches their environment.
-
-#### Version source of truth
-
-All pins live in `justfiles/anvil/versions.just` as plain just variables:
-`rust_nightly`, `rust_nightly_external_types`, `cargo_nextest_version`,
-`cargo_spellcheck_version`, … There is intentionally **no** sidecar data file --
-edits to versions are normal catalog edits, picked up by `cargo anvil`
-like any other tool-owned change.
-
-Two prerequisites are not cargo-installable and must be present before any
-install recipe can run:
-
-- **`just`** itself -- bootstrap with `cargo install just --locked` once, or use a
-  system package. Every backend's setup composite/template installs it via cargo as
-  a one-shot before calling any catalog recipe.
-- **`pwsh`** (PowerShell Core) -- used by every
-  `[script("pwsh", "-NoProfile")]` recipe in the catalog. Disabling profiles
-  keeps machine-readable output and exit behavior independent of user or system
-  startup scripts. PowerShell is preinstalled on every relevant cloud-workflow
-  runner (GH-hosted Linux/Windows/macOS, Microsoft-hosted ADO agents). On a
-  developer machine without pwsh, `anvil-tool-pwsh-validate-prereqs` fails with
-  a per-OS install hint pointing at <https://github.com/PowerShell/PowerShell>.
-
-Trade-off acknowledged: `cargo install --locked` is slow on a cold cache (several
-minutes for the full catalog). It is also the most reliable mechanism in restricted
-networks. Caching (via the GH cache action and the ADO pipeline workspace cache) is
-configured by the setup action/template to key on platform, toolchain
-configuration, Cargo configuration, and `versions.just`. See
-[github.md](./github.md#caching) and [ado.md](./ado.md#caching).
-
-#### 3.3.1 System-level prerequisites
-
-A small set of catalog tools have non-Rust build dependencies that `cargo install`
-can't satisfy on its own. Today the only entry is `libclang`, needed by
-`cargo-spellcheck` (via `clang-sys` / `hunspell-rs`) at build time. A successful
-prebuilt binstall sidesteps these; a failed binstall can reach the controlled source
-fallback and therefore still requires them.
-
-Scope policy: only check for system libs that an anvil catalog tool **directly**
-requires. anvil is not a general-purpose dev-env doctor. Repository-specific
-system deps (e.g. `openssl-devel`, `symcrypt` for the adopter's own crates) belong
-in the adopter's `setup.yml` customization, not in the anvil catalog.
-
-Detection (`anvil-tool-cargo-spellcheck-source-deps-check`) uses presence-only probes -- file existence
-in standard install dirs plus the `LIBCLANG_PATH` env var override. No version
-checks: system libs upgrade independently of the catalog and any reasonably modern
-libclang satisfies clang-sys.
-
-On a missing dep the recipe prints per-OS install hints (apt-get / tdnf / brew /
-scoop / winget) and exits non-zero. **No auto-install** -- admin/sudo decisions and
-package-manager choice stay with the user. The cargo-spellcheck install recipe passes
-`anvil-tool-cargo-spellcheck-source-deps-check` to `_install-tool` as its source prerequisite.
-The prerequisite runs for an explicit source-build `install` backend and when `binstall`
-cannot provide a binary. Anvil disables binstall's own compile strategy and performs the
-source fallback itself, so missing libclang surfaces as a clear hint before compilation
-instead of a cryptic clang-sys build error 10 minutes into the install.
-
-Each tool with a source-build system dependency owns a tool-specific prerequisite recipe and
-wires it into `_install-tool`. Catalog changes propagate to adopters via `cargo anvil` like
-any other template edit.
-
-### 3.4 Per-check warnings
-
-Every check recipe depends on `anvil-<check>-validate-prereqs` so even ad-hoc
-invocations like `just anvil-miri` fail loudly if a required tool is missing or
-predates the catalog minimum, with a one-line hint pointing at the matching
-`anvil-tool-<name>-install` recipe.
-
-### 3.5 The stable Rust toolchain
-
-Anvil selects one deterministic toolchain for every check that otherwise uses the
-ambient stable toolchain. The selection order is:
-
-1. `RUSTUP_TOOLCHAIN`, when the caller already set it. This is rustup's standard
-   override for selecting an already available toolchain.
-2. A root `rust-toolchain` or `rust-toolchain.toml`, delegated to rustup without
-   Anvil parsing or modifying the file.
-3. The root package or `[workspace.package]` `rust-version`, treated as the
-   repository MSRV.
-
-There is no runner-default fallback. A repository with neither a root toolchain
-file nor a root MSRV fails with an actionable setup error rather than inheriting a
-compiler that can change with the machine image.
-
-Repositories with one compatibility floor should declare root
-`[workspace.package].rust-version` (or package
-`rust-version`) and have every workspace member inherit it or declare an equal
-or lower minimum. Repositories with missing package MSRVs, or a member minimum
-newer than the root, correct the root floor or add a root toolchain file to
-select one compiler for catalog checks. Callers can instead set
-`RUSTUP_TOOLCHAIN` to an already provisioned toolchain.
-
-A caller-provided `RUSTUP_TOOLCHAIN` and the presence of either root
-toolchain-file spelling both produce no explicit `+toolchain` argument. The
-environment value is inherited unchanged. In the file case, rustup owns all
-parsing and applies its native lookup from each Cargo or Rust command's actual
-working directory; Anvil does not parse the root file, replay options from it,
-or promise isolation from nested toolchain files. Only the root MSRV fallback
-produces an explicit `+<version>` argument.
-
-Setup ensures that the selected stable compiler is available before stable
-Cargo or Rust use. Repository toolchain files are processed by rustup; a
-missing root-MSRV toolchain is installed explicitly. Prerequisite validation is
-read-only: before running workspace metadata under the root MSRV, it requires
-rustup and verifies that exact toolchain is already installed. A missing
-toolchain fails with the stable-setup recipe as the corrective action instead
-of allowing Cargo to auto-install it.
-
-When selection falls back to the root MSRV, Anvil reads the root manifest just
-far enough to bootstrap that compiler, then prerequisite validation reads
-`cargo +<root-msrv> metadata`. Cargo performs the authoritative workspace
-resolution; Anvil requires every workspace package to expose a `rust_version`
-no newer than the root floor. Running metadata under that compiler avoids
-depending on an ambient default during the fallback itself.
-Lower member minima are valid because the root compiler satisfies them.
-Workspaces with missing package MSRVs or member minima above the root must
-correct the declarations or choose a single catalog toolchain explicitly with
-a selecting toolchain file. Anvil does not build a per-package toolchain matrix
-for this uncommon case.
-
-Cargo-installed tools and stable analyzers use this same repository-selected
-compiler. Anvil does not provision a separate tooling compiler; checks that
-require nightly continue to use their catalog-pinned nightly.
-
-When the root manifest declares an MSRV, `anvil-msrv-test` runs affected-package
-`cargo test --tests` in all-features and default-features configurations
-under that compiler. This covers library and binary unit tests and integration
-tests; benches and examples are deliberately excluded, because `cargo test`
-would execute bench harnesses. It does not add a
-`--no-default-features` pass. A root toolchain file does not suppress this
-minimum-version run. Without a root MSRV the recipe is a no-op.
-
-`anvil-tool-rustc-validate-prereqs` verifies that `rustc` is available and
-enforces the workspace MSRV compatibility rule. Per-check toolchain
-requirements (for example, miri, careful, and udeps need nightly) remain
-enforced by their matching prerequisite validation.
-
-### 3.6 Nightly pinning
-
-A handful of catalog checks need nightly Rust: `fmt`, `udeps`, `miri`, `careful`, and
-`check-external-types`. We **pin** the nightly snapshots used by these checks rather than
-floating bare `+nightly`. Pinning eliminates "rustup update on Tuesday broke main on
-Wednesday" — every cloud-workflow run uses the same nightly until we deliberately bump the pin.
-
-`fmt` is on nightly because the catalog's `rustfmt.toml` opts into `unstable_features`
-to get import grouping (`imports_granularity = "Module"`, `group_imports =
-"StdExternalCrate"`) and `format_code_in_doc_comments`. Those are the high-value
-opinions every surveyed Microsoft Rust repo reaches for; the stable rustfmt option set
-doesn't include them. Pinning is what makes nightly fmt sustainable — formatting
-churn happens on a pin bump, not on every `rustup update`.
-
-The pins live in `justfiles/anvil/versions.just` as plain just variables:
-
-```just
-rust_nightly := "nightly-YYYY-MM-DD"
-rust_nightly_external_types := "nightly-YYYY-MM-DD"
+```console
+just anvil-setup
+just anvil-setup binstall
+just anvil-validate-prereqs
 ```
 
-**One source of truth, two consumers.** Recipes read the pins by `{{ }}` interpolation
-(`cargo +{{ rust_nightly }} udeps ...`). The `anvil-toolchain-<name>-install`
-recipes read the same variables and pass them to `rustup toolchain install`. The
-setup composites/templates call those install recipes (directly or transitively via
-a group's `*-setup` recipe). There is no env-file duplicate.
+Setup can target a check, group, tier, or the whole catalog. The default
+`install` backend builds tools from source; `binstall` tries prebuilt binaries
+and falls back to source builds. Setup bootstraps cargo-binstall if needed.
+GitHub setup uses `binstall`; ADO uses source installation.
 
-**Two pins, not one.** `rust_nightly` is the general-purpose nightly used by udeps, miri,
-careful. `rust_nightly_external_types` is intentionally narrower: it's tied to the rustdoc
-JSON schema version that the currently-selected `cargo-check-external-types` release
-accepts. Bump it alongside `cargo-check-external-types` upgrades, not on the general
-cadence. When the two pins resolve to the same date the setup composite installs only one
-toolchain.
+Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup accepts
+an already-installed version at or above the minimum as a no-op: it neither
+downgrades nor automatically upgrades that tool. When a tool is missing or
+below the minimum, setup installs the latest release matching `>=X.Y.Z`, so
+fresh or outdated environments can adopt newer tools without waiting for a
+`cargo-anvil` release. This policy assumes catalog Cargo tools generally remain
+backward-compatible, except where a tool is coupled to a pinned nightly's
+unstable schema (see [Nightly pinning](#nightly-pinning)). `cargo install` does
+not filter candidates by `rust-version`, so a source install using an older
+workspace toolchain can fail if a newer tool release raises its MSRV.
 
-**Bump policy.** The general `rust_nightly` is intended to move on a regular cadence
-(monthly is a reasonable default) so adopters absorb nightly drift in predictable chunks.
-`rust_nightly_external_types` moves only when `cargo-check-external-types` releases a new
-version that targets a newer rustdoc JSON schema. Both bumps are normal `cargo anvil
-update` operations: edit `versions.just`, regenerate, validate, commit. Adopters are free
-to override either pin in their `versions.just` (it's an owned file) — the next run sees
-the dirt and emits a `.anvil-proposed` sibling instead of overwriting.
+Minimum versions are recorded in `.anvil/setup.just`. Unlike SHA-pinned actions
+and bootstrap binaries and date-pinned nightlies, `>=` resolution installs the
+latest matching crates.io release on cold or outdated setups; `--locked` locks
+that resolved release's `Cargo.lock`. Bootstrap utilities such as cargo-binstall
+are not covered by that catalog policy. Setup recognizes cargo-binstall either
+from Cargo's install inventory or from an explicitly supplied prebuilt
+executable path. The generated container uses the latter for its pinned binary,
+and setup invokes that exact path rather than relying on Cargo subcommand
+discovery through `PATH`.
 
-**Why pin, not float?** We tried floating nightly once and immediately needed
-regex-based tolerance code in the `check-external-types` recipe to absorb rustdoc JSON
-schema bumps. That was a tell: any tool that depends on nightly internals will routinely
-break on schema/lint/intrinsic drift, and the alternative to pinning is per-tool
-tolerance shims accumulating in the recipes. Pinning is one mechanism that handles all
-present and future cases; tolerance shims are bespoke and silently degrade what the
-check actually validates.
+When `binstall` fails, including under Cargo `[source.crates-io] replace-with`
+redirection, setup falls back to `cargo install` so Cargo's native source
+replacement is honored.
+
+Generated recipes use no unstable Just features. Variadic container commands
+retain their whitespace-delimited string contract, and repositories do not need
+to enable unstable mode for the generated import.
+Container images compile Cargo tools with current stable Rust, while repository
+components and checks continue to use the selected workspace toolchain. The
+MSRV group still installs and tests the declared minimum separately.
+
+### System prerequisites
+
+Spellcheck setup installs cargo-spellotron when the installed version is below
+the catalog minimum. A source build needs a C compiler, the same one ordinary
+Rust linking uses.
+
+Repository-specific native libraries and services must be provisioned by the
+repository's own setup; local and self-hosted environments remain responsible
+for their system packages.
+
+### The stable Rust toolchain
+
+Checks without a dedicated nightly or MSRV select their compiler in this order:
+
+1. Caller-provided `RUSTUP_TOOLCHAIN`.
+2. A root `rust-toolchain` or `rust-toolchain.toml`, interpreted by rustup.
+3. Root `[workspace.package].rust-version`, or root `[package].rust-version`.
+
+No selection means Cargo uses its default toolchain. Toolchain files retain
+rustup's native behavior, including lookup from each command's working
+directory; nested toolchain files can therefore affect commands.
+
+With the root-MSRV fallback, every workspace member must declare or inherit a
+`rust-version` no higher than the root value. Correct inconsistent declarations
+or select the compiler explicitly. Cargo tools are independent applications
+and install with the Cargo available to the setup caller; workspace toolchain
+selection applies when checks compile or analyze workspace code.
+
+`anvil-msrv-test` separately tests the root MSRV even when a toolchain file
+selects a newer compiler. Without a root MSRV, setup, validation, and execution
+are successful no-ops. Environments substituting an internally built compiler
+must expose it through rustup under the declared public version.
+
+### Nightly pinning
+
+Nightly checks use catalog pins from `.anvil/setup.just`. The general nightly
+supports formatting, coverage, unused-dependency checks, Miri, careful, and
+Bolero. External-types has a separate nightly matched to its rustdoc JSON schema.
+A newer installed external-types tool can pass version validation yet fail
+execution if its schema is incompatible with that nightly pin.
 
 ## 4. Impact scoping via the `anvil-impact` recipe
 
-Impact analysis lives in **one** place: the `anvil-impact` recipe (`impact.just`). It
-runs `cargo delta impact` against the working tree vs. the resolved base ref and writes
-durable artifacts under `target/anvil/impact/`. The **same** recipe runs locally and in
-cloud workflows — a cloud impact job runs `just anvil-impact` and the scoped checks read
-its output. It is a single building block that behaves identically everywhere: CI computes
-impact once and publishes it as a downloadable artifact, rather than computing it inline in
-a CI shell and threading the result between jobs as environment variables.
+`just anvil-impact` computes package impact against the merge base of `HEAD`
+and the selected base ref. Scoped checks invoke it automatically and wait for
+the package lists and unsafe-code flag before reading them, so no preexisting
+impact files are needed in local compute mode. CI publishes the results for
+group jobs to consume.
+[Check buckets](./checks.md#5-impact-scoping-check--include-mapping)
+determine which package set each check uses.
 
-`anvil-impact` produces, under `target/anvil/impact/`:
+### Scope controls
 
-| Artifact                     | Purpose                                                                 |
-|------------------------------|-------------------------------------------------------------------------|
-| `snapshots/baseline.json`    | cargo-delta snapshot of the base ref. Cached, keyed on the composite of the base commit sha **and** the effective `.delta.toml` identity (`baseline.key` stores `<base-sha> <config-hash>`) — the expensive throwaway-worktree snapshot is retaken when the base moves *or* the cargo-delta config changes, so the baseline is never diffed against a current snapshot captured under different rules. |
-| `snapshots/current.json`     | cargo-delta snapshot of the working tree. Cached, keyed on the HEAD sha (`current.key`); the dirty-tree guard widens instead of snapshotting, so a snapshotted tree always corresponds exactly to HEAD. |
-| `impact.json`                | the `cargo delta impact --format json` report (the durable source of truth; `{}` when nothing changed). |
-| `include_<tier>.txt`         | the pre-projected per-tier scope string (see below), one file per tier. |
+| `ANVIL_IMPACT` | Behavior |
+|----------------|----------|
+| Unset | Compute or reuse impact for the current checkout. |
+| `off` | Run full-workspace checks without impact analysis. |
+| `consume` | Read a previously produced impact cache; missing required files fail. |
 
-Because the modified/current set comes from cargo-delta's **committed** git diff against
-the base, local scoping reflects the commits your branch adds on top of the base ref, the
-same way a PR does — not un-committed working-tree edits.
+Other nonempty values fail before checks run. Scheduled groups and the
+scheduled/full tiers set `off` automatically.
 
-### 4.1 How checks consume it
+Local runs with tracked edits, staged edits, deletions, renames, or non-ignored
+untracked files snapshot the current filesystem and compute fresh package
+selections through cargo-delta's managed impact mode. An empty impact set skips
+scoped package work successfully; unscoped checks still run, including the
+unused-deps workspace dependency inheritance check.
 
-Every **impact-scoped** per-crate check depends on `anvil-impact` and, at the top of its
-body, resolves its category's scope into a local `$include` variable by calling
-`_anvil-impact-include`:
+GitHub Actions and Azure Pipelines impact jobs require clean checkouts and fail
+if tracked or non-ignored untracked content is present. `consume` mode continues
+to trust only the downloaded clean cache.
 
-```just
-[script("pwsh", "-NoProfile")]
-anvil-clippy: anvil-clippy-validate-prereqs anvil-impact
-    $ErrorActionPreference = 'Stop'
-    $include = (& "{{ just_executable() }}" _anvil-impact-include affected)
-    if ($include -eq '--skip') { exit 0 }
-    & cargo clippy @(if ($include) { -split $include } else { '--workspace' }) --all-targets --all-features --locked "--" '-D' 'warnings'
-```
+### Base ref and failures
 
-`_anvil-impact-include` reads `target/anvil/impact/` — the cache produced by the
-`: anvil-impact` dependency (which just ran with a cache hit). This one code path serves
-both worlds:
+The shared base resolver uses `BASE_REF`, then `SYSTEM_PULLREQUEST_TARGETBRANCH`
+(ADO), then `GITHUB_BASE_REF`, then `origin/main`.
+CI target branch names resolve to remote-tracking refs under `origin`.
+The ref and enough history to resolve its merge base must exist locally;
+recipes do not fetch. Cargo-delta 0.5.1 or newer selects every current workspace
+package in all three impact tiers when baseline Cargo metadata fails, logs a
+warning, and retries the failed baseline snapshot on subsequent invocations
+rather than caching it. A merge base without a root workspace manifest also
+selects all current packages. Current-workspace metadata failures, Git errors,
+and baseline worktree cleanup failures still stop the check.
 
-* **Local** — the check reads the cache the local `anvil-impact` run produced. Scoping is
-  therefore **on by default** for `just anvil-pr`.
-* **Cloud** — the group job downloaded the `target/anvil/impact/` artifact the impact job
-  uploaded, so the *same* `_anvil-impact-include` call reads the *same* cache — no scoping
-  is threaded between jobs via environment variables.
+The current checkout's selected Rust toolchain is also used for metadata in
+delta's temporary baseline worktree, so an older baseline toolchain file does
+not trigger a separate toolchain installation. Baseline checkouts skip Git LFS
+smudging. Cargo-delta owns worktree creation, snapshot generation, cache
+freshness, and cleanup; Anvil does not maintain another snapshot cache.
 
-Each check requests one cargo-delta **category** — the selector it passes to
-`_anvil-impact-include` — which determines how it uses the returned `$include`:
+Malformed impact data, unknown package names, and failed metadata or discovery
+commands are errors, not empty selections.
 
-| Category   | What recipes do with it                                                                       |
-|------------|------------------------------------------------------------------------------------------------|
-| `modified` | `--skip` → recipe exits 0. Otherwise the recipe runs against the input domain defined by its own command; impact-selected package arguments are not forwarded. |
-| `affected` | `--skip` → recipe exits 0. Otherwise: splice the value into the cargo invocation, defaulting to `--workspace` when empty. |
-| `required` | Same semantics as affected, but consumed by recipes that need the transitive dep graph in scope (doc-build, cargo-hack, udeps). |
+### Package files and snapshot cache
 
-`$include` is either the literal sentinel `--skip` (the tier is empty), a pre-built
-argument string like `--package alpha@1.0.0 --package beta@0.2.0` (version-qualified cargo
-specs, so `-p` resolves uniquely even against a like-named transitive dependency), or a
-full-workspace default (`--workspace` for affected/required, empty for modified) when the
-tier is unscoped. Every value comes from the shared `_anvil-impact-format` helper via the
-cache.
+CI computation writes package files under `target/anvil/impact/` for artifact
+publication. Local computation writes the same files directly under
+`target/anvil/impact-invocations/<invocation-id>/`, isolated from other Just
+invocations and the CI artifact path:
 
-`_anvil-impact-format` **fails the recipe** (non-zero exit, aborting `anvil-impact`)
-when at least one name cargo-delta reported cannot be resolved to exactly one workspace
-package. The helper resolves each reported name against three namespaces: the exact cargo
-package name, the library/proc-macro target name (snake_case, for crates whose package and
-lib names differ), and the manifest-directory leaf (for deeply nested workspaces where
-cargo-delta emits a directory name). A name is unresolvable when it maps to **no** package
-*or* to **more than one** distinct package (a genuinely ambiguous identifier). Because
-cargo-delta reports *library* identifiers rather than unique cargo specs, an unresolvable
-name signals a gap in this reverse-mapping — not a scoping decision — so the helper logs
-`cargo-delta returned unknown package '<name>'` or `cargo-delta returned ambiguous package
-identifier '<name>'` to stderr and exits non-zero rather than guessing (and risking a
-silently under-scoped tier that skips a check). Failing hard surfaces the mapping gap so it
-gets fixed, instead of masking it behind a silently full-workspace run.
+| File | Meaning |
+|------|---------|
+| `modified.packages` | Modified workspace package specifications. |
+| `affected.packages` | Modified packages plus their workspace dependents. |
+| `required.packages` | Affected packages plus their workspace dependencies. |
+| `unsafe-rs-touched` | `true` or `false`: best-effort heuristic indicating whether changed `.rs` files appear to contain `unsafe` (`git diff --find-renames=100% -U99999` against the merge base, stripping diff headers and `//...` line comments; pure `.rs`-to-`.rs` file renames without content edits intentionally do not trigger the flag because renaming a file is not a logic change; scheduled runtime analysis remains the full backstop). |
 
-Formatting illustrates the modified-tier contract. The tier decides only whether
-the recipe runs. Once admitted, the recipe validates its pinned tools and uses
-`cargo each --workspace` to launch one bounded rustfmt command per workspace
-member. The script propagates the aggregate child status, and unlike
-`cargo fmt --all`, it intentionally does not discover non-member local path
-dependencies.
+Each package file is directly consumable by cargo-each. An empty file is an
+explicit successful no-op for scoped checks. Dependent recipes start only after
+all impact outputs succeed. The local invocation path is known while Just
+evaluates recipe arguments; no selector files, publication copies, or runtime
+wrappers are needed. The invocation id defaults to the Just process id and is
+inherited by nested invocations. Local impact files remain until `target/` is
+cleaned; they are not an impact-result cache and are recomputed on each
+invocation.
 
-The mapping from check to bucket is fixed in the catalog (see
-[checks.md §5](./checks.md#5-impact-scoping-check--include-mapping)). Unscoped checks —
-`pr-title`, `deny`, `audit`, `aprz`, `mutants-full`, the repo-level-input checks
-`readme-check` and `spellcheck` (whose inputs cargo-delta maps to no package), and
-`unique-target-names` (a target in a changed package can collide with a target in an
-unchanged package) — take no
-`anvil-impact` dependency and never resolve a scope; they always run. Group recipes do not
-resolve scope themselves; each underlying check reads what it needs.
+Cargo-each 0.9.0 or newer resolves these portable name/version inputs against
+workspace members. Cargo-facing commands use `{cargo-specs}` in once mode and
+`{cargo-spec}` per package or target, preserving the exact Cargo metadata IDs
+so a workspace member remains unambiguous when a dependency has the same name
+and version. Untouched full-workspace selections use `--workspace`;
+filtered selections use explicit member IDs, and empty selections run nothing.
+Coverage-gate uses `{packages}` because its own selector interface accepts
+workspace names and name/version specifications, not Cargo metadata IDs.
 
-### 4.2 The `--skip` sentinel
+Cargo-delta caches baseline and current snapshots under the Cargo target
+directory's `cargo-delta/`. Its embedded keys include checkout content,
+configuration, workspace identity, and tool version. Repeated tier calculations
+reuse matching snapshots, including for unchanged dirty trees. Compute mode
+requires cargo-delta even on a snapshot cache hit; `off` and `consume` do not.
+Delete that snapshot directory to force snapshot regeneration.
 
-`--skip` is a magic string `_anvil-impact-format` emits when a tier is empty (typically a
-docs-only PR, or a PR touching only files cargo-delta's `file_exclude_patterns` ignore).
-It is not a valid cargo argument, so there is no risk of collision with a real package
-name. Recipes test for it and exit 0 cleanly, keeping the job green while signalling that
-nothing in that tier needed to run. "Which checks can no-op when their tier is empty" is a
-per-check property living in the catalog/recipe, not in the wiring layer.
+In consume mode, `ANVIL_IMPACT_INPUT_DIR` selects another read-only cache
+directory, using an absolute path or a path relative to the recipe's working
+directory. All three package files and `unsafe-rs-touched` are required. The
+override is ignored outside consume mode. Container execution rejects a
+consume-mode directory override because it names a host path.
 
-### 4.3 Disabling scoping and the escape hatch
+## Release-candidate discovery
 
-Set `ANVIL_IMPACT=off` in the environment to disable scoping entirely: `anvil-impact`
-(and its snapshot dependency) no-op without touching git or cargo-delta, and
-`_anvil-impact-include` returns each tier's full-workspace default (`--workspace` for
-affected/required, empty for modified). Because `just` runs a recipe's dependencies in the
-same environment, the guard is honored even when `anvil-impact` fires as a check
-dependency. This is exactly how the **scheduled** and **full** tiers stay full-workspace:
-`anvil-scheduled` / `anvil-full` wrap their private recipe in `_anvil-unscoped`
-(`anvil-scheduled: (_anvil-unscoped "scheduled")`), which exports
-`ANVIL_IMPACT=off` before invoking the private `_anvil-<tier>` recipe, so the whole
-dependency tree runs unscoped. The export lives in the wrapper because a
-dependency-only tier recipe cannot set env for its own dependencies — they run before its
-body. The scheduled *groups* (`anvil-scheduled-test`, …) wrap the same way, so a
-scheduled group invoked directly is full-workspace too.
+`just anvil-release-candidates` emits one JSON document to standard output.
+It does not create a report file. Diagnostics go to standard error; a failed
+discovery exits nonzero without emitting a report. Callers may inspect, capture,
+pipe, or save the JSON.
 
-`ANVIL_IMPACT` is a strict tri-state — `off`, `consume`, or unset. Any other value makes
-all three read sites exit 2 with an actionable error, so a typo like `ANVIL_IMPACT=on`
-fails loudly rather than silently leaving scoping on. In CI, a group job
-that already downloaded the `target/anvil/impact` artifact sets it to trust that cache
-verbatim using `consume` — `anvil-impact` no-ops after asserting the cache is present.
+Discovery compares effective Cargo versions for every current workspace member
+with a Git baseline. It includes saved, uncommitted manifest edits and honors
+workspace inheritance. It does not use impact scope. No group schedules it as a
+separate check; advisory archive validation runs it as a prerequisite.
 
-In consume mode, `ANVIL_IMPACT_INPUT_DIR` can select an alternate read-only cache
-directory, such as a checked-in test fixture. Both the presence check and
-`_anvil-impact-include` use this directory; a missing input fails rather than falling
-back to another cache or full-workspace scope. The directory must contain all three
-`include_<tier>.txt` files. Absolute paths and paths relative to the recipe's working
-directory are supported, and paths are interpreted literally rather than as wildcards.
-Unset or empty uses `target/anvil/impact/`, preserving existing CI behavior.
-The override is ignored outside consume mode: computing impact still writes only to
-the default cache, and `off` still disables scoping. Tests can inject the fixture
-without copying it into a temporary repository or running impact analysis.
-Containerized checks reject the override rather than inherit it: it names a host path
-that need not exist inside the container, so `anvil-container` fails fast when it is
-set under consume instead of silently falling back to the default cache (see
-`containers.md`). Outside consume the override is ignored there too, so containerized
-runs with impact off or unset are unaffected.
+Discovery shares impact's override order: `BASE_REF`, the ADO PR target, then
+the GitHub PR target. With no override, both default to `origin/main`; only
+discovery falls back to `origin/master` if `origin/main` is absent. The baseline
+must exist locally and is resolved once to an exact commit, not a merge base.
+A publishing caller can set `BASE_REF=HEAD^`; no PR context is required.
+Discovery reads the baseline in a temporary detached worktree with the selected
+toolchain. Like impact,
+discovery uses `RUNNER_TEMP`, then `AGENT_TEMPDIRECTORY`, then the OS temp
+directory. It removes the worktree before emitting the report. A missing
+baseline workspace manifest means an empty inventory; invalid existing manifests
+fail.
 
-The two-key cache means the expensive baseline snapshot is only retaken when the base ref
-moves, and the working-tree snapshot only when the tree changes; an unchanged repo yields
-a full cache hit (`anvil-impact: impact set up to date`). To force a recompute, delete
-`target/anvil/impact/`.
+Packages with `publish = false` are excluded. Unrestricted publication and
+nonempty named-registry lists qualify. Matching uses the exact Cargo package
+name: a move is not a new package, but a renamed package is. Newly added
+publishable packages qualify, as do existing publishable packages with a
+stable version increase or a version change involving a prerelease. Removed
+packages, unchanged versions, and build-metadata-only changes do not qualify.
+A decrease between stable versions fails with the package and versions.
+Enabling publication alone does not qualify an existing package.
 
-### 4.4 Uncommitted changes widen to the full workspace
+The report is a JSON array of candidates, or `[]` when nothing qualifies.
+Each candidate contains `name`, workspace-relative `manifest_path`,
+`old_version`, `new_version`, and `classification`.
 
-cargo-delta scopes on the **committed** diff of `HEAD` against the base ref, so an
-uncommitted change — a crate you are actively editing but have not committed — is invisible
-to it and would otherwise be silently scoped out, skipping the checks for the very crate you
-are working on. To make local runs safe by default, `anvil-impact` detects an uncommitted
-(dirty) working tree — any tracked edit or new, non-ignored untracked file — and widens
-**every** tier to the full workspace, printing a one-line notice. Work-in-progress is
-therefore never skipped; committing your changes restores impact scoping for the next run.
+A package absent from the baseline is `new` and has a null `old_version`.
+For an existing package, `classification` describes the version transition,
+not proven API compatibility. Any qualifying change involving a prerelease
+is `breaking`, regardless of precedence. For example, `1.2.3-beta` to
+`1.2.3-alpha` qualifies. Stable transitions are `breaking` for a major change,
+a minor change under `0.x`, or a patch change under `0.0.x`; other stable
+increases are `compatible`.
 
-This only affects local runs: cloud-workflow checkouts are clean (the PR head is committed),
-so CI always gets the scoped, committed-diff result. It is deliberately conservative over
-fast — a dirty tree runs everything. Commit to scope by impact, or use `ANVIL_IMPACT=off`
-(which also runs the full workspace, and additionally skips cargo-delta entirely).
+Discovery does not validate package contents, API changes, dependency
+availability, or registry publication state. It does not sort candidates,
+define consumer subsets, propagate candidates through dependencies, or
+determine publishing order.
 
-### 4.5 Base-ref resolution and failure modes
+## Release dependency validation
 
-`anvil-impact` resolves the base ref through `_anvil-base-ref` and computes the committed
-diff of `HEAD` against it. It deliberately **does not** run `git fetch`: mutating git state
-as a side effect of a build check is surprising and can race the user's own git operations.
-The base is therefore a prerequisite the caller must satisfy, which yields three distinct
-outcomes rather than one catch-all fallback:
+`just anvil-release-dependencies` uses a shared discovery prerequisite. Ark
+writes the full JSON array to `target/anvil/release-candidates-<just-pid>.json`
+once per Just invocation. Each dependent check reads that file; concurrent
+invocations use distinct paths. An empty array succeeds without packaging.
 
-- **Base ref not present locally** — the recipe fails fast, naming the missing ref and the
-  recovery command (`git fetch origin <branch>`, then retry), rather than silently scoping
-  against nothing.
-- **Shallow clone** — a shallow history cannot produce a trustworthy diff, so the recipe
-  fails with unshallow guidance (`git fetch --unshallow`) rather than under-scoping.
-- **Base predates the workspace** — when the base commit has no root `Cargo.toml` (first
-  adoption of anvil, or a base older than the workspace itself), the baseline snapshot
-  records a `baseline-no-workspace` marker and `anvil-impact` widens **every** category to
-  its full-workspace/run default. First adoption therefore validates broadly instead of
-  failing.
+Install Ark with `just anvil-pr-release-setup`. Both release recipes are
+plain Just commands that run Ark with Anvil's selected toolchain from the
+workspace root. Archive validation always passes `--registry crates-io`;
+it does not infer a publish destination or filter out named-registry packages.
+Ark packages the candidates together and runs the tests shipped in each
+archive with all features, no default features, and default features.
 
-The missing-base and shallow-clone cases are hard errors because a clean checkout with no
-resolvable full-history base has no diff to trust; the workspace-less-base case still
-carries a meaningful broad-validation signal, so it widens instead. A warm offline cache
-can still hit these paths outside `consume` mode, because a cache miss recomputes the
-baseline — so an environment without the base ref must either provide it, run with
-`ANVIL_IMPACT=off`, or (in CI) download the cache and set `ANVIL_IMPACT=consume`.
+Neither standalone recipe publishes anything. Both return a nonzero exit
+status on failure.
 
+## Release observations
+
+`anvil-pr` includes `anvil-pr-release` in observation mode. The group invokes
+`anvil-release-dependencies` without propagating its failure. If discovery
+fails, archive validation does not start. Run the standalone recipe for a
+strict exit status; Ark and Just report failures in the command output.
+
+Full-catalog setup (`just anvil-setup`) installs Ark for the release check.
+The normal PR setup and prerequisite gate do not require Ark. Configured CI
+runs release observations on each PR runner platform, independently of impact
+analysis, and keeps the outcomes in the job logs rather than posting a PR
+comment.
 
 ## 5. Miri execution customization
 
-Miri compiles the selected package scope once, then executes each compiled Miri
-test executable concurrently. `ANVIL_MIRI_JOBS` overrides the default of one
-artifact worker per logical processor and must be a positive integer. The worker
-count is always clamped to the number of discovered executables. Use the override
-when a runner needs a lower memory footprint; containerized runs forward the
-setting unchanged.
+Miri setup installs its pinned nightly components and prepares the sysroot.
+Initial preparation can require registry access. A setup failure fails the
+calling check/group/tier setup as well.
 
-The standard, Tree Borrows, strict-provenance, and race-coverage recipes share
-this compile-once execution behavior. Each stricter profile applies its
-documented Miri flags and matching `miri_<profile>` cfg before compilation.
+Miri runs all-features library and binary unit tests and integration tests.
+The selected package scope compiles together once, preserving workspace feature
+unification, and Cargo's JSON artifact stream is handed to cargo-each.
+Executables run from their owning package roots concurrently, with one worker
+per logical processor by default, limited by the executable count. Set
+`ANVIL_MIRI_JOBS` to a positive integer to limit memory use. Each executable's
+output is labelled and replayed in deterministic artifact order; failures are
+aggregated after all executables finish. Successful runs remove the PID-scoped
+artifact handoff; failed runs retain it under `target/` for diagnosis.
 
-Packages whose own test targets are inherently unsuitable or unproductive under
-Miri can declare:
+Each profile exports `MIRIFLAGS` and `RUSTFLAGS` in the recipe environment,
+preserving caller-provided flags. `MIRIFLAGS` selects the interpreter mode;
+`RUSTFLAGS` enables the matching profile-specific cfg for compiled tests.
+The standard profile adds no flags. Compilation, artifact execution, and
+examples inherit these values through Cargo and cargo-each, scoped to the
+recipe invocation so profiles do not leak flags into one another.
+
+Package-wide exclusions apply to all Miri profiles:
 
 ```toml
 [package.metadata.anvil.miri]
 exclude = true
 ```
 
-This Boolean disables every Miri test target owned by the package, in both
-impact-scoped and full-workspace runs, although the package can still compile as
-a dependency of another selected package. Because the metadata has no place to
-record a reason, reserve it for package-wide constraints. Prefer per-test
-`cfg_attr(miri, ignore = "<reason>")` or the profile-specific cfgs when a narrower
-or temporary suppression can keep its rationale beside the affected test.
+An excluded package can still compile as another package's dependency.
+Individual tests can use `#[cfg_attr(miri, ignore = "<reason>")]` or the
+[profile-specific cfgs](./checks.md#scheduled-runtime-analysis).
 
 ## 6. Daily driver
 
-```text
-$ just anvil
-[just] running anvil-pr-validate-prereqs
-[just] running anvil-pr-fast
-[just] running anvil-pr-slow
-anvil OK
-```
-
-`anvil` is an alias for `anvil-pr` (set in the managed `Justfile` region). All three tiers
-(`anvil-pr`, `anvil-scheduled`, `anvil-full`) are first-class -- locally reproducible with
-exactly the same arguments cloud workflows uses, because cloud workflows invokes the same `just` recipes.
-
-### Developer options
-
-Anvil also owns generic local-development capabilities so adopters do not need
-repository wrappers for common Cargo operations:
-
 ```console
+just anvil
 just anvil-build
 just anvil-build --package my-crate
 just anvil-doc-build --open
-just anvil-examples --run
-just anvil-examples --run --package my-crate --example basic
+just anvil-examples --package my-crate --example basic
 just anvil-fmt --fix
+just anvil-unused-deps --fix
 just anvil-miri --package my-crate --test test_name
 just anvil-miri --package my-crate --example basic
 just anvil-readme --fix
 ```
 
-`anvil-build` is a developer utility rather than a check-group member; by
-default it runs `cargo build --workspace --all-features --all-targets --locked`.
-The other options extend existing checks without changing their no-option cloud
-behavior. Every recipe accepts only its documented options and rejects unknown,
-duplicate, incomplete, or conflicting input.
+`anvil` aliases `anvil-pr`. `anvil-build` builds all workspace targets with all
+features and the lockfile; it is a development command, not a check-group member.
+`anvil-readme` checks by default and regenerates with `--fix`.
 
-An unfiltered `anvil-examples --run` skips examples listed by their package:
+### Unused dependencies
+
+`anvil-unused-deps` is check-only by default, including in groups and CI.
+Explicit `--fix` removes uninherited workspace catalog entries, never package
+dependency declarations. Compiler-backed package analysis uses the required
+impact set; workspace dependency inheritance is checked even when that set is
+empty. Disabling impact analyzes every workspace package.
+
+### Examples
+
+`anvil-examples` builds and executes affected examples, or all examples in
+scheduled/full runs. `--package` overrides impact selection; `--example`
+requires `--package` and selects one example.
+
+Examples execute sequentially with all features, `ANVIL_EXAMPLE=1`, no
+application arguments, and live stdout/stderr. The per-example timeout defaults
+to 30 seconds; `--timeout <seconds>` accepts 1–3600. Failures and timeouts fail
+the check after the remaining selected examples run.
+
+Exclude examples needing interaction, credentials, or unprovisioned services:
 
 ```toml
 [package.metadata.anvil.examples]
 no-run = ["interactive-demo", "needs-production-credentials"]
 ```
 
-The metadata affects execution only: `anvil-examples` still compiles every
-example. Explicitly selecting an excluded example with `--example` runs it,
-because the user has supplied the missing intent. Runs default to a 30-second
-per-example timeout, configurable with `--timeout <seconds>`.
+Excluded examples still compile. Explicit `--package` and `--example` selection
+runs an excluded example.
 
-`anvil-miri` continues to run affected test targets by default. `--test`
-adds a libtest name filter, while `--example` switches the invocation to one
-example and requires `--package` to avoid ambiguity across workspace members.
-Explicit `--package` selection overrides the impact-derived package list for
-local targeted iteration.
+### Targeted Miri
 
-`anvil-readme` checks by default and regenerates with `--fix`;
-`anvil-readme-check` remains the stable check-group member.
+For `anvil-miri`, `--package` overrides impact scope, `--test` filters libtest
+names, and `--example` selects one example instead of the test suite.
+`--example` requires `--package`. Direct `anvil-miri` invocations always run
+Miri; only the `anvil-pr-miri` group gates execution on `unsafe-rs-touched`.
 
 ## 7. No-tooling fallback
 
-A user with only `cargo` (no `just`, no `cargo-anvil`) can still run the basics:
+Basic checks remain available without Anvil's additional tooling:
 
-```sh
-cargo test   --workspace --tests --all-features --locked
+```console
+cargo test --workspace --tests --all-features --locked
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo fmt --check
 ```
 
-The same commands appear as the body of the corresponding `just` recipes under
-`justfiles/anvil/checks/`, so they are discoverable by reading that check's file. The fallback
-covers core hygiene only — coverage, miri, mutants, etc. still require their respective
-tools.
+These are partial checks, not substitutes for the Anvil PR tier.
 
 ## 8. Customization at the recipe level
 
-Per the four customization tiers in [README.md §7](./README.md#7-customization):
+Add repository recipes to `Justfile` outside the managed import region, or import
+your own `.just` files there. Use distinct names, such as `my-clippy`, and compose
+custom groups around them.
 
-- **Add your own recipes** to the top-level `Justfile` outside the managed region. The
-  Justfile's managed region only contains `import` lines and an alias — your recipes never
-  collide with it.
-- **Add your own `.just` files** and `import` them after the managed region's closing
-  sentinel.
-- **Override a single anvil recipe**: the `just` import-and-override rules make this awkward
-  (just doesn't have a "the most specific definition wins" rule). The recommended way is to
-  copy the recipe you want to change into your top-level Justfile with a different name
-  (e.g. `my-clippy`) and reference *that* from your own group/tier recipes. Don't fight the
-  anvil-* names; just compose around them.
-- **Disable an owned recipe file**: its empty-file behavior is described in
-  [updates.md](./updates.md#2-owned-files). The managed `Justfile` imports are
-  not an opt-out mechanism: an empty imports region regenerates, and nonempty
-  edits require reconciliation.
+Editing an owned recipe file prevents automatic replacement: the next update
+writes a `.anvil-proposed` sibling for reconciliation. Empty owned files and
+managed import regions have different update behavior; see
+[updates.md](./updates.md).
 
-Customizing the *contents* of `justfiles/anvil/*.just` is supported — they're owned files,
-so editing them flips them to "dirty" and the next `update` writes a `.anvil-proposed`
-sibling instead of overwriting. See [updates.md](./updates.md) for the lifecycle.
+## 9. Mutation testing with cargo-gamma
 
-## 9. Platform-specific mutation configuration
+`anvil-mutants-diff` and `anvil-mutants-full` use minimum-versioned cargo-gamma
+with a 100% assertion-killed score requirement and zero unresolved flaky
+outcomes. Timeouts and out-of-memory outcomes do not count as assertion kills.
 
-### Why this is needed
+The PR recipe selects mutation sites from changed lines against the resolved
+base, including uncommitted changes. The full recipe covers the workspace.
+A campaign that selects no mutants succeeds, including an empty full campaign.
+An empty impact set skips the PR campaign without invoking Gamma. Wholly
+ungradeable nonempty populations fail their gates. Infrastructure and baseline
+failures still fail.
 
-Cargo-mutants 27.1.0 discovers and mutates Rust source without evaluating
-platform-conditional compilation. Its [documented limitations][mutants-cfg]
-explicitly warn that functions for other platforms can be reported as missed.
-For example, it can change a function guarded by `#[cfg(windows)]` during a Linux
-run. The source is mutated, but the compiler excludes that function, so the
-change introduces no behavioral mutation into the code under test. The tests
-continue to pass and cargo-mutants reports `MISSED`: a false indication of a
-test gap on that platform, not a mutation those tests could have detected.
-This does not establish test coverage on the platform where the function is
-actually compiled.
+Gamma reads native `gamma.toml` configuration. Mutators, Cargo features, build
+profile, tests, concurrency, and memory policy follow Gamma's settings and
+defaults. Anvil supplies workspace selection, diff scope, and strict gates.
+On GitHub Actions it also fixes the report directory to `target/cargo-gamma`;
+local and ADO runs honor Gamma's configured directory.
 
-There is no native platform-conditional exclusion table in that version's
-[configuration schema][mutants-config-source]: `exclude_globs` and `exclude_re`
-are unconditional lists. A conditional skip attribute is not a workaround:
-the [attribute documentation][mutants-attributes] states that cargo-mutants does
-not evaluate the `cfg_attr` condition. Thus
-`#[cfg_attr(windows, mutants::skip)]` suppresses mutations on other platforms too.
+The recipes pass `--update-hints`, so an invoked campaign promotes learned hints
+into `gamma-hints.yaml` even if the campaign fails. Campaign failures take
+precedence over promotion failures; a promotion failure fails an otherwise
+successful run. Skipped campaigns do not update hints.
 
-Anvil therefore selects a complete native configuration for the current OS,
-using cargo-mutants' existing [`--config` option][mutants-config-file].
-Duplicating common policy is intentional: it avoids both a custom metadata
-schema and an Anvil-owned configuration merger while retaining native matching.
-
-### File selection
-
-`anvil-mutants-diff` and `anvil-mutants-full` select an optional native
-cargo-mutants configuration by the executing host OS:
-
-| Host | Preferred configuration |
-|------|-------------------------|
-| Linux | `.cargo/mutants.linux.toml` |
-| Windows | `.cargo/mutants.windows.toml` |
-| Other hosts | `.cargo/mutants.<os>.toml`, using Just's `os()` name |
-
-If that file exists at the workspace root, both recipes pass
-`--config=.cargo/mutants.<os>.toml`. Otherwise neither recipe adds a config
-argument: cargo-mutants reads `.cargo/mutants.toml`, or uses its defaults if
-that file is absent. Files for other hosts do not affect selection.
-The same OS configuration applies across architectures.
-A selected file that cannot be read or parsed fails in cargo-mutants; it does
-not fall back to another configuration.
-
-Each platform file is a **complete native configuration**. Cargo-mutants does
-not merge it with `.cargo/mutants.toml`: duplicate shared exclusions, regexes,
-features, test-package settings, and other policy where needed. For example,
-platform files can each retain the common exclusions and add native
-`exclude_globs` for the other platform's packages, directories, or source files.
-There is no Anvil metadata schema, glob matcher, or configuration merger.
-
-Selection uses only Just's `os()`, `path_exists()`, and conditional expressions;
-it does not launch PowerShell, Bash, Cargo metadata, or a helper executable.
-The existing recipe wrappers and prerequisites still use PowerShell, but this
-selector does not depend on their interpreter and can remain when they migrate.
-The selected OS is the native host, not a cross-compilation target.
-
-Existing impact and Windows ARM skips, diff scoping, baseline defaults, worker
-counts, and exit-code handling are unchanged. Plain `cargo mutants` and legacy
-recipes do not automatically select these platform filenames. Keep their
-existing `.cargo/mutants.toml` unchanged during side-by-side adoption, and pass
-`--config` explicitly when reproducing a platform-specific run without Anvil.
-
-### Future direction: conditional source attributes
-
-Cargo-gamma's implementation already [covers conditional `gamma::skip`
-attributes][gamma-conditional-skips], including not suppressing a site when its
-`cfg_attr` predicate is false. Once a suitable release is available and adopted
-by Anvil, conditional source attributes such as
-`#[cfg_attr(windows, gamma::skip)]` are expected to be preferable for
-source-local platform exceptions: the policy stays beside the affected code
-and need not be duplicated across OS configuration files.
-
-This is a future migration option, not a backend change in this feature.
-Existing `mutants::skip` annotations would need review because
-[cargo-gamma does not interpret them][gamma-mutants-skips].
-
-[mutants-cfg]: https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/book/src/limitations.md#limitations-and-known-bugs
-[mutants-config-source]: https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/src/config.rs
-[mutants-attributes]: https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/book/src/attrs.md
-[mutants-config-file]: https://github.com/sourcefrog/cargo-mutants/blob/v27.1.0/book/src/config-file.md
-[gamma-conditional-skips]: https://github.com/microsoft/ox-tools/blob/f683d6a9041fe5a32a6f09fa64d82a5000378d55/crates/cargo-gamma-lib/src/suppress/tests.rs#L177-L215
-[gamma-mutants-skips]: https://github.com/microsoft/ox-tools/blob/f683d6a9041fe5a32a6f09fa64d82a5000378d55/crates/cargo-gamma-lib/src/suppress/tests.rs#L35-L61
+See [GitHub reports](./github.md#gamma-reports-and-code-scanning) for artifact
+and SARIF publication.

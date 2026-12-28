@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 #![cfg(not(miri))] // miri can't sandbox FS ops these tests do (TempDir, assert_cmd, etc.)
 #![allow(
     clippy::expect_used,
@@ -46,7 +48,11 @@ fn copy_tree(from: &Path, to: &Path) {
     for entry in walkdir::WalkDir::new(from) {
         let entry = entry.unwrap();
         let rel = entry.path().strip_prefix(from).unwrap();
-        let dest = to.join(rel);
+        let mut dest = to.join(rel);
+        // Cargo skips nested packages. Ship fixture manifests under an inert name.
+        if entry.file_name() == "Cargo.toml.in" {
+            dest.set_file_name("Cargo.toml");
+        }
         if entry.file_type().is_dir() {
             std::fs::create_dir_all(&dest).unwrap();
         } else if entry.file_type().is_file() {
@@ -99,7 +105,7 @@ fn read_parsing_toml(tmp: &TempDir, relpath: &str) -> String {
 /// `single-crate`: a manifest with a bare `[package]` and no
 /// `[workspace]` should still get the per-crate lints region (not the
 /// workspace one), the Justfile imports region, and the full
-/// justfiles/anvil/ tree.
+/// generated `.anvil/*.just` recipe files.
 #[test]
 fn single_crate_emits_crate_lints_and_justfiles() {
     let tmp = stage_fixture("single-crate");
@@ -119,15 +125,13 @@ fn single_crate_emits_crate_lints_and_justfiles() {
 
     for rel in [
         "Justfile",
-        "justfiles/anvil/mod.just",
-        "justfiles/anvil/tools.just",
-        "justfiles/anvil/helpers.just",
-        "justfiles/anvil/checks/fmt.just",
-        "justfiles/anvil/checks/miri.just",
-        "justfiles/anvil/groups/pr-fast.just",
-        "justfiles/anvil/groups/scheduled-exhaustive.just",
-        "justfiles/anvil/tiers.just",
-        "justfiles/anvil/versions.just",
+        ".anvil/anvil.just",
+        ".anvil/checks.just",
+        ".anvil/groups.just",
+        ".anvil/helpers.just",
+        ".anvil/setup.just",
+        ".anvil/container.just",
+        ".anvil/manifest.toml",
     ] {
         assert!(tmp.path().join(rel).is_file(), "expected {rel} to be written");
     }
@@ -243,10 +247,7 @@ fn a_conflicting_toml_host_is_refused_not_corrupted() {
         after.contains("anvil-deny-licenses"),
         "the non-conflicting sections are still written;\ngot:\n{after}"
     );
-    assert!(
-        tmp.path().join("justfiles/anvil/mod.just").is_file(),
-        "other artifacts are still written"
-    );
+    assert!(tmp.path().join(".anvil/anvil.just").is_file(), "other artifacts are still written");
 
     let reconciled = after.replace("yanked = \"warn\"", "yanked = \"deny\"");
     std::fs::write(tmp.path().join("deny.toml"), reconciled).unwrap();

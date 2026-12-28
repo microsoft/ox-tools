@@ -13,9 +13,12 @@
 //! So the settings are resolved here, from the same places cargo reads them, and handed to the
 //! probe as command-line flags — because `rustc` itself does not read `RUSTFLAGS`, which is a
 //! Cargo-facing variable, and inheriting it changes nothing at all.
+//!
+//! Compiler cfg and host probes are trusted, unbounded discovery setup. They are not campaign-owned
+//! process trees and do not observe build deadlines or cooperative cancellation.
 
 use std::process::Command;
-use std::{env, fs};
+use std::{env, fs, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_engine::cfg::{CfgSet, Verdict};
@@ -23,50 +26,101 @@ use toml::{Table, Value};
 
 use crate::HashMap;
 
-/// Resolves whether Cargo Gamma can safely interpose outside Cargo's outer rustc wrapper.
-///
 /// A compiler-wrapper configuration and whether Cargo Gamma may safely interpose around it.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 pub(crate) enum RustcWrapperChain {
-    /// A configuration-file wrapper may be relative to the declaring file, so interposition must
-    /// stand down rather than risk launching a different executable from the workspace root.
+    /// Leave malformed configuration to Cargo rather than select a different executable.
     StandDown,
-    /// Interposition is safe, with the environment-provided outer wrapper when one exists.
+    /// The resolved outer wrapper, retaining bare executable names for Cargo's PATH lookup.
     Interpose(Option<std::ffi::OsString>),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RUSTC_WRAPPER_CHAIN: std::cell::RefCell<Option<RustcWrapperChain>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides [`rustc_wrapper_chain`] on the current thread for deterministic unit tests.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) fn with_rustc_wrapper_chain<T>(chain: RustcWrapperChain, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<RustcWrapperChain>);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RUSTC_WRAPPER_CHAIN.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+
+    let previous = TEST_RUSTC_WRAPPER_CHAIN.with_borrow_mut(|slot| slot.replace(chain));
+    let _reset = Reset(previous);
+    body()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn rustc_wrapper_chain(root: &Utf8Path) -> RustcWrapperChain {
-    rustc_wrapper_chain_in(root, environment_wrapper(|name| env::var_os(name)), &Environment::ambient())
+    #[cfg(test)]
+    if let Some(chain) = TEST_RUSTC_WRAPPER_CHAIN.with_borrow(Clone::clone) {
+        return chain;
+    }
+
+    rustc_wrapper_chain_using(root, |name| env::var_os(name), &Environment::ambient())
+}
+
+fn rustc_wrapper_chain_using(
+    root: &Utf8Path,
+    get: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    environment: &Environment,
+) -> RustcWrapperChain {
+    rustc_wrapper_chain_in(root, environment_wrapper(get), environment, &read_file)
 }
 
 fn environment_wrapper(mut get: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
-    get("RUSTC_WRAPPER")
-        .filter(|path| !path.is_empty())
-        .or_else(|| get("CARGO_BUILD_RUSTC_WRAPPER").filter(|path| !path.is_empty()))
+    get("RUSTC_WRAPPER").or_else(|| get("CARGO_BUILD_RUSTC_WRAPPER"))
 }
 
-fn rustc_wrapper_chain_in(root: &Utf8Path, outer: Option<std::ffi::OsString>, environment: &Environment) -> RustcWrapperChain {
-    if outer.is_some() {
-        return RustcWrapperChain::Interpose(outer);
-    }
-
-    let config = CargoConfig::load(root, environment);
-    let configured_environment = config
-        .keys(&["env"])
-        .iter()
-        .any(|name| name == "RUSTC_WRAPPER" || name == "CARGO_BUILD_RUSTC_WRAPPER");
-
-    if configured_environment || has_configured_wrapper(&config) {
-        RustcWrapperChain::StandDown
-    } else {
-        RustcWrapperChain::Interpose(None)
-    }
+fn rustc_wrapper_chain_in(
+    root: &Utf8Path,
+    outer: Option<std::ffi::OsString>,
+    environment: &Environment,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+) -> RustcWrapperChain {
+    configured_wrapper_chain(outer, || CargoConfig::load(root, environment, read).tables)
 }
 
-fn has_configured_wrapper(config: &CargoConfig) -> bool {
-    ["rustc-wrapper", "rustc-workspace-wrapper"]
-        .into_iter()
-        .any(|key| config.string(&["build", key]).is_some())
+fn configured_wrapper_chain(outer: Option<std::ffi::OsString>, tables: impl FnOnce() -> Vec<(Table, Utf8PathBuf)>) -> RustcWrapperChain {
+    if let Some(outer) = outer {
+        return RustcWrapperChain::Interpose((!outer.is_empty()).then_some(outer));
+    }
+
+    // Cargo selects wrappers from its original environment/configuration, not its child-only
+    // [env] table. Its workspace wrapper stays in the forwarded argv, inside this outer wrapper.
+    for (table, origin) in &tables() {
+        let Some(value) = lookup(table, &["build", "rustc-wrapper"]) else {
+            continue;
+        };
+        let Some(value) = value.as_str() else {
+            return RustcWrapperChain::StandDown;
+        };
+        if value.is_empty() {
+            return RustcWrapperChain::Interpose(None);
+        }
+        // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "contains treats both separators as unordered, pure membership alternatives.")]
+        let program = if value.contains(['/', '\\']) {
+            // Cargo anchors relative paths to the parent of the config directory; bare names use PATH.
+            // https://doc.rust-lang.org/cargo/reference/config.html#config-relative-paths
+            let Some(directory) = origin.parent().and_then(|path| path.parent()) else {
+                return RustcWrapperChain::StandDown;
+            };
+            directory.join(value).into_std_path_buf().into_os_string()
+        } else {
+            value.into()
+        };
+        return RustcWrapperChain::Interpose(Some(program));
+    }
+    RustcWrapperChain::Interpose(None)
 }
 
 /// How many `inherits` hops a profile chain may take before it is called malformed.
@@ -125,21 +179,49 @@ impl Build {
     /// would have said is either supplied by a file further out or left unanswered.
     #[must_use]
     pub fn resolve(root: &Utf8Path, profile: Option<&str>, extra: &[String]) -> Self {
-        Self::resolve_in(root, profile, extra, &Environment::ambient())
+        Self::resolve_in(root, profile, extra, &Environment::ambient(), &read_file)
     }
 
-    /// Resolves against a given environment, so the tests do not depend on the ambient one.
+    pub(crate) fn resolve_with_config(root: &Utf8Path, profile: Option<&str>, extra: &[String], configuration: Option<&str>) -> Self {
+        Self::resolve_configured(root, profile, extra, &Environment::ambient(), &read_file, configuration)
+    }
+
+    /// Resolves against explicit environment and file inputs.
     ///
     /// The variables cargo reads are taken as a value so tests need not write the process
     /// environment.
-    fn resolve_in(root: &Utf8Path, profile: Option<&str>, extra: &[String], environment: &Environment) -> Self {
-        let config = CargoConfig::load(root, environment);
+    fn resolve_in(
+        root: &Utf8Path,
+        profile: Option<&str>,
+        extra: &[String],
+        environment: &Environment,
+        read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    ) -> Self {
+        Self::resolve_configured(root, profile, extra, environment, read, None)
+    }
+
+    fn resolve_configured(
+        root: &Utf8Path,
+        profile: Option<&str>,
+        extra: &[String],
+        environment: &Environment,
+        read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+        configuration: Option<&str>,
+    ) -> Self {
+        let mut config = CargoConfig::load(root, environment, read);
+        if let Some(configuration) = configuration {
+            let table = toml::from_str(configuration).expect("Gamma-owned Cargo configuration must contain valid TOML");
+            config.tables.insert(0, (table, Utf8PathBuf::new()));
+        }
         let (target, several_targets) = target(extra, environment, &config);
         let (flags, undecided) = rustflags(environment, &config, target.as_deref());
-        let profile = named_profile(extra).or_else(|| profile.map(ToOwned::to_owned));
+        let profile = named_profile(extra).or(profile);
 
         Self {
-            debug_assertions: assertions(&flags).or_else(|| profile_assertions(root, &config, profile.as_deref())),
+            debug_assertions: assertions(&flags).or_else(|| {
+                let manifest = read_table(&root.join("Cargo.toml"), read);
+                profile_assertions_with_manifest(&config, profile, manifest.as_ref())
+            }),
             cfgs: valued(&flags, "--cfg"),
             codegen: codegen(&flags),
             target,
@@ -205,6 +287,12 @@ impl Build {
         named
     }
 
+    /// The output directory explicitly selected by a Cargo argument.
+    #[must_use]
+    pub(crate) fn requested_target_directory(extra: &[String]) -> Option<Utf8PathBuf> {
+        valued(extra, "--target-dir").pop().map(Utf8PathBuf::from)
+    }
+
     /// The values of the [`Self::INPUTS`] that live in files, rendered so a change moves the bytes.
     ///
     /// The variables are left out because a caller that digests this has the environment in hand
@@ -221,13 +309,13 @@ impl Build {
     /// mutant that is silently dropped from the denominator.
     #[must_use]
     pub fn settings(root: &Utf8Path) -> Vec<String> {
-        Self::settings_in(root, &Environment::ambient())
+        Self::settings_in(root, &Environment::ambient(), &read_file)
     }
 
     /// Reads the settings against a given environment, so the tests do not depend on the ambient
     /// one; see [`Self::resolve_in`].
-    fn settings_in(root: &Utf8Path, environment: &Environment) -> Vec<String> {
-        let config = CargoConfig::load(root, environment);
+    fn settings_in(root: &Utf8Path, environment: &Environment, read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>) -> Vec<String> {
+        let config = CargoConfig::load(root, environment, read);
         let mut parts = Vec::new();
 
         // Cargo configurations can set far more than the predicates this resolver projects. The
@@ -253,9 +341,9 @@ impl Build {
         // file rather than a merged view, because the merge is the resolution's business: a key
         // that moves from one file to another changes which of them wins, and a reader that only
         // kept the winner could not see that it had.
-        let manifest = read_table(&root.join("Cargo.toml"));
+        let manifest = read_table(&root.join("Cargo.toml"), read);
 
-        for table in config.tables.iter().chain(manifest.as_ref()) {
+        for table in config.tables.iter().map(|(table, _origin)| table).chain(manifest.as_ref()) {
             if let Some(profiles) = table.get("profile") {
                 parts.push(format!("profile={profiles}"));
             }
@@ -318,15 +406,37 @@ struct Environment {
     cargo_home: Option<Utf8PathBuf>,
 }
 
+#[cfg(any(test, feature = "internals"))]
+thread_local! {
+    static AMBIENT_ENVIRONMENT: core::cell::RefCell<Option<Environment>> = const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(any(test, feature = "internals"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn with_empty_environment<T>(operation: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Environment>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            AMBIENT_ENVIRONMENT.with_borrow_mut(|slot| *slot = self.0.take());
+        }
+    }
+    let previous = AMBIENT_ENVIRONMENT.with_borrow_mut(|slot| slot.replace(Environment::default()));
+    let _reset = Reset(previous);
+    operation()
+}
+
 impl Environment {
     /// The variable-spelled rustflags for a triple, if the environment sets them.
     fn target_flags(&self, triple: &str) -> Option<&str> {
         self.target_rustflags.get(&variable_component(triple)).map(String::as_str)
     }
 
-    // #[gamma::skip(fn_value.default, reason = "this adapter reads process-wide variables that parallel tests cannot safely replace; Environment::read is tested with an injected lookup")]
     /// Reads the variables this process was launched with.
     fn ambient() -> Self {
+        #[cfg(any(test, feature = "internals"))]
+        if let Some(environment) = AMBIENT_ENVIRONMENT.with_borrow_mut(Option::take) {
+            return environment;
+        }
         Self::read(
             |name| env::var(name),
             env::vars_os().filter_map(|(name, _value)| name.into_string().ok()),
@@ -376,21 +486,24 @@ impl Environment {
 /// Cargo reads `.cargo/config.toml` from the directory it runs in and every directory above it,
 /// then the user-wide file. A setting from a nearer file wins, and array-valued settings are
 /// joined, which is what this preserves by keeping the files in order rather than merging them.
+///
+/// Each directory contributes only its first matching file: Cargo gives `config` precedence over
+/// `config.toml` in both the project hierarchy and Cargo home.
 #[derive(Debug, Default)]
 struct CargoConfig {
-    tables: Vec<Table>,
+    tables: Vec<(Table, Utf8PathBuf)>,
     sources: Vec<String>,
 }
 
 impl CargoConfig {
-    fn load(dir: &Utf8Path, environment: &Environment) -> Self {
+    fn load(dir: &Utf8Path, environment: &Environment, read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>) -> Self {
         let mut config = Self::default();
         let mut at = Some(dir);
 
         while let Some(directory) = at {
-            for name in ["config.toml", "config"] {
+            for name in ["config", "config.toml"] {
                 let path = directory.join(".cargo").join(name);
-                if config.include(&path) {
+                if config.include(&path, read) {
                     break;
                 }
             }
@@ -402,9 +515,9 @@ impl CargoConfig {
         if let Some(home) = environment.cargo_home.as_ref()
             && !cargo_home_was_walked(dir, home)
         {
-            for name in ["config.toml", "config"] {
+            for name in ["config", "config.toml"] {
                 let path = home.join(name);
-                if config.include(&path) {
+                if config.include(&path, read) {
                     break;
                 }
             }
@@ -417,8 +530,8 @@ impl CargoConfig {
     ///
     /// A syntactically invalid file still changes Cargo's behavior by making the build fail, so
     /// its bytes must invalidate a prior successful record even though no table can be resolved.
-    fn include(&mut self, path: &Utf8Path) -> bool {
-        let bytes = match fs::read(path.as_std_path()) {
+    fn include(&mut self, path: &Utf8Path, read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>) -> bool {
+        let bytes = match read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
             Err(error) => {
@@ -432,7 +545,7 @@ impl CargoConfig {
         if let Ok(text) = core::str::from_utf8(&bytes)
             && let Ok(table) = toml::from_str(text)
         {
-            self.tables.push(table);
+            self.tables.push((table, path.to_owned()));
         }
 
         true
@@ -440,7 +553,7 @@ impl CargoConfig {
 
     /// The nearest file's value for a dotted key, when it is a string.
     fn string(&self, path: &[&str]) -> Option<&str> {
-        self.tables.iter().find_map(|table| lookup(table, path)?.as_str())
+        self.tables.iter().find_map(|(table, _origin)| lookup(table, path)?.as_str())
     }
 
     /// Every file's value for a dotted key, as the list of strings cargo would join them into.
@@ -450,7 +563,7 @@ impl CargoConfig {
     fn strings(&self, path: &[&str]) -> Vec<String> {
         self.tables
             .iter()
-            .filter_map(|table| lookup(table, path))
+            .filter_map(|(table, _origin)| lookup(table, path))
             .flat_map(|value| match value {
                 Value::String(one) => vec![one.clone()],
                 Value::Array(many) => many.iter().filter_map(|entry| entry.as_str().map(ToOwned::to_owned)).collect(),
@@ -464,7 +577,7 @@ impl CargoConfig {
         let mut names: Vec<String> = self
             .tables
             .iter()
-            .filter_map(|table| lookup(table, path)?.as_table())
+            .filter_map(|(table, _origin)| lookup(table, path)?.as_table())
             .flat_map(|table| table.keys().cloned())
             .collect();
 
@@ -480,10 +593,16 @@ fn cargo_home_was_walked(dir: &Utf8Path, home: &Utf8Path) -> bool {
 }
 
 /// Reads a TOML file, or nothing at all when it is absent or malformed.
-fn read_table(path: &Utf8Path) -> Option<Table> {
-    let text = fs::read_to_string(path.as_std_path()).ok()?;
+fn read_table(path: &Utf8Path, read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>) -> Option<Table> {
+    let bytes = read(path).ok()?;
+    let text = core::str::from_utf8(&bytes).ok()?;
 
-    toml::from_str(&text).ok()
+    toml::from_str(text).ok()
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn read_file(path: &Utf8Path) -> io::Result<Vec<u8>> {
+    fs::read(path.as_std_path())
 }
 
 /// Follows a dotted key through nested tables.
@@ -601,7 +720,7 @@ fn rustflags(environment: &Environment, config: &CargoConfig, target: Option<&st
 fn target_tables(config: &CargoConfig, target: Option<&str>, environment: &Environment) -> Vec<(Verdict, Vec<String>)> {
     let names = config.keys(&["target"]);
     let asked_about = names.first().or_else(|| environment.target_rustflags.keys().next()).is_some();
-    let triple = || target.or_else(|| host_triple(config, asked_about));
+    let triple = || target.or_else(|| host_triple(config, asked_about, host_cache(), read_host_output));
     let mut cfgs: Option<Option<CfgSet>> = None;
 
     let mut tables: Vec<(Verdict, Vec<String>)> = names
@@ -647,7 +766,11 @@ fn target_tables(config: &CargoConfig, target: Option<&str>, environment: &Envir
 /// Cargo's rule for spelling any configuration key as a variable: uppercase it, and replace `-` and
 /// `.` with `_`.
 fn variable_component(triple: &str) -> String {
-    triple.to_uppercase().replace(['-', '.'], "_")
+    triple.to_uppercase().replace(
+        // #[gamma::skip(collection.reverse_array, reason = "The character array is a pattern membership set; reversing its order leaves every match unchanged.", tag = "equivalent")]
+        ['-', '.'],
+        "_",
+    )
 }
 
 /// The predicate inside a `cfg(…)` table name, or nothing for a table named by a triple.
@@ -661,7 +784,15 @@ fn predicate_of(table: &str) -> Option<&str> {
 /// to choose. Failing to run says nothing, which leaves every `cfg(…)` table unread and its names
 /// unanswerable — the same direction every other uncertainty in this module resolves in.
 fn probe_cfgs(target: Option<&str>) -> Option<CfgSet> {
-    let program = env::var("RUSTC").unwrap_or_else(|_absent| "rustc".to_owned());
+    probe_cfgs_using(target, |name| env::var(name), Command::output)
+}
+
+fn probe_cfgs_using(
+    target: Option<&str>,
+    get: impl FnOnce(&str) -> Result<String, env::VarError>,
+    run: impl FnOnce(&mut Command) -> std::io::Result<std::process::Output>,
+) -> Option<CfgSet> {
+    let program = get("RUSTC").unwrap_or_else(|_absent| "rustc".to_owned());
     let mut command = Command::new(program);
 
     let _builder = command.arg("--print").arg("cfg");
@@ -670,7 +801,7 @@ fn probe_cfgs(target: Option<&str>) -> Option<CfgSet> {
         let _builder = command.arg("--target").arg(triple);
     }
 
-    let output = command.output().ok().filter(|output| output.status.success())?;
+    let output = run(&mut command).ok().filter(|output| output.status.success())?;
 
     Some(CfgSet::parse(&String::from_utf8_lossy(&output.stdout)))
 }
@@ -700,31 +831,70 @@ fn decided_names(flags: &[String]) -> Vec<String> {
     names
 }
 
+/// Process-wide storage for the compiler's stable host-triple answer.
+fn host_cache() -> &'static std::sync::OnceLock<Option<String>> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    &HOST
+}
+
 /// The compiler's own triple, asked for only when a target table might apply to it.
 ///
 /// A `target.<triple>.rustflags` table is in force for a build with no `--target` when the triple
 /// is the host's, so answering that needs the host's name — and nothing else here does, which is
 /// why it is not asked for up front. `asked_about` is the caller's statement that something —
 /// a configuration table or a `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` variable — names a triple at all.
-fn host_triple(config: &CargoConfig, asked_about: bool) -> Option<&'static str> {
-    use std::sync::OnceLock;
-
-    /// One `rustc -vV` per process, since the answer cannot change under a running run.
-    static HOST: OnceLock<Option<String>> = OnceLock::new();
-
+fn host_triple<'a>(
+    config: &CargoConfig,
+    asked_about: bool,
+    cache: &'a std::sync::OnceLock<Option<String>>,
+    read_output: impl FnOnce() -> Option<String>,
+) -> Option<&'a str> {
     if !asked_about && config.keys(&["target"]).is_empty() {
         return None;
     }
 
-    HOST.get_or_init(|| {
-        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "the process-wide compiler override cannot be mutated safely by parallel tests; host parsing and command behavior are exercised independently")]
-        let program = env::var("RUSTC").unwrap_or_else(|_absent| "rustc".to_owned());
-        let output = Command::new(program).arg("-vV").output().ok()?;
-        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    cache.get_or_init(|| host_triple_using(config, asked_about, read_output)).as_deref()
+}
 
-        parse_host(&printed)
+// #[gamma::skip(fn_value.none, reason = "This thin native host-query adapter reads RUSTC and spawns rustc -vV; its exact behavior cannot be observed without forbidden process/environment dependencies. The output conversion and host policy are tested through owned runners.", tag = "native-boundary")]
+fn read_host_output() -> Option<String> {
+    let program = env::var(
+        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This thin native host-query adapter reads RUSTC and spawns rustc -vV; its exact behavior cannot be observed without forbidden process/environment dependencies. The output conversion and host policy are tested through owned runners.", tag = "native-boundary")]
+        "RUSTC",
+    )
+    .unwrap_or_else(|_absent|
+    // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This thin native host-query adapter reads RUSTC and spawns rustc -vV; its exact behavior cannot be observed without forbidden process/environment dependencies. The output conversion and host policy are tested through owned runners.", tag = "native-boundary")]
+    "rustc".to_owned());
+
+    // #[gamma::skip(call.replace_with_default, call_result.default, reason = "This thin native host-query adapter reads RUSTC and spawns rustc -vV; its exact behavior cannot be observed without forbidden process/environment dependencies. The output conversion and host policy are tested through owned runners.", tag = "native-boundary")]
+    read_host_output_using(|| {
+        Command::new(program)
+            .arg(
+                // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, reason = "This thin native host-query adapter reads RUSTC and spawns rustc -vV; its exact behavior cannot be observed without forbidden process/environment dependencies. The output conversion and host policy are tested through owned runners.", tag = "native-boundary")]
+                "-vV",
+            )
+            .output()
     })
-    .as_deref()
+}
+
+fn read_host_output_using(run: impl FnOnce() -> std::io::Result<std::process::Output>) -> Option<String> {
+    let output = run().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn host_triple_using(config: &CargoConfig, asked_about: bool, read_output: impl FnOnce() -> Option<String>) -> Option<String> {
+    if !asked_about && config.keys(&["target"]).is_empty() {
+        return None;
+    }
+
+    read_output().and_then(|printed| parse_host(&printed))
+}
+
+#[cfg(test)]
+fn host_from_output(run: impl FnOnce() -> std::io::Result<std::process::Output>) -> Option<String> {
+    let output = run().ok()?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    parse_host(&printed)
 }
 
 fn parse_host(printed: &str) -> Option<String> {
@@ -750,8 +920,9 @@ fn valued(args: &[String], flag: &str) -> Vec<String> {
     for argument in args {
         if expecting {
             found.push(argument.clone());
-            // #[gamma::skip(assign_value.default, reason = "`expecting` is bool, whose `Default::default()` is exactly false")]
-            expecting = false;
+            expecting =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
 
             continue;
         }
@@ -813,8 +984,9 @@ fn options(flags: &[String]) -> impl Iterator<Item = &str> {
 
     flags.iter().filter_map(move |flag| {
         if expecting {
-            // #[gamma::skip(assign_value.default, reason = "`expecting` is bool, whose `Default::default()` is exactly false")]
-            expecting = false;
+            expecting =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
 
             return Some(flag.as_str());
         }
@@ -830,12 +1002,46 @@ fn options(flags: &[String]) -> impl Iterator<Item = &str> {
 }
 
 /// The profile named on the command line, which outranks anything configured.
-fn named_profile(extra: &[String]) -> Option<String> {
+pub(crate) fn named_profile(extra: &[String]) -> Option<&str> {
     if extra.iter().any(|argument| argument == "--release" || argument == "-r") {
-        return Some("release".to_owned());
+        return Some("release");
     }
 
-    valued(extra, "--profile").pop()
+    let mut profile = None;
+    let mut arguments = extra.iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--profile" {
+            if let Some(value) = arguments.next() {
+                profile = Some(value.as_str());
+            }
+        } else if let Some(value) = argument.strip_prefix("--profile=") {
+            profile = Some(value);
+        }
+    }
+    profile
+}
+
+pub(crate) fn profile_is_defined(root: &Utf8Path, name: &str) -> bool {
+    profile_is_defined_in(root, name, &Environment::ambient(), &read_file, env::vars_os().map(|(key, _)| key))
+}
+
+fn profile_is_defined_in(
+    root: &Utf8Path,
+    name: &str,
+    environment: &Environment,
+    read: &impl Fn(&Utf8Path) -> io::Result<Vec<u8>>,
+    mut names: impl Iterator<Item = std::ffi::OsString>,
+) -> bool {
+    let prefix = format!("CARGO_PROFILE_{}_", name.to_ascii_uppercase().replace('-', "_"));
+    let config = CargoConfig::load(root, environment, read);
+    let manifest = read_table(&root.join("Cargo.toml"), read);
+    config
+        .tables
+        .iter()
+        .map(|(table, _)| table)
+        .chain(manifest.as_ref())
+        .any(|table| lookup(table, &["profile", name]).is_some())
+        || names.any(|key| key.to_str().is_some_and(|key| key.starts_with(&prefix)))
 }
 
 /// Whether the profile the build will use has debug assertions on.
@@ -846,12 +1052,10 @@ fn named_profile(extra: &[String]) -> Option<String> {
 /// Returns `None` for a profile whose chain cannot be followed — a custom profile that inherits
 /// from nothing, or from itself — because a guess either way deletes half of the conditionally
 /// compiled code from the population.
-fn profile_assertions(root: &Utf8Path, config: &CargoConfig, profile: Option<&str>) -> Option<bool> {
-    let manifest = read_table(&root.join("Cargo.toml"));
+fn profile_assertions_with_manifest(config: &CargoConfig, profile: Option<&str>, manifest: Option<&Table>) -> Option<bool> {
     let declared = |name: &str, key: &str| {
         config.string(&["profile", name, key]).map(ToOwned::to_owned).or_else(|| {
             manifest
-                .as_ref()
                 .and_then(|table| lookup(table, &["profile", name, key]))?
                 .as_str()
                 .map(ToOwned::to_owned)
@@ -860,7 +1064,7 @@ fn profile_assertions(root: &Utf8Path, config: &CargoConfig, profile: Option<&st
     let switched = |name: &str| {
         ["debug-assertions", "debug_assertions"]
             .into_iter()
-            .find_map(|key| lookup_bool(config, manifest.as_ref(), name, key))
+            .find_map(|key| lookup_bool(config, manifest, name, key))
     };
 
     let mut current = profile.unwrap_or("test").to_owned();
@@ -897,41 +1101,271 @@ fn lookup_bool(config: &CargoConfig, manifest: Option<&Table>, profile: &str, ke
     config
         .tables
         .iter()
-        .find_map(|table| lookup(table, &path)?.as_bool())
+        .find_map(|(table, _origin)| lookup(table, &path)?.as_bool())
         .or_else(|| lookup(manifest?, &path)?.as_bool())
 }
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use tempfile::TempDir;
+    use core::cell::Cell;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
 
     use super::*;
+    use crate::exec::CargoOptions;
 
-    /// A workspace root with the given files written into it, and no environment at all.
-    fn tree(files: &[(&str, &str)]) -> (TempDir, Utf8PathBuf) {
-        let directory = TempDir::new().expect("a temporary directory");
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("the temporary path is not UTF-8");
+    #[derive(Default)]
+    struct Files(HashMap<Utf8PathBuf, Vec<u8>>);
 
-        for (relative, contents) in files {
-            let path = root.join(relative);
-
-            fs::create_dir_all(path.parent().expect("every fixture path has a parent").as_std_path()).expect("directories");
-            fs::write(path.as_std_path(), contents).expect("the fixture file is written");
+    impl Files {
+        fn read(&self, path: &Utf8Path) -> io::Result<Vec<u8>> {
+            self.0.get(path).cloned().ok_or_else(|| io::ErrorKind::NotFound.into())
         }
 
-        (directory, root)
+        fn reader(&self) -> impl Fn(&Utf8Path) -> io::Result<Vec<u8>> + '_ {
+            |path| self.read(path)
+        }
+
+        fn write(&mut self, path: Utf8PathBuf, contents: &str) {
+            let _previous = self.0.insert(path, contents.as_bytes().to_vec());
+        }
+    }
+
+    #[test]
+    fn oct29_empty_environment_restores_the_enclosing_scope_after_success_and_unwind() {
+        for unwind in [false, true] {
+            AMBIENT_ENVIRONMENT.with_borrow_mut(|slot| {
+                assert!(slot.is_none());
+                *slot = Some(Environment {
+                    target: Some("enclosing-target".into()),
+                    rustflags: Some("--cfg enclosing".into()),
+                    ..Environment::default()
+                });
+            });
+            let result = std::panic::catch_unwind(|| {
+                with_empty_environment(|| {
+                    let empty = Environment::ambient();
+                    assert_eq!(empty.target, None);
+                    assert_eq!(empty.rustflags, None);
+                    assert!(!unwind, "exercise scoped environment restoration");
+                });
+            });
+            assert_eq!(result.is_err(), unwind);
+            let enclosing = Environment::ambient();
+            assert_eq!(enclosing.target.as_deref(), Some("enclosing-target"));
+            assert_eq!(enclosing.rustflags.as_deref(), Some("--cfg enclosing"));
+            assert!(AMBIENT_ENVIRONMENT.with_borrow(Option::is_none));
+        }
+        with_empty_environment(|| {});
+        assert!(AMBIENT_ENVIRONMENT.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn recovered_hyphenated_debug_assertions_take_precedence_over_the_legacy_alias() {
+        for (preferred, legacy) in [(true, false), (false, true)] {
+            let config = CargoConfig {
+                tables: vec![(
+                    format!("[profile.survivor]\ndebug-assertions = {preferred}\ndebug_assertions = {legacy}\n")
+                        .parse()
+                        .unwrap(),
+                    "synthetic/.cargo/config.toml".into(),
+                )],
+                ..CargoConfig::default()
+            };
+            assert_eq!(profile_assertions_with_manifest(&config, Some("survivor"), None), Some(preferred));
+        }
+    }
+
+    #[test]
+    fn survivor_wrapper_lookup_is_forwarded_and_non_unicode_or_disappeared_target_flags_are_ignored() {
+        let root = Utf8Path::new("synthetic/workspace");
+        for preferred in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
+            let chain = rustc_wrapper_chain_using(
+                root,
+                |name| (name == preferred).then(|| std::ffi::OsString::from("outer compiler wrapper")),
+                &Environment::default(),
+            );
+            assert_eq!(chain, RustcWrapperChain::Interpose(Some("outer compiler wrapper".into())));
+        }
+        let environment = Environment::read(
+            |name| {
+                if name == "CARGO_TARGET_VALID_RUSTFLAGS" {
+                    Ok("--cfg retained".to_owned())
+                } else {
+                    Err(env::VarError::NotPresent)
+                }
+            },
+            [
+                "CARGO_TARGET_MISSING_RUSTFLAGS".to_owned(),
+                "CARGO_TARGET_VALID_RUSTFLAGS".to_owned(),
+            ],
+        );
+        assert_eq!(environment.target_rustflags.len(), 1);
+        assert_eq!(
+            environment.target_rustflags.get("VALID").map(String::as_str),
+            Some("--cfg retained")
+        );
+        assert!(!environment.target_rustflags.contains_key("MISSING"));
+    }
+
+    #[test]
+    fn survivor_ambient_rustflags_leave_overridden_target_table_predicates_undecided() {
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("[target.fixture-target]\nrustflags = ['--cfg', 'from_table', '-Cpanic=abort']\n")
+                    .expect("valid Cargo configuration"),
+                "synthetic/.cargo/config.toml".into(),
+            )],
+            ..CargoConfig::default()
+        };
+        for encoded in [false, true] {
+            let environment = Environment {
+                encoded_rustflags: encoded.then(String::new),
+                rustflags: (!encoded).then(|| "--cfg from_environment".to_owned()),
+                ..Environment::default()
+            };
+            let (flags, undecided) = rustflags(&environment, &config, Some("fixture-target"));
+            assert_eq!(
+                flags,
+                if encoded {
+                    Vec::<String>::new()
+                } else {
+                    vec!["--cfg".into(), "from_environment".into()]
+                }
+            );
+            assert_eq!(undecided, ["from_table", "panic"]);
+        }
+        let (flags, undecided) = rustflags(&Environment::default(), &config, Some("fixture-target"));
+        assert_eq!(flags, ["--cfg", "from_table", "-Cpanic=abort"]);
+        assert_eq!(undecided.len(), 0);
+    }
+
+    #[test]
+    fn survivor_cfg_and_host_probes_forward_rustc_and_return_native_process_failures() {
+        let directory = crate::testing::workdir("cfg-probe-native-errors-");
+        let missing = directory.path().join("missing-rustc");
+        assert!(
+            probe_cfgs_using(
+                Some("fixture-target"),
+                |name| {
+                    assert_eq!(name, "RUSTC");
+                    Ok(missing.to_string_lossy().into_owned())
+                },
+                |command| {
+                    assert_eq!(command.get_program(), missing.as_os_str());
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        ["--print", "cfg", "--target", "fixture-target"]
+                    );
+                    command.output()
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            probe_cfgs_using(
+                None,
+                |name| {
+                    assert_eq!(name, "RUSTC");
+                    Ok("rustc".to_owned())
+                },
+                std::process::Command::output
+            )
+            .is_some(),
+            "the installed compiler answers about its host"
+        );
+        assert!(probe_cfgs_using(Some("not-a-real-rust-target"), |_| Ok("rustc".to_owned()), Command::output).is_none());
+        assert!(host_from_output(|| Command::new(&missing).arg("-vV").output()).is_none());
+        assert!(host_from_output(|| Command::new("rustc").arg("-vV").output()).is_some());
+    }
+
+    #[test]
+    fn public_profile_and_requested_host_queries_use_explicit_inputs() {
+        let (files, root) = tree(&[(
+            ".cargo/config.toml",
+            "[build]\nrustflags = ['-Cdebug-assertions=off']\n\
+             [profile.dev]\ndebug-assertions = true\n\
+             [profile.quiet]\ninherits = 'dev'\ndebug-assertions = false\n",
+        )]);
+        // Empty RUSTFLAGS masks the fixture's configured flags to exercise profile resolution.
+        let environment = Environment {
+            rustflags: Some(String::new()),
+            ..empty(&root)
+        };
+        assert_eq!(
+            Build::resolve_in(&root, Some("quiet"), &[], &environment, &files.reader()).debug_assertions,
+            Some(false)
+        );
+        assert_eq!(
+            Build::resolve_in(&root, None, &[], &environment, &files.reader()).debug_assertions,
+            Some(true)
+        );
+
+        let config = CargoConfig {
+            tables: Vec::new(),
+            ..CargoConfig::default()
+        };
+        let consulted = Cell::new(false);
+        assert_eq!(
+            host_triple_using(&config, false, || {
+                consulted.set(true);
+                Some("host: should-not-be-read\n".to_owned())
+            }),
+            None
+        );
+        assert!(!consulted.get(), "an unrequested host query must not consult the compiler");
+        assert_eq!(
+            host_triple_using(&config, true, || Some("rustc fixture\nhost: fixture-host\n".to_owned())),
+            Some("fixture-host".to_owned()),
+            "a named environment target needs the host even without file target tables"
+        );
+    }
+
+    /// An in-memory tree, including only the explicitly supplied configuration and manifest files.
+    fn tree(entries: &[(&str, &str)]) -> (Files, Utf8PathBuf) {
+        let root = Utf8PathBuf::from("/users/fixture/workspace");
+        let mut files = Files::default();
+        for (path, contents) in entries {
+            files.write(root.join(path), contents);
+        }
+        (files, root)
     }
 
     /// An environment holding nothing, so a fixture answers for itself.
     ///
-    /// `cargo_home` points into the fixture, which has no user-wide file, so whatever the machine
-    /// running the tests has configured cannot reach them.
+    /// File reads are isolated separately, including the ancestor search above this Cargo home.
     fn empty(root: &Utf8Path) -> Environment {
         Environment {
             cargo_home: Some(root.join("nowhere")),
             ..Environment::default()
         }
+    }
+
+    #[test]
+    fn survivor_nested_lookup_and_explicit_codegen_predicate_names_do_not_guess_missing_values() {
+        let table: Table = toml::from_str("[build]\ntarget = 'host'\n").unwrap();
+        assert!(lookup(&table, &[]).is_none());
+        assert!(lookup(&table, &["missing", "target"]).is_none());
+        assert!(lookup(&table, &["build", "target", "nested"]).is_none());
+        assert_eq!(lookup(&table, &["build", "target"]).and_then(Value::as_str), Some("host"));
+        let flags = [
+            "--cfg",
+            "custom=\"yes\"",
+            "-C",
+            "debug-assertions",
+            "-Cpanic=abort",
+            "-Ctarget-feature=+sse2",
+            "-Cdebug-assertions-extra=on",
+            "-Copt-level=3",
+        ]
+        .map(str::to_owned);
+        assert_eq!(decided_names(&flags), ["custom", "debug_assertions", "panic", "target_feature"]);
+        let environment = Environment::read(|_| Err(env::VarError::NotPresent), ["CARGO_TARGET_GHOST_RUSTFLAGS".to_owned()]);
+        assert!(environment.target_rustflags.is_empty());
     }
 
     #[test]
@@ -981,10 +1415,87 @@ mod tests {
         assert_eq!(profile.cargo_home.as_deref(), Some(Utf8Path::new("profile/.cargo")));
     }
 
-    fn resolve(root: &Utf8Path, profile: Option<&str>, extra: &[&str]) -> Build {
+    fn resolve(files: &Files, root: &Utf8Path, profile: Option<&str>, extra: &[&str]) -> Build {
         let extra: Vec<String> = extra.iter().map(|argument| (*argument).to_owned()).collect();
 
-        Build::resolve_in(root, profile, &extra, &empty(root))
+        Build::resolve_in(root, profile, &extra, &empty(root), &files.reader())
+    }
+
+    #[test]
+    fn default_profile_collisions_use_only_the_supplied_files_and_environment_names() {
+        for path in ["Cargo.toml", ".cargo/config.toml", ".cargo/config", "nowhere/config.toml"] {
+            let (files, root) = tree(&[(path, "[profile.gamma-default]\ninherits = 'dev'\n")]);
+            let failure = CargoOptions::default()
+                .with_default_profile()
+                .validate_profile_with(|profile| profile_is_defined_in(&root, profile, &empty(&root), &files.reader(), core::iter::empty()))
+                .unwrap_err();
+            assert!(failure.is_usage());
+            assert_eq!(
+                failure.message(),
+                "Cargo already defines profile `gamma-default`, so Gamma cannot supply its default. \
+                 Select that profile explicitly with `profile = \"gamma-default\"` in `gamma.toml` \
+                 or a file supplied with `--config`. \
+                 If the command accepts `--profile`, use `--profile gamma-default` instead. \
+                 You can also choose another profile."
+            );
+            assert!(profile_is_defined_in(
+                &root,
+                "gamma-default",
+                &empty(&root),
+                &files.reader(),
+                core::iter::empty()
+            ));
+            assert!(!profile_is_defined_in(
+                &root,
+                "other",
+                &empty(&root),
+                &files.reader(),
+                core::iter::empty()
+            ));
+        }
+        let (mut files, root) = tree(&[("Cargo.toml", "[workspace]\n")]);
+        let environment = empty(&root);
+        for (names, expected) in [
+            (vec![], false),
+            (vec!["CARGO_PROFILE_OTHER_OPT_LEVEL"], false),
+            (vec!["CARGO_PROFILE_GAMMA_DEFAULTX_OPT_LEVEL"], false),
+            (vec!["CARGO_PROFILE_GAMMA_DEFAULT_OPT_LEVEL"], true),
+        ] {
+            assert_eq!(
+                profile_is_defined_in(
+                    &root,
+                    "gamma-default",
+                    &environment,
+                    &files.reader(),
+                    names.into_iter().map(Into::into)
+                ),
+                expected
+            );
+        }
+        files.write(
+            root.parent().unwrap().join(".cargo/config.toml"),
+            "[profile.gamma-default]\nopt-level = 1\n",
+        );
+        assert!(profile_is_defined_in(
+            &root,
+            "gamma-default",
+            &environment,
+            &files.reader(),
+            core::iter::empty()
+        ));
+    }
+
+    #[test]
+    fn invocation_profile_configuration_preserves_rustflags_precedence() {
+        let root = Utf8Path::new("/workspace");
+        let configuration = "profile.gamma-default.debug-assertions = true";
+        let files = Files::default();
+        let mut environment = empty(root);
+        let build = Build::resolve_configured(root, Some("gamma-default"), &[], &environment, &files.reader(), Some(configuration));
+        assert_eq!(build.debug_assertions, Some(true));
+        environment.rustflags = Some("-C debug-assertions=no".to_owned());
+        let build = Build::resolve_configured(root, Some("gamma-default"), &[], &environment, &files.reader(), Some(configuration));
+        assert_eq!(build.debug_assertions, Some(false));
     }
 
     /// The settings a record has to notice are read whole, not through the resolution that
@@ -992,7 +1503,7 @@ mod tests {
     /// read it compiles.
     #[test]
     fn the_settings_name_every_file_borne_input_the_resolution_reads() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             (
                 ".cargo/config.toml",
                 "[build]\ntarget = \"wasm32-unknown-unknown\"\nrustflags = [\"--cfg\", \"loom\"]\n\n[target.'cfg(unix)']\nrustflags = [\"-Cdebug-assertions=on\"]\n\n[profile.dev]\ndebug-assertions = false\n",
@@ -1000,7 +1511,7 @@ mod tests {
             ("Cargo.toml", "[profile.mutants]\ninherits = \"release\"\ndebug-assertions = true\n"),
         ]);
 
-        let settings = Build::settings_in(&root, &empty(&root));
+        let settings = Build::settings_in(&root, &empty(&root), &files.reader());
 
         assert!(settings.contains(&"build.target=wasm32-unknown-unknown".to_owned()), "{settings:?}");
         assert!(settings.contains(&"build.rustflags=--cfg".to_owned()), "{settings:?}");
@@ -1020,12 +1531,13 @@ mod tests {
     /// with the machine the tests run on.
     #[test]
     fn an_unconfigured_workspace_holds_no_settings() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
-        assert!(Build::settings_in(&root, &empty(&root)).is_empty());
+        assert_eq!(Build::settings_in(&root, &empty(&root), &files.reader()).len(), 0);
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn ambient_rustc_wrappers_are_preserved_with_rustc_wrapper_taking_precedence() {
         let rustc = environment_wrapper(|name| match name {
             "RUSTC_WRAPPER" => Some(std::ffi::OsString::from("rustc-wrapper")),
@@ -1043,75 +1555,158 @@ mod tests {
 
     #[test]
     fn an_ambient_wrapper_is_interposed_without_consulting_cargo_configuration() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\nrustc-wrapper = \"configured\"\n")]);
         let outer = std::ffi::OsString::from("ambient");
 
         assert_eq!(
-            rustc_wrapper_chain_in(&root, Some(outer.clone()), &empty(&root)),
+            configured_wrapper_chain(Some(outer.clone()), || panic!("an ambient wrapper bypasses configuration")),
             RustcWrapperChain::Interpose(Some(outer))
         );
     }
 
     #[test]
-    fn wrapper_configuration_requires_interposition_to_stand_down() {
-        for key in ["rustc-wrapper", "rustc-workspace-wrapper"] {
-            let text = format!("[build]\n{key} = \"relative-wrapper\"\n");
-            let files = [(".cargo/config.toml", text.as_str())];
-            let (_directory, root) = tree(&files);
-
+    fn configured_outer_wrappers_are_resolved_without_replacing_cargos_workspace_wrapper() {
+        for value in ["wrapper", "tools/wrapper", ""] {
+            let text = format!("[build]\nrustc-wrapper = {value:?}\nrustc-workspace-wrapper = 'tools/workspace-wrapper'\n");
+            let root = Utf8Path::new("wrapper-inputs");
+            let expected = match value {
+                "" => None,
+                "wrapper" => Some("wrapper".into()),
+                _ => Some(root.join(value).into_std_path_buf().into_os_string()),
+            };
             assert_eq!(
-                rustc_wrapper_chain_in(&root, None, &empty(&root)),
-                RustcWrapperChain::StandDown,
-                "{key} was not recognized"
+                configured_wrapper_chain(None, || vec![(toml::from_str(&text).unwrap(), root.join(".cargo/config.toml"),)]),
+                RustcWrapperChain::Interpose(expected)
             );
         }
 
         for key in ["RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WRAPPER"] {
-            let text = format!("[env]\n{key} = \"relative-wrapper\"\n");
-            let files = [(".cargo/config.toml", text.as_str())];
-            let (_directory, root) = tree(&files);
-
+            let text = format!(
+                "[build]\nrustc-workspace-wrapper = 'tools/workspace-wrapper'\n[env]\n{key} = {{ value = 'child-only-wrapper', force = true }}\n"
+            );
             assert_eq!(
-                rustc_wrapper_chain_in(&root, None, &empty(&root)),
-                RustcWrapperChain::StandDown,
-                "{key} was not recognized"
+                configured_wrapper_chain(None, || vec![(
+                    toml::from_str(&text).unwrap(),
+                    "wrapper-inputs/.cargo/config.toml".into(),
+                )]),
+                RustcWrapperChain::Interpose(None),
+                "[env].{key} changes child environment, not Cargo's selected wrapper"
             );
         }
     }
 
     #[test]
+    fn relative_wrapper_paths_require_a_declaring_config_directory() {
+        assert_eq!(
+            configured_wrapper_chain(None, || vec![(
+                toml::from_str("[build]\nrustc-wrapper = 'tools/wrapper'").unwrap(),
+                "config.toml".into(),
+            )]),
+            RustcWrapperChain::StandDown
+        );
+    }
+
+    #[test]
+    fn string_lists_ignore_nonstring_values_without_manufacturing_configuration() {
+        let config = CargoConfig {
+            tables: vec![(
+                toml::from_str("[build]\ntarget = 42\nrustflags = ['--cfg', 7, 'custom']").unwrap(),
+                "config.toml".into(),
+            )],
+            ..CargoConfig::default()
+        };
+        assert_eq!(config.strings(&["build", "target"]), Vec::<String>::new());
+        assert_eq!(config.strings(&["build", "rustflags"]), ["--cfg", "custom"]);
+    }
+
+    #[test]
+    fn nov21_backslash_wrapper_paths_are_relative_to_the_declaring_configuration() {
+        let root = Utf8Path::new("wrapper-inputs");
+        assert_eq!(
+            configured_wrapper_chain(None, || vec![(
+                toml::from_str("[build]\nrustc-wrapper = 'tools\\outer-wrapper'\n").unwrap(),
+                root.join(".cargo/config.toml"),
+            )]),
+            RustcWrapperChain::Interpose(Some(root.join(r"tools\outer-wrapper").into_std_path_buf().into_os_string()))
+        );
+    }
+
+    #[test]
+    fn configured_wrappers_keep_the_declaring_directory_and_empty_environment_disables_them() {
+        let root = Utf8Path::new("wrapper-inputs");
+        let mut tables = [
+            (
+                "workspace/.cargo/config.toml",
+                "[build]\nrustc-workspace-wrapper = 'member-wrapper'\n",
+            ),
+            (".cargo/config.toml", "[build]\nrustc-wrapper = 'ancestor/outer-wrapper'\n"),
+            ("home/config.toml", "[build]\nrustc-wrapper = 'bin/home-wrapper'\n"),
+        ]
+        .map(|(origin, contents)| (toml::from_str(contents).unwrap(), root.join(origin)))
+        .to_vec();
+        assert_eq!(
+            configured_wrapper_chain(None, || tables.clone()),
+            RustcWrapperChain::Interpose(Some(root.join("ancestor/outer-wrapper").into_std_path_buf().into_os_string()))
+        );
+        assert_eq!(
+            configured_wrapper_chain(
+                environment_wrapper(|name| match name {
+                    "RUSTC_WRAPPER" => Some("".into()),
+                    "CARGO_BUILD_RUSTC_WRAPPER" => Some("ignored".into()),
+                    _ => None,
+                }),
+                || panic!("an empty environment override must bypass configuration"),
+            ),
+            RustcWrapperChain::Interpose(None)
+        );
+        let _ancestor = tables.remove(1);
+        assert_eq!(
+            configured_wrapper_chain(None, || tables),
+            RustcWrapperChain::Interpose(Some(root.join("bin/home-wrapper").into_std_path_buf().into_os_string()))
+        );
+    }
+
+    #[test]
+    fn malformed_wrapper_configuration_is_left_for_cargo_to_reject() {
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\nrustc-wrapper = true\n")]);
+        assert_eq!(
+            rustc_wrapper_chain_in(&root, None, &empty(&root), &files.reader()),
+            RustcWrapperChain::StandDown
+        );
+    }
+
+    #[test]
     fn no_wrapper_configuration_allows_direct_interposition() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
         assert_eq!(
-            rustc_wrapper_chain_in(&root, None, &empty(&root)),
+            rustc_wrapper_chain_in(&root, None, &empty(&root), &files.reader()),
             RustcWrapperChain::Interpose(None)
         );
     }
 
     #[test]
     fn an_unprojected_cargo_setting_still_moves_the_record_input() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[env]\nSUBJECT_MODE = \"one\"\n")]);
-        let before = Build::settings_in(&root, &empty(&root));
+        let (mut files, root) = tree(&[(".cargo/config.toml", "[env]\nSUBJECT_MODE = \"one\"\n")]);
+        let before = Build::settings_in(&root, &empty(&root), &files.reader());
 
-        fs::write(root.join(".cargo/config.toml").as_std_path(), "[env]\nSUBJECT_MODE = \"two\"\n").expect("configuration is writable");
+        files.write(root.join(".cargo/config.toml"), "[env]\nSUBJECT_MODE = \"two\"\n");
 
-        assert_ne!(before, Build::settings_in(&root, &empty(&root)));
+        assert_ne!(before, Build::settings_in(&root, &empty(&root), &files.reader()));
     }
 
     #[test]
     fn a_user_cargo_setting_still_moves_the_record_input() {
-        let (_workspace, root) = tree(&[]);
-        let (_home_directory, home) = tree(&[("config.toml", "[env]\nSUBJECT_MODE = \"one\"\n")]);
+        let (mut files, root) = tree(&[("home/config.toml", "[env]\nSUBJECT_MODE = \"one\"\n")]);
+        let home = root.join("home");
         let environment = Environment {
             cargo_home: Some(home.clone()),
             ..Environment::default()
         };
-        let before = Build::settings_in(&root, &environment);
+        let before = Build::settings_in(&root, &environment, &files.reader());
 
-        fs::write(home.join("config.toml").as_std_path(), "[env]\nSUBJECT_MODE = \"two\"\n").expect("configuration is writable");
+        files.write(home.join("config.toml"), "[env]\nSUBJECT_MODE = \"two\"\n");
 
-        assert_ne!(before, Build::settings_in(&root, &environment));
+        assert_ne!(before, Build::settings_in(&root, &environment, &files.reader()));
     }
 
     /// The record keys on the target before it has a workspace, so this answers from the two
@@ -1157,8 +1752,8 @@ mod tests {
     fn duplicate_configured_targets_still_describe_one_build() {
         let table = toml::from_str("[build]\ntarget = [\"x86_64-pc-windows-msvc\", \"x86_64-pc-windows-msvc\"]\n").unwrap();
         let config = CargoConfig {
-            tables: vec![table],
-            sources: Vec::new(),
+            tables: vec![(table, "synthetic/.cargo/config.toml".into())],
+            ..CargoConfig::default()
         };
 
         assert_eq!(
@@ -1169,14 +1764,16 @@ mod tests {
 
     #[test]
     fn a_passthrough_target_is_read_however_it_is_written() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
         assert_eq!(
-            resolve(&root, None, &["--target", "wasm32-unknown-unknown"]).target.as_deref(),
+            resolve(&files, &root, None, &["--target", "wasm32-unknown-unknown"])
+                .target
+                .as_deref(),
             Some("wasm32-unknown-unknown")
         );
         assert_eq!(
-            resolve(&root, None, &["--target=wasm32-unknown-unknown"]).target.as_deref(),
+            resolve(&files, &root, None, &["--target=wasm32-unknown-unknown"]).target.as_deref(),
             Some("wasm32-unknown-unknown")
         );
     }
@@ -1185,35 +1782,37 @@ mod tests {
     /// triple. Reading it as one would describe a build that does not exist.
     #[test]
     fn a_target_directory_is_not_a_target() {
-        let (_directory, root) = tree(&[]);
-        let build = resolve(&root, None, &["--target-dir=elsewhere"]);
+        let (files, root) = tree(&[]);
+        let build = resolve(&files, &root, None, &["--target-dir=elsewhere"]);
 
         assert_eq!(build.target, None);
         assert!(!build.several_targets);
     }
 
     #[test]
-    fn public_resolution_reads_the_workspace_configuration() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\ntarget=\"configured-publicly\"\n")]);
+    fn resolution_reads_the_workspace_configuration() {
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\ntarget=\"configured-publicly\"\n")]);
 
-        assert_eq!(Build::resolve(&root, None, &[]).target.as_deref(), Some("configured-publicly"));
+        assert_eq!(resolve(&files, &root, None, &[]).target.as_deref(), Some("configured-publicly"));
     }
 
     #[test]
     fn the_cargo_configuration_supplies_the_target() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
 
-        assert_eq!(resolve(&root, None, &[]).target.as_deref(), Some("aarch64-apple-darwin"));
+        assert_eq!(resolve(&files, &root, None, &[]).target.as_deref(), Some("aarch64-apple-darwin"));
     }
 
     /// A configured target is what the build uses only until something more specific says
     /// otherwise, which is the same order cargo itself applies.
     #[test]
     fn a_passthrough_target_outranks_the_configured_one() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
 
         assert_eq!(
-            resolve(&root, None, &["--target", "wasm32-unknown-unknown"]).target.as_deref(),
+            resolve(&files, &root, None, &["--target", "wasm32-unknown-unknown"])
+                .target
+                .as_deref(),
             Some("wasm32-unknown-unknown")
         );
     }
@@ -1222,20 +1821,20 @@ mod tests {
     /// them on the way up.
     #[test]
     fn a_configuration_file_above_the_workspace_is_read() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = \"aarch64-apple-darwin\"\n")]);
         let inner = root.join("member");
 
-        fs::create_dir_all(inner.as_std_path()).expect("a member directory");
-
         assert_eq!(
-            Build::resolve_in(&inner, None, &[], &empty(&root)).target.as_deref(),
+            Build::resolve_in(&inner, None, &[], &empty(&root), &files.reader())
+                .target
+                .as_deref(),
             Some("aarch64-apple-darwin")
         );
     }
 
     #[test]
     fn configuration_search_obeys_cargo_precedence_and_reads_every_level() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             (
                 ".cargo/config.toml",
                 "[build]\ntarget = \"near\"\nrustflags = [\"--cfg\", \"near\"]\n",
@@ -1247,15 +1846,36 @@ mod tests {
             ("member/.cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"member\"]\n"),
             ("member/.cargo/config", "[build]\nrustflags = [\"--cfg\", \"legacy-member\"]\n"),
         ]);
-        let config = CargoConfig::load(&root.join("member"), &empty(&root));
+        let config = CargoConfig::load(&root.join("member"), &empty(&root), &files.reader());
 
-        assert_eq!(config.string(&["build", "target"]), Some("near"));
-        assert_eq!(config.strings(&["build", "rustflags"]), vec!["--cfg", "member", "--cfg", "near"]);
+        assert_eq!(config.string(&["build", "target"]), Some("legacy-near"));
+        assert_eq!(
+            config.strings(&["build", "rustflags"]),
+            vec!["--cfg", "legacy-member", "--cfg", "legacy-near"]
+        );
+    }
+
+    #[test]
+    fn isolated_reads_preserve_root_ancestors_and_a_separate_cargo_home() {
+        let (mut files, root) = tree(&[
+            (".cargo/config.toml", "[build]\nrustflags=['near']\n"),
+            ("home/config.toml", "[build]\nrustflags=['global']\n"),
+        ]);
+        files.write("/.cargo/config.toml".into(), "[build]\nrustflags=['ancestor']\n");
+        let environment = Environment {
+            cargo_home: Some(root.join("home")),
+            ..Environment::default()
+        };
+
+        let config = CargoConfig::load(&root, &environment, &files.reader());
+
+        assert_eq!(config.strings(&["build", "rustflags"]), ["near", "ancestor", "global"]);
+        assert_eq!(config.sources.len(), 3);
     }
 
     #[test]
     fn legacy_configuration_names_are_used_when_toml_is_absent() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             ("workspace/.cargo/config", "[build]\ntarget=\"legacy-workspace\"\n"),
             ("home/config", "[build]\nrustflags=[\"legacy-home\"]\n"),
         ]);
@@ -1264,7 +1884,7 @@ mod tests {
             cargo_home: Some(root.join("home")),
             ..Environment::default()
         };
-        let config = CargoConfig::load(&workspace, &environment);
+        let config = CargoConfig::load(&workspace, &environment, &files.reader());
 
         assert_eq!(config.string(&["build", "target"]), Some("legacy-workspace"));
         assert_eq!(config.strings(&["build", "rustflags"]), vec!["legacy-home"]);
@@ -1272,7 +1892,7 @@ mod tests {
 
     #[test]
     fn user_configuration_is_read_only_when_it_is_outside_the_workspace() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             ("workspace/.cargo/config.toml", "[build]\nrustflags = [\"workspace\"]\n"),
             ("home/config.toml", "[build]\nrustflags = [\"home\"]\n"),
             ("home/config", "[build]\nrustflags = [\"legacy-home\"]\n"),
@@ -1288,25 +1908,25 @@ mod tests {
         };
 
         assert_eq!(
-            CargoConfig::load(&workspace, &outside).strings(&["build", "rustflags"]),
-            vec!["workspace", "home"]
+            CargoConfig::load(&workspace, &outside, &files.reader()).strings(&["build", "rustflags"]),
+            vec!["workspace", "legacy-home"]
         );
         assert_eq!(
-            CargoConfig::load(&workspace, &inside).strings(&["build", "rustflags"]),
+            CargoConfig::load(&workspace, &inside, &files.reader()).strings(&["build", "rustflags"]),
             vec!["workspace"]
         );
     }
 
     #[test]
     fn descendant_non_dot_cargo_home_reaches_resolution_and_record_settings_once() {
-        let (_directory, root) = tree(&[("cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"from_descendant_home\"]\n")]);
+        let (files, root) = tree(&[("cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"from_descendant_home\"]\n")]);
         let environment = Environment {
             cargo_home: Some(root.join("cargo")),
             ..Environment::default()
         };
 
-        let build = Build::resolve_in(&root, None, &[], &environment);
-        let settings = Build::settings_in(&root, &environment);
+        let build = Build::resolve_in(&root, None, &[], &environment, &files.reader());
+        let settings = Build::settings_in(&root, &environment, &files.reader());
 
         assert_eq!(build.cfgs, ["from_descendant_home"]);
         assert_eq!(
@@ -1324,8 +1944,8 @@ mod tests {
     fn a_deeply_nested_cargo_cfg_key_is_left_undecided_before_parsing() {
         let predicate = format!("{}unix{}", "all(".repeat(100), ")".repeat(100));
         let config = format!("[target.'cfg({predicate})']\nrustflags = [\"--cfg\", \"deep_guard\"]\n");
-        let (_directory, root) = tree(&[(".cargo/config.toml", &config)]);
-        let build = resolve(&root, None, &[]);
+        let (files, root) = tree(&[(".cargo/config.toml", &config)]);
+        let build = resolve(&files, &root, None, &[]);
 
         assert_eq!(build.cfgs, Vec::<String>::new());
         assert_eq!(build.undecided, ["deep_guard"]);
@@ -1333,37 +1953,38 @@ mod tests {
 
     #[test]
     fn table_keys_are_sorted_and_deduplicated() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             (".cargo/config.toml", "[target.z]\nrustflags=[]\n[target.a]\nrustflags=[]\n"),
             ("member/.cargo/config.toml", "[target.z]\nrustflags=[]\n[target.m]\nrustflags=[]\n"),
         ]);
-        let config = CargoConfig::load(&root.join("member"), &empty(&root));
+        let config = CargoConfig::load(&root.join("member"), &empty(&root), &files.reader());
 
         assert_eq!(config.keys(&["target"]), vec!["a", "m", "z"]);
-        assert!(config.keys(&["missing"]).is_empty());
+        assert_eq!(config.keys(&["missing"]).len(), 0);
     }
 
     #[test]
     fn an_absent_configuration_is_not_recorded_as_an_unreadable_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
+        let (files, root) = tree(&[]);
         let mut config = CargoConfig::default();
 
-        assert!(!config.include(&root.join("missing.toml")));
-        assert!(config.sources.is_empty());
-        assert!(config.tables.is_empty());
+        assert!(!config.include(&root.join("missing.toml"), &files.reader()));
+        assert_eq!(config.sources.len(), 0);
+        assert_eq!(config.tables.len(), 0);
     }
 
     #[test]
     fn an_unreadable_configuration_is_recorded_as_an_input() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).unwrap();
+        let root = Utf8Path::new("/users/fixture/workspace/.cargo/config.toml");
         let mut config = CargoConfig::default();
 
-        assert!(config.include(&root));
+        assert!(config.include(root, &|path| {
+            assert_eq!(path, root);
+            Err(io::ErrorKind::PermissionDenied.into())
+        }));
         assert_eq!(config.sources.len(), 1);
         assert!(config.sources[0].contains("unreadable"), "{}", config.sources[0]);
-        assert!(config.tables.is_empty());
+        assert_eq!(config.tables.len(), 0);
     }
 
     #[test]
@@ -1386,8 +2007,9 @@ mod tests {
     /// all rather than evaluated as whichever was written first.
     #[test]
     fn several_targets_are_reported_rather_than_picked_between() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
         let build = resolve(
+            &files,
             &root,
             None,
             &["--target", "wasm32-unknown-unknown", "--target", "aarch64-apple-darwin"],
@@ -1398,6 +2020,7 @@ mod tests {
 
         // The same triple twice is still one target.
         let repeated = resolve(
+            &files,
             &root,
             None,
             &["--target", "wasm32-unknown-unknown", "--target", "wasm32-unknown-unknown"],
@@ -1409,8 +2032,8 @@ mod tests {
 
     #[test]
     fn target_sources_fall_back_in_order_and_are_normalised() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = [\"z\", \"a\", \"z\"]\n")]);
-        let config = CargoConfig::load(&root, &empty(&root));
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\ntarget = [\"z\", \"a\", \"z\"]\n")]);
+        let config = CargoConfig::load(&root, &empty(&root), &files.reader());
         let environment = Environment {
             target: Some("environment".to_owned()),
             ..empty(&root)
@@ -1422,11 +2045,11 @@ mod tests {
 
     #[test]
     fn configured_rustflags_carry_their_custom_predicates() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[build]\nrustflags = [\"--cfg\", \"loom\", \"-C\", \"target-feature=+avx2\", \"-C\", \"panic=abort\", \"-C\", \"opt-level=3\"]\n",
         )]);
-        let build = resolve(&root, None, &[]);
+        let build = resolve(&files, &root, None, &[]);
 
         assert_eq!(build.cfgs, vec!["loom".to_owned()]);
 
@@ -1439,11 +2062,11 @@ mod tests {
     /// they replace `build.rustflags` rather than adding to them.
     #[test]
     fn a_target_table_supplies_the_flags_for_its_own_triple() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[build]\nrustflags = [\"--cfg\", \"everywhere\"]\n\n[target.wasm32-unknown-unknown]\nrustflags = [\"--cfg\", \"woven\"]\n",
         )]);
-        let build = resolve(&root, None, &["--target", "wasm32-unknown-unknown"]);
+        let build = resolve(&files, &root, None, &["--target", "wasm32-unknown-unknown"]);
 
         assert_eq!(build.cfgs, vec!["woven".to_owned()]);
     }
@@ -1455,7 +2078,7 @@ mod tests {
     /// resolve `#[cfg(live)]` code as absent and drop every mutant in it from the population.
     #[test]
     fn the_variable_spelling_of_a_target_table_is_read_and_beats_the_file() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[build]\nrustflags = [\"--cfg\", \"everywhere\"]\n\n[target.wasm32-unknown-unknown]\nrustflags = [\"--cfg\", \"filed\"]\n",
         )]);
@@ -1464,7 +2087,7 @@ mod tests {
             ..empty(&root)
         };
         let extra = ["--target".to_owned(), "wasm32-unknown-unknown".to_owned()];
-        let build = Build::resolve_in(&root, None, &extra, &environment);
+        let build = Build::resolve_in(&root, None, &extra, &environment, &files.reader());
 
         assert_eq!(build.cfgs, vec!["live".to_owned()]);
     }
@@ -1473,14 +2096,17 @@ mod tests {
     /// case a reader that only ever walked the `[target.…]` tables could not reach.
     #[test]
     fn a_target_variable_applies_with_no_table_to_hang_it_on() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"everywhere\"]\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"everywhere\"]\n")]);
         let environment = Environment {
             target_rustflags: core::iter::once(("WASM32_UNKNOWN_UNKNOWN".to_owned(), "--cfg live".to_owned())).collect(),
             ..empty(&root)
         };
         let extra = ["--target".to_owned(), "wasm32-unknown-unknown".to_owned()];
 
-        assert_eq!(Build::resolve_in(&root, None, &extra, &environment).cfgs, vec!["live".to_owned()]);
+        assert_eq!(
+            Build::resolve_in(&root, None, &extra, &environment, &files.reader()).cfgs,
+            vec!["live".to_owned()]
+        );
 
         // A variable naming some other triple is not in force and decides nothing.
         let elsewhere = Environment {
@@ -1489,7 +2115,7 @@ mod tests {
         };
 
         assert_eq!(
-            Build::resolve_in(&root, None, &extra, &elsewhere).cfgs,
+            Build::resolve_in(&root, None, &extra, &elsewhere, &files.reader()).cfgs,
             vec!["everywhere".to_owned()]
         );
     }
@@ -1527,11 +2153,11 @@ mod tests {
     /// gate stays in the population instead of being deleted on a guess.
     #[test]
     fn a_predicate_gated_table_leaves_its_names_unanswerable() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[build]\nrustflags = [\"--cfg\", \"everywhere\"]\n\n[target.'cfg(target_os = \"redox\")']\nrustflags = [\"--cfg\", \"sometimes\"]\n",
         )]);
-        let build = resolve(&root, None, &[]);
+        let build = resolve(&files, &root, None, &[]);
 
         assert_eq!(build.cfgs, vec!["everywhere".to_owned()]);
         assert_eq!(build.undecided, vec!["sometimes".to_owned()]);
@@ -1539,11 +2165,11 @@ mod tests {
 
     #[test]
     fn a_valued_predicate_in_a_gated_table_leaves_its_bare_name_unanswerable() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[target.'cfg(target_os = \"redox\")']\nrustflags = [\"--cfg\", \"flavor=\\\"strawberry\\\"\"]\n",
         )]);
-        let build = resolve(&root, None, &[]);
+        let build = resolve(&files, &root, None, &[]);
 
         assert_eq!(build.undecided, vec!["flavor".to_owned()]);
     }
@@ -1554,13 +2180,13 @@ mod tests {
     /// probe, so the predicates they decide are answered from the compiler's own defaults instead.
     #[test]
     fn a_matching_predicate_table_is_joined_with_the_triples_own() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[target.wasm32-unknown-unknown]\nrustflags = [\"--cfg\", \"triple\"]\n\n\
              [target.'cfg(target_family = \"wasm\")']\nrustflags = [\"--cfg\", \"family\"]\n\n\
              [target.'cfg(target_os = \"linux\")']\nrustflags = [\"--cfg\", \"elsewhere\"]\n",
         )]);
-        let build = resolve(&root, None, &["--target", "wasm32-unknown-unknown"]);
+        let build = resolve(&files, &root, None, &["--target", "wasm32-unknown-unknown"]);
 
         assert!(build.cfgs.contains(&"triple".to_owned()), "{:?}", build.cfgs);
         assert!(build.cfgs.contains(&"family".to_owned()), "{:?}", build.cfgs);
@@ -1580,11 +2206,11 @@ mod tests {
     /// about a different compilation — so the name is unanswerable instead.
     #[test]
     fn a_table_this_build_does_not_read_leaves_its_codegen_predicates_unanswerable() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[target.wasm32-unknown-unknown]\nrustflags = [\"-C\", \"debug-assertions=off\", \"-C\", \"panic=abort\", \"-C\", \"target-feature=+simd128\"]\n",
         )]);
-        let build = resolve(&root, None, &[]);
+        let build = resolve(&files, &root, None, &[]);
 
         assert_eq!(
             build.undecided,
@@ -1598,7 +2224,7 @@ mod tests {
     /// predicates the other contradicts.
     #[test]
     fn the_build_rustflags_variable_ranks_below_the_target_tables() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[target.wasm32-unknown-unknown]\nrustflags = [\"--cfg\", \"tabled\"]\n",
         )]);
@@ -1607,7 +2233,7 @@ mod tests {
             build_rustflags: Some("--cfg from_the_variable".to_owned()),
             ..empty(&root)
         };
-        let build = Build::resolve_in(&root, None, &[], &environment);
+        let build = Build::resolve_in(&root, None, &[], &environment, &files.reader());
 
         assert_eq!(build.cfgs, vec!["tabled".to_owned()]);
     }
@@ -1616,12 +2242,12 @@ mod tests {
     /// an environment variable is the more specific statement of the same setting.
     #[test]
     fn the_build_rustflags_variable_outranks_the_configured_build_rustflags() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
         let environment = Environment {
             build_rustflags: Some("--cfg from_the_variable".to_owned()),
             ..empty(&root)
         };
-        let build = Build::resolve_in(&root, None, &[], &environment);
+        let build = Build::resolve_in(&root, None, &[], &environment, &files.reader());
 
         assert_eq!(build.cfgs, vec!["from_the_variable".to_owned()]);
 
@@ -1635,6 +2261,7 @@ mod tests {
                 build_rustflags: Some("--cfg from_the_variable".to_owned()),
                 ..empty(&root)
             },
+            &files.reader(),
         );
 
         assert_eq!(outranked.cfgs, vec!["plain".to_owned()]);
@@ -1642,12 +2269,12 @@ mod tests {
 
     #[test]
     fn the_environment_outranks_the_configuration_files() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
         let environment = Environment {
             rustflags: Some("--cfg loom -C debug-assertions=off".to_owned()),
             ..empty(&root)
         };
-        let build = Build::resolve_in(&root, None, &[], &environment);
+        let build = Build::resolve_in(&root, None, &[], &environment, &files.reader());
 
         assert_eq!(build.cfgs, vec!["loom".to_owned()]);
         assert_eq!(build.debug_assertions, Some(false), "the flags say so outright");
@@ -1655,24 +2282,27 @@ mod tests {
 
     #[test]
     fn cargo_build_rustflags_are_used_when_the_other_variables_are_absent() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"configured\"]\n")]);
         let environment = Environment {
             build_rustflags: Some("--cfg environment".to_owned()),
             ..empty(&root)
         };
 
-        assert_eq!(Build::resolve_in(&root, None, &[], &environment).cfgs, vec!["environment"]);
+        assert_eq!(
+            Build::resolve_in(&root, None, &[], &environment, &files.reader()).cfgs,
+            vec!["environment"]
+        );
     }
 
     #[test]
     fn target_table_uncertainty_is_sorted_deduplicated_and_excludes_the_chosen_flags() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             ".cargo/config.toml",
             "[target.chosen]\nrustflags=[\"--cfg\", \"same\"]\n\
              [target.z]\nrustflags=[\"--cfg\", \"maybe\", \"--cfg\", \"maybe\"]\n\
              [target.a]\nrustflags=[\"--cfg\", \"alpha\"]\n",
         )]);
-        let build = resolve(&root, None, &["--target", "chosen"]);
+        let build = resolve(&files, &root, None, &["--target", "chosen"]);
 
         assert_eq!(build.cfgs, vec!["same"]);
         assert_eq!(build.undecided, vec!["alpha", "maybe"]);
@@ -1682,13 +2312,13 @@ mod tests {
     /// space-separated one; splitting it on spaces would tear one flag into two.
     #[test]
     fn encoded_flags_are_split_on_the_unit_separator() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
         let environment = Environment {
             encoded_rustflags: Some("--cfg\u{1f}flavor=\"two words\"\u{1f}".to_owned()),
             rustflags: Some("--cfg ignored".to_owned()),
             ..empty(&root)
         };
-        let build = Build::resolve_in(&root, None, &[], &environment);
+        let build = Build::resolve_in(&root, None, &[], &environment, &files.reader());
 
         assert_eq!(build.cfgs, vec!["flavor=\"two words\"".to_owned()]);
     }
@@ -1751,9 +2381,14 @@ mod tests {
 
     #[test]
     fn release_shorthand_must_match_exactly() {
-        assert_eq!(named_profile(&["-r".to_owned()]).as_deref(), Some("release"));
-        assert_eq!(named_profile(&["--release".to_owned()]).as_deref(), Some("release"));
+        assert_eq!(named_profile(&["-r".to_owned()]), Some("release"));
+        assert_eq!(named_profile(&["--release".to_owned()]), Some("release"));
         assert_eq!(named_profile(&["-really-not-release".to_owned()]), None);
+        assert_eq!(
+            named_profile(&["--profile=dev", "--profile", "custom"].map(ToOwned::to_owned)),
+            Some("custom")
+        );
+        assert_eq!(named_profile(&["--profile".to_owned()]), None);
     }
 
     #[test]
@@ -1766,113 +2401,152 @@ mod tests {
     }
 
     #[test]
-    fn host_lookup_is_skipped_without_target_tables_and_answers_with_them() {
+    fn oct25_host_lookup_owns_cache_and_preserves_outer_asked_about_policy() {
         let with_target = CargoConfig {
-            tables: vec![toml::from_str("[target.host]\nrustflags=[]\n").expect("the fixture parses")],
-            sources: Vec::new(),
+            tables: vec![(
+                toml::from_str("[target.host]\nrustflags=[]\n").expect("the fixture parses"),
+                "synthetic/.cargo/config.toml".into(),
+            )],
+            ..CargoConfig::default()
         };
-        let host = host_triple(&with_target, false).expect("the compiler that built the tests reports its host");
+        for (config, asked) in [(&with_target, false), (&CargoConfig::default(), true)] {
+            let cache = std::sync::OnceLock::new();
+            assert_eq!(
+                host_triple(config, asked, &cache, || Some("host: owned-triple\n".into())),
+                Some("owned-triple")
+            );
+            assert_eq!(
+                host_triple(config, asked, &cache, || panic!("a populated cache must not query again")),
+                Some("owned-triple")
+            );
+        }
+        let cache = std::sync::OnceLock::new();
+        assert_eq!(
+            host_triple(&CargoConfig::default(), false, &cache, || panic!("no target was requested")),
+            None
+        );
+        assert!(
+            cache.get().is_none(),
+            "skipping an unrequested query must not poison the owned cache"
+        );
+    }
 
-        assert!(!host.is_empty());
-        assert_ne!(host, "xyzzy");
-        assert_eq!(host_triple(&CargoConfig::default(), false), None);
+    #[test]
+    fn oct25_native_host_output_preserves_runner_failure_as_none() {
+        assert_eq!(read_host_output_using(|| Err(std::io::ErrorKind::PermissionDenied.into())), None);
+    }
+
+    #[test]
+    fn oct26_host_output_preserves_successful_stdout_before_host_parsing() {
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(0),
+            stdout: b"host: scripted-target\ninvalid: \xff\n".to_vec(),
+            stderr: b"not the host output".to_vec(),
+        };
+        assert_eq!(
+            read_host_output_using(|| Ok(output)),
+            Some("host: scripted-target\ninvalid: \u{fffd}\n".to_owned())
+        );
     }
 
     /// A run that names no profile builds with `cargo test`, whose profile inherits `dev`.
     #[test]
     fn the_default_profile_has_debug_assertions_on() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
-        assert_eq!(resolve(&root, None, &[]).debug_assertions, Some(true));
+        assert_eq!(resolve(&files, &root, None, &[]).debug_assertions, Some(true));
     }
 
     #[test]
     fn the_release_profile_has_them_off() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
-        assert_eq!(resolve(&root, Some("release"), &[]).debug_assertions, Some(false));
-        assert_eq!(resolve(&root, None, &["--release"]).debug_assertions, Some(false));
-        assert_eq!(resolve(&root, None, &["--profile", "bench"]).debug_assertions, Some(false));
+        assert_eq!(resolve(&files, &root, Some("release"), &[]).debug_assertions, Some(false));
+        assert_eq!(resolve(&files, &root, None, &["--release"]).debug_assertions, Some(false));
+        assert_eq!(resolve(&files, &root, None, &["--profile", "bench"]).debug_assertions, Some(false));
     }
 
     /// A passthrough `--profile` is the run's own last word, above whatever was configured.
     #[test]
     fn a_passthrough_profile_outranks_the_configured_one() {
-        let (_directory, root) = tree(&[]);
+        let (files, root) = tree(&[]);
 
-        assert_eq!(resolve(&root, Some("dev"), &["--profile=release"]).debug_assertions, Some(false));
+        assert_eq!(
+            resolve(&files, &root, Some("dev"), &["--profile=release"]).debug_assertions,
+            Some(false)
+        );
     }
 
     #[test]
     fn a_custom_profile_follows_what_it_inherits() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             "Cargo.toml",
             "[workspace]\n\n[profile.mutants]\ninherits = \"release\"\n\n[profile.loud]\ninherits = \"dev\"\n",
         )]);
 
-        assert_eq!(resolve(&root, Some("mutants"), &[]).debug_assertions, Some(false));
-        assert_eq!(resolve(&root, Some("loud"), &[]).debug_assertions, Some(true));
+        assert_eq!(resolve(&files, &root, Some("mutants"), &[]).debug_assertions, Some(false));
+        assert_eq!(resolve(&files, &root, Some("loud"), &[]).debug_assertions, Some(true));
     }
 
     #[test]
     fn a_profile_that_switches_them_on_is_believed_over_what_it_inherits() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             "Cargo.toml",
             "[workspace]\n\n[profile.mutants]\ninherits = \"release\"\ndebug-assertions = true\n",
         )]);
 
-        assert_eq!(resolve(&root, Some("mutants"), &[]).debug_assertions, Some(true));
+        assert_eq!(resolve(&files, &root, Some("mutants"), &[]).debug_assertions, Some(true));
     }
 
     #[test]
     fn the_underscore_spelling_of_debug_assertions_is_accepted() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             "Cargo.toml",
             "[workspace]\n\n[profile.mutants]\ninherits = \"release\"\ndebug_assertions = true\n",
         )]);
 
-        assert_eq!(resolve(&root, Some("mutants"), &[]).debug_assertions, Some(true));
+        assert_eq!(resolve(&files, &root, Some("mutants"), &[]).debug_assertions, Some(true));
     }
 
     /// The cargo configuration can override the manifest's profile tables, so it is asked first.
     #[test]
     fn a_configured_profile_overrides_the_manifest() {
-        let (_directory, root) = tree(&[
+        let (files, root) = tree(&[
             ("Cargo.toml", "[workspace]\n\n[profile.release]\ndebug-assertions = true\n"),
             (".cargo/config.toml", "[profile.release]\ndebug-assertions = false\n"),
         ]);
 
-        assert_eq!(resolve(&root, Some("release"), &[]).debug_assertions, Some(false));
+        assert_eq!(resolve(&files, &root, Some("release"), &[]).debug_assertions, Some(false));
     }
 
     /// A profile nothing describes is unanswerable rather than assumed, because assuming either
     /// answer deletes one half of every `#[cfg(debug_assertions)]` from the population.
     #[test]
     fn a_profile_that_cannot_be_followed_is_left_unanswered() {
-        let (_directory, root) = tree(&[("Cargo.toml", "[workspace]\n")]);
+        let (files, root) = tree(&[("Cargo.toml", "[workspace]\n")]);
 
-        assert_eq!(resolve(&root, Some("nowhere"), &[]).debug_assertions, None);
+        assert_eq!(resolve(&files, &root, Some("nowhere"), &[]).debug_assertions, None);
     }
 
     #[test]
     fn a_missing_parent_is_not_replaced_with_the_empty_profile() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             "Cargo.toml",
             "[workspace]\n\n[profile.custom]\n\n[profile.\"\"]\ndebug-assertions = true\n",
         )]);
 
-        assert_eq!(resolve(&root, Some("custom"), &[]).debug_assertions, None);
+        assert_eq!(resolve(&files, &root, Some("custom"), &[]).debug_assertions, None);
     }
 
     /// A profile that inherits from itself is malformed, and must not spin.
     #[test]
     fn a_cyclic_profile_chain_terminates() {
-        let (_directory, root) = tree(&[(
+        let (files, root) = tree(&[(
             "Cargo.toml",
             "[workspace]\n\n[profile.a]\ninherits = \"b\"\n\n[profile.b]\ninherits = \"a\"\n",
         )]);
 
-        assert_eq!(resolve(&root, Some("a"), &[]).debug_assertions, None);
+        assert_eq!(resolve(&files, &root, Some("a"), &[]).debug_assertions, None);
     }
 
     fn profile_chain(length: usize, switched_at: usize) -> String {
@@ -1894,9 +2568,9 @@ mod tests {
     fn profile_chain_iteration_starts_at_zero_and_ends_before_the_limit() {
         for (switched_at, expected) in [(0, Some(true)), (PROFILE_DEPTH - 1, Some(true)), (PROFILE_DEPTH, None)] {
             let manifest = profile_chain(PROFILE_DEPTH, switched_at);
-            let (_directory, root) = tree(&[("Cargo.toml", &manifest)]);
+            let (files, root) = tree(&[("Cargo.toml", &manifest)]);
 
-            assert_eq!(resolve(&root, Some("p0"), &[]).debug_assertions, expected);
+            assert_eq!(resolve(&files, &root, Some("p0"), &[]).debug_assertions, expected);
         }
     }
 
@@ -1904,9 +2578,18 @@ mod tests {
     /// same direction every other uncertainty here resolves in.
     #[test]
     fn an_unparsable_configuration_file_is_ignored() {
-        let (_directory, root) = tree(&[(".cargo/config.toml", "[build\ntarget =\n")]);
+        let (files, root) = tree(&[(".cargo/config.toml", "[build\ntarget =\n")]);
 
-        assert_eq!(resolve(&root, None, &[]).target, None);
+        assert_eq!(resolve(&files, &root, None, &[]).target, None);
+    }
+
+    #[test]
+    fn a_non_utf8_manifest_leaves_the_default_profile_assertions_unchanged() {
+        let (mut files, root) = tree(&[]);
+        let _previous = files.0.insert(root.join("Cargo.toml"), vec![0xff]);
+
+        assert_eq!(resolve(&files, &root, None, &[]).debug_assertions, Some(true));
+        assert_eq!(resolve(&files, &root, Some("release"), &[]).debug_assertions, Some(false));
     }
 
     #[test]

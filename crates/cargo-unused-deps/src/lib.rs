@@ -11,8 +11,8 @@
 //! a gap:
 //!
 //! - **Catalog.** Which `[workspace.dependencies]` entries does no member
-//!   inherit? Inheritance is written in the manifest, so this needs no compiler
-//!   and cannot produce a false positive.
+//!   inherit? Entries whose explicit `path` points to a workspace member may
+//!   stay in the catalog without a consumer or an allow-list entry.
 //! - **Unused.** Which declared dependencies did no compiled unit load?
 //! - **Misplaced.** Which `[dependencies]` entries only development units load,
 //!   and therefore belong in `[dev-dependencies]`?
@@ -45,13 +45,28 @@
 //! cargo +nightly unused-deps --package my-crate --package other-crate
 //! ```
 //!
+//! Or read the same exact specs from UTF-8 files, one per line:
+//!
+//! ```bash
+//! cargo +nightly unused-deps --package-file required.packages
+//! ```
+//!
+//! `--package-file` is repeatable and combines with `--package`, but neither can
+//! be used with `--workspace`. LF and CRLF line endings and one leading UTF-8 BOM
+//! are accepted. Empty lines are ignored; whitespace, comments, glob patterns,
+//! and command-line tokens are not supported. Nonempty whitespace-only files,
+//! missing or unreadable files, invalid UTF-8, and malformed specs fail explicitly.
+//! Paths are relative to the current directory, not `--manifest-path`.
+//! Empty files add no selectors, leaving the
+//! workspace-global catalog check (and `--fix`) active without compiling packages.
+//!
 //! Run only the workspace-global catalog check by omitting package selection:
 //!
 //! ```bash
 //! cargo unused-deps
 //! ```
 //!
-//! Remove the catalog entries nobody inherits:
+//! Remove unused catalog entries, preserving workspace-member paths:
 //!
 //! ```bash
 //! cargo +nightly unused-deps --fix
@@ -64,8 +79,8 @@
 //!
 //! Package selection scopes the compiled evidence only. The catalog check always
 //! reads every member, because "no member inherits this entry" is only true if
-//! every member was consulted. With no `--package` or `--workspace`, no package
-//! is compiled and only that catalog check runs.
+//! every member was consulted. With no package specs or `--workspace`, no
+//! package is compiled and only that catalog check runs.
 //!
 //! # Configuration
 //!
@@ -90,9 +105,9 @@
 //! `--fix` covers the catalog only. It replaces the manifest atomically -- a
 //! temporary file in the same directory, renamed over the original, carrying the
 //! permissions of the manifest it replaces and following a symlinked manifest to
-//! its target. Before replacement it rechecks workspace membership and every
-//! manifest input; a change detected there aborts the write. This narrows but
-//! cannot close the final comparison-to-rename race.
+//! its target. Before replacement it rechecks workspace membership, the paths
+//! it plans to remove, and every manifest input. A conflict aborts the write.
+//! This narrows but cannot close the final comparison-to-rename race.
 //!
 //! Comments on a removed entry are carried to the next surviving entry, which
 //! keeps a group header attached to the group it introduces. A note about one
@@ -175,8 +190,7 @@ struct Cli {
 /// options from that level rather than from the top-level parser.
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Find unused dependencies: uninherited catalog entries, dead declarations
-    /// and misplaced ones
+    /// Find unused catalog entries and unused or misplaced package dependencies
     #[command(version, display_name = "cargo-unused-deps")]
     UnusedDeps {
         /// Path to the workspace root Cargo.toml
@@ -187,8 +201,12 @@ enum Commands {
         #[arg(short = 'p', long = "package", value_name = "SPEC")]
         packages: Vec<String>,
 
+        /// Read exact package specs from a UTF-8 file, one per line. Repeatable
+        #[arg(long = "package-file", value_name = "PATH")]
+        package_files: Vec<PathBuf>,
+
         /// Gather compile evidence for every workspace member
-        #[arg(long, conflicts_with = "packages")]
+        #[arg(long, conflicts_with_all = ["packages", "package_files"])]
         workspace: bool,
 
         /// Exclude a member from a --workspace run. Repeatable
@@ -199,7 +217,7 @@ enum Commands {
         #[arg(long = "check", value_name = "NAME", value_enum)]
         checks: Vec<Check>,
 
-        /// Remove the unused entries instead of only reporting them
+        /// Remove unused catalog entries, preserving paths to workspace members
         #[arg(long)]
         fix: bool,
 
@@ -241,16 +259,34 @@ impl Check {
 // to the parent coverage run.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn dispatch(args: &[OsString]) -> std::result::Result<ExitCode, AppError> {
-    if std::env::var_os(evidence::WRAPPER_VAR).is_some() {
-        return evidence::wrapper(&args[1..]);
+    dispatch_with(
+        args,
+        |key| std::env::var_os(key),
+        evidence::wrapper,
+        doctests::rustdoc_wrapper,
+        doctests::shim,
+        || run(Cli::parse()),
+    )
+}
+
+fn dispatch_with(
+    args: &[OsString],
+    environment: impl Fn(&str) -> Option<OsString>,
+    wrapper: impl FnOnce(&[OsString]) -> Result<ExitCode>,
+    rustdoc: impl FnOnce(&[OsString]) -> Result<ExitCode>,
+    shim: impl FnOnce(&[OsString], &Path) -> Result<ExitCode>,
+    run: impl FnOnce() -> Result<ExitCode>,
+) -> Result<ExitCode> {
+    if environment(evidence::WRAPPER_VAR).is_some() {
+        return wrapper(&args[1..]);
     }
-    if std::env::var_os(doctests::RUSTDOC_WRAPPER_VAR).is_some() {
-        return doctests::rustdoc_wrapper(&args[1..]);
+    if environment(doctests::RUSTDOC_WRAPPER_VAR).is_some() {
+        return rustdoc(&args[1..]);
     }
-    if let Some(capture) = std::env::var_os(doctests::CAPTURE_VAR) {
+    if let Some(capture) = environment(doctests::CAPTURE_VAR) {
         let subcommand = args.get(1).map(OsString::as_os_str);
         if subcommand != Some(SUBCOMMAND.as_ref()) {
-            return doctests::shim(&args[1..], Path::new(&capture));
+            return shim(&args[1..], Path::new(&capture));
         }
     }
 
@@ -260,10 +296,10 @@ pub fn dispatch(args: &[OsString]) -> std::result::Result<ExitCode, AppError> {
 /// The cargo subcommand this binary answers to.
 const SUBCOMMAND: &str = "unused-deps";
 
-/// Parse the Cargo subcommand arguments and execute the requested checks.
+/// Execute the requested Cargo subcommand checks.
 ///
-/// Returns [`ExitCode::SUCCESS`] when every catalog entry is inherited or
-/// allowed and the selected package checks find no unused or misplaced
+/// Returns [`ExitCode::SUCCESS`] when every catalog entry is inherited, points to
+/// a workspace member, or is allowed and the selected checks find no unused or misplaced
 /// declarations. Under `--fix`, successfully removing uninherited catalog
 /// entries satisfies the catalog half. Returns [`ExitCode::FAILURE`] for any
 /// remaining finding. Returning an exit code (rather than calling
@@ -276,18 +312,37 @@ const SUBCOMMAND: &str = "unused-deps";
 /// Returns an error if a manifest cannot be read or parsed, workspace members
 /// cannot be enumerated, compiler or doctest evidence collection fails, package
 /// selectors are invalid, or a fixed manifest cannot be written back.
-fn run() -> Result<ExitCode> {
-    let cli = Cli::parse();
+fn run(cli: Cli) -> Result<ExitCode> {
+    run_with(
+        cli,
+        |path| fs::read(path),
+        workspace_manifest_of,
+        workspace_of,
+        catalog_check,
+        source_checks,
+    )
+}
+
+fn run_with(
+    cli: Cli,
+    read_package_file: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    resolve_manifest: impl FnOnce(&Path) -> Result<PathBuf>,
+    load_workspace: impl FnOnce(&Path) -> Result<Workspace>,
+    check_catalog: impl FnOnce(&Path, bool, bool) -> Result<ExitCode>,
+    check_sources: impl FnOnce(&Path, &[OsString], &Workspace, &BTreeSet<PathBuf>, &[Check]) -> Result<bool>,
+) -> Result<ExitCode> {
     let Commands::UnusedDeps {
         manifest_path,
         packages,
+        package_files,
         workspace,
         exclude,
         checks,
         fix,
         require_workspace,
     } = cli.command;
-    let manifest_path = workspace_manifest_of(&manifest_path)?;
+    let packages = package_specs(packages, &package_files, read_package_file)?;
+    let manifest_path = resolve_manifest(&manifest_path)?;
 
     let package_context = if package_checks_selected(&packages, workspace) {
         let selection = PackageSelection {
@@ -295,63 +350,128 @@ fn run() -> Result<ExitCode> {
             workspace,
             exclude,
         };
-        let workspace = workspace_of(&manifest_path)?;
+        let workspace = load_workspace(&manifest_path)?;
         let selected = selection.resolve(&workspace.packages)?;
-        Some((selection.flags(), workspace, selected))
+        let flags = selection.flags(&workspace.packages, &selected);
+        Some((flags, workspace, selected))
     } else {
         None
     };
 
     // The catalog question is workspace-global and always runs. Package
     // selection applies only to checks backed by compile evidence.
-    let mut failed = catalog_check(&manifest_path, fix, require_workspace)? != ExitCode::SUCCESS;
+    let mut failed = check_catalog(&manifest_path, fix, require_workspace)? != ExitCode::SUCCESS;
 
     if let Some((selection_flags, workspace, selected)) = package_context {
-        failed |= source_checks(&manifest_path, &selection_flags, &workspace, &selected, &checks)?;
+        failed |= check_sources(&manifest_path, &selection_flags, &workspace, &selected, &checks)?;
     }
 
     Ok(if failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
 }
 
 /// Whether the caller requested compiler-backed package checks.
-///
-/// Mutating this predicate in either direction makes a selector-free catalog
-/// run compile the entire workspace, which is an unbounded timeout rather than
-/// a useful mutation-test result. CLI integration tests cover both outcomes.
-#[mutants::skip]
 fn package_checks_selected(packages: &[String], workspace: bool) -> bool {
     !packages.is_empty() || workspace
 }
 
+fn package_specs(
+    mut packages: Vec<String>,
+    package_files: &[PathBuf],
+    mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+) -> Result<Vec<String>> {
+    for path in package_files {
+        let bytes = read(path).into_app_err(format!(
+            "failed to read package file {}; supply a readable UTF-8 file with one package spec per line",
+            path.display()
+        ))?;
+        let contents = String::from_utf8(bytes).into_app_err(format!(
+            "package file {} is not valid UTF-8; save it as UTF-8 with one package spec per line",
+            path.display()
+        ))?;
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        let initial_count = packages.len();
+        for (index, line) in contents.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let (name, version) = line.split_once('@').map_or((line, None), |(name, version)| (name, Some(version)));
+            if name.is_empty()
+                || name.starts_with('-')
+                || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                || line.chars().any(char::is_whitespace)
+                || version.is_some_and(|version| version.is_empty() || version.contains('@'))
+            {
+                ohno::bail!(
+                    "invalid package spec in {} at line {}: {line:?}; expected an exact package name or name@version, without whitespace, comments, glob patterns, or command-line tokens",
+                    path.display(),
+                    index + 1
+                );
+            }
+            packages.push(line.to_owned());
+        }
+        if !contents.is_empty() && packages.len() == initial_count {
+            ohno::bail!(
+                "package file {} contains whitespace but no package specs; use an empty file for catalog-only checks or supply one exact package spec per line",
+                path.display()
+            );
+        }
+    }
+    Ok(packages)
+}
+
 /// Resolve any member manifest to the root manifest Cargo associates with it.
 fn workspace_manifest_of(manifest_path: &Path) -> Result<PathBuf> {
-    let manifest = detect::read_manifest(manifest_path)?;
+    workspace_manifest_with(manifest_path, members_of)
+}
+
+fn workspace_manifest_with(manifest_path: &Path, members: impl FnMut(&Path) -> Result<Vec<PathBuf>>) -> Result<PathBuf> {
+    workspace_manifest_resolved_with(manifest_path, members, Path::canonicalize, detect::read_manifest, Path::is_file)
+}
+
+fn workspace_manifest_resolved_with(
+    manifest_path: &Path,
+    mut members: impl FnMut(&Path) -> Result<Vec<PathBuf>>,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    mut read_manifest: impl FnMut(&Path) -> Result<toml_edit::DocumentMut>,
+    mut is_file: impl FnMut(&Path) -> bool,
+) -> Result<PathBuf> {
+    let manifest = read_manifest(manifest_path)?;
+    let supplied = canonical_manifest(manifest_path, canonicalize(manifest_path))?;
     if matches!(detect::catalog(&manifest)?, Catalog::Workspace(_)) {
-        return Ok(manifest_path.to_path_buf());
+        // Use the same root for Cargo membership, relative catalog paths and
+        // edits. If the backing file isn't named Cargo.toml, only the link
+        // names a manifest Cargo can open.
+        return Ok(if supplied.ends_with("Cargo.toml") {
+            supplied
+        } else {
+            manifest_path.to_path_buf()
+        });
     }
 
-    let supplied = manifest_path
-        .canonicalize()
-        .into_app_err(format!("failed to resolve {}", manifest_path.display()))?;
     let package_dir = supplied
         .parent()
         .expect("a canonical manifest file path always has a parent directory");
 
     for ancestor in package_dir.ancestors().skip(1) {
         let candidate = ancestor.join("Cargo.toml");
-        if !candidate.is_file() {
+        if !is_file(&candidate) {
             continue;
         }
-        let document = detect::read_manifest(&candidate)?;
+        let document = read_manifest(&candidate)?;
         if !matches!(detect::catalog(&document)?, Catalog::Workspace(_)) {
             continue;
         }
-        if members_of(&candidate)?.iter().any(|member| member == &supplied) {
+        if members(&candidate)?.iter().any(|member| member == &supplied) {
             return Ok(candidate);
         }
     }
 
     Ok(manifest_path.to_path_buf())
+}
+
+fn canonical_manifest(manifest_path: &Path, canonical: std::io::Result<PathBuf>) -> Result<PathBuf> {
+    let canonical = canonical.into_app_err(format!("failed to resolve {}", manifest_path.display()))?;
+    Ok(canonical)
 }
 
 /// Cargo-style package selection for compiler-backed checks.
@@ -366,14 +486,17 @@ struct PackageSelection {
 
 impl PackageSelection {
     /// Flags forwarded to Cargo after the same selectors are resolved locally.
-    fn flags(&self) -> Vec<OsString> {
+    fn flags(&self, packages: &[verdict::Package], selected: &BTreeSet<PathBuf>) -> Vec<OsString> {
         let mut flags = Vec::new();
-        for package in &self.packages {
-            flags.push(OsString::from("--package"));
-            flags.push(OsString::from(package));
-        }
         if self.workspace {
             flags.push(OsString::from("--workspace"));
+        } else {
+            for package in packages {
+                if selected.contains(&package.manifest_path) {
+                    flags.push(OsString::from("--package"));
+                    flags.push(OsString::from(package.cargo_spec()));
+                }
+            }
         }
         for excluded in &self.exclude {
             flags.push(OsString::from("--exclude"));
@@ -402,20 +525,26 @@ impl PackageSelection {
 fn resolve_selectors(packages: &[verdict::Package], selectors: &[String], allow_missing: bool) -> Result<BTreeSet<PathBuf>> {
     let mut resolved = BTreeSet::new();
     for selector in selectors {
-        let matches: Vec<&verdict::Package> = packages
-            .iter()
-            .filter(|package| selector == &package.name || selector == &format!("{}@{}", package.name, package.version))
-            .collect();
-        match matches.as_slice() {
-            [] if allow_missing => {}
-            [] => ohno::bail!("package selector `{selector}` did not match any workspace member"),
-            [package] => {
-                resolved.insert(package.manifest_path.clone());
-            }
-            _ => ohno::bail!("package selector `{selector}` matched more than one workspace member; qualify it with @version"),
+        if let Some(package) = resolve_selector(packages, selector, allow_missing)? {
+            resolved.insert(package.manifest_path.clone());
         }
     }
     Ok(resolved)
+}
+
+/// Resolve one exact package name or `name@version` selector.
+fn resolve_selector<'a>(packages: &'a [verdict::Package], selector: &str, allow_missing: bool) -> Result<Option<&'a verdict::Package>> {
+    let matches: Vec<&verdict::Package> = packages
+        .iter()
+        .filter(|package| selector == package.name || selector == format!("{}@{}", package.name, package.version))
+        .collect();
+
+    match matches.as_slice() {
+        [] if allow_missing => Ok(None),
+        [] => ohno::bail!("package selector `{selector}` did not match any workspace member"),
+        [package] => Ok(Some(*package)),
+        _ => ohno::bail!("package selector `{selector}` matched more than one workspace member; qualify it with @version"),
+    }
 }
 
 /// The checks that read compile evidence: unused declarations and misplaced ones.
@@ -428,12 +557,32 @@ fn source_checks(
     selected: &BTreeSet<PathBuf>,
     checks: &[Check],
 ) -> Result<bool> {
+    source_checks_with(
+        manifest_path,
+        selection_flags,
+        workspace,
+        selected,
+        checks,
+        evidence::gather,
+        doctest_evidence,
+    )
+}
+
+fn source_checks_with(
+    manifest_path: &Path,
+    selection_flags: &[OsString],
+    workspace: &Workspace,
+    selected: &BTreeSet<PathBuf>,
+    checks: &[Check],
+    mut gather: impl FnMut(&Path, &[OsString], &Path, bool) -> Result<evidence::Evidence>,
+    gather_doctests: impl FnOnce(&Path, &Workspace, &[verdict::Finding]) -> Result<doctests::DoctestEvidence>,
+) -> Result<bool> {
     let plain_target_dir = workspace.evidence_target_dir.path().join("plain");
     let all_target_dir = workspace.evidence_target_dir.path().join("all-targets");
-    // Two passes: default targets first, where a report can only have come from
-    // a target's single plain unit, then everything.
-    let plain = evidence::gather(manifest_path, selection_flags, &plain_target_dir, false)?;
-    let all = evidence::gather(manifest_path, selection_flags, &all_target_dir, true)?;
+    // Keep production evidence from default targets separate from the pass
+    // that also compiles development units.
+    let plain = gather(manifest_path, selection_flags, &plain_target_dir, false)?;
+    let all = gather(manifest_path, selection_flags, &all_target_dir, true)?;
 
     // Doctest evidence can only ever spare a dependency, never accuse one, so
     // it is gathered lazily: judge first without it, then compile the doctests
@@ -456,7 +605,7 @@ fn source_checks(
             && finding.section != Section::Build
             && (Check::Unused.wanted(checks) || finding.section == Section::Normal)
     });
-    let doctests = doctest_evidence(manifest_path, workspace, &candidates)?;
+    let doctests = gather_doctests(manifest_path, workspace, &candidates)?;
 
     let findings = verdict::judge(&workspace.packages, selected, &plain, &all, &doctests, &workspace.allowed);
 
@@ -487,22 +636,39 @@ fn source_checks(
 /// Nothing else needs them: a doctest can only reveal that a dependency *is*
 /// used, so a package with no findings has nothing a doctest could change.
 fn doctest_evidence(manifest_path: &Path, workspace: &Workspace, candidates: &[verdict::Finding]) -> Result<doctests::DoctestEvidence> {
+    doctest_evidence_with(
+        manifest_path,
+        workspace,
+        candidates,
+        std::env::current_exe,
+        doctests::gather_package,
+    )
+}
+
+fn doctest_evidence_with(
+    manifest_path: &Path,
+    workspace: &Workspace,
+    candidates: &[verdict::Finding],
+    executable: impl FnOnce() -> std::io::Result<PathBuf>,
+    mut gather: impl FnMut(&Path, &str, &str, &Path, &Path) -> Result<doctests::PackageDoctests>,
+) -> Result<doctests::DoctestEvidence> {
     let mut evidence = doctests::DoctestEvidence::default();
     if candidates.is_empty() {
         return Ok(evidence);
     }
 
-    let shim = std::env::current_exe().into_app_err("failed to locate this executable to use as the doctest shim")?;
+    let shim = executable().into_app_err("failed to locate this executable to use as the doctest shim")?;
     let accused: BTreeSet<&Path> = candidates.iter().map(|finding| finding.manifest_path.as_path()).collect();
 
     for package in &workspace.packages {
         // Only a library target can have doctests; asking cargo for the
         // doctests of a bin-only package is an error, not an empty answer.
         if package.has_doctests && accused.contains(package.manifest_path.as_path()) {
-            let selector = format!("{}@{}", package.name, package.version);
-            let found = doctests::gather_package(
+            let package_spec = package.cargo_spec();
+            let found = gather(
                 manifest_path,
-                &selector,
+                &package_spec,
+                &package.name,
                 &workspace.evidence_target_dir.path().join("doctests"),
                 &shim,
             )?;
@@ -522,11 +688,7 @@ fn report_findings(findings: &[&verdict::Finding]) {
     );
 
     for finding in findings {
-        let section = match finding.section {
-            Section::Normal => "dependencies",
-            Section::Development => "dev-dependencies",
-            Section::Build => "build-dependencies",
-        };
+        let section = dependency_section(finding.section);
         let table = dependency_table(finding.target.as_deref(), section);
 
         match finding.verdict {
@@ -550,8 +712,28 @@ fn dependency_table(target: Option<&str>, section: &str) -> String {
     target.map_or_else(|| format!("[{section}]"), |target| format!("[target.'{target}'.{section}]"))
 }
 
-/// The catalog check: `[workspace.dependencies]` entries no member inherits.
+fn dependency_section(section: Section) -> &'static str {
+    match section {
+        Section::Normal => "dependencies",
+        Section::Development => "dev-dependencies",
+        Section::Build => "build-dependencies",
+    }
+}
+
+/// Split from [`run`] so tests can drive it without a process boundary or a
+/// parsed command line.
 fn catalog_check(manifest_path: &Path, fix: bool, require_workspace: bool) -> Result<ExitCode> {
+    catalog_check_with_hook(manifest_path, fix, require_workspace, |_| {})
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CheckStage {
+    MembersEnumerated,
+    InheritanceCollected,
+    MembersVerified,
+}
+
+fn catalog_check_with_hook(manifest_path: &Path, fix: bool, require_workspace: bool, mut hook: impl FnMut(CheckStage)) -> Result<ExitCode> {
     let original = detect::read_manifest_text(manifest_path)?;
     let mut manifest = detect::parse_manifest(&original, manifest_path)?;
 
@@ -577,9 +759,18 @@ fn catalog_check(manifest_path: &Path, fix: bool, require_workspace: bool) -> Re
     }
 
     let members = members_of(manifest_path)?;
+    hook(CheckStage::MembersEnumerated);
     let inheritance = detect::inherited(&members)?;
-    let (unused, stale) = detect::partition(&catalog, &inheritance.keys, &inheritance.declarations);
+    hook(CheckStage::InheritanceCollected);
+    let root = manifest_path.parent().expect("the workspace manifest was read from a file path");
+    let verify_members = fix.then_some(|| {
+        verify_members_unchanged(&members, members_of(manifest_path))?;
+        hook(CheckStage::MembersVerified);
+        Ok(())
+    });
+    let (unused, stale) = detect::partition(&catalog, &inheritance, root, verify_members, Path::canonicalize)?;
 
+    // #[gamma::skip(call_result.default, reason = "report_stale returns unit; diagnostics still execute and () is replaced with ()")]
     report_stale(&stale);
 
     if catalog.declared.is_empty() {
@@ -588,17 +779,19 @@ fn catalog_check(manifest_path: &Path, fix: bool, require_workspace: bool) -> Re
     }
 
     if unused.is_empty() {
-        report_clean(manifest_path, &catalog, &inheritance.keys, members.len());
+        let member_count = members.len();
+        // #[gamma::skip(call_result.default, reason = "report_clean returns unit; diagnostics still execute and () is replaced with ()")]
+        report_clean(manifest_path, &catalog, &inheritance.keys, member_count);
         return Ok(ExitCode::SUCCESS);
     }
 
     if !fix {
+        // #[gamma::skip(call_result.default, reason = "report_unused returns unit; diagnostics still execute and () is replaced with ()")]
         report_unused(manifest_path, &unused);
         return Ok(ExitCode::FAILURE);
     }
 
     let outcome = fix::remove(&mut manifest, &unused);
-    verify_members_unchanged(manifest_path, &members)?;
     write_back(manifest_path, &original, &inheritance.inputs, &manifest.to_string())?;
 
     println!(
@@ -607,6 +800,7 @@ fn catalog_check(manifest_path: &Path, fix: bool, require_workspace: bool) -> Re
         entries(outcome.removed),
         manifest_path.display()
     );
+    // #[gamma::skip(call_result.default, reason = "report_carries returns unit; diagnostics still execute and () is replaced with ()")]
     report_carries(&outcome.carries);
 
     Ok(ExitCode::SUCCESS)
@@ -638,6 +832,35 @@ fn catalog_check(manifest_path: &Path, fix: bool, require_workspace: bool) -> Re
 ///   on the file the link points at and the indirection survives. Replacing the
 ///   link itself would quietly turn it into a regular file.
 fn write_back(manifest_path: &Path, original: &str, member_inputs: &[ManifestInput], contents: &str) -> Result<()> {
+    write_back_with_fault(manifest_path, original, member_inputs, contents, None)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WriteBackStep {
+    Resolve,
+    Read,
+    Metadata,
+    Create,
+    Write,
+    Permissions,
+    Persist,
+}
+
+fn faultable<T>(step: WriteBackStep, fault: Option<WriteBackStep>, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    if fault == Some(step) {
+        ohno::bail!("injected {step:?} failure");
+    }
+
+    operation()
+}
+
+fn write_back_with_fault(
+    manifest_path: &Path,
+    original: &str,
+    member_inputs: &[ManifestInput],
+    contents: &str,
+    fault: Option<WriteBackStep>,
+) -> Result<()> {
     // Eagerly formatted rather than built in `with_context` closures: those
     // closures only run on failures no test can force portably.
     let resolve_failure = format!("failed to resolve {}", manifest_path.display());
@@ -649,9 +872,13 @@ fn write_back(manifest_path: &Path, original: &str, member_inputs: &[ManifestInp
 
     // Follow a symlinked manifest through to its target, the way an in-place
     // write would have.
-    let target = fs::canonicalize(manifest_path).into_app_err(resolve_failure)?;
+    let target = faultable(WriteBackStep::Resolve, fault, || {
+        fs::canonicalize(manifest_path).into_app_err(resolve_failure)
+    })?;
 
-    let current = fs::read_to_string(&target).into_app_err(read_failure)?;
+    let current = faultable(WriteBackStep::Read, fault, || {
+        fs::read_to_string(&target).into_app_err(read_failure)
+    })?;
     if current != original {
         ohno::bail!(
             "{} changed on disk while the check was running; not writing",
@@ -666,16 +893,27 @@ fn write_back(manifest_path: &Path, original: &str, member_inputs: &[ManifestInp
         }
     }
 
-    let permissions = fs::metadata(&target).into_app_err(metadata_failure)?.permissions();
+    let permissions = faultable(WriteBackStep::Metadata, fault, || {
+        fs::metadata(&target).into_app_err(metadata_failure)
+    })?
+    .permissions();
     let directory = target
         .parent()
         .expect("a canonicalized file path always names a file, so it always has a parent directory");
 
     // Same directory as the manifest, so the rename stays on one filesystem.
-    let mut staged = NamedTempFile::new_in(directory).into_app_err(write_failure.clone())?;
-    staged.write_all(contents.as_bytes()).into_app_err(write_failure)?;
-    staged.as_file().set_permissions(permissions).into_app_err(permissions_failure)?;
-    staged.persist(&target).into_app_err(persist_failure)?;
+    let mut staged = faultable(WriteBackStep::Create, fault, || {
+        NamedTempFile::new_in(directory).into_app_err(write_failure.clone())
+    })?;
+    faultable(WriteBackStep::Write, fault, || {
+        staged.write_all(contents.as_bytes()).into_app_err(write_failure)
+    })?;
+    faultable(WriteBackStep::Permissions, fault, || {
+        staged.as_file().set_permissions(permissions).into_app_err(permissions_failure)
+    })?;
+    faultable(WriteBackStep::Persist, fault, || {
+        staged.persist(&target).map(|_| ()).into_app_err(persist_failure)
+    })?;
 
     Ok(())
 }
@@ -687,21 +925,24 @@ fn write_back(manifest_path: &Path, original: &str, member_inputs: &[ManifestInp
 /// would look like an entry nobody inherits.
 fn members_of(manifest_path: &Path) -> Result<Vec<PathBuf>> {
     let metadata = MetadataCommand::new()
-        .manifest_path(manifest_path)
+        .manifest_path(dunce::simplified(manifest_path))
         .no_deps()
         .exec()
         .into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
 
-    Ok(metadata
+    metadata
         .workspace_packages()
         .into_iter()
-        .map(|package| package.manifest_path.clone().into_std_path_buf())
-        .collect())
+        .map(|package| {
+            let path = package.manifest_path.as_std_path();
+            canonical_manifest(path, path.canonicalize())
+        })
+        .collect()
 }
 
-/// Re-resolve workspace membership and refuse a fix when its input set changed.
-fn verify_members_unchanged(manifest_path: &Path, expected: &[PathBuf]) -> Result<()> {
-    let current = members_of(manifest_path)?;
+/// Refuse a fix unless the fresh membership snapshot contains the same manifests.
+fn verify_members_unchanged(expected: &[PathBuf], current: Result<Vec<PathBuf>>) -> Result<()> {
+    let current = current?;
     let expected: BTreeSet<&Path> = expected.iter().map(PathBuf::as_path).collect();
     let current: BTreeSet<&Path> = current.iter().map(PathBuf::as_path).collect();
 
@@ -734,12 +975,32 @@ struct Workspace {
 
 /// Read every member's declarations, the workspace allow-list, and where to build.
 fn workspace_of(manifest_path: &Path) -> Result<Workspace> {
-    let metadata = MetadataCommand::new()
-        .manifest_path(manifest_path)
-        .no_deps()
-        .exec()
-        .into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
+    workspace_of_with(manifest_path, || {
+        MetadataCommand::new()
+            .manifest_path(dunce::simplified(manifest_path))
+            .no_deps()
+            .exec()
+    })
+}
 
+fn workspace_of_with(
+    manifest_path: &Path,
+    execute: impl FnOnce() -> std::result::Result<cargo_metadata::Metadata, cargo_metadata::Error>,
+) -> Result<Workspace> {
+    let metadata = execute().into_app_err(format!("failed to enumerate the workspace members of {}", manifest_path.display()))?;
+
+    workspace_from(manifest_path, metadata, create_evidence_directory)
+}
+
+fn create_evidence_directory(root: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new().prefix("run-").tempdir_in(root)
+}
+
+fn workspace_from(
+    manifest_path: &Path,
+    metadata: cargo_metadata::Metadata,
+    create_directory: impl FnOnce(&Path) -> std::io::Result<tempfile::TempDir>,
+) -> Result<Workspace> {
     let mut packages = Vec::new();
     for package in metadata.workspace_packages() {
         let path = package.manifest_path.clone().into_std_path_buf();
@@ -770,9 +1031,7 @@ fn workspace_of(manifest_path: &Path) -> Result<Workspace> {
 
     let evidence_root = metadata.target_directory.into_std_path_buf().join("unused-deps");
     fs::create_dir_all(&evidence_root).into_app_err(format!("failed to create {}", evidence_root.display()))?;
-    let evidence_target_dir = tempfile::Builder::new()
-        .prefix("run-")
-        .tempdir_in(&evidence_root)
+    let evidence_target_dir = create_directory(&evidence_root)
         .into_app_err(format!("failed to create an evidence directory under {}", evidence_root.display()))?;
 
     Ok(Workspace {
@@ -806,12 +1065,16 @@ fn report_carries(carries: &[Carry]) {
     }
 }
 
-/// Report a catalog in which every entry is inherited or allowed.
-fn report_clean(manifest_path: &Path, catalog: &WorkspaceCatalog, inherited: &BTreeSet<String>, members: usize) {
+/// Report a catalog with no unused entries.
+fn report_clean(manifest_path: &Path, catalog: &WorkspaceCatalog<'_>, inherited: &BTreeSet<String>, members: usize) {
     let declared = catalog.declared.len();
-    let covered = catalog.declared.iter().filter(|name| inherited.contains(name.as_str())).count();
+    let covered = catalog.declared.iter().filter(|(key, _)| inherited.contains(*key)).count();
 
-    let qualifier = if declared == covered { "" } else { " or explicitly allowed" };
+    let qualifier = if declared == covered {
+        ""
+    } else {
+        ", points to a workspace member, or is explicitly allowed"
+    };
 
     println!(
         "✅ {}: every workspace dependency is inherited by a workspace member{qualifier} (declared: {declared}, members: {members}).",
@@ -843,13 +1106,835 @@ fn lines(count: usize) -> &'static str {
     if count == 1 { "line" } else { "lines" }
 }
 
+#[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod source_campaign_tests {
+    use super::*;
+
+    #[test]
+    fn dispatch_preserves_wrapper_precedence_arguments_and_subcommand_escape() {
+        for (marker, subcommand, expected) in [
+            (evidence::WRAPPER_VAR, "rustc", "compiler"),
+            (doctests::RUSTDOC_WRAPPER_VAR, "input.rs", "rustdoc"),
+            (doctests::CAPTURE_VAR, "input.rs", "shim"),
+            (doctests::CAPTURE_VAR, SUBCOMMAND, "run"),
+            ("unrelated", SUBCOMMAND, "run"),
+        ] {
+            let args = ["binary", subcommand, "last"].map(OsString::from);
+            let status = dispatch_with(
+                &args,
+                |key| (key == marker).then(|| "capture".into()),
+                |forwarded| {
+                    assert_eq!(expected, "compiler");
+                    assert_eq!(forwarded, &args[1..]);
+                    Ok(ExitCode::SUCCESS)
+                },
+                |forwarded| {
+                    assert_eq!(expected, "rustdoc");
+                    assert_eq!(forwarded, &args[1..]);
+                    Ok(ExitCode::SUCCESS)
+                },
+                |forwarded, capture| {
+                    assert_eq!(expected, "shim");
+                    assert_eq!(forwarded, &args[1..]);
+                    assert_eq!(capture, Path::new("capture"));
+                    Ok(ExitCode::SUCCESS)
+                },
+                || {
+                    assert_eq!(expected, "run");
+                    Ok(ExitCode::SUCCESS)
+                },
+            )
+            .expect("the selected dispatch branch succeeds");
+            assert_eq!(status, ExitCode::SUCCESS);
+        }
+    }
+
+    fn cli(package: &str) -> Cli {
+        Cli::try_parse_from(["cargo", SUBCOMMAND, "--manifest-path", "Cargo.toml", "--package", package])
+            .expect("test CLI arguments are valid")
+    }
+
+    #[test]
+    fn package_file_reader_rejects_malformed_disk_input_before_checks_or_fixing() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/invalid.packages");
+        let cli = Cli::try_parse_from([
+            OsString::from("cargo"),
+            SUBCOMMAND.into(),
+            "--package-file".into(),
+            path.as_os_str().to_owned(),
+            "--fix".into(),
+        ])
+        .expect("package-file supports --fix");
+        let error = run(cli).expect_err("the second fixture entry contains whitespace");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid package spec in {} at line 2: \"not a package name\"; expected an exact package name or name@version, without whitespace, comments, glob patterns, or command-line tokens",
+                path.display()
+            )
+        );
+    }
+
+    #[test]
+    fn empty_package_files_preserve_catalog_results_and_fix_without_compiling() {
+        for fix in [false, true] {
+            for status in [ExitCode::SUCCESS, ExitCode::FAILURE] {
+                let mut args = vec!["cargo", SUBCOMMAND, "--package-file", "required.packages", "--require-workspace"];
+                if fix {
+                    args.push("--fix");
+                }
+                let result = run_with(
+                    Cli::try_parse_from(args).expect("package-file supports catalog options"),
+                    |path| {
+                        assert_eq!(path, Path::new("required.packages"));
+                        Ok(Vec::new())
+                    },
+                    |_| Ok("resolved.toml".into()),
+                    |_| panic!("empty package files must not load compiler workspace context"),
+                    |path, actual_fix, require_workspace| {
+                        assert_eq!(path, Path::new("resolved.toml"));
+                        assert_eq!(actual_fix, fix);
+                        assert!(require_workspace);
+                        Ok(status)
+                    },
+                    |_, _, _, _, _| panic!("empty package files must not compile packages"),
+                )
+                .expect("the global catalog check completes");
+                assert_eq!(result, status);
+            }
+        }
+    }
+
+    #[test]
+    fn package_files_combine_with_direct_selectors_and_reject_unknown_members_before_fixing() {
+        for file_spec in ["fixture@1.2.3", "missing"] {
+            let result = run_with(
+                Cli::try_parse_from([
+                    "cargo",
+                    SUBCOMMAND,
+                    "--package",
+                    "fixture",
+                    "--package-file",
+                    "required.packages",
+                    "--fix",
+                ])
+                .expect("direct and file selectors combine"),
+                |_| Ok(format!("{file_spec}\n").into_bytes()),
+                |_| Ok("resolved.toml".into()),
+                |_| Ok(workspace(vec![package("fixture", true)])),
+                |_, fix, _| {
+                    assert_eq!(file_spec, "fixture@1.2.3", "invalid selectors must stop before fixing");
+                    assert!(fix);
+                    Ok(ExitCode::SUCCESS)
+                },
+                |_, flags, workspace, selected, _| {
+                    assert_eq!(flags, ["--package", "[f]ixture"].map(OsString::from));
+                    assert_eq!(selected, &BTreeSet::from([workspace.packages[0].manifest_path.clone()]));
+                    Ok(false)
+                },
+            );
+            if file_spec == "missing" {
+                assert!(
+                    result
+                        .expect_err("unknown file selectors must fail")
+                        .to_string()
+                        .contains("missing")
+                );
+            } else {
+                assert_eq!(result.expect("file selection runs source checks"), ExitCode::SUCCESS);
+            }
+        }
+    }
+
+    #[test]
+    fn blank_line_only_package_files_fail_before_any_check_or_fix() {
+        for contents in ["\n", "\r\n\r\n"] {
+            let result = run_with(
+                Cli::try_parse_from(["cargo", SUBCOMMAND, "--package-file", "required.packages", "--fix"])
+                    .expect("package-file supports --fix"),
+                |_| Ok(contents.as_bytes().to_vec()),
+                |_| panic!("invalid package files must stop before reading manifests"),
+                |_| panic!("invalid package files must not load compiler context"),
+                |_, _, _| panic!("invalid package files must not check or fix the catalog"),
+                |_, _, _, _, _| panic!("invalid package files must not compile packages"),
+            );
+            let error = result.expect_err("nonempty whitespace-only files must not become empty selections");
+            assert!(
+                error
+                    .to_string()
+                    .contains("required.packages contains whitespace but no package specs"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn run_preserves_all_error_boundaries_and_combines_catalog_and_source_findings() {
+        for failing_stage in 0..5 {
+            let result = run_with(
+                cli(if failing_stage == 2 { "missing" } else { "fixture" }),
+                |_| panic!("no package file was supplied"),
+                |_| {
+                    if failing_stage == 0 {
+                        Err(ohno::app_err!("root failed"))
+                    } else {
+                        Ok("resolved.toml".into())
+                    }
+                },
+                |path| {
+                    assert_eq!(path, Path::new("resolved.toml"));
+                    if failing_stage == 1 {
+                        Err(ohno::app_err!("workspace failed"))
+                    } else {
+                        Ok(workspace(vec![package("fixture", true)]))
+                    }
+                },
+                |path, fix, require| {
+                    assert_eq!(path, Path::new("resolved.toml"));
+                    assert!(!fix);
+                    assert!(!require);
+                    if failing_stage == 3 {
+                        Err(ohno::app_err!("catalog failed"))
+                    } else {
+                        Ok(ExitCode::SUCCESS)
+                    }
+                },
+                |path, flags, workspace, selected, checks| {
+                    assert_eq!(path, Path::new("resolved.toml"));
+                    assert_eq!(flags, [OsString::from("--package"), OsString::from("[f]ixture"),]);
+                    assert_eq!(selected, &BTreeSet::from([workspace.packages[0].manifest_path.clone()]));
+                    assert_eq!(checks, []);
+                    Err(ohno::app_err!("source failed"))
+                },
+            );
+            let error = result.expect_err("every injected stage failure propagates");
+            let expected = ["root failed", "workspace failed", "missing", "catalog failed", "source failed"][failing_stage];
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+        for catalog_failed in [false, true] {
+            for source_failed in [false, true] {
+                let result = run_with(
+                    cli("fixture"),
+                    |_| panic!("no package file was supplied"),
+                    |_| Ok("resolved.toml".into()),
+                    |_| Ok(workspace(vec![package("fixture", true)])),
+                    |_, _, _| Ok(if catalog_failed { ExitCode::FAILURE } else { ExitCode::SUCCESS }),
+                    |_, _, _, _, _| Ok(source_failed),
+                )
+                .expect("both check stages complete");
+                assert_eq!(
+                    result,
+                    if catalog_failed || source_failed {
+                        ExitCode::FAILURE
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                );
+            }
+        }
+    }
+
+    fn write_manifest(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().expect("fixture manifests have a parent")).expect("fixture directory exists");
+        fs::write(path, text).expect("fixture manifest is writable");
+    }
+
+    #[test]
+    fn workspace_resolution_returns_canonicalization_errors_after_reading_a_valid_package() {
+        let manifest = Path::new("fixture/Cargo.toml");
+        let read = std::cell::Cell::new(false);
+        let error = workspace_manifest_resolved_with(
+            manifest,
+            |_| panic!("failed canonicalization must stop before workspace membership queries"),
+            |path| {
+                assert_eq!(path, manifest);
+                assert!(read.get(), "the valid package must be read before canonicalization");
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected canonicalization failure",
+                ))
+            },
+            |path| {
+                assert_eq!(path, manifest);
+                assert!(!read.replace(true), "the supplied manifest is read exactly once");
+                detect::parse_manifest("[package]\nname='fixture'\nversion='0.1.0'\n", path)
+            },
+            |_| panic!("failed canonicalization must stop before ancestor classification"),
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "injected canonicalization failure");
+        assert!(
+            error.to_string().contains(&format!("failed to resolve {}", manifest.display())),
+            "{error}"
+        );
+        let cause = error
+            .source()
+            .and_then(|source| source.downcast_ref::<std::io::Error>())
+            .expect("the injected canonicalization error is preserved");
+        assert_eq!(cause.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(cause.to_string(), "injected canonicalization failure");
+    }
+
+    #[test]
+    fn ancestor_resolution_skips_missing_and_nonworkspace_manifests_and_propagates_errors() {
+        let directory = tempfile::tempdir().expect("fixture directory exists");
+        let root = directory.path().canonicalize().expect("fixture directory is canonical");
+        let root_manifest = root.join("Cargo.toml");
+        let intermediate = root.join("nested").join("Cargo.toml");
+        let member = root.join("nested").join("missing").join("member").join("Cargo.toml");
+        write_manifest(&root_manifest, "[workspace]\n");
+        write_manifest(&intermediate, "[package]\nname='intermediate'\nversion='0.1.0'\n");
+        write_manifest(&member, "[package]\nname='member'\nversion='0.1.0'\n");
+        let resolved = workspace_manifest_with(&member, |path| {
+            assert_eq!(path, root_manifest);
+            Ok(vec![root.join("unrelated").join("Cargo.toml"), member.clone()])
+        })
+        .expect("a later matching workspace is resolved");
+        assert_eq!(resolved, root_manifest);
+        let error = workspace_manifest_with(&member, |_| Err(ohno::app_err!("members unavailable")))
+            .expect_err("member enumeration failure propagates");
+        assert!(error.to_string().contains("members unavailable"), "{error}");
+        assert_eq!(
+            workspace_manifest_with(&root_manifest, |_| panic!("a root needs no enumeration")).expect("root is accepted"),
+            root_manifest
+        );
+        write_manifest(&intermediate, "not valid toml ]");
+        workspace_manifest_with(&member, |_| panic!("invalid ancestor stops enumeration")).expect_err("invalid ancestor propagates");
+        workspace_manifest_with(&root.join("absent.toml"), |_| panic!("missing input stops enumeration"))
+            .expect_err("missing input propagates");
+    }
+
+    #[test]
+    fn a_link_to_a_workspace_uses_the_manifest_that_cargo_can_open() {
+        let link = Path::new("outer/linked/Cargo.toml");
+        let root = Path::new("actual/workspace/Cargo.toml");
+        for (target, expected) in [(root, root), (Path::new("config/workspace.toml"), link)] {
+            let resolved = workspace_manifest_resolved_with(
+                link,
+                |_| panic!("a supplied workspace must not enumerate an enclosing workspace"),
+                |path| {
+                    assert_eq!(path, link);
+                    Ok(target.to_path_buf())
+                },
+                |path| {
+                    assert_eq!(path, link);
+                    detect::parse_manifest("[workspace]\n", path)
+                },
+                |_| panic!("a supplied workspace must not search its ancestors"),
+            )
+            .unwrap();
+            assert_eq!(resolved, expected);
+        }
+    }
+
+    #[test]
+    fn empty_catalog_is_successful_without_member_enumeration() {
+        let directory = tempfile::tempdir().expect("fixture directory exists");
+        let manifest = directory.path().join("Cargo.toml");
+        write_manifest(&manifest, "[workspace]\n");
+        assert_eq!(
+            catalog_check_with_hook(&manifest, false, false, |_| panic!("empty catalogs need no Cargo metadata"))
+                .expect("an empty catalog is successful"),
+            ExitCode::SUCCESS
+        );
+    }
+
+    #[test]
+    fn exclusions_preserve_missing_matches_and_reject_ambiguous_selectors() {
+        let packages = [package("fixture", true)];
+        let selection = PackageSelection {
+            packages: Vec::new(),
+            workspace: true,
+            exclude: vec!["missing".into()],
+        };
+        assert_eq!(
+            selection.resolve(&packages).expect("missing excludes are allowed"),
+            BTreeSet::from([packages[0].manifest_path.clone()])
+        );
+        let mut second = package("fixture", true);
+        second.version = "2.0.0".into();
+        second.manifest_path = PathBuf::from("second").join("Cargo.toml");
+        let packages = [package("fixture", true), second];
+        let selection = PackageSelection {
+            packages: Vec::new(),
+            workspace: true,
+            exclude: vec!["fixture".into()],
+        };
+        let error = selection.resolve(&packages).expect_err("ambiguous exclusions must return errors");
+        assert!(error.to_string().contains("matched more than one workspace member"), "{error}");
+    }
+
+    #[test]
+    fn workspace_metadata_and_canonicalization_failures_preserve_manifest_context() {
+        let manifest = Path::new("Cargo.toml");
+        let error = workspace_of_with(manifest, || {
+            Err(cargo_metadata::Error::Io(std::io::Error::other("metadata unavailable")))
+        })
+        .err()
+        .expect("metadata errors must propagate instead of panicking");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to enumerate the workspace members of Cargo.toml"),
+            "{error}"
+        );
+        let error = canonical_manifest(manifest, Err(std::io::Error::other("canonicalization unavailable")))
+            .expect_err("canonicalization errors must propagate instead of panicking");
+        assert!(error.to_string().contains("failed to resolve Cargo.toml"), "{error}");
+    }
+
+    fn metadata(root: &Path, manifests: &[PathBuf]) -> cargo_metadata::Metadata {
+        let packages = manifests.iter().enumerate().map(|(index, path)| serde_json::json!({
+            "name": format!("package{index}"), "version": "1.2.3", "id": format!("path+file:///fixture{index}#package{index}@1.2.3"),
+            "license": null, "license_file": null, "description": null, "source": null, "dependencies": [],
+            "targets": [{"kind":["bin"], "crate_types":["bin"], "name":"binary", "src_path":root.join("main.rs"), "edition":"2024", "doc":true, "doctest":false, "test":true},
+                        {"kind":["rlib", "bin"], "crate_types":["rlib"], "name":"library", "src_path":root.join("lib.rs"), "edition":"2024", "doc":true, "doctest":true, "test":true}],
+            "features": {}, "manifest_path": path, "metadata": {}, "publish": null,
+            "authors": [], "categories": [], "keywords": [], "readme": null, "repository": null,
+            "homepage": null, "documentation": null, "edition":"2024", "links":null, "default_run":null, "rust_version":null
+        })).collect::<Vec<_>>();
+        serde_json::from_value(serde_json::json!({
+            "workspace_members": packages.iter().map(|package| package["id"].clone()).collect::<Vec<_>>(),
+            "workspace_default_members": [], "packages": packages, "resolve":null, "target_directory":root.join("target"),
+            "workspace_root": root, "version":1, "metadata":{}
+        }))
+        .expect("the synthetic metadata follows Cargo's JSON format")
+    }
+
+    #[test]
+    fn workspace_materialization_preserves_targets_paths_allowlists_and_filesystem_errors() {
+        let directory = tempfile::tempdir().expect("fixture directory exists");
+        let root = directory.path();
+        let manifest = root.join("Cargo.toml");
+        let member = root.join("member").join("Cargo.toml");
+        write_manifest(
+            &manifest,
+            "[workspace]\n[workspace.metadata.unused-deps]\nallowed=['root-allowed']\n",
+        );
+        write_manifest(
+            &member,
+            "[package]\nname='member'\nversion='1.2.3'\n[package.metadata.unused-deps]\nallowed=['member-allowed']\n[dependencies]\ndep='1'\n",
+        );
+        let workspace = workspace_from(&manifest, metadata(root, std::slice::from_ref(&member)), create_evidence_directory)
+            .expect("valid metadata is materialized");
+        assert_eq!(
+            workspace.evidence_target_dir.path().parent(),
+            Some(root.join("target").join("unused-deps").as_path())
+        );
+        assert!(
+            workspace
+                .evidence_target_dir
+                .path()
+                .file_name()
+                .expect("run directory has a name")
+                .to_string_lossy()
+                .starts_with("run-")
+        );
+        assert_eq!(workspace.allowed, BTreeSet::from(["root-allowed".to_owned()]));
+        assert_eq!(workspace.packages.len(), 1);
+        assert_eq!(workspace.packages[0].manifest_path, member);
+        assert!(workspace.packages[0].has_doctests);
+        assert_eq!(workspace.packages[0].declared[0].name, "dep");
+        assert_eq!(workspace.packages[0].allowed, BTreeSet::from(["member-allowed".to_owned()]));
+        workspace_from(&manifest, metadata(root, std::slice::from_ref(&member)), |_| {
+            Err(std::io::Error::other("run directory unavailable"))
+        })
+        .err()
+        .expect("run directory failure propagates");
+        write_manifest(&member, "[package.metadata.unused-deps]\nallowed=123\n");
+        workspace_from(&manifest, metadata(root, std::slice::from_ref(&member)), create_evidence_directory)
+            .err()
+            .expect("invalid package allowlist propagates");
+        fs::remove_file(&member).expect("member fixture can be removed");
+        workspace_from(&manifest, metadata(root, std::slice::from_ref(&member)), create_evidence_directory)
+            .err()
+            .expect("missing member manifest propagates");
+        write_manifest(&manifest, "[workspace.metadata.unused-deps]\nallowed=123\n");
+        workspace_from(&manifest, metadata(root, &[]), create_evidence_directory)
+            .err()
+            .expect("invalid root catalog propagates");
+        fs::remove_file(&manifest).expect("root fixture can be removed");
+        workspace_from(&manifest, metadata(root, &[]), create_evidence_directory)
+            .err()
+            .expect("missing root manifest propagates");
+        write_manifest(&manifest, "[workspace]\n");
+        fs::remove_dir_all(root.join("target")).expect("target fixture can be removed");
+        fs::write(root.join("target"), "").expect("blocking target file exists");
+        workspace_from(&manifest, metadata(root, &[]), create_evidence_directory)
+            .err()
+            .expect("evidence root creation failure propagates");
+    }
+
+    fn package(name: &str, has_doctests: bool) -> verdict::Package {
+        verdict::Package {
+            name: name.to_owned(),
+            version: "1.2.3".to_owned(),
+            manifest_path: PathBuf::from(name).join("Cargo.toml"),
+            declared: vec![],
+            allowed: BTreeSet::new(),
+            has_doctests,
+        }
+    }
+
+    fn workspace(packages: Vec<verdict::Package>) -> Workspace {
+        Workspace {
+            packages,
+            allowed: BTreeSet::new(),
+            evidence_target_dir: tempfile::tempdir().expect("evidence directory exists"),
+        }
+    }
+
+    fn finding(package: &verdict::Package, section: Section) -> verdict::Finding {
+        verdict::Finding {
+            package: package.name.clone(),
+            manifest_path: package.manifest_path.clone(),
+            name: "dependency".to_owned(),
+            section,
+            target: None,
+            verdict: Verdict::Unused,
+        }
+    }
+
+    #[test]
+    fn source_collection_preserves_both_passes_and_each_failure_boundary() {
+        let workspace = workspace(Vec::new());
+        let selected = BTreeSet::new();
+        let flags = [OsString::from("--workspace")];
+        for failing_pass in [0, 1, 2] {
+            let mut calls = 0;
+            let error = source_checks_with(
+                Path::new("Cargo.toml"),
+                &flags,
+                &workspace,
+                &selected,
+                &[],
+                |manifest, selection, target, all_targets| {
+                    assert_eq!(manifest, Path::new("Cargo.toml"));
+                    assert_eq!(selection, flags);
+                    assert_eq!(
+                        target,
+                        workspace
+                            .evidence_target_dir
+                            .path()
+                            .join(if calls == 0 { "plain" } else { "all-targets" })
+                    );
+                    assert_eq!(all_targets, calls != 0);
+                    let current = calls;
+                    calls += 1;
+                    if current == failing_pass {
+                        Err(ohno::app_err!("evidence pass {current} failed"))
+                    } else {
+                        Ok(evidence::Evidence::default())
+                    }
+                },
+                |_, _, candidates| {
+                    assert!(candidates.is_empty());
+                    assert_eq!(failing_pass, 2);
+                    Err(ohno::app_err!("doctest pass failed"))
+                },
+            )
+            .expect_err("every evidence failure must propagate");
+            assert!(
+                error.to_string().contains(if failing_pass == 2 {
+                    "doctest pass failed"
+                } else {
+                    "evidence pass"
+                }),
+                "{error}"
+            );
+            assert_eq!(calls, if failing_pass == 0 { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn doctest_candidates_obey_section_and_requested_check_rules() {
+        let mut package = package("fixture", true);
+        package.declared = [Section::Normal, Section::Development, Section::Build]
+            .map(|section| detect::Declared {
+                name: format!("{section:?}"),
+                section,
+                target: None,
+                optional: false,
+                feature_referenced: false,
+            })
+            .to_vec();
+        let selected = BTreeSet::from([package.manifest_path.clone()]);
+        let workspace = workspace(vec![package]);
+        for check in [Check::Unused, Check::Misplaced] {
+            let found = source_checks_with(
+                Path::new("Cargo.toml"),
+                &[],
+                &workspace,
+                &selected,
+                &[check],
+                |_, _, _, _| Ok(evidence::Evidence::default()),
+                |_, _, candidates| {
+                    let sections = candidates.iter().map(|finding| finding.section).collect::<Vec<_>>();
+                    assert_eq!(
+                        sections,
+                        if check == Check::Unused {
+                            vec![Section::Normal, Section::Development]
+                        } else {
+                            vec![Section::Normal]
+                        }
+                    );
+                    Ok(doctests::DoctestEvidence::default())
+                },
+            )
+            .expect("empty evidence is valid");
+            assert_eq!(found, check == Check::Unused);
+        }
+    }
+
+    #[test]
+    fn doctest_dispatch_is_lazy_and_collects_only_accused_libraries() {
+        let workspace = workspace(vec![
+            package("accused", true),
+            package("unaccused", true),
+            package("binary", false),
+            package("café", true),
+        ]);
+        doctest_evidence_with(
+            Path::new("Cargo.toml"),
+            &workspace,
+            &[],
+            || panic!("empty candidates need no shim"),
+            |_, _, _, _, _| panic!("empty candidates need no doctests"),
+        )
+        .expect("empty candidates are valid");
+        let candidates = [
+            finding(&workspace.packages[0], Section::Normal),
+            finding(&workspace.packages[2], Section::Normal),
+            finding(&workspace.packages[3], Section::Normal),
+        ];
+        let mut calls = 0;
+        doctest_evidence_with(
+            Path::new("Cargo.toml"),
+            &workspace,
+            &candidates,
+            || Ok("shim".into()),
+            |manifest, selector, capture_name, target, shim| {
+                calls += 1;
+                assert_eq!(manifest, Path::new("Cargo.toml"));
+                match capture_name {
+                    "accused" => assert_eq!(selector, "[a]ccused"),
+                    "café" => assert_eq!(selector, "[c]afé"),
+                    _ => panic!("unexpected doctest package: {capture_name}"),
+                }
+                assert_eq!(target, workspace.evidence_target_dir.path().join("doctests"));
+                assert_eq!(shim, Path::new("shim"));
+                Ok(doctests::PackageDoctests::default())
+            },
+        )
+        .expect("only the accused library is collected");
+        assert_eq!(calls, 2);
+        let error = doctest_evidence_with(
+            Path::new("Cargo.toml"),
+            &workspace,
+            &candidates,
+            || Err(std::io::Error::other("executable unavailable")),
+            |_, _, _, _, _| panic!("shim failure stops collection"),
+        )
+        .expect_err("shim lookup failure propagates");
+        assert!(
+            error
+                .to_string()
+                .contains("failed to locate this executable to use as the doctest shim"),
+            "{error}"
+        );
+        let error = doctest_evidence_with(
+            Path::new("Cargo.toml"),
+            &workspace,
+            &candidates,
+            || Ok("shim".into()),
+            |_, _, _, _, _| Err(ohno::app_err!("collection failed")),
+        )
+        .expect_err("package doctest collection failure propagates");
+        assert!(error.to_string().contains("collection failed"), "{error}");
+    }
+
+    #[test]
+    fn reported_dependency_tables_preserve_every_section_and_target() {
+        for (section, name) in [
+            (Section::Normal, "dependencies"),
+            (Section::Development, "dev-dependencies"),
+            (Section::Build, "build-dependencies"),
+        ] {
+            assert_eq!(dependency_section(section), name);
+            assert_eq!(dependency_table(None, dependency_section(section)), format!("[{name}]"));
+            assert_eq!(
+                dependency_table(Some("cfg(windows)"), dependency_section(section)),
+                format!("[target.'cfg(windows)'.{name}]")
+            );
+        }
+    }
+}
+
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod selection_tests {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::{Check, PackageSelection, resolve_selectors, verdict};
+    use clap::Parser;
+
+    use super::{Check, Cli, PackageSelection, package_specs, resolve_selectors, verdict, verify_members_unchanged};
+
+    #[test]
+    fn membership_comparison_ignores_order() {
+        let [alpha, beta] = ["alpha/Cargo.toml", "beta/Cargo.toml"].map(PathBuf::from);
+        let reordered = vec![beta.clone(), alpha.clone()];
+        verify_members_unchanged(&[alpha, beta], Ok(reordered)).unwrap();
+    }
+
+    #[test]
+    fn membership_comparison_rejects_a_new_member() {
+        let error = verify_members_unchanged(&[], Ok(vec![PathBuf::from("new/Cargo.toml")])).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "workspace membership changed while the check was running; not writing"
+        );
+    }
+
+    #[test]
+    fn membership_lookup_failure_is_returned_instead_of_panicking() {
+        let error = verify_members_unchanged(&[], Err(ohno::app_err!("metadata lookup failed"))).unwrap_err();
+        assert_eq!(error.message(), "metadata lookup failed");
+    }
+
+    #[test]
+    fn package_files_accept_line_endings_bom_and_multiple_inputs_without_trimming_specs() {
+        let files = ["first.packages", "second.packages"].map(PathBuf::from);
+        let packages = package_specs(vec!["direct".into()], &files, |path| {
+            Ok(if path == files[0] {
+                "\u{feff}alpha\r\n\r\nbeta@1.2.3\r\n".as_bytes().to_vec()
+            } else {
+                assert_eq!(path, files[1]);
+                b"\ngamma-delta\ngamma_delta\n".to_vec()
+            })
+        })
+        .expect("valid file sources combine");
+        assert_eq!(packages, ["direct", "alpha", "beta@1.2.3", "gamma-delta", "gamma_delta"]);
+    }
+
+    #[test]
+    fn package_file_errors_identify_the_input_and_malformed_line() {
+        let files = [PathBuf::from("required.packages")];
+        for spec in [
+            " ",
+            "\t",
+            " alpha",
+            "alpha ",
+            "alpha beta",
+            "#comment",
+            "--workspace",
+            "alpha*",
+            "alpha?",
+            "@1",
+            "alpha@",
+            "alpha@1@2",
+            "alpha@1.2.3 ",
+            "alpha@1. 2.3",
+            "alpha@1.2.3\u{a0}",
+            "alpha\u{a0}",
+            "\u{feff}alpha",
+        ] {
+            let error =
+                package_specs(Vec::new(), &files, |_| Ok(format!("valid\n{spec}\n").into_bytes())).expect_err("malformed lines must fail");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "invalid package spec in required.packages at line 2: {spec:?}; expected an exact package name or name@version, without whitespace, comments, glob patterns, or command-line tokens"
+                )
+            );
+        }
+        let error = package_specs(Vec::new(), &files, |_| Ok(vec![0xff])).expect_err("invalid UTF-8 must fail");
+        assert_eq!(
+            error.to_string().split(" (at ").next(),
+            Some(
+                "invalid utf-8 sequence of 1 bytes from index 0\n> package file required.packages is not valid UTF-8; save it as UTF-8 with one package spec per line"
+            )
+        );
+        for kind in [std::io::ErrorKind::NotFound, std::io::ErrorKind::PermissionDenied] {
+            let error = package_specs(Vec::new(), &files, |path| {
+                assert_eq!(path, Path::new("required.packages"));
+                Err(std::io::Error::new(kind, "injected read failure"))
+            })
+            .expect_err("missing and unreadable files must fail");
+            assert_eq!(
+                error.to_string().split(" (at ").next(),
+                Some(
+                    "injected read failure\n> failed to read package file required.packages; supply a readable UTF-8 file with one package spec per line"
+                )
+            );
+            assert_eq!(error.message(), "injected read failure");
+        }
+    }
+
+    #[test]
+    fn package_file_cli_preserves_workspace_conflicts_and_requires_a_path() {
+        Cli::try_parse_from([
+            "cargo",
+            "unused-deps",
+            "--package-file",
+            "first.packages",
+            "--package-file",
+            "second.packages",
+            "-p",
+            "direct",
+        ])
+        .expect("package files are repeatable and combine with direct packages");
+        for (args, kind, argument) in [
+            (
+                vec!["--package-file", "required.packages", "--workspace"],
+                clap::error::ErrorKind::ArgumentConflict,
+                "--package-file <PATH>",
+            ),
+            (
+                vec!["--package-file"],
+                clap::error::ErrorKind::InvalidValue,
+                "--package-file <PATH>",
+            ),
+        ] {
+            let error =
+                Cli::try_parse_from(["cargo", "unused-deps"].into_iter().chain(args)).expect_err("invalid selector combinations must fail");
+            assert_eq!(error.kind(), kind);
+            assert_eq!(
+                error.get(clap::error::ContextKind::InvalidArg),
+                Some(&clap::error::ContextValue::String(argument.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn version_qualified_selectors_resolve_and_errors_are_propagated() {
+        let packages = [verdict::Package {
+            name: "fixture".to_owned(),
+            version: "1.2.3".to_owned(),
+            manifest_path: PathBuf::from("fixture").join("Cargo.toml"),
+            declared: Vec::new(),
+            allowed: BTreeSet::new(),
+            has_doctests: false,
+        }];
+        assert_eq!(
+            resolve_selectors(&packages, &["fixture@1.2.3".to_owned()], false).expect("qualified selector matches"),
+            BTreeSet::from([packages[0].manifest_path.clone()])
+        );
+        let selection = PackageSelection {
+            packages: vec!["missing".to_owned()],
+            workspace: false,
+            exclude: Vec::new(),
+        };
+        selection.resolve(&packages).expect_err("a missing selected package is an error");
+        let selection = PackageSelection {
+            packages: Vec::new(),
+            workspace: true,
+            exclude: vec!["fixture".to_owned()],
+        };
+        assert!(selection.resolve(&packages).expect("a matching exclusion resolves").is_empty());
+    }
 
     #[test]
     fn check_filtering_selects_only_requested_findings() {
@@ -859,25 +1944,99 @@ mod selection_tests {
     }
 
     #[test]
-    fn package_selection_forwards_every_cargo_flag() {
+    fn explicit_packages_resolve_once_and_forward_exact_workspace_patterns() {
         let selection = PackageSelection {
-            packages: vec!["alpha@1.0.0".to_owned()],
+            packages: vec!["alpha".to_owned(), "alpha@1.0.0".to_owned(), "café".to_owned()],
             workspace: false,
             exclude: Vec::new(),
         };
-        assert_eq!(selection.flags(), [OsString::from("--package"), OsString::from("alpha@1.0.0")]);
+        let packages = [
+            verdict::Package {
+                name: "alpha".to_owned(),
+                version: "1.0.0".to_owned(),
+                manifest_path: PathBuf::from("alpha").join("Cargo.toml"),
+                declared: Vec::new(),
+                allowed: BTreeSet::new(),
+                has_doctests: false,
+            },
+            verdict::Package {
+                name: "café".to_owned(),
+                version: "1.0.0".to_owned(),
+                manifest_path: PathBuf::from("cafe").join("Cargo.toml"),
+                declared: Vec::new(),
+                allowed: BTreeSet::new(),
+                has_doctests: false,
+            },
+            verdict::Package {
+                name: "beta".to_owned(),
+                version: "1.0.0".to_owned(),
+                manifest_path: PathBuf::from("beta").join("Cargo.toml"),
+                declared: Vec::new(),
+                allowed: BTreeSet::new(),
+                has_doctests: false,
+            },
+        ];
+        let selected = selection.resolve(&packages).expect("the selectors resolve");
+        assert_eq!(
+            selection.flags(&packages, &selected),
+            [
+                OsString::from("--package"),
+                OsString::from("[a]lpha"),
+                OsString::from("--package"),
+                OsString::from("[c]afé"),
+            ]
+        );
+    }
 
+    #[test]
+    fn workspace_and_exclude_flags_are_preserved() {
         let workspace = PackageSelection {
             packages: Vec::new(),
             workspace: true,
             exclude: vec!["beta@1.0.0".to_owned()],
         };
+        let packages = [verdict::Package {
+            name: "beta".to_owned(),
+            version: "1.0.0".to_owned(),
+            manifest_path: PathBuf::from("beta").join("Cargo.toml"),
+            declared: Vec::new(),
+            allowed: BTreeSet::new(),
+            has_doctests: false,
+        }];
+        let selected = workspace.resolve(&packages).expect("the workspace selection resolves");
         assert_eq!(
-            workspace.flags(),
+            workspace.flags(&packages, &selected),
             [
                 OsString::from("--workspace"),
                 OsString::from("--exclude"),
                 OsString::from("beta@1.0.0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unmatched_exclude_is_forwarded_unchanged() {
+        let workspace = PackageSelection {
+            packages: Vec::new(),
+            workspace: true,
+            exclude: vec!["optional@9.9.9".to_owned()],
+        };
+        let packages = [verdict::Package {
+            name: "fixture".to_owned(),
+            version: "1.0.0".to_owned(),
+            manifest_path: PathBuf::from("fixture").join("Cargo.toml"),
+            declared: Vec::new(),
+            allowed: BTreeSet::new(),
+            has_doctests: false,
+        }];
+        let selected = workspace.resolve(&packages).expect("a missing exclusion is ignored locally");
+        assert_eq!(selected, BTreeSet::from([packages[0].manifest_path.clone()]));
+        assert_eq!(
+            workspace.flags(&packages, &selected),
+            [
+                OsString::from("--workspace"),
+                OsString::from("--exclude"),
+                OsString::from("optional@9.9.9"),
             ]
         );
     }
@@ -915,9 +2074,173 @@ mod selection_tests {
 mod tests {
     use std::fs;
 
+    use ohno::app_err;
     use tempfile::TempDir;
 
-    use super::{verify_members_unchanged, write_back};
+    use super::{
+        CheckStage, WriteBackStep, catalog_check, catalog_check_with_hook, workspace_manifest_resolved_with, write_back,
+        write_back_with_fault,
+    };
+    use crate::detect::parse_manifest;
+
+    #[test]
+    fn survivor_ancestor_search_does_not_reopen_the_supplied_package_manifest() {
+        let input = std::path::Path::new("input-member/Cargo.toml");
+        let canonical = std::path::Path::new("workspace/member/Cargo.toml");
+        let enclosing = std::path::Path::new("workspace/Cargo.toml");
+        let mut reads = Vec::new();
+        let mut inspected = Vec::new();
+        let result = workspace_manifest_resolved_with(
+            input,
+            |_| panic!("injected package documents are never workspaces"),
+            |_| Ok(canonical.to_path_buf()),
+            |path| {
+                reads.push(path.to_path_buf());
+                if path == canonical {
+                    return Err(app_err!("the package manifest disappeared after its first read"));
+                }
+                parse_manifest("[package]\nname='member'\nversion='0.1.0'\n", path)
+            },
+            |path| {
+                inspected.push(path.to_path_buf());
+                path == canonical || path == enclosing
+            },
+        )
+        .unwrap();
+        assert_eq!(result, input);
+        assert_eq!(reads, [input, enclosing]);
+        assert_eq!(inspected, [enclosing, std::path::Path::new("Cargo.toml")]);
+    }
+
+    fn write_member(path: &std::path::Path, name: &str, body: &str) {
+        fs::create_dir_all(path.join("src")).expect("create member source directory");
+        fs::write(path.join("src/lib.rs"), "").expect("write member source");
+        fs::write(
+            path.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n{body}"),
+        )
+        .expect("write member manifest");
+    }
+
+    #[test]
+    fn check_propagates_root_read_parse_and_catalog_errors() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let manifest = dir.path().join("Cargo.toml");
+
+        let read_error = catalog_check(&manifest, false, false).expect_err("a missing root manifest must fail");
+        assert!(read_error.to_string().contains("failed to read"), "unexpected error: {read_error}");
+
+        fs::write(&manifest, "[workspace").expect("write malformed root manifest");
+        let parse_error = catalog_check(&manifest, false, false).expect_err("malformed TOML must fail");
+        assert!(
+            parse_error.to_string().contains("failed to parse"),
+            "unexpected error: {parse_error}"
+        );
+
+        fs::write(&manifest, "[workspace]\ndependencies = \"invalid\"\n").expect("write invalid catalog");
+        let catalog_error = catalog_check(&manifest, false, false).expect_err("an invalid catalog must fail");
+        assert!(
+            catalog_error.to_string().contains("[workspace.dependencies] must be a table"),
+            "unexpected error: {catalog_error}"
+        );
+    }
+
+    #[test]
+    fn check_propagates_member_enumeration_errors() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let manifest = dir.path().join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[workspace]\nmembers = [\"missing\"]\n\n[workspace.dependencies]\nunused = \"1\"\n",
+        )
+        .expect("write workspace");
+
+        let error = catalog_check(&manifest, false, false).expect_err("invalid workspace membership must fail");
+
+        assert!(
+            error.to_string().contains("failed to enumerate the workspace members"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn check_propagates_member_read_errors() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let manifest = dir.path().join("Cargo.toml");
+        let member = dir.path().join("member");
+        fs::write(
+            &manifest,
+            "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\nunused = \"1\"\n",
+        )
+        .expect("write workspace");
+        write_member(&member, "member", "");
+
+        let error = catalog_check_with_hook(&manifest, false, false, |stage| {
+            if stage == CheckStage::MembersEnumerated {
+                fs::remove_file(member.join("Cargo.toml")).expect("remove member manifest");
+            }
+        })
+        .expect_err("a disappearing member manifest must fail");
+
+        assert!(error.to_string().contains("failed to read"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn check_propagates_membership_changes_before_fixing() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let manifest = dir.path().join("Cargo.toml");
+        let member = dir.path().join("member");
+        let newcomer = dir.path().join("newcomer");
+        fs::write(
+            &manifest,
+            "[workspace]\nmembers = [\"*\"]\n\n[workspace.dependencies]\nunused = \"1\"\n",
+        )
+        .expect("write workspace");
+        write_member(&member, "member", "");
+
+        let error = catalog_check_with_hook(&manifest, true, false, |stage| {
+            if stage == CheckStage::InheritanceCollected {
+                write_member(&newcomer, "newcomer", "");
+            }
+        })
+        .expect_err("changed workspace membership must abort the fix");
+
+        assert!(
+            error
+                .to_string()
+                .contains("workspace membership changed while the check was running"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn check_propagates_write_back_errors() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let manifest = dir.path().join("Cargo.toml");
+        let member = dir.path().join("member");
+        fs::write(
+            &manifest,
+            "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\nunused = \"1\"\n",
+        )
+        .expect("write workspace");
+        write_member(&member, "member", "");
+
+        let error = catalog_check_with_hook(&manifest, true, false, |stage| {
+            if stage == CheckStage::MembersVerified {
+                fs::write(
+                    &manifest,
+                    "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\ncompeting = \"1\"\n",
+                )
+                .expect("write competing edit");
+            }
+        })
+        .expect_err("a competing edit must abort the fix");
+
+        assert!(
+            error.to_string().contains("changed on disk while the check was running"),
+            "unexpected error: {error}"
+        );
+    }
 
     /// The unchanged-input guard cannot be driven from an integration test: the
     /// window it protects is between the read and the write of a single run, so
@@ -932,6 +2255,50 @@ mod tests {
         write_back(&path, "original", &[], "replacement").expect("an unchanged manifest is replaced");
 
         assert_eq!(fs::read_to_string(&path).expect("failed to read back"), "replacement");
+    }
+
+    #[test]
+    fn write_back_propagates_each_atomic_replacement_failure() {
+        for step in [
+            WriteBackStep::Resolve,
+            WriteBackStep::Read,
+            WriteBackStep::Metadata,
+            WriteBackStep::Create,
+            WriteBackStep::Write,
+            WriteBackStep::Permissions,
+            WriteBackStep::Persist,
+        ] {
+            let dir = TempDir::new().expect("failed to create temp dir");
+            let path = dir.path().join("Cargo.toml");
+            fs::write(&path, "original").expect("failed to seed the manifest");
+
+            let error = write_back_with_fault(&path, "original", &[], "replacement", Some(step))
+                .expect_err("injected I/O failures must be returned");
+
+            assert_eq!(error.to_string(), format!("injected {step:?} failure"));
+            assert_eq!(
+                fs::read_to_string(&path).expect("failed to read back"),
+                "original",
+                "{step:?} failure must not replace the manifest"
+            );
+        }
+    }
+
+    #[test]
+    fn write_back_returns_real_resolve_and_read_errors() {
+        let dir = TempDir::new().expect("failed to create temp dir");
+        let missing = dir.path().join("missing.toml");
+        let resolve_error = write_back(&missing, "", &[], "replacement").expect_err("missing path must fail");
+        assert!(
+            resolve_error.to_string().contains("failed to resolve"),
+            "unexpected error: {resolve_error}"
+        );
+
+        let read_error = write_back(dir.path(), "", &[], "replacement").expect_err("a directory is not a manifest");
+        assert!(
+            read_error.to_string().contains("failed to re-read"),
+            "unexpected error: {read_error}"
+        );
     }
 
     #[test]
@@ -1001,49 +2368,6 @@ mod tests {
             fs::read_to_string(&root).expect("failed to read back"),
             "original",
             "the root manifest must not be replaced"
-        );
-    }
-
-    #[test]
-    fn membership_comparison_ignores_order() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("Cargo.toml");
-        let alpha = dir.path().join("alpha");
-        let beta = dir.path().join("beta");
-        fs::create_dir_all(alpha.join("src")).expect("failed to create alpha");
-        fs::create_dir_all(beta.join("src")).expect("failed to create beta");
-        fs::write(&root, "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n").expect("failed to write root manifest");
-        for (path, name) in [(&alpha, "alpha"), (&beta, "beta")] {
-            fs::write(
-                path.join("Cargo.toml"),
-                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
-            )
-            .expect("failed to write member manifest");
-            fs::write(path.join("src/lib.rs"), "").expect("failed to write member source");
-        }
-        let expected = vec![beta.join("Cargo.toml"), alpha.join("Cargo.toml")];
-
-        verify_members_unchanged(&root, &expected).expect("member order is not significant");
-    }
-
-    #[test]
-    fn membership_comparison_rejects_a_new_member() {
-        let dir = TempDir::new().expect("failed to create temp dir");
-        let root = dir.path().join("Cargo.toml");
-        let member = dir.path().join("member");
-        fs::create_dir_all(member.join("src")).expect("failed to create member");
-        fs::write(&root, "[workspace]\nmembers = [\"*\"]\nresolver = \"2\"\n").expect("failed to write root manifest");
-        fs::write(member.join("Cargo.toml"), "[package]\nname = \"member\"\nversion = \"0.1.0\"\n")
-            .expect("failed to write member manifest");
-        fs::write(member.join("src/lib.rs"), "").expect("failed to write member source");
-
-        let error = verify_members_unchanged(&root, &[]).expect_err("a newly matched member must invalidate the fix");
-
-        assert!(
-            error
-                .to_string()
-                .contains("workspace membership changed while the check was running"),
-            "unexpected error: {error}"
         );
     }
 }

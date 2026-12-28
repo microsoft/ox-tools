@@ -19,7 +19,9 @@
 //! `cfg_attr` attributes, and answers whether the resulting `#[cfg(...)]` attributes hold:
 //!
 //! ```rust
-//! # use cargo_gamma_lib::internals::cfg::CfgSet;
+//! # #[cfg(feature = "internals")]
+//! # fn main() {
+//! use cargo_gamma_lib::internals::cfg::CfgSet;
 //! let set = CfgSet::parse("unix\ntarget_arch=\"x86_64\"\n").with_features(["std".to_owned()]);
 //!
 //! assert!(set.holds_str("unix"));
@@ -29,6 +31,9 @@
 //! assert!(set.holds_str("any(unix, windows)"));
 //! assert!(set.holds_str("not(windows)"));
 //! assert!(!set.holds_str("all(unix, feature = \"stats\")"));
+//! # }
+//! # #[cfg(not(feature = "internals"))]
+//! # fn main() {}
 //! ```
 //!
 //! The names and values come from `rustc --print cfg`, asked about the build cargo will actually
@@ -53,7 +58,9 @@
 //! the code mutable:
 //!
 //! ```rust
-//! # use cargo_gamma_lib::internals::cfg::CfgSet;
+//! # #[cfg(feature = "internals")]
+//! # fn main() {
+//! use cargo_gamma_lib::internals::cfg::CfgSet;
 //! let set = CfgSet::parse("unix\n");
 //!
 //! // `version` is a predicate this module does not model, so it is assumed to hold.
@@ -61,6 +68,9 @@
 //!
 //! // And a set that was never resolved holds everything.
 //! assert!(CfgSet::unconditional().holds_str("windows"));
+//! # }
+//! # #[cfg(not(feature = "internals"))]
+//! # fn main() {}
 //! ```
 
 mod build;
@@ -71,7 +81,12 @@ pub mod features;
 
 #[doc(inline)]
 pub use build::Build;
-pub(crate) use build::{RustcWrapperChain, rustc_wrapper_chain};
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+pub use build::with_empty_environment as with_empty_build_environment;
+#[cfg(test)]
+pub(crate) use build::with_rustc_wrapper_chain;
+pub(crate) use build::{RustcWrapperChain, named_profile, profile_is_defined, rustc_wrapper_chain};
 pub use cargo_gamma_engine::cfg::CfgSet;
 pub(crate) use cargo_gamma_engine::cfg::test_gated_for;
 #[doc(inline)]

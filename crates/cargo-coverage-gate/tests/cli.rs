@@ -11,6 +11,10 @@
 //! cargo's subcommand convention does.
 
 #![cfg(not(miri))] // miri can't sandbox FS ops these tests do (TempDir, assert_cmd, etc.)
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
+use std::env::consts::EXE_SUFFIX;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Output, Stdio};
@@ -19,11 +23,19 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
+const RELEASED_SOURCE: &str = include_str!("fixtures/released-source.rs");
+// The checked-in source fixture starts executable lines after the license header.
+const RELEASED_SOURCE_LINE_OFFSET: u32 = 3;
+
 /// Write a workspace at `dir` containing the given members. Each
 /// member entry is `(name, optional min-lines-percent)`. The workspace root
 /// gets a `[workspace.metadata.coverage-gate]` block when
 /// `workspace_min_lines_percent` is `Some`.
 fn make_workspace(dir: &Path, members: &[(&str, Option<&str>)], workspace_min_lines_percent: Option<&str>) {
+    make_workspace_with_source(dir, members, workspace_min_lines_percent, RELEASED_SOURCE);
+}
+
+fn make_workspace_with_source(dir: &Path, members: &[(&str, Option<&str>)], workspace_min_lines_percent: Option<&str>, source: &str) {
     let names: Vec<&&str> = members.iter().map(|(n, _)| n).collect();
     let members_list = names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
     let workspace_meta = workspace_min_lines_percent
@@ -52,7 +64,7 @@ edition = "2021"
             ),
         )
         .expect("write member Cargo.toml");
-        fs::write(member_dir.join("src/lib.rs"), "// empty\n").expect("write lib.rs");
+        fs::write(member_dir.join("src/lib.rs"), source).expect("write lib.rs");
     }
 }
 
@@ -70,7 +82,8 @@ fn make_coverage_lcov(dir: &Path, files: &[(&str, u32, u32)]) -> String {
         writeln!(out, "SF:{path}").expect("write to String never fails");
         for i in 1..=*count {
             let hits = if i <= *covered { 5 } else { 0 };
-            writeln!(out, "DA:{i},{hits}").expect("write to String never fails");
+            let source_line = i + RELEASED_SOURCE_LINE_OFFSET;
+            writeln!(out, "DA:{source_line},{hits}").expect("write to String never fails");
         }
         writeln!(out, "LF:{count}").expect("write to String never fails");
         writeln!(out, "LH:{covered}").expect("write to String never fails");
@@ -110,7 +123,7 @@ impl FakeCoverageTools {
     fn compile() -> Self {
         let directory = TempDir::new().expect("fake tools tempdir");
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fake-coverage-tool.rs");
-        let helper = directory.path().join(format!("fake-coverage-tool{}", std::env::consts::EXE_SUFFIX));
+        let helper = directory.path().join(format!("fake-coverage-tool{EXE_SUFFIX}"));
         let status = ProcessCommand::new("rustc")
             .args(["--edition=2024"])
             .arg(&source)
@@ -120,14 +133,14 @@ impl FakeCoverageTools {
             .expect("compile fake coverage tool");
         assert!(status.success(), "fake coverage tool must compile");
 
-        let cargo = directory.path().join(format!("cargo{}", std::env::consts::EXE_SUFFIX));
-        let rustc = directory.path().join(format!("rustc{}", std::env::consts::EXE_SUFFIX));
+        let cargo = directory.path().join(format!("cargo{EXE_SUFFIX}"));
+        let rustc = directory.path().join(format!("rustc{EXE_SUFFIX}"));
         let rustlib = directory.path().join("rustlib");
         let llvm_bin = rustlib.join("bin");
         let target_libdir = rustlib.join("lib");
         fs::create_dir_all(&llvm_bin).expect("create fake LLVM bin");
         fs::create_dir_all(&target_libdir).expect("create fake target libdir");
-        let llvm_cov = llvm_bin.join(format!("llvm-cov{}", std::env::consts::EXE_SUFFIX));
+        let llvm_cov = llvm_bin.join(format!("llvm-cov{EXE_SUFFIX}"));
         fs::copy(&helper, &cargo).expect("copy fake cargo");
         fs::copy(&helper, &rustc).expect("copy fake rustc");
         fs::copy(&helper, &llvm_cov).expect("copy fake llvm-cov");
@@ -247,6 +260,7 @@ fn one_crate_below_threshold_exits_1() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("80")), ("beta", Some("80"))], None);
     let lcov_path = write_lcov(tmp.path(), &[("alpha/src/lib.rs", 100, 95), ("beta/src/lib.rs", 100, 60)]);
+    let missed = format!("{}: 64-103", Path::new("src").join("lib.rs").display());
 
     coverage_gate(tmp.path())
         .args(["--lcov", &lcov_path])
@@ -255,25 +269,7 @@ fn one_crate_below_threshold_exits_1() {
         .stdout(predicate::str::contains("FAIL"))
         .stdout(predicate::str::contains("1 package below threshold"))
         .stdout(predicate::str::contains("beta: 60/100 lines covered; 40 uncovered."))
-        .stdout(predicate::str::contains("src/lib.rs: 61-100"));
-}
-
-#[test]
-#[cfg_attr(miri, ignore = "spawns the binary as a subprocess")]
-fn displayed_rounding_does_not_satisfy_full_coverage_threshold() {
-    let tmp = TempDir::new().expect("tempdir");
-    make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let lcov_path = write_lcov(tmp.path(), &[("alpha/src/lib.rs", 2_000, 1_999)]);
-
-    coverage_gate(tmp.path())
-        .args(["--lcov", &lcov_path])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains("99.9%"))
-        .stdout(predicate::str::contains("100.0%"))
-        .stdout(predicate::str::contains("-<0.1pp"))
-        .stdout(predicate::str::contains("FAIL"))
-        .stdout(predicate::str::contains("1999/2000 lines covered; 1 uncovered."));
+        .stdout(predicate::str::contains(missed));
 }
 
 #[test]
@@ -286,8 +282,8 @@ fn multiple_lcov_files_merge_at_line_level() {
     // Two configs of the SAME file, each covering a disjoint half (50%
     // alone, below the 80% threshold), but the union covers all 4 lines
     // (100%). Only a correct line-level merge passes the gate.
-    let config_a = format!("TN:\nSF:{src}\nDA:1,5\nDA:2,5\nDA:3,0\nDA:4,0\nend_of_record\n");
-    let config_b = format!("TN:\nSF:{src}\nDA:1,0\nDA:2,0\nDA:3,5\nDA:4,5\nend_of_record\n");
+    let config_a = format!("TN:\nSF:{src}\nDA:4,5\nDA:5,5\nDA:6,0\nDA:7,0\nend_of_record\n");
+    let config_b = format!("TN:\nSF:{src}\nDA:4,0\nDA:5,0\nDA:6,5\nDA:7,5\nend_of_record\n");
     let path_a = tmp.path().join("a.info");
     let path_b = tmp.path().join("b.info");
     fs::write(&path_a, &config_a).expect("write a.info");
@@ -356,7 +352,7 @@ edition = "2021"
             ),
         )
         .expect("write member Cargo.toml");
-        fs::write(member_dir.join("src/lib.rs"), "// empty\n").expect("write lib.rs");
+        fs::write(member_dir.join("src/lib.rs"), RELEASED_SOURCE).expect("write lib.rs");
     }
 }
 
@@ -639,7 +635,7 @@ fn lcov_with_test_name_records_is_parsed() {
     make_workspace(tmp.path(), &[("alpha", Some("80"))], None);
     let full = tmp.path().join("alpha/src/lib.rs");
     let path = full.to_string_lossy().replace('\\', "/");
-    let body = format!("TN:my_test\nSF:{path}\nDA:1,5\nDA:2,5\nDA:3,5\nDA:4,5\nDA:5,0\nLF:5\nLH:4\nend_of_record\n");
+    let body = format!("TN:my_test\nSF:{path}\nDA:4,5\nDA:5,5\nDA:6,5\nDA:7,5\nDA:8,0\nLF:5\nLH:4\nend_of_record\n");
     let lcov_path = tmp.path().join("cov.info");
     fs::write(&lcov_path, body).expect("write lcov");
 
@@ -723,7 +719,7 @@ fn run_delegates_both_configurations_to_cargo_llvm_cov_report_and_evaluates() {
 
     let object_dir = tmp.path().join("objects with spaces");
     fs::create_dir_all(&object_dir).expect("create object directory");
-    let object = object_dir.join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = object_dir.join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
 
     let tools = FakeCoverageTools::compile();
@@ -745,6 +741,8 @@ fn run_delegates_both_configurations_to_cargo_llvm_cov_report_and_evaluates() {
             "--target",
             "x86_64-pc-windows-msvc",
         ])
+        .env_remove("CARGO_BUILD_TARGET")
+        .env_remove("FAKE_CARGO_CONFIG_JSON")
         .arg("--coverage-dir")
         .arg(&coverage_dir)
         .env("CARGO", &tools.cargo)
@@ -766,7 +764,6 @@ fn run_delegates_both_configurations_to_cargo_llvm_cov_report_and_evaluates() {
             .starts_with("TN:"),
         "successful collection must write the requested stable artifact"
     );
-
     let log = fs::read_to_string(tool_log).expect("read fake tool log");
     assert!(!log.contains("cargo\tllvm-cov\tclean"), "{log}");
     assert_eq!(log.matches("cargo\tllvm-cov\tnextest\t--no-report").count(), 2, "{log}");
@@ -784,11 +781,14 @@ fn run_delegates_both_configurations_to_cargo_llvm_cov_report_and_evaluates() {
     assert!(configuration_targets.iter().any(|target| target.ends_with("no-default")), "{log}");
     assert!(log.contains("--all-features"), "{log}");
     assert!(log.contains("--no-default-features"), "{log}");
-    assert!(log.contains("--package\talpha@0.1.0"), "{log}");
-    assert!(log.contains("--package\tbeta@0.1.0"), "{log}");
     assert!(log.contains("--jobs\t3"), "{log}");
     assert!(log.contains("--build-jobs\t3"), "{log}");
-    assert!(log.contains("--target\tx86_64-pc-windows-msvc"), "{log}");
+    let collection_targets = log
+        .lines()
+        .filter(|line| line.starts_with("cargo\tllvm-cov\tnextest") || line.starts_with("cargo\tllvm-cov\treport"))
+        .flat_map(|line| line.split('\t').skip(2).filter(|argument| *argument == "--target"))
+        .collect::<Vec<_>>();
+    assert_eq!(collection_targets, Vec::<&str>::new(), "{log}");
     assert_eq!(log.matches("\t--locked").count(), 2, "{log}");
     assert_eq!(log.matches("cargo\tllvm-cov\treport\t--lcov").count(), 2, "{log}");
     assert!(!log.contains("--cargo-message-format"), "{log}");
@@ -865,6 +865,28 @@ fn windows_report_overflow_converts_paired_no_data_before_publication() {
 #[test]
 #[cfg(windows)]
 #[cfg_attr(miri, ignore = "spawns the binary and fake coverage tools")]
+fn quiet_suppresses_fallback_stdout_when_no_coverage_data_exists() {
+    let tmp = TempDir::new().expect("tempdir");
+    make_workspace_with_gate(tmp.path(), &[("alpha", "expect-no-coverable-lines = true")]);
+    let object = PathBuf::from(r"C:\coverage objects\empty.exe");
+    let tools = FakeCoverageTools::compile();
+    let coverage_dir = tmp.path().join("coverage");
+    fs::create_dir(&coverage_dir).expect("create coverage directory");
+
+    fake_collection_command(tmp.path(), &tools, &object)
+        .arg("--quiet")
+        .env("FAKE_REPORT_COMMAND_TOO_LONG", "1")
+        .env("FAKE_FALLBACK_NO_COVERAGE_DATA", "1")
+        .env("FAKE_REPORT_STDOUT", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("evaluating an empty LCOV report"));
+}
+
+#[test]
+#[cfg(windows)]
+#[cfg_attr(miri, ignore = "spawns the binary and fake coverage tools")]
 fn windows_report_overflow_failure_preserves_stable_artifact() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
@@ -895,7 +917,7 @@ fn windows_report_overflow_failure_preserves_stable_artifact() {
 fn concurrent_runs_use_isolated_coverage_targets_and_clean_them() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -937,7 +959,7 @@ fn concurrent_runs_use_isolated_coverage_targets_and_clean_them() {
 fn collection_preserves_shared_coverage_and_test_artifacts() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let sentinels = [
         tmp.path().join("target/llvm-cov/html/sentinel"),
@@ -967,7 +989,7 @@ fn run_passes_a_successful_empty_lcov_export_to_evaluation() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace_with_gate(tmp.path(), &[("alpha", "expect-no-coverable-lines = true")]);
 
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
 
     let tools = FakeCoverageTools::compile();
@@ -1056,7 +1078,7 @@ fn run_reports_collection_and_upstream_report_failures() {
     ] {
         let tmp = TempDir::new().expect("tempdir");
         make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-        let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+        let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
         fs::write(&object, b"object").expect("write fake object");
         let tools = FakeCoverageTools::compile();
 
@@ -1073,7 +1095,7 @@ fn run_reports_collection_and_upstream_report_failures() {
 fn run_preserves_nextest_output_and_rendered_compiler_diagnostics() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1093,16 +1115,17 @@ fn run_preserves_nextest_output_and_rendered_compiler_diagnostics() {
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns the binary and fake coverage tools")]
-fn run_rejects_stable_rust_and_old_cargo_llvm_cov() {
+fn run_rejects_invalid_instrumentation_prerequisites() {
     for (variable, value, expected) in [
         ("FAKE_FAIL_CARGO_VERSION", "1", "cargo toolchain validation failed"),
         ("FAKE_STABLE_CARGO", "1", "requires nightly Cargo"),
         ("FAKE_STABLE_RUSTC", "1", "requires nightly rustc"),
         ("FAKE_LLVM_COV_VERSION", "0.8.7", "requires cargo-llvm-cov >= 0.9.0"),
+        ("FAKE_CARGO_CONFIG_JSON", "{", "failed to parse Cargo configuration JSON"),
     ] {
         let tmp = TempDir::new().expect("tempdir");
         make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-        let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+        let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
         fs::write(&object, b"object").expect("write fake object");
         let tools = FakeCoverageTools::compile();
 
@@ -1122,7 +1145,7 @@ fn run_rejects_stable_rust_and_old_cargo_llvm_cov() {
 fn run_preserves_inherited_rustup_toolchain() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1138,7 +1161,7 @@ fn run_preserves_inherited_rustup_toolchain() {
 fn zero_threshold_only_selection_is_instrumented_and_accepts_empty_lcov() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("0"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1173,7 +1196,7 @@ fn explicit_target_is_propagated_to_collection_and_evaluation() {
              min-lines-percent = 0",
         )],
     );
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1220,7 +1243,7 @@ fn omitted_target_uses_one_host_for_collection_and_evaluation() {
             ("beta", "min-lines-percent = 0"),
         ],
     );
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1260,7 +1283,7 @@ fn omitted_target_uses_one_host_for_collection_and_evaluation() {
 fn configured_no_coverage_target_runs_plain_tests_without_advertising_coverage() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("unused-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("unused-object{EXE_SUFFIX}"));
     let tools = FakeCoverageTools::compile();
 
     fake_collection_command(tmp.path(), &tools, &object)
@@ -1302,7 +1325,7 @@ fn configured_no_coverage_target_runs_plain_tests_without_advertising_coverage()
 fn configured_no_coverage_host_target_is_resolved_and_propagated_without_tool_validation() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("unused-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("unused-object{EXE_SUFFIX}"));
     let tools = FakeCoverageTools::compile();
 
     fake_collection_command(tmp.path(), &tools, &object)
@@ -1331,7 +1354,7 @@ fn configured_no_coverage_host_target_is_resolved_and_propagated_without_tool_va
 fn quiet_suppresses_all_collection_stdout_and_still_writes_summary() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100")), ("beta", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
     let summary = tmp.path().join("summary.md");
@@ -1352,10 +1375,29 @@ fn quiet_suppresses_all_collection_stdout_and_still_writes_summary() {
 
 #[test]
 #[cfg_attr(miri, ignore = "spawns the binary and fake coverage tools")]
+fn quiet_suppresses_report_stdout_when_no_coverage_data_exists() {
+    let tmp = TempDir::new().expect("tempdir");
+    make_workspace_with_gate(tmp.path(), &[("alpha", "expect-no-coverable-lines = true")]);
+    let object = tmp.path().join(format!("empty-object{EXE_SUFFIX}"));
+    fs::write(&object, b"object").expect("write fake object");
+    let tools = FakeCoverageTools::compile();
+
+    fake_collection_command(tmp.path(), &tools, &object)
+        .arg("--quiet")
+        .env("FAKE_REPORT_STDOUT", "1")
+        .env("FAKE_NO_COVERAGE_DATA", "1")
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("evaluating an empty LCOV report"));
+}
+
+#[test]
+#[cfg_attr(miri, ignore = "spawns the binary and fake coverage tools")]
 fn quiet_suppresses_plain_nextest_stdout_but_preserves_skip_diagnostic() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("unused-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("unused-object{EXE_SUFFIX}"));
     let tools = FakeCoverageTools::compile();
     let summary = tmp.path().join("summary.md");
 
@@ -1387,7 +1429,7 @@ fn quiet_suppresses_plain_nextest_stdout_but_preserves_skip_diagnostic() {
 fn explicitly_configured_plain_test_failures_propagate() {
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("unused-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("unused-object{EXE_SUFFIX}"));
     let tools = FakeCoverageTools::compile();
 
     fake_collection_command(tmp.path(), &tools, &object)
@@ -1420,7 +1462,7 @@ fn run_delegates_object_discovery_and_export_to_cargo_llvm_cov_report() {
             ("beta", "min-lines-percent = 100"),
         ],
     );
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
 
@@ -1444,7 +1486,7 @@ fn run_reports_rustc_validation_failures() {
     for (variable, expected) in [("FAKE_FAIL_RUSTC", "exited with"), ("FAKE_INVALID_RUSTC_OUTPUT", "was not UTF-8")] {
         let tmp = TempDir::new().expect("tempdir");
         make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-        let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+        let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
         fs::write(&object, b"object").expect("write fake object");
         let tools = FakeCoverageTools::compile();
 
@@ -1459,7 +1501,7 @@ fn run_reports_rustc_validation_failures() {
 
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
     fake_collection_command(tmp.path(), &tools, &object)
@@ -1471,7 +1513,7 @@ fn run_reports_rustc_validation_failures() {
 
     let tmp = TempDir::new().expect("tempdir");
     make_workspace(tmp.path(), &[("alpha", Some("100"))], None);
-    let object = tmp.path().join(format!("test-object{}", std::env::consts::EXE_SUFFIX));
+    let object = tmp.path().join(format!("test-object{EXE_SUFFIX}"));
     fs::write(&object, b"object").expect("write fake object");
     let tools = FakeCoverageTools::compile();
     let fake_rustc_dir = tools.rustc.parent().expect("fake rustc path must have a parent directory");

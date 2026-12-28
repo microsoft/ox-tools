@@ -83,13 +83,16 @@ fn encode(text: &str, keep_color: bool) -> Cow<'_, str> {
         // A UTF-8 continuation or lead byte of anything above the C1 block is ordinary text, and
         // stepping over it one byte at a time is safe because no byte of a multi-byte character can
         // be confused with an ASCII control.
-        if byte >= 0x80 {
-            if byte == C1_LEAD && bytes.get(cursor + 1).is_some_and(|&low| (0x80..=0x9F).contains(&low)) {
+        // A `0x80` byte can only be a UTF-8 continuation byte here. Sending it through the
+        // printable-byte arm below advances the cursor by the same one byte.
+        if !byte.is_ascii() {
+            if byte == C1_LEAD && bytes.get(cursor + 1).is_some_and(|&low| low <= 0x9F) {
                 let control = char::from(bytes[cursor + 1]);
-                // #[gamma::skip(all, reason = "capacity affects allocation behavior only; escaped text is unchanged")]
+                // #[gamma::skip(all, tag = "equivalent", reason = "Only the escaped-text buffer's initial capacity changes; the same escape bytes are appended independently of capacity.")]
                 let out = encoded.get_or_insert_with(|| String::with_capacity(text.len() + ESCAPE_HEADROOM));
 
                 out.push_str(&text[copied..cursor]);
+                // #[gamma::skip(call_result.default, reason = "push_escape returns unit; the call and its writes still execute before unit is defaulted to unit")]
                 push_escape(out, control);
 
                 cursor += 2;
@@ -123,10 +126,11 @@ fn encode(text: &str, keep_color: bool) -> Cow<'_, str> {
             continue;
         }
 
-        // #[gamma::skip(all, reason = "capacity affects allocation behavior only; escaped text is unchanged")]
+        // #[gamma::skip(all, tag = "equivalent", reason = "Only the escaped-text buffer's initial capacity changes; the same escape bytes are appended independently of capacity.")]
         let out = encoded.get_or_insert_with(|| String::with_capacity(text.len() + ESCAPE_HEADROOM));
 
         out.push_str(&text[copied..cursor]);
+        // #[gamma::skip(call_result.default, reason = "push_escape and char::from are still called; only push_escape's unit result becomes unit again")]
         push_escape(out, char::from(byte));
 
         cursor += 1;
@@ -194,11 +198,14 @@ fn style_sequence_end(bytes: &[u8], start: usize) -> Option<usize> {
                 assert!(cursor > before, "scanning an SGR parameter must advance by one byte");
             }
             b'm' => {
+                // #[gamma::skip(try.propagate_to_unwrap, reason = "the scanner admits only ASCII digits, semicolons and colons before m, so this parameter slice is always valid UTF-8")]
                 let parameters = core::str::from_utf8(&bytes[start + 2..cursor]).ok()?;
 
                 return allowed_style(parameters).then_some(cursor + 1);
             }
-            _ => return None,
+            _ => {
+                return None;
+            }
         }
     }
 
@@ -246,7 +253,9 @@ fn allowed_style(parameters: &str) -> bool {
                     }
                 }
             }
-            _ => return false,
+            _ => {
+                return false;
+            }
         }
     }
 
@@ -282,116 +291,66 @@ fn color_component(component: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use core::iter::once;
-
     use super::*;
 
     #[test]
-    fn ordinary_text_is_borrowed_unchanged() {
-        let encoded = encode_controls("src/lib.rs::tests::boundary — replace a < b with a <= b");
-
-        assert!(matches!(encoded, Cow::Borrowed(_)), "ordinary text must not allocate");
-        assert_eq!(encoded, "src/lib.rs::tests::boundary — replace a < b with a <= b");
-    }
-
-    #[test]
-    fn a_newline_cannot_forge_a_second_line() {
-        assert_eq!(encode_controls("a\nb"), "a\\nb");
-        assert_eq!(encode_controls("a\r\nb"), "a\\r\\nb");
-    }
-
-    #[test]
-    fn the_erase_sequence_is_shown_rather_than_obeyed() {
-        assert_eq!(encode_controls("evil\r\u{1b}[2Kforged"), "evil\\r\\e[2Kforged");
-    }
-
-    #[test]
-    fn an_osc_hyperlink_is_encoded_in_both_of_its_spellings() {
-        assert_eq!(
-            encode_controls("\u{1b}]8;;https://example.test\u{7}click\u{1b}]8;;\u{7}"),
-            "\\e]8;;https://example.test\\u{07}click\\e]8;;\\u{07}"
-        );
-        assert_eq!(
-            encode_controls("\u{9d}8;;https://example.test\u{9c}"),
-            "\\u{9d}8;;https://example.test\\u{9c}"
-        );
-    }
-
-    #[test]
-    fn every_c0_control_and_delete_is_encoded() {
-        for code in (0..=0x1f_u8).chain(once(0x7f)) {
-            let subject = String::from(char::from(code));
-            let encoded = encode_controls(&subject);
-
-            assert!(!encoded.chars().any(char::is_control), "`{code:#04x}` survived as a control");
-            assert!(encoded.starts_with('\\'), "`{code:#04x}` was not encoded: {encoded}");
+    fn control_boundaries_and_style_endpoints_have_exact_encodings() {
+        for (text, expected) in [
+            ("\0\t", "\\0\\t"),
+            ("\u{7f}\u{80}\u{9f}\u{a0}", "\\u{7f}\\u{80}\\u{9f}\u{a0}"),
+            ("é€😀", "é€😀"),
+            ("\u{80}plain\u{a0}", "\\u{80}plain\u{a0}"),
+        ] {
+            assert_eq!(encode_controls(text), expected);
+            assert_eq!(encode_preserving_color(text), expected);
         }
-    }
-
-    #[test]
-    fn every_c1_control_is_encoded() {
-        for code in 0x80..=0x9f_u32 {
-            let control = char::from_u32(code).expect("the C1 block is valid");
-            let subject = String::from(control);
-            let encoded = encode_controls(&subject);
-
-            assert_eq!(encoded, format!("\\u{{{code:02x}}}"), "C1 {code:#04x} was not encoded");
+        for parameters in [
+            "",
+            "0",
+            "1",
+            "22",
+            "30",
+            "97",
+            "100",
+            "107",
+            "38;5;255",
+            "48;2;0;128;255",
+            "38:2::0:128:255",
+        ] {
+            let sequence = format!("\x1b[{parameters}m");
+            let text = format!("é{sequence}z");
+            assert_eq!(style_sequence_end(text.as_bytes(), "é".len()), Some(text.len() - 1));
+            assert_eq!(encode_preserving_color(&text), format!("{text}{STYLE_RESET}"));
+            assert_eq!(encode_controls(&text), format!("é\\e[{parameters}mz"));
         }
+        for parameters in [
+            "38;3;0;0;0",
+            "38;2;0;0",
+            "38;5;256",
+            "38:5:1:2",
+            "38:2::256:0:0",
+            "38:2::0:0:0:1",
+            "38:2::0:0",
+            "48:2:0:0:0:1",
+            "9",
+            "999",
+        ] {
+            let text = format!("\x1b[{parameters}mz");
+            assert!(!allowed_style(parameters), "{parameters}");
+            assert_eq!(style_sequence_end(text.as_bytes(), 0), None);
+            assert_eq!(encode_preserving_color(&text), format!("\\e[{parameters}mz"));
+        }
+        assert_eq!(encode_preserving_color("\0[31m"), "\\0[31m");
+        assert_eq!(encode_preserving_color("\x1b[31m\nz"), "\x1b[31m\\nz\x1b[0m");
+        assert_eq!(style_sequence_end(b"\x1b[", 0), None);
+        assert_eq!(style_sequence_end(b"\x1b[xm", 0), None);
     }
 
     #[test]
-    fn multibyte_text_around_a_control_survives_intact() {
-        assert_eq!(encode_controls("héllo→\u{1b}wörld"), "héllo→\\ewörld");
-    }
-
-    #[test]
-    fn color_is_kept_only_by_the_relaying_policy() {
-        let painted = "\u{1b}[1;32mCompiling\u{1b}[0m gamma";
-
-        assert_eq!(encode_preserving_color(painted), format!("{painted}{STYLE_RESET}"));
-        assert_eq!(encode_controls(painted), "\\e[1;32mCompiling\\e[0m gamma");
-    }
-
-    #[test]
-    fn relaying_still_refuses_every_sequence_that_is_not_color() {
-        // Cursor motion, erasure, the private-mode set that hides a cursor, and an OSC are all CSI
-        // or OSC sequences that a color policy must not mistake for color.
-        assert_eq!(encode_preserving_color("\u{1b}[2K"), "\\e[2K");
-        assert_eq!(encode_preserving_color("\u{1b}[10A"), "\\e[10A");
-        assert_eq!(encode_preserving_color("\u{1b}[?25l"), "\\e[?25l");
-        assert_eq!(encode_preserving_color("\u{1b}]0;title\u{7}"), "\\e]0;title\\u{07}");
-        assert_eq!(encode_preserving_color("line\rline"), "line\\rline");
-        assert_eq!(encode_preserving_color("\u{1b}[8mhidden"), "\\e[8mhidden");
-    }
-
-    #[test]
-    fn an_unterminated_color_sequence_is_encoded_rather_than_trusted() {
-        // Passing this through would let the value swallow whatever is printed after it into its
-        // own sequence, which is the escape it was trying to write in the first place.
-        assert_eq!(encode_preserving_color("\u{1b}[31"), "\\e[31");
-        assert_eq!(encode_preserving_color("\u{1b}[31;"), "\\e[31;");
-        assert_eq!(encode_preserving_color("\u{1b}"), "\\e");
-    }
-
-    #[test]
-    fn relayed_color_around_encoded_controls_keeps_both_decisions() {
-        assert_eq!(
-            encode_preserving_color("\u{1b}[31merror\u{1b}[0m: src/\u{9b}2K.rs\n"),
-            format!("\u{1b}[31merror\u{1b}[0m: src/\\u{{9b}}2K.rs\\n{STYLE_RESET}")
-        );
-    }
-
-    #[test]
-    fn relayed_styling_is_contained_by_a_trusted_reset() {
-        assert_eq!(
-            encode_preserving_color("\u{1b}[38;5;196merror"),
-            format!("\u{1b}[38;5;196merror{STYLE_RESET}")
-        );
-        assert_eq!(
-            encode_preserving_color("\u{1b}[48:2::1:2:3mbackground"),
-            format!("\u{1b}[48:2::1:2:3mbackground{STYLE_RESET}")
-        );
+    fn a_non_color_colon_parameter_is_not_sgr() {
+        assert!(!allowed_colon_color("31:5:1"));
     }
 
     #[test]
@@ -414,5 +373,6 @@ mod tests {
         assert!(!allowed_style("2"));
         assert!(!allowed_style("38:5:256"));
         assert!(!allowed_style("48:2:1:2"));
+        assert!(!allowed_style("38:5:7;2"));
     }
 }

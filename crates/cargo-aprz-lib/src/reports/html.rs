@@ -4,14 +4,14 @@
 use core::fmt::Write;
 use std::borrow::Cow;
 
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 
 use super::{ReportableCrate, common};
-use crate::Result;
 use crate::expr::{Appraisal, ExpressionDisposition, Risk};
 use crate::metrics::MetricCategory;
 use crate::reports::common::ReportContext;
+use crate::{HashMap, Result};
 
 /// Characters to percent-encode in URL path segments.
 /// Preserves unreserved characters (RFC 3986): ALPHA, DIGIT, `-`, `.`, `_`, `~`
@@ -37,21 +37,22 @@ use strum::IntoEnumIterator;
 
 const FERRIS_FAVICON: &str = "data:image/svg+xml,%3Csvg viewBox='0 0 1200 800' xmlns='http://www.w3.org/2000/svg'%3E%3Cg%3E%3Cg transform='matrix(1,0,0,1,654.172,668.359)'%3E%3Cpath d='M0,-322.648C-114.597,-322.648 -218.172,-308.869 -296.172,-286.419L-296.172,-291.49C-374.172,-266.395 -423.853,-231.531 -423.853,-192.984C-423.853,-186.907 -422.508,-180.922 -420.15,-175.053L-428.134,-160.732C-428.134,-160.732 -434.547,-152.373 -423.199,-134.733C-413.189,-119.179 -363.035,-58.295 -336.571,-26.413C-325.204,-10.065 -317.488,0 -316.814,-0.973C-315.753,-2.516 -323.878,-33.202 -346.453,-68.215C-356.986,-87.02 -369.811,-111.934 -377.361,-130.335C-356.28,-116.993 -328.172,-104.89 -296.172,-94.474L-296.172,-94.633C-218.172,-72.18 -114.597,-58.404 0,-58.404C131.156,-58.404 248.828,-76.45 327.828,-104.895L327.828,-276.153C248.828,-304.6 131.156,-322.648 0,-322.648' fill='%23a52b00'/%3E%3C/g%3E%3Cg transform='matrix(1,0,0,1,1177.87,277.21)'%3E%3Cpath d='M0,227.175L-88.296,162.132C-89.126,159.237 -89.956,156.345 -90.812,153.474L-61.81,111.458C-58.849,107.184 -58.252,101.629 -60.175,96.755C-62.1,91.905 -66.311,88.428 -71.292,87.576L-120.335,79.255C-122.233,75.376 -124.225,71.557 -126.224,67.771L-105.62,20.599C-103.501,15.793 -103.947,10.209 -106.759,5.848C-109.556,1.465 -114.31,-1.094 -119.376,-0.895L-169.146,0.914C-171.723,-2.442 -174.34,-5.766 -177.012,-9.032L-165.574,-59.592C-164.415,-64.724 -165.876,-70.1 -169.453,-73.83C-173.008,-77.546 -178.175,-79.084 -183.089,-77.88L-231.567,-65.961C-234.707,-68.736 -237.897,-71.474 -241.126,-74.157L-239.381,-126.064C-239.193,-131.318 -241.643,-136.311 -245.849,-139.227C-250.053,-142.161 -255.389,-142.603 -259.987,-140.423L-305.213,-118.921C-308.853,-121.011 -312.515,-123.081 -316.218,-125.084L-324.209,-176.232C-325.021,-181.413 -328.355,-185.816 -333.024,-187.826C-337.679,-189.848 -343.014,-189.193 -347.101,-186.116L-387.422,-155.863C-391.392,-157.181 -395.38,-158.446 -399.418,-159.655L-416.798,-208.159C-418.564,-213.104 -422.64,-216.735 -427.608,-217.756C-432.561,-218.768 -437.656,-217.053 -441.091,-213.217L-475.029,-175.246C-479.133,-175.717 -483.239,-176.147 -487.356,-176.505L-513.564,-220.659C-516.22,-225.131 -520.908,-227.852 -525.961,-227.852C-531.002,-227.852 -535.7,-225.131 -538.333,-220.659L-564.547,-176.505C-568.666,-176.147 -572.791,-175.717 -576.888,-175.246L-610.831,-213.217C-614.268,-217.053 -619.382,-218.768 -624.318,-217.756C-629.284,-216.721 -633.363,-213.104 -635.124,-208.159L-652.517,-159.655C-656.544,-158.446 -660.534,-157.173 -664.514,-155.863L-704.822,-186.116C-708.92,-189.204 -714.254,-189.857 -718.92,-187.826C-723.57,-185.816 -726.917,-181.413 -727.723,-176.232L-735.72,-125.084C-739.42,-123.081 -743.083,-121.022 -746.734,-118.921L-791.956,-140.423C-796.548,-142.612 -801.908,-142.161 -806.091,-139.227C-810.292,-136.311 -812.747,-131.318 -812.557,-126.064L-810.821,-74.157C-814.04,-71.474 -817.224,-68.736 -820.379,-65.961L-868.849,-77.88C-873.774,-79.075 -878.935,-77.546 -882.499,-73.83C-886.084,-70.1 -887.538,-64.724 -886.384,-59.592L-874.969,-9.032C-877.618,-5.753 -880.239,-2.442 -882.808,0.914L-932.579,-0.895C-937.602,-1.043 -942.396,1.465 -945.202,5.848C-948.014,10.209 -948.439,15.793 -946.348,20.599L-925.729,67.771C-927.732,71.557 -929.721,75.376 -931.635,79.255L-980.675,87.576C-985.657,88.417 -989.858,91.892 -991.795,96.755C-993.72,101.629 -993.095,107.184 -990.156,111.458L-961.146,153.474C-961.37,154.215 -961.576,154.964 -961.799,155.707L-1043.82,242.829C-1043.82,242.829 -1056.38,252.68 -1038.09,275.831C-1021.95,296.252 -939.097,377.207 -895.338,419.62C-876.855,441.152 -864.195,454.486 -862.872,453.332C-860.784,451.5 -871.743,412.326 -908.147,366.362C-936.207,325.123 -972.625,261.696 -964.086,254.385C-964.086,254.385 -954.372,242.054 -934.882,233.178C-934.169,233.749 -935.619,232.613 -934.882,233.178C-934.882,233.178 -523.568,422.914 -142.036,236.388C-98.452,228.571 -72.068,251.917 -72.068,251.917C-62.969,257.193 -86.531,322.412 -105.906,365.583C-132.259,414.606 -136.123,452.859 -133.888,454.185C-132.479,455.027 -122.89,440.438 -109.214,417.219C-75.469,370.196 -11.675,280.554 0,258.781C13.239,234.094 0,227.175 0,227.175' fill='%23f74c00'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E";
 
+fn crate_description(c: &ReportableCrate) -> String {
+    c.metrics
+        .iter()
+        .find(|m| m.name() == "crate.description")
+        .and_then(|m| m.value.as_ref())
+        .map(common::format_metric_value)
+        .unwrap_or_default()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "HTML generation is inherently sequential; splitting would reduce readability"
 )]
-pub fn generate<W: Write>(crates: &[ReportableCrate], timestamp: DateTime<Local>, writer: &mut W) -> Result<()> {
+pub fn generate<W: Write>(crates: &[ReportableCrate], timestamp: &ZonedDateTime, writer: &mut W) -> Result<()> {
     let has_appraisals = crates.iter().any(|c| c.appraisal.is_some());
     let total = crates.len();
-    let crate_description = |c: &ReportableCrate| -> String {
-        c.metrics
-            .iter()
-            .find(|m| m.name() == "crate.description")
-            .and_then(|m| m.value.as_ref())
-            .map(common::format_metric_value)
-            .unwrap_or_default()
-    };
     let crates_by_risk = |risk: Risk| -> Vec<(&str, String, String, f64)> {
         let mut v: Vec<_> = crates
             .iter()
@@ -69,7 +70,7 @@ pub fn generate<W: Write>(crates: &[ReportableCrate], timestamp: DateTime<Local>
                 )
             })
             .collect();
-        v.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(core::cmp::Ordering::Equal));
+        v.sort_by(|a, b| a.3.total_cmp(&b.3));
         v
     };
     let high_risk_crates = crates_by_risk(Risk::High);
@@ -115,7 +116,6 @@ pub fn generate<W: Write>(crates: &[ReportableCrate], timestamp: DateTime<Local>
             .first()
             .or_else(|| medium_risk_crates.first())
             .or_else(|| low_risk_crates.first())
-            .or_else(|| not_evaluated_crates.first())
             .map(|(name, version, _, _)| crate_anchor_id(name, version))
     } else {
         None
@@ -152,21 +152,24 @@ pub fn generate<W: Write>(crates: &[ReportableCrate], timestamp: DateTime<Local>
         let card_id = format!("card-{crate_index}");
         writeln!(writer, "      <div class=\"tabs\">")?;
         writeln!(writer, "        <div class=\"tab-nav\">")?;
-        let mut tab_index = 0u32;
+        let mut has_active_tab = has_appraisal_tab;
         if has_appraisal_tab {
             writeln!(
                 writer,
                 "          <button class=\"tab-btn active\" data-tab=\"{card_id}-appraisal\" onclick=\"switchTab(this)\">Appraisal</button>"
             )?;
-            tab_index += 1;
         }
         for cat in &crate_categories {
-            let active = if tab_index == 0 { " active" } else { "" };
+            let active = if has_active_tab {
+                ""
+            } else {
+                has_active_tab = true;
+                " active"
+            };
             writeln!(
                 writer,
                 "          <button class=\"tab-btn{active}\" data-tab=\"{card_id}-{cat}\" onclick=\"switchTab(this)\">{cat}</button>"
             )?;
-            tab_index += 1;
         }
         writeln!(writer, "        </div>")?;
 
@@ -577,8 +580,8 @@ fn write_styles<W: Write>(writer: &mut W) -> Result<()> {
     Ok(())
 }
 
-fn write_header<W: Write>(writer: &mut W, timestamp: DateTime<Local>) -> Result<()> {
-    let date = timestamp.format("%Y-%m-%d").to_string();
+fn write_header<W: Write>(writer: &mut W, timestamp: &ZonedDateTime) -> Result<()> {
+    let date = timestamp.date().to_string();
     writeln!(writer, "  <div class=\"header\">")?;
     writeln!(
         writer,
@@ -715,52 +718,27 @@ fn write_summary<W: Write>(
         format!("{count} {label} {noun}")
     };
 
+    let panels = [
+        ("high", "High Risk", high_risk_crates),
+        ("medium", "Medium Risk", medium_risk_crates),
+        ("low", "Low Risk", low_risk_crates),
+        ("not-eval", "Not Evaluated", not_evaluated_crates),
+    ];
     let mut first_pill_emitted = false;
-    let mut first_panel = true;
-    if !high_risk_crates.is_empty() {
+    let mut expanded = true;
+    for (class, label, crates) in panels.into_iter().filter(|(_, _, crates)| !crates.is_empty()) {
         write_risk_crate_list(
             writer,
-            "high",
-            &panel_title(high, "High Risk"),
-            high_risk_crates,
-            first_panel,
+            class,
+            &panel_title(crates.len(), label),
+            crates,
+            expanded,
             &mut first_pill_emitted,
         )?;
-        first_panel = false;
+        expanded =
+        // #[gamma::skip(assign_value.default, reason = "Default produces the same concrete false or None value as this assignment.", tag = "equivalent")]
+        false;
     }
-    if !medium_risk_crates.is_empty() {
-        write_risk_crate_list(
-            writer,
-            "medium",
-            &panel_title(medium, "Medium Risk"),
-            medium_risk_crates,
-            first_panel,
-            &mut first_pill_emitted,
-        )?;
-        first_panel = false;
-    }
-    if !low_risk_crates.is_empty() {
-        write_risk_crate_list(
-            writer,
-            "low",
-            &panel_title(low, "Low Risk"),
-            low_risk_crates,
-            first_panel,
-            &mut first_pill_emitted,
-        )?;
-        first_panel = false;
-    }
-    if !not_evaluated_crates.is_empty() {
-        write_risk_crate_list(
-            writer,
-            "not-eval",
-            &panel_title(not_evaluated, "Not Evaluated"),
-            not_evaluated_crates,
-            first_panel,
-            &mut first_pill_emitted,
-        )?;
-    }
-    let _ = first_panel;
     Ok(())
 }
 
@@ -946,8 +924,8 @@ fn write_appraisal_table<W: Write>(writer: &mut W, appraisal: &Appraisal) -> Res
 fn write_metrics_category<W: Write>(
     writer: &mut W,
     category: MetricCategory,
-    metrics_by_category: &crate::HashMap<MetricCategory, Vec<&'static str>>,
-    metric_map: &crate::HashMap<&str, &crate::metrics::Metric>,
+    metrics_by_category: &HashMap<MetricCategory, Vec<&'static str>>,
+    metric_map: &HashMap<&str, &crate::metrics::Metric>,
 ) -> Result<()> {
     let mut metric_buf = String::new();
     if let Some(category_metrics) = metrics_by_category.get(&category) {
@@ -1013,9 +991,11 @@ fn write_metrics_category<W: Write>(
 }
 
 fn crate_anchor_id(name: &str, version: &str) -> String {
+    // #[gamma::skip(arith.add_to_mul, literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, tag = "equivalent", reason = "these capacity estimates do not change anchor bytes; String grows as characters are appended")]
     let mut id = String::with_capacity(name.len() + version.len() + 7);
     id.push_str("crate-");
     for c in name.chars() {
+        // #[gamma::skip(logical.or_remove_right, literal.char_to_distinct, literal.char_to_nul, reason = "a name hyphen is preserved by the true branch and replaced with the same hyphen by the false branch, so these condition mutations are behavior-equivalent")]
         if c.is_ascii_alphanumeric() || c == '-' {
             id.push(c);
         } else {
@@ -1216,18 +1196,19 @@ fn format_keywords_or_categories<W: Write>(value: &str, url_type: &str, writer: 
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::fmt;
     use std::sync::Arc;
-
-    use chrono::TimeZone;
 
     use super::*;
     use crate::expr::ExpressionOutcome;
     use crate::metrics::{Metric, MetricDef, MetricValue};
 
-    fn test_timestamp() -> DateTime<Local> {
-        Local.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap()
+    fn test_timestamp() -> ZonedDateTime {
+        jiff::tz::TimeZone::system()
+            .to_zoned_datetime(jiff::civil::date(2024, 1, 15).at(10, 30, 0, 0))
+            .expect("the test date is valid in the system time zone")
     }
 
     static NAME_DEF: MetricDef = MetricDef {
@@ -1246,6 +1227,14 @@ mod tests {
         default_value: || None,
     };
 
+    static CRATE_DESCRIPTION_DEF: MetricDef = MetricDef {
+        name: "crate.description",
+        description: "Crate description",
+        category: MetricCategory::Metadata,
+        extractor: |_| None,
+        default_value: || None,
+    };
+
     fn create_test_crate(name: &str, version: &str, evaluation: Option<Appraisal>) -> ReportableCrate {
         let metrics = vec![
             Metric::with_value(&NAME_DEF, MetricValue::String(name.into())),
@@ -1256,7 +1245,9 @@ mod tests {
 
     #[test]
     fn test_html_escape_basic() {
-        assert_eq!(html_escape("hello"), "hello");
+        let escaped = html_escape("hello");
+        assert_eq!(escaped, "hello");
+        assert!(matches!(escaped, Cow::Borrowed(_)));
     }
 
     #[test]
@@ -1289,7 +1280,7 @@ mod tests {
     fn test_generate_empty_crates() {
         let crates: Vec<ReportableCrate> = vec![];
         let mut output = String::new();
-        let result = generate(&crates, test_timestamp(), &mut output);
+        let result = generate(&crates, &test_timestamp(), &mut output);
         result.unwrap();
         // Should still generate valid HTML structure
         assert!(output.contains("<!DOCTYPE html>"));
@@ -1302,11 +1293,43 @@ mod tests {
     fn test_generate_single_crate() {
         let crates = vec![create_test_crate("test_crate", "1.2.3", None)];
         let mut output = String::new();
-        let result = generate(&crates, test_timestamp(), &mut output);
+        let result = generate(&crates, &test_timestamp(), &mut output);
         result.unwrap();
         assert!(output.contains("<!DOCTYPE html>"));
         assert!(output.contains("Crate Appraisal Report"));
         assert!(output.contains("cargo-aprz"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetTimeZoneInformationForYear")]
+    fn crate_description_is_rendered_in_the_risk_list() {
+        for appraisal in [None, Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))] {
+            let described_metrics = vec![Metric::with_value(
+                &CRATE_DESCRIPTION_DEF,
+                MetricValue::String("A precise crate description".into()),
+            )];
+            let crates = vec![
+                ReportableCrate::new("described".into(), Arc::new("1.0.0".parse().unwrap()), described_metrics, appraisal),
+                create_test_crate("other", "1.0.0", Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))),
+            ];
+            let mut output = String::new();
+            generate(&crates, &test_timestamp(), &mut output).unwrap();
+            assert!(
+                output.contains("title=\"described v1.0.0\nA precise crate description\""),
+                "{output}"
+            );
+        }
+    }
+
+    #[test]
+    fn crate_description_selects_only_the_description_metric() {
+        let metrics = vec![
+            Metric::with_value(&CRATE_NAME_DEF, MetricValue::String("not the description".into())),
+            Metric::with_value(&CRATE_DESCRIPTION_DEF, MetricValue::String("the description".into())),
+        ];
+        let crate_info = ReportableCrate::new("described".into(), Arc::new("1.0.0".parse().unwrap()), metrics, None);
+
+        assert_eq!(crate_description(&crate_info), "the description");
     }
 
     #[test]
@@ -1356,7 +1379,7 @@ mod tests {
         ];
         let mut output = String::new();
 
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("data-name=\"event-listener\" data-score=\"0\""));
         assert!(!output.contains("data-score=\"-0\""));
@@ -1367,7 +1390,7 @@ mod tests {
     fn test_generate_contains_ferris() {
         let crates = vec![create_test_crate("test", "1.0.0", None)];
         let mut output = String::new();
-        let result = generate(&crates, test_timestamp(), &mut output);
+        let result = generate(&crates, &test_timestamp(), &mut output);
         result.unwrap();
         // Should contain Ferris SVG
         assert!(output.contains("<svg class=\"ferris\""));
@@ -1378,7 +1401,7 @@ mod tests {
     fn test_generate_contains_theme_toggle() {
         let crates = vec![create_test_crate("test", "1.0.0", None)];
         let mut output = String::new();
-        let result = generate(&crates, test_timestamp(), &mut output);
+        let result = generate(&crates, &test_timestamp(), &mut output);
         result.unwrap();
         // Should contain theme toggle functionality
         assert!(output.contains("toggleTheme"));
@@ -1391,7 +1414,7 @@ mod tests {
     fn test_generate_contains_css_styles() {
         let crates = vec![create_test_crate("test", "1.0.0", None)];
         let mut output = String::new();
-        let result = generate(&crates, test_timestamp(), &mut output);
+        let result = generate(&crates, &test_timestamp(), &mut output);
         result.unwrap();
         // Should contain CSS styles
         assert!(output.contains("<style>"));
@@ -1425,6 +1448,13 @@ mod tests {
         let result = format_keywords_or_categories("", "keywords", &mut output);
         result.unwrap();
         assert_eq!(output, "");
+    }
+
+    #[test]
+    fn test_format_keywords_or_categories_preserves_empty_items_input() {
+        let mut output = String::new();
+        format_keywords_or_categories(" , ", "keywords", &mut output).unwrap();
+        assert_eq!(output, " , ");
     }
 
     #[test]
@@ -1468,6 +1498,11 @@ mod tests {
     fn test_crate_anchor_id_special_chars_in_version() {
         // Non-alphanumeric/non-dot chars in version become hyphens
         assert_eq!(crate_anchor_id("crate", "1.0.0-beta"), "crate-crate-1.0.0-beta");
+    }
+
+    #[test]
+    fn crate_anchor_id_replaces_disallowed_version_characters_but_preserves_dots() {
+        assert_eq!(crate_anchor_id("crate", "1.0+meta_build"), "crate-crate-1.0-meta-build");
     }
 
     // --- generate with all risk levels ---
@@ -1526,11 +1561,13 @@ mod tests {
             create_test_crate("unevaluated_crate", "0.1.0", None),
         ];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // Summary section should be present
         assert!(output.contains("class=\"summary\""));
         assert!(output.contains("class=\"summary-row\""));
+        assert!(output.contains(r#"<div class="summary-card medium""#));
+        assert!(output.contains(r#"<details id="risk-medium" class="risk-list medium""#));
         assert!(output.contains("Low Risk"));
         assert!(output.contains("Medium Risk"));
         assert!(output.contains("High Risk"));
@@ -1575,6 +1612,10 @@ mod tests {
         assert!(output.contains("v1.0.0"));
         assert!(output.contains("v2.0.0"));
         assert!(output.contains("v3.0.0"));
+        assert!(
+            output.contains(r#"<div class="crate-card-header risk-medium">"#),
+            "medium-risk cards need their styling hook: {output}"
+        );
     }
 
     // --- appraisal table disposition variants ---
@@ -1600,7 +1641,7 @@ mod tests {
             )),
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("INCONCLUSIVE"));
         assert!(output.contains("Required facts &lt;must&gt; be available."));
@@ -1636,7 +1677,7 @@ mod tests {
             )),
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("PASSED"));
         assert!(output.contains("FAILED"));
@@ -1657,7 +1698,7 @@ mod tests {
             Some(Appraisal::new(Risk::Low, vec![], 0, 0, 100.0)),
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // Should still have the card header with risk badge
         assert!(output.contains("LOW RISK"));
@@ -1692,7 +1733,7 @@ mod tests {
             None,
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("href=\"https://github.com/example/repo\""));
         assert!(output.contains("target=\"_blank\""));
@@ -1721,7 +1762,7 @@ mod tests {
             None,
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("<span class=\"na\">n/a</span>"));
     }
@@ -1752,7 +1793,7 @@ mod tests {
             None,
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("https://crates.io/categories/"));
         assert!(output.contains("#web"));
@@ -1768,10 +1809,11 @@ mod tests {
             create_test_crate("crate_b", "2.0.0", None),
         ];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // No summary when no appraisals
         assert!(!output.contains("class=\"summary\""));
+        assert!(!output.contains("function sortCrates"));
     }
 
     // --- anchor navigation ---
@@ -1794,7 +1836,7 @@ mod tests {
             )),
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // No summary for a single crate
         assert!(!output.contains("class=\"summary\""));
@@ -1827,12 +1869,63 @@ mod tests {
             ),
         ];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // Summary pills should use selectCrate onclick for crate card selection
         assert!(output.contains("selectCrate('crate-risky-crate-0.5.0'"));
         // Card should have matching id
         assert!(output.contains("id=\"crate-risky-crate-0.5.0\""));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetTimeZoneInformationForYear")]
+    fn first_low_risk_crate_is_the_default_visible_card() {
+        let crates = vec![
+            create_test_crate("first", "1.0.0", Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))),
+            create_test_crate("second", "1.0.0", Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))),
+        ];
+        let mut output = String::new();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
+
+        assert!(output.contains(r#"<div class="crate-card" id="crate-first-1.0.0">"#), "{output}");
+        assert!(
+            output.contains(r#"<div class="crate-card" id="crate-second-1.0.0" style="display:none">"#),
+            "{output}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetTimeZoneInformationForYear")]
+    fn sorted_risk_list_chooses_the_first_visible_crate() {
+        let crates = vec![
+            create_test_crate("medium-later", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 10, 9, 90.0))),
+            create_test_crate("medium-first", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 10, 1, 10.0))),
+        ];
+        let mut output = String::new();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
+        assert!(
+            output.contains(r#"<div class="crate-card" id="crate-medium-first-1.0.0">"#),
+            "{output}"
+        );
+        assert!(
+            output.contains(r#"<div class="crate-card" id="crate-medium-later-1.0.0" style="display:none">"#),
+            "{output}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetTimeZoneInformationForYear")]
+    fn unevaluated_list_is_sorted_alphabetically() {
+        let crates = vec![
+            create_test_crate("risk", "1.0.0", Some(Appraisal::new(Risk::High, vec![], 1, 0, 0.0))),
+            create_test_crate("zeta", "1.0.0", None),
+            create_test_crate("alpha", "1.0.0", None),
+        ];
+        let mut output = String::new();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
+        let alpha = output.find(r#"data-name="alpha""#).expect("alpha must be listed");
+        let zeta = output.find(r#"data-name="zeta""#).expect("zeta must be listed");
+        assert!(alpha < zeta, "unevaluated crates must be sorted alphabetically: {output}");
     }
 
     #[test]
@@ -1844,7 +1937,7 @@ mod tests {
             Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0)),
         )];
         let mut output = String::new();
-        generate(&appraised, test_timestamp(), &mut output).unwrap();
+        generate(&appraised, &test_timestamp(), &mut output).unwrap();
         assert!(
             !output.contains("class=\"summary-row\""),
             "single appraised crate has no summary: {output}"
@@ -1856,7 +1949,7 @@ mod tests {
 
         let unappraised = vec![create_test_crate("a", "1.0.0", None), create_test_crate("b", "1.0.0", None)];
         output.clear();
-        generate(&unappraised, test_timestamp(), &mut output).unwrap();
+        generate(&unappraised, &test_timestamp(), &mut output).unwrap();
         assert!(
             !output.contains("class=\"summary-row\""),
             "multiple unappraised crates have no summary: {output}"
@@ -1874,7 +1967,7 @@ mod tests {
     fn test_generate_html_escapes_crate_name() {
         let crates = vec![create_test_crate("crate<xss>", "1.0.0", None)];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         // Name should be escaped
         assert!(output.contains("crate&lt;xss&gt;"));
@@ -1900,7 +1993,7 @@ mod tests {
             )),
         )];
         let mut output = String::new();
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("switchTab"));
         assert!(output.contains("tab-btn"));
@@ -2011,7 +2104,7 @@ mod tests {
         ];
         let mut output = String::new();
 
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(output.contains("High Risk"));
         assert!(output.contains("Medium Risk"));
@@ -2055,6 +2148,73 @@ mod tests {
     }
 
     #[test]
+    fn only_the_first_nonempty_risk_panel_is_expanded() {
+        let high = vec![("high", "1.0.0".to_owned(), String::new(), 0.0)];
+        let medium = vec![("medium", "1.0.0".to_owned(), String::new(), 50.0)];
+        let empty = Vec::new();
+        let mut output = String::new();
+        write_summary(&mut output, 2, &high, &medium, &empty, &empty).unwrap();
+        assert_eq!(output.matches(" open>").count(), 1);
+        assert!(output.contains(r#"<details id="risk-high" class="risk-list high" open>"#));
+    }
+
+    #[test]
+    fn low_risk_panel_is_omitted_when_only_higher_risks_are_present() {
+        let high = vec![("high", "1.0.0".to_owned(), String::new(), 0.0)];
+        let medium = vec![("medium", "1.0.0".to_owned(), String::new(), 50.0)];
+        let empty = Vec::new();
+        let mut output = String::new();
+
+        write_summary(&mut output, 2, &high, &medium, &empty, &empty).unwrap();
+
+        assert!(!output.contains(r#"<details id="risk-low""#), "{output}");
+    }
+
+    #[test]
+    fn medium_panel_prevents_later_panels_from_being_expanded() {
+        let medium = vec![("medium", "1.0.0".to_owned(), String::new(), 50.0)];
+        let low = vec![("low", "1.0.0".to_owned(), String::new(), 100.0)];
+        let not_evaluated = vec![("plain", "1.0.0".to_owned(), String::new(), 0.0)];
+        let empty = Vec::new();
+        let mut output = String::new();
+
+        write_summary(&mut output, 3, &empty, &medium, &low, &not_evaluated).unwrap();
+
+        assert!(output.contains(r#"<details id="risk-medium" class="risk-list medium" open>"#));
+        assert!(output.contains(r#"<details id="risk-low" class="risk-list low">"#));
+        assert!(output.contains(r#"<details id="risk-not-eval" class="risk-list not-eval">"#));
+        assert_eq!(output.matches(" open>").count(), 1);
+    }
+
+    #[test]
+    fn low_panel_prevents_unevaluated_panel_from_being_expanded() {
+        let low = vec![("low", "1.0.0".to_owned(), String::new(), 100.0)];
+        let not_evaluated = vec![("plain", "1.0.0".to_owned(), String::new(), 0.0)];
+        let empty = Vec::new();
+        let mut output = String::new();
+
+        write_summary(&mut output, 2, &empty, &empty, &low, &not_evaluated).unwrap();
+
+        assert!(output.contains(r#"<details id="risk-low" class="risk-list low" open>"#));
+        assert!(output.contains(r#"<details id="risk-not-eval" class="risk-list not-eval">"#));
+        assert_eq!(output.matches(" open>").count(), 1);
+    }
+
+    #[test]
+    fn unevaluated_panel_is_not_expanded_after_a_high_risk_panel() {
+        let high = vec![("high", "1.0.0".to_owned(), String::new(), 0.0)];
+        let not_evaluated = vec![("plain", "1.0.0".to_owned(), String::new(), 0.0)];
+        let empty = Vec::new();
+        let mut output = String::new();
+
+        write_summary(&mut output, 2, &high, &empty, &empty, &not_evaluated).unwrap();
+
+        assert_eq!(output.matches(" open>").count(), 1);
+        assert!(output.contains(r#"<details id="risk-high" class="risk-list high" open>"#));
+        assert!(output.contains(r#"<details id="risk-not-eval" class="risk-list not-eval">"#));
+    }
+
+    #[test]
     fn test_pie_chart_half_circle_uses_small_arc_flag() {
         let mut output = String::new();
 
@@ -2065,6 +2225,28 @@ mod tests {
             "a half-pie slice must not use the large-arc flag: {output}"
         );
         assert!(!output.contains(" A 72,72 0 1,1 "), "{output}");
+    }
+
+    #[test]
+    fn pie_chart_counts_medium_risk_crates() {
+        let mut output = String::new();
+        write_pie_chart(&mut output, 0, 1, 1, 0).unwrap();
+        assert!(output.contains("var(--risk-high)"), "{output}");
+        assert!(output.contains("var(--risk-medium)"), "{output}");
+        assert_eq!(output.matches("<path ").count(), 2, "{output}");
+    }
+
+    #[test]
+    fn single_slice_pie_chart_write_failure_is_returned() {
+        struct FailOnCircle;
+
+        impl Write for FailOnCircle {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s.contains("<circle cx=") { Err(fmt::Error) } else { Ok(()) }
+            }
+        }
+
+        assert!(write_pie_chart(&mut FailOnCircle, 0, 0, 1, 0).is_err());
     }
 
     #[test]
@@ -2092,7 +2274,7 @@ mod tests {
         )];
         let mut output = String::new();
 
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(
             output.contains("https://crates.io/crates/serde/1.0.0"),
@@ -2122,7 +2304,7 @@ mod tests {
         )];
         let mut output = String::new();
 
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(
             !output.contains("https://crates.io/crates/serde/"),
@@ -2137,13 +2319,19 @@ mod tests {
     }
 
     impl Write for FailAfter {
-        fn write_str(&mut self, _s: &str) -> core::fmt::Result {
+        fn write_str(&mut self, _s: &str) -> fmt::Result {
             if self.writes >= self.budget {
-                return Err(core::fmt::Error);
+                return Err(fmt::Error);
             }
             self.writes += 1;
             Ok(())
         }
+    }
+
+    #[test]
+    fn empty_keyword_fallback_propagates_writer_errors() {
+        let mut writer = FailAfter { budget: 0, writes: 0 };
+        assert!(format_keywords_or_categories(" , ", "keywords", &mut writer).is_err());
     }
 
     /// A report that reaches every conditional rendering path: all three risk levels, an
@@ -2202,14 +2390,14 @@ mod tests {
             budget: usize::MAX,
             writes: 0,
         };
-        generate(&crates, test_timestamp(), &mut counter).expect("a writer that never fails must succeed");
+        generate(&crates, &test_timestamp(), &mut counter).expect("a writer that never fails must succeed");
         let total = counter.writes;
         assert!(total > 0, "the generator must write something");
 
         for budget in 0..total {
             let mut writer = FailAfter { budget, writes: 0 };
             assert!(
-                generate(&crates, test_timestamp(), &mut writer).is_err(),
+                generate(&crates, &test_timestamp(), &mut writer).is_err(),
                 "the writer failed on write {budget} of {total}, so generation must fail too"
             );
         }
@@ -2225,7 +2413,7 @@ mod tests {
         ];
         let mut output = String::new();
 
-        generate(&crates, test_timestamp(), &mut output).unwrap();
+        generate(&crates, &test_timestamp(), &mut output).unwrap();
 
         assert!(
             output.contains("2 Low Risk Crates"),
@@ -2240,14 +2428,113 @@ mod tests {
     fn test_write_metrics_category_writes_nothing_for_an_unknown_category() {
         let mut output = String::new();
 
-        write_metrics_category(
-            &mut output,
-            MetricCategory::Metadata,
-            &crate::HashMap::default(),
-            &crate::HashMap::default(),
-        )
-        .unwrap();
+        write_metrics_category(&mut output, MetricCategory::Metadata, &HashMap::default(), &HashMap::default()).unwrap();
 
         assert!(output.is_empty(), "a category with no metrics has no table: {output}");
+    }
+
+    #[test]
+    fn missing_metric_does_not_hide_later_metrics_in_the_category() {
+        static PRESENT_DEF: MetricDef = MetricDef {
+            name: "present",
+            description: "Present metric",
+            category: MetricCategory::Metadata,
+            extractor: |_| None,
+            default_value: || None,
+        };
+        let metrics = [Metric::with_value(&PRESENT_DEF, MetricValue::String("visible".into()))];
+        let mut metrics_by_category = HashMap::default();
+        let _ = metrics_by_category.insert(MetricCategory::Metadata, vec!["missing", PRESENT_DEF.name]);
+        let mut metric_map = HashMap::default();
+        let _ = metric_map.insert(PRESENT_DEF.name, &metrics[0]);
+        let mut output = String::new();
+
+        write_metrics_category(&mut output, MetricCategory::Metadata, &metrics_by_category, &metric_map).unwrap();
+
+        assert!(output.contains("present"), "{output}");
+        assert!(output.contains("visible"), "{output}");
+    }
+
+    #[test]
+    fn plain_metric_value_write_failure_is_returned() {
+        static PLAIN_DEF: MetricDef = MetricDef {
+            name: "plain",
+            description: "Plain metric",
+            category: MetricCategory::Metadata,
+            extractor: |_| None,
+            default_value: || None,
+        };
+        struct FailOnValue<'a>(&'a str);
+
+        impl Write for FailOnValue<'_> {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                if s == self.0 { Err(fmt::Error) } else { Ok(()) }
+            }
+        }
+
+        for (value, escaped) in [("visible", "visible"), ("visible & important", "visible &amp; important")] {
+            let metrics = [Metric::with_value(&PLAIN_DEF, MetricValue::String(value.into()))];
+            let mut metrics_by_category = HashMap::default();
+            let _ = metrics_by_category.insert(MetricCategory::Metadata, vec![PLAIN_DEF.name]);
+            let mut metric_map = HashMap::default();
+            let _ = metric_map.insert(PLAIN_DEF.name, &metrics[0]);
+
+            assert!(
+                write_metrics_category(
+                    &mut FailOnValue(escaped),
+                    MetricCategory::Metadata,
+                    &metrics_by_category,
+                    &metric_map
+                )
+                .is_err(),
+                "writing the plain metric value {value:?} must return the writer error"
+            );
+        }
+    }
+
+    #[test]
+    fn campaign_regression_crate_name_without_version_propagates_its_escaped_value_write_error() {
+        struct ScriptedWriter {
+            calls: std::collections::VecDeque<&'static str>,
+        }
+
+        impl Write for ScriptedWriter {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                assert_eq!(self.calls.pop_front(), Some(s), "unexpected HTML write");
+                if self.calls.is_empty() { Err(fmt::Error) } else { Ok(()) }
+            }
+
+            fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+                self.write_str(&args.to_string())
+            }
+        }
+
+        let metric = Metric::with_value(&CRATE_NAME_DEF, MetricValue::String("crate & name".into()));
+        let categories = HashMap::from_iter([(MetricCategory::Metadata, vec![CRATE_NAME_DEF.name])]);
+        let metrics = HashMap::from_iter([(CRATE_NAME_DEF.name, &metric)]);
+        let mut writer = ScriptedWriter {
+            calls: [
+                "          <table>\n",
+                "            <tbody>\n",
+                "            <tr>\n",
+                "              <td title=\"Crate name\">crate.name</td>\n",
+                "              <td>",
+                "crate &amp; name",
+            ]
+            .into(),
+        };
+        let error = write_metrics_category(&mut writer, MetricCategory::Metadata, &categories, &metrics).unwrap_err();
+        assert_eq!(error.to_string(), fmt::Error.to_string());
+        assert_eq!(writer.calls, std::collections::VecDeque::new());
+    }
+
+    #[test]
+    fn medium_risk_header_uses_the_medium_class_and_label() {
+        let crate_info = create_test_crate("medium", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 2, 1, 50.0)));
+        let mut output = String::new();
+
+        write_crate_card_header(&mut output, &crate_info).unwrap();
+
+        assert!(output.contains(r#"<span class="risk-badge medium">MEDIUM RISK</span>"#));
     }
 }

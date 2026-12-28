@@ -20,8 +20,13 @@
 //! **The limit has to cover the whole descendant tree.** Tests launch servers, databases, helper
 //! programs and nested cargo invocations, and those are exactly where a runaway allocation does the
 //! most damage. Anything that accounts only for the direct child leaves the dangerous case
-//! unbounded, which is why `wait4`, `getrusage` and polling `/proc` are not used here: they
-//! describe one process, and they race short-lived descendants besides.
+//! unbounded. Linux cgroups and Windows jobs account for the tree in the kernel. macOS has no
+//! equivalent boundary, so it samples the physical footprint of the process group and of every
+//! descendant still reachable through its parent every 10 ms, and sweeps them when they pass
+//! their ceiling. This is a soft bound: allocation can overshoot between samples, and a
+//! descendant that leaves the group and outlives its parent escapes accounting. Short-lived peaks can
+//! be missed during baseline calibration; each process's lifetime peak, still readable after it
+//! exits, helps recover them.
 //!
 //! **Support is claimed only where it exists.** cgroup v2 delegation is not universal, and a
 //! container or CI runner may not have it. A run that asked for a memory ceiling and did not get
@@ -165,11 +170,13 @@ impl MemoryPolicy {
         matches!(self.control, MemoryControl::Enforce)
     }
 
-    /// The same policy with all memory control removed, for a host that cannot provide it.
+    /// The same policy with measurement, enforcement, and both explicit ceilings removed.
     #[must_use]
     pub const fn disabled(&self) -> Self {
         Self {
             control: MemoryControl::Off,
+            limit: None,
+            baseline_limit: None,
             ..*self
         }
     }
@@ -217,7 +224,7 @@ fn scale(peak: u64, multiplier: f64) -> u64 {
     #[expect(clippy::cast_precision_loss, reason = "the comparison only needs to be right near the boundary")]
     let most = u64::MAX as f64;
 
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    // #[gamma::skip(logical.or_remove_right, relational.ge_to_gt, tag = "equivalent", reason = "Finite values at or above most also saturate to u64::MAX in the float-to-integer cast.")]
     if !scaled.is_finite() || scaled >= most {
         return u64::MAX;
     }
@@ -233,8 +240,34 @@ fn scale(peak: u64, multiplier: f64) -> u64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unbounded_multiplier_saturates_even_for_a_zero_measured_peak() {
+        let policy = MemoryPolicy {
+            control: MemoryControl::Enforce,
+            multiplier: f64::INFINITY,
+            headroom: 0,
+            ..MemoryPolicy::default()
+        };
+        assert_eq!(policy.ceiling(Some(0), true), Some(u64::MAX));
+        assert_eq!(policy.ceiling(Some(1), true), Some(u64::MAX));
+    }
+
+    #[test]
+    fn calibrated_binaries_without_an_observed_peak_have_no_invented_ceiling() {
+        let policy = MemoryPolicy {
+            control: MemoryControl::Enforce,
+            multiplier: 2.0,
+            headroom: 17,
+            ..MemoryPolicy::default()
+        };
+        assert_eq!(policy.ceiling(None, true), None);
+        assert_eq!(policy.ceiling(Some(11), true), Some(28));
+        assert_eq!(MemoryPolicy { limit: Some(13), ..policy }.ceiling(None, true), Some(13));
+    }
 
     /// A policy that is not enforcing never produces a ceiling, however it was measured.
     #[test]
@@ -285,9 +318,32 @@ mod tests {
 
         assert!(stated.insisted());
 
-        // Disabling preserves everything else, so a degraded run still reports the numbers it was
+        // Disabling preserves calibration settings, so a degraded run still reports the numbers it was
         // configured with rather than silently reverting them too.
         assert!((stated.disabled().multiplier - stated.multiplier).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn disabling_removes_both_limits_and_preserves_the_other_fields() {
+        let policy = MemoryPolicy {
+            control: MemoryControl::Enforce,
+            demand: Demand::Stated,
+            multiplier: 3.5,
+            headroom: 456,
+            limit: Some(100),
+            baseline_limit: Some(200),
+        };
+        assert_eq!(
+            policy.disabled(),
+            MemoryPolicy {
+                control: MemoryControl::Off,
+                demand: Demand::Stated,
+                multiplier: 3.5,
+                headroom: 456,
+                limit: None,
+                baseline_limit: None,
+            }
+        );
     }
 
     /// A small baseline peak is governed by the absolute headroom, not by the multiplier.
@@ -364,6 +420,7 @@ mod tests {
 
     /// Whatever this host answers, it answers with a reason rather than a bare failure.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn unsupported_hosts_say_why_rather_than_merely_saying_no() {
         // A run that asked for a ceiling and did not get one has to be able to explain itself:
         // "unsupported" without a cause sends the reader to the source of this tool instead of to

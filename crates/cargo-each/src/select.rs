@@ -5,7 +5,7 @@
 //! a [`Workspace`].
 //!
 //! Mirrors `cargo build`'s selection surface: `-p`/`--package` (with glob
-//! support and optional `@version` qualifier), `--workspace`/`--all`, and
+//! support, optional `@version` qualifier, and source-qualified identities), `--workspace`/`--all`, and
 //! `--exclude`, plus a repeatable `--package-file` and the
 //! `cargo-each`-specific `--none` (explicit empty set). When nothing is named
 //! the default is cargo's `default-members`, exactly like `cargo build`.
@@ -15,8 +15,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cargo_metadata::semver::Version;
+use url::Url;
 
 use crate::error::{EachError, InvalidPackageFileLineError, PackageFileReadError, PackageFileUtf8Error, UnknownSelectorError};
+use crate::filter::glob_matches;
 use crate::workspace::{Member, Workspace};
 
 /// A parsed package selection, before it is resolved against a workspace.
@@ -49,15 +51,30 @@ impl Selection {
     /// Returns [`EachError`] when a package file cannot be read as UTF-8 or
     /// contains a malformed nonempty line.
     pub(crate) fn from_sources(
+        workspace: &Workspace,
         packages: &[String],
         package_files: &[PathBuf],
         all: bool,
         exclude: &[String],
         none: bool,
     ) -> Result<Self, EachError> {
+        Self::from_sources_with_reader(workspace, packages, package_files, all, exclude, none, |path| fs::read(path))
+    }
+
+    /// Build a selection with an explicit package-file reader.
+    pub(crate) fn from_sources_with_reader(
+        workspace: &Workspace,
+        packages: &[String],
+        package_files: &[PathBuf],
+        all: bool,
+        exclude: &[String],
+        none: bool,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, EachError> {
         let mut combined = packages.to_vec();
         for path in package_files {
-            combined.extend(read_package_file(path)?);
+            let bytes = read(path).map_err(|error| PackageFileReadError::caused_by(path.display().to_string(), error))?;
+            combined.extend(parse_package_file(workspace, path, bytes)?);
         }
         Ok(Self {
             packages: combined,
@@ -122,9 +139,8 @@ impl Selection {
     }
 }
 
-fn read_package_file(path: &Path) -> Result<Vec<String>, EachError> {
+fn parse_package_file(workspace: &Workspace, path: &Path, bytes: Vec<u8>) -> Result<Vec<String>, EachError> {
     let display = path.display().to_string();
-    let bytes = fs::read(path).map_err(|error| PackageFileReadError::caused_by(display.clone(), error))?;
     let contents = String::from_utf8(bytes).map_err(|error| PackageFileUtf8Error::caused_by(display.clone(), error))?;
     contents
         .strip_prefix('\u{feff}')
@@ -135,13 +151,16 @@ fn read_package_file(path: &Path) -> Result<Vec<String>, EachError> {
             if line.is_empty() {
                 None
             } else {
-                Some(validate_package_file_spec(&display, index + 1, line).map(str::to_owned))
+                Some(validate_package_file_spec(workspace, &display, index + 1, line).map(str::to_owned))
             }
         })
         .collect()
 }
 
-fn validate_package_file_spec<'a>(path: &str, line: usize, spec: &'a str) -> Result<&'a str, EachError> {
+fn validate_package_file_spec<'a>(workspace: &Workspace, path: &str, line: usize, spec: &'a str) -> Result<&'a str, EachError> {
+    if workspace.members.iter().any(|member| member.package_id == spec) {
+        return Ok(spec);
+    }
     let invalid = |reason: &str| InvalidPackageFileLineError::new(path.to_owned(), line, spec.to_owned(), reason.to_owned()).into();
     if spec.bytes().any(|byte| byte.is_ascii_whitespace()) {
         return Err(invalid("leading, trailing, and embedded whitespace are not allowed"));
@@ -151,6 +170,11 @@ fn validate_package_file_spec<'a>(path: &str, line: usize, spec: &'a str) -> Res
     }
     if spec.starts_with('-') {
         return Err(invalid("command-line tokens are not package specs"));
+    }
+    // Validate non-ID URL syntax even when selection precedence skips resolution.
+    if spec.contains("://") {
+        Url::parse(spec).map_err(|error| invalid(&format!("invalid source-qualified URL: {error}")))?;
+        return Ok(spec);
     }
     let mut pieces = spec.split('@');
     let name = pieces.next().expect("split always yields at least one element");
@@ -179,6 +203,17 @@ fn validate_package_file_spec<'a>(path: &str, line: usize, spec: &'a str) -> Res
 fn resolve_selectors<'w>(workspace: &'w Workspace, selectors: &[String]) -> Result<Vec<&'w Member>, EachError> {
     let mut matched: HashSet<&str> = HashSet::new();
     for selector in selectors {
+        if let Some(member) = workspace.members.iter().find(|member| {
+            member.package_id == *selector
+                || (selector.starts_with("file://") && {
+                    let source = Url::from_file_path(member.manifest_dir())
+                        .expect("Cargo metadata manifest directories are absolute filesystem paths");
+                    format!("{source}#{}", member.spec()) == *selector
+                })
+        }) {
+            matched.insert(member.name.as_str());
+            continue;
+        }
         // A `name@version` spec matches on the name (glob) *and*, when a
         // version is supplied, on the version per cargo's package-id-spec:
         // the qualifier may be partial, so `alpha@0.1` matches member `0.1.0`
@@ -245,9 +280,9 @@ fn version_matches(supplied: &str, actual: &Version) -> bool {
     }
 
     let components: Vec<&str> = release.split('.').collect();
-    // `str::split('.')` always yields ≥1 element, so `is_empty` is defensive;
-    // the `> 3` bound is the real guard and also keeps `i` (below) in bounds.
-    if components.is_empty() || components.len() > 3 {
+    // `str::split('.')` always yields at least one element. Cargo's maximum
+    // release-component count keeps the later index within `actual_release`.
+    if components.len() > 3 {
         return false;
     }
     // A prerelease or build metadata is only meaningful on a full version.
@@ -285,35 +320,6 @@ fn version_matches(supplied: &str, actual: &Version) -> bool {
     }
 }
 
-/// Tiny Unix-style glob matcher: `*` matches any run of characters
-/// (including empty), `?` matches exactly one character. Everything else
-/// matches literally.
-///
-/// Uses dynamic programming, so ambiguous `*` backtracking remains bounded by
-/// `O(len(pattern) * len(name))`.
-fn glob_matches(pattern: &str, name: &str) -> bool {
-    let name: Vec<char> = name.chars().collect();
-    let mut previous = vec![false; name.len() + 1];
-    previous[0] = true;
-
-    for pattern_char in pattern.chars() {
-        let mut current = vec![false; name.len() + 1];
-        if pattern_char == '*' {
-            current[0] = previous[0];
-        }
-        for (index, name_char) in name.iter().enumerate() {
-            current[index + 1] = if pattern_char == '*' {
-                previous[index + 1] || current[index]
-            } else {
-                previous[index] && (pattern_char == '?' || pattern_char == *name_char)
-            };
-        }
-        previous = current;
-    }
-
-    previous[name.len()]
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -325,11 +331,13 @@ mod tests {
 
     fn member(name: &str) -> Member {
         Member {
+            package_id: format!("metadata-id-{name}"),
             name: name.to_owned(),
             version: "0.1.0".to_owned(),
             rust_version: Some("1.70.0".parse().expect("valid Rust version")),
             manifest_path: PathBuf::from(format!("/ws/{name}/Cargo.toml")),
             publishable: true,
+            doctest: true,
             features: BTreeSet::new(),
             targets: Vec::new(),
             dependencies: BTreeSet::new(),
@@ -388,21 +396,27 @@ mod tests {
 
     #[test]
     fn package_file_lines_reject_comments_tokens_and_whitespace() {
-        for spec in [
-            "# alpha",
-            "--workspace",
-            " alpha",
-            "alpha ",
-            "alpha beta",
-            "@1",
-            "alpha!",
-            "alpha@",
-            "alpha@1@2",
+        let ws = workspace(&[]);
+        for (spec, reason) in [
+            ("#alpha", "comments are not supported"),
+            ("--workspace", "command-line tokens are not package specs"),
+            (" alpha", "leading, trailing, and embedded whitespace are not allowed"),
+            ("alpha ", "leading, trailing, and embedded whitespace are not allowed"),
+            ("alpha beta", "leading, trailing, and embedded whitespace are not allowed"),
+            ("@1", "expected a package name or Unix glob, optionally followed by `@version`"),
+            ("alpha!", "expected a package name or Unix glob, optionally followed by `@version`"),
+            ("alpha@", "the version qualifier after `@` must not be empty"),
+            ("alpha@1@2", "a package spec may contain at most one `@`"),
         ] {
-            validate_package_file_spec("packages.txt", 1, spec).expect_err(spec);
+            assert_eq!(
+                validate_package_file_spec(&ws, "packages.txt", 7, spec)
+                    .expect_err(spec)
+                    .to_string(),
+                format!("invalid package spec in `packages.txt` at line 7: `{spec}` ({reason})")
+            );
         }
         for spec in ["alpha", "alpha@1.2.3", "cargo-*", "?eta"] {
-            assert_eq!(validate_package_file_spec("packages.txt", 1, spec).expect(spec), spec);
+            assert_eq!(validate_package_file_spec(&ws, "packages.txt", 1, spec).expect(spec), spec);
         }
     }
 
@@ -503,6 +517,7 @@ mod tests {
 
     #[test]
     fn is_whole_workspace_detects_pass_through() {
+        assert!(!Selection::default().is_whole_workspace());
         let all = Selection {
             all: true,
             ..Selection::default()
@@ -529,6 +544,19 @@ mod tests {
             ..Selection::default()
         };
         assert!(!none.is_whole_workspace());
+    }
+
+    #[test]
+    fn invalid_exclude_selector_propagates_as_an_error() {
+        let ws = workspace(&["alpha"]);
+        let error = Selection {
+            all: true,
+            exclude: vec!["missing".to_owned()],
+            ..Selection::default()
+        }
+        .resolve(&ws)
+        .expect_err("an invalid exclusion must not panic or silently pass");
+        assert_eq!(error.to_string(), "package selector `missing` did not match any workspace member");
     }
 
     #[test]

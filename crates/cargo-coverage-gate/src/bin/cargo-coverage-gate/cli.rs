@@ -28,6 +28,9 @@ pub(crate) enum CargoCli {
 pub(crate) struct CoverageGateArgs {
     /// Path(s) to the cargo-llvm-cov lcov tracefile(s).
     ///
+    /// Standalone evaluation only; `run` rejects this option. Use
+    /// `--coverage-dir` to select the collected output paths instead.
+    ///
     /// May be repeated (`--lcov a.info --lcov b.info`); the tracefiles are
     /// merged at the line level before gating, so multiple feature-config
     /// exports can be evaluated together. Defaults to a single
@@ -48,8 +51,9 @@ pub(crate) struct CoverageGateArgs {
 
     /// Rust target triple whose coverage should be collected and evaluated.
     ///
-    /// Defaults to the rustc host target. `run` passes the resolved target
-    /// explicitly, overriding Cargo's configured build target.
+    /// Defaults to the rustc host target, overriding Cargo's configured build
+    /// target. Native collection omits redundant target arguments when Cargo
+    /// has no configured build target.
     #[arg(long, value_name = "TRIPLE", global = true)]
     pub(crate) target: Option<String>,
 
@@ -71,7 +75,7 @@ pub(crate) struct CoverageGateArgs {
     pub(crate) command: Option<CoverageGateCommand>,
 }
 
-/// Commands that extend the backward-compatible evaluation mode.
+/// Commands that extend the bare evaluation invocation shape.
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum CoverageGateCommand {
     /// Collect coverage with cargo-llvm-cov and nextest, then evaluate it.
@@ -90,6 +94,10 @@ pub(crate) struct CollectionArgs {
     /// Directory for generated LCOV files.
     #[arg(long, value_name = "PATH", default_value = "target/coverage")]
     pub(crate) coverage_dir: PathBuf,
+
+    /// Publish raw LCOV for later joint filtering and evaluation, without a verdict summary.
+    #[arg(long, conflicts_with = "no_coverage_targets")]
+    pub(crate) collect_only: bool,
 
     /// Run tests without coverage or gating on this Rust target.
     ///
@@ -112,6 +120,7 @@ pub(crate) enum FeatureConfiguration {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use clap::CommandFactory;
 
@@ -162,7 +171,27 @@ mod tests {
         assert_eq!(run.no_coverage_targets, ["aarch64-pc-windows-msvc", "wasm32-unknown-unknown"]);
         assert_eq!(run.jobs.map(NonZeroUsize::get), Some(4));
         assert_eq!(run.coverage_dir, PathBuf::from("coverage"));
+        assert!(!run.collect_only);
         assert_eq!(args.packages, ["alpha"]);
         assert_eq!(args.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+    }
+
+    #[test]
+    fn collect_only_requires_instrumented_collection() {
+        let CargoCli::CoverageGate(args) =
+            CargoCli::try_parse_from(["cargo", "coverage-gate", "run", "--collect-only"]).expect("collection-only invocation must parse");
+        let CoverageGateCommand::Run(run) = args.command.expect("run subcommand must be selected");
+        assert!(run.collect_only);
+
+        let error = CargoCli::try_parse_from([
+            "cargo",
+            "coverage-gate",
+            "run",
+            "--collect-only",
+            "--no-coverage-target",
+            "aarch64-pc-windows-msvc",
+        ])
+        .expect_err("plain-test mode cannot publish coverage reports");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 }

@@ -41,6 +41,7 @@ pub(crate) fn stages(packages: &[String], reach: &HashMap<String, HashSet<String
         // neighbours. Every existing stage is therefore a candidate, and the one whose reach set
         // equals this package's — if any — is the stage it belongs in.
         let joins = stages.iter_mut().find(|stage| {
+            // #[gamma::skip(iter.first_to_last, reason = "Stage insertion requires equality of every member's reach set with its existing representative. By induction all members of a stage have identical reach sets, so first and last induce the same join decision (single unknown packages never gain peers).", tag = "equivalent")]
             stage.first().is_some_and(|first| {
                 reach
                     .get(first.as_str())
@@ -59,8 +60,18 @@ pub(crate) fn stages(packages: &[String], reach: &HashMap<String, HashSet<String
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn survivor_unknown_packages_sort_with_zero_reach_instead_of_after_explicit_empty_sets() {
+        let reach = reach(&[("z-empty", &[]), ("leaf", &["leaf"])]);
+        assert_eq!(
+            stages(&["leaf".into(), "z-empty".into(), "a-unknown".into()], &reach),
+            [vec!["a-unknown"], vec!["z-empty"], vec!["leaf"]]
+        );
+    }
 
     fn reach(entries: &[(&str, &[&str])]) -> HashMap<String, HashSet<String>> {
         entries

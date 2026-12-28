@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
+
 //! A cargo sub-command that ensures every dependency in a `Cargo.toml` file is declared
 //! with `default-features = false`.
 #![doc(
@@ -63,7 +65,7 @@
 
 mod validation;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::builder::Styles;
@@ -118,11 +120,23 @@ enum Commands {
 pub fn run() -> Result<ExitCode, AppError> {
     let cli = Cli::parse();
     let Commands::EnsureNoDefaultFeatures { manifest_path, exceptions } = cli.command;
-
-    let content = std::fs::read_to_string(&manifest_path).into_app_err_with(|| format!("Failed to read {}", manifest_path.display()))?;
     let exceptions = exceptions.unwrap_or_default();
 
-    let (errors, found_deps, checked_sections) = validate_dependencies(&content, &exceptions)?;
+    check(&manifest_path, &exceptions)
+}
+
+fn check(manifest_path: &Path, exceptions: &[String]) -> Result<ExitCode, AppError> {
+    check_with(manifest_path, exceptions, |path| std::fs::read_to_string(path))
+}
+
+fn check_with(
+    manifest_path: &Path,
+    exceptions: &[String],
+    read: impl FnOnce(&Path) -> std::io::Result<String>,
+) -> Result<ExitCode, AppError> {
+    let content = read(manifest_path).into_app_err_with(|| format!("Failed to read {}", manifest_path.display()))?;
+
+    let (errors, found_deps, checked_sections) = validate_dependencies(&content, exceptions)?;
     if !errors.is_empty() {
         eprintln!("❌ Found {} dependencies without default-features = false:\n", errors.len());
         for error in &errors {
@@ -134,7 +148,7 @@ pub fn run() -> Result<ExitCode, AppError> {
 
     // Warn if any exception was not found in the dependencies
     let sections_label = checked_sections.join(" or ");
-    for exception in &exceptions {
+    for exception in exceptions {
         if !found_deps.contains(exception) {
             eprintln!("⚠️ Warning: exception '{exception}' was not found in {sections_label}");
         }
@@ -143,4 +157,45 @@ pub fn run() -> Result<ExitCode, AppError> {
     println!("✅ All required dependencies have default-features = false");
 
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::path::Path;
+
+    use super::check_with;
+
+    #[test]
+    fn manifest_read_failures_are_returned_with_the_original_path() {
+        let path = Path::new("manifest.toml");
+        for kind in [std::io::ErrorKind::PermissionDenied, std::io::ErrorKind::NotFound] {
+            let error = check_with(path, &[], |requested| {
+                assert_eq!(requested, path);
+                Err(std::io::Error::new(kind, "scripted manifest failure"))
+            })
+            .expect_err("scripted manifest read failures must propagate");
+            let cause = error.find_source::<std::io::Error>().expect("the read error is retained");
+            assert_eq!(cause.kind(), kind);
+            assert_eq!(cause.to_string(), "scripted manifest failure");
+            assert_eq!(error.message(), "scripted manifest failure");
+            let rendered = error.to_string();
+            assert_eq!(
+                rendered.lines().nth(1).unwrap().split(" (at ").next().unwrap(),
+                "> Failed to read manifest.toml"
+            );
+        }
+    }
+
+    #[test]
+    fn check_propagates_validation_errors() {
+        let manifest = Path::new("Cargo.toml");
+        let error = check_with(manifest, &[], |requested| {
+            assert_eq!(requested, manifest);
+            Ok("[workspace]\ndependencies = \"invalid\"\n".to_owned())
+        })
+        .expect_err("invalid dependency sections must be reported");
+
+        assert_eq!(error.to_string(), "[workspace.dependencies] is not a table");
+    }
 }

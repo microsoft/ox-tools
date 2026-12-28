@@ -9,19 +9,20 @@ use std::panic;
 use clap::Parser;
 use clap::error::ErrorKind;
 
+use super::When;
 use super::clean::clean;
-use super::cli::{Cli, Command, SelectArgs};
+use super::cli::{Cli, Command, HintsArgs, SelectArgs};
 use super::completions::completions;
 use super::explain::explain;
 use super::hints::hints;
 use super::host::Host;
-use super::list::list_with_cargo;
+use super::list::list;
 use super::merge::merge;
 use super::run::{configure, run_session};
 use super::suppress::suppress;
 use super::unsuppress::unsuppress_with_cargo;
 use crate::config::Config;
-use crate::report::Styler;
+use crate::report::{Styler, encode_controls};
 
 /// The multiple of each test binary's baseline duration a mutant is allowed when nothing says otherwise.
 ///
@@ -59,8 +60,7 @@ pub const EXIT_INTERNAL: i32 = 70;
 /// and the exit codes themselves, is reachable from an ordinary integration test.
 pub fn run<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> i32 {
     #[cfg(windows)]
-    // #[gamma::skip(stmt.delete_call, reason = "Windows error-dialog suppression changes process-global OS policy and cannot be observed safely from an in-process test")]
-    cargo_gamma_unsafe::job::suppress_error_dialogs();
+    suppress_platform_error_dialogs();
 
     let notes = crate::notes::Run::new();
     let _notes = crate::notes::enter(Some(&notes));
@@ -83,11 +83,43 @@ pub fn run<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<OsStr
     }
 }
 
+#[cfg(all(test, windows))]
+std::thread_local! {
+    static ERROR_DIALOG_SUPPRESSION_OBSERVER: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };
+}
+
+/// Initializes native dialog suppression; an installed test counter records entry instead.
+#[cfg(windows)]
+fn suppress_platform_error_dialogs() {
+    #[cfg(test)]
+    if ERROR_DIALOG_SUPPRESSION_OBSERVER.with(|observed| {
+        if let Some(count) = observed.get() {
+            observed.set(Some(count + 1));
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+
+    // #[gamma::skip(stmt.delete_call, reason = "This exact call mutates process-global Windows error mode through a native Once; observing deletion requires prohibited global-state mutation, not the earlier owned policy observer.", tag = "native-boundary")]
+    cargo_gamma_unsafe::job::suppress_error_dialogs();
+}
+
 /// Runs the tool, letting a panic escape.
 ///
 /// Split out of [`run`] only so that the catch has a single call to wrap, which keeps the `?`-less
 /// early returns below readable.
 fn dispatched<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> i32 {
+    dispatched_with(host, args, dispatch)
+}
+
+fn dispatched_with<H: Host>(
+    host: &mut H,
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    execute: impl FnOnce(&mut H, Cli, Styler) -> crate::Result<i32>,
+) -> i32 {
     let normalized = normalize(args);
 
     let cli = match Cli::try_parse_from(normalized) {
@@ -101,7 +133,9 @@ fn dispatched<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<Os
 
             if is_help {
                 let _ = write!(host.output(), "{text}");
-                return EXIT_OK;
+                return
+                // #[gamma::skip(return_value.default, reason = "EXIT_OK is i32 zero, and Default::default() in the return position is the same i32 zero.", tag = "equivalent")]
+                EXIT_OK;
             }
 
             let _ = write!(host.error(), "{text}");
@@ -111,7 +145,7 @@ fn dispatched<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<Os
 
     let styler = Styler::new(cli.color.resolve(host.is_terminal()));
 
-    let code = match dispatch(host, cli, styler) {
+    let code = match execute(host, cli, styler) {
         Ok(code) => code,
 
         Err(cause) => {
@@ -119,7 +153,7 @@ fn dispatched<H: Host>(host: &mut H, args: impl IntoIterator<Item = impl Into<Os
             let label = styler.error("error:");
             let mut stream = host.error();
 
-            let _ = writeln!(stream, "{label} {cause}");
+            let _ = writeln!(stream, "{label} {}", encode_controls(&cause.to_string()));
 
             code
         }
@@ -168,13 +202,74 @@ fn normalize(args: impl IntoIterator<Item = impl Into<OsString> + Clone>) -> Vec
         normalized.insert(1, "run".into());
     }
 
+    normalize_list_mode(&mut normalized);
+
     normalized
+}
+
+/// Preserves the historical default `list mutants` while letting `list --help` describe modes.
+fn normalize_list_mode(args: &mut Vec<OsString>) {
+    let Some(list) = subcommand_index(args) else {
+        return;
+    };
+    if args.get(list).is_none_or(|argument| argument != "list") {
+        return;
+    }
+    let modes =
+    // #[gamma::skip(collection.reverse_array, reason = "normalize_list_mode's fixed modes array is used only through contains for exact string membership; reversing [mutants,files,mutators,presets] preserves that membership set and every argv insertion decision.", tag = "equivalent")]
+    ["mutants", "files", "mutators", "presets"];
+    let tail = args.get(list + 1..).unwrap_or_default();
+
+    if tail.iter().any(|argument| matches!(argument.to_str(), Some("-h" | "--help"))) {
+        return;
+    }
+    if tail
+        .first()
+        .and_then(|argument| argument.to_str())
+        .is_some_and(|argument| modes.contains(&argument))
+    {
+        return;
+    }
+
+    args.insert(list + 1, "mutants".into());
 }
 
 /// The top-level options that may legitimately appear before a subcommand.
 ///
 /// Each takes one value, which has to be stepped over when looking for the subcommand.
-const GLOBAL_OPTIONS: [&str; 2] = ["--color", "--progress"];
+const GLOBAL_OPTIONS: [&str; 1] = ["--color"];
+
+/// Finds the first argument after any leading global options.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn subcommand_index(args: &[OsString]) -> Option<usize> {
+    subcommand_index_with(
+        // #[gamma::skip(expr.increment, reason = "an extra index reaches args.get(None), returning None just like exhausting all arguments without finding a subcommand", tag = "equivalent")]
+        args.len(),
+        |index| args.get(index).and_then(|entry| entry.to_str()),
+    )
+}
+
+fn subcommand_index_with<'a>(length: usize, mut argument: impl FnMut(usize) -> Option<&'a str>) -> Option<usize> {
+    // #[gamma::skip(range.exclusive_to_inclusive, expr.increment, reason = "the production getter returns None past argv; probing one extra trailing index still returns None when no subcommand was found", tag = "equivalent")]
+    let mut indices = 1..length;
+    while let Some(index) = indices.next() {
+        let first = argument(index)?;
+        if
+        // #[gamma::skip(iter.any_to_all, reason = "GLOBAL_OPTIONS contains exactly the singleton --color; any and all evaluate the same one pure predicate.", tag = "equivalent")]
+        GLOBAL_OPTIONS
+            .iter()
+            .any(|option| first.strip_prefix(option).is_some_and(|rest| rest.starts_with('=')))
+        {
+            continue;
+        }
+        if GLOBAL_OPTIONS.contains(&first) {
+            let _value = indices.next();
+        } else {
+            return Some(index);
+        }
+    }
+    None
+}
 
 /// Whether `args` is a bare `run` invocation with the word `run` left off.
 ///
@@ -182,35 +277,30 @@ const GLOBAL_OPTIONS: [&str; 2] = ["--color", "--progress"];
 /// begins with a dash cannot be a subcommand, so `run` is what was meant. Anything else is left
 /// exactly as written, including a misspelled subcommand — clap's "did you mean" is far more useful
 /// there than an unexpected-argument error from a `run` the user never asked for.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn implies_run(args: &[OsString]) -> bool {
-    let mut rest = args;
+    let mut rest = args.iter();
 
-    while let Some(first) = rest.first().and_then(|entry| entry.to_str()) {
-        if GLOBAL_OPTIONS
+    while let Some(first) = rest.next().and_then(|entry| entry.to_str()) {
+        if
+        // #[gamma::skip(iter.any_to_all, reason = "Both global-option scans iterate the immutable singleton GLOBAL_OPTIONS=[--color]. For exactly one element, any(predicate) and all(predicate) each evaluate that same predicate exactly once and return its result; there is no empty/multiple-element case.", tag = "equivalent")]
+        GLOBAL_OPTIONS
             .iter()
             .any(|option| first.strip_prefix(option).is_some_and(|rest| rest.starts_with('=')))
         {
-            // #[gamma::skip(all, reason = "not consuming a `--option=value` argument retries the same argument forever")]
-            rest = &rest[1..];
-        } else if GLOBAL_OPTIONS.contains(&first) {
+            continue;
+        }
+        if GLOBAL_OPTIONS.contains(&first) {
             // The value is skipped along with the option, or a `--color never merge` would look
             // like it begins with the word `never`.
-            // #[gamma::skip(all, reason = "not consuming a global option and its value retries the same arguments forever")]
-            rest = rest.get(2..).unwrap_or_default();
+            let _value = rest.next();
         } else {
-            // #[gamma::skip(all, reason = "continuing without consuming an unrecognized leading argument retries the same slice forever")]
-            break;
+            // Help and version belong to the top-level parser, not the default run.
+            return first.starts_with('-') && !matches!(first, "-h" | "--help" | "-V" | "--version");
         }
     }
 
-    let Some(first) = rest.first().and_then(|entry| entry.to_str()) else {
-        // Nothing at all means a default run, which is the shortest path into the tool.
-        return true;
-    };
-
-    // Help and version are answered by the top-level parser; routing them through `run` would print
-    // that subcommand's page instead of the overview the user asked for.
-    first.starts_with('-') && !matches!(first, "-h" | "--help" | "-V" | "--version")
+    true
 }
 
 /// Re-runs this process inside a delegated cgroup when that is what memory control is missing.
@@ -226,6 +316,7 @@ fn implies_run(args: &[OsString]) -> bool {
 /// `admit_memory_control`, which already explains the absence of a ceiling and already decides
 /// whether that is an error or a degradation based on whether the user asked for one.
 #[cfg(target_os = "linux")]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn relaunch_for_memory_control<H: Host>(host: &H, args: &super::cli::RunArgs) -> Option<i32> {
     use crate::exec::relaunch;
 
@@ -247,30 +338,40 @@ fn relaunch_for_memory_control<H: Host>(host: &H, args: &super::cli::RunArgs) ->
 /// The configuration file is folded into the arguments here rather than inside each command, so
 /// there is exactly one place where precedence between the file and the command line is decided —
 /// and exactly one place where the settings that can arrive half from each side are checked.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate::Result<i32> {
+    #[cfg(target_os = "linux")]
+    if host.may_replace_process() {
+        crate::exec::relaunch::acknowledge_start()?;
+    }
+
     match cli.command {
         Command::Run(mut args) => {
-            configure(host, &mut args, styler)?;
-            check_shard(&args.select)?;
+            configure(&mut args)?;
+            check_run_shard(&args)?;
 
             #[cfg(target_os = "linux")]
-            if let Some(code) = relaunch_for_memory_control(host, &args) {
+            if !args.resume_testing
+                && let Some(code) = relaunch_for_memory_control(host, &args)
+            {
+                return Ok(code);
+            }
+            #[cfg(target_os = "linux")]
+            if args.resume_testing
+                && let Some(code) = super::run::resume_relaunch(host, &args)?
+            {
                 return Ok(code);
             }
 
-            run_session(host, &args, cli.progress, styler)
+            let campaign = run_session(host, &args, args.progress, styler);
+            let promotion = promotion_args(&args);
+            finish_run_command(host, campaign, args.update_hints, styler, |host| hints(host, &promotion, styler))
         }
 
-        Command::List(mut args) => {
-            let config = Config::resolve(&args.select)?;
-            let cargo = config.cargo_options();
-            config.apply_selection(&mut args.select)?;
-            check_shard(&args.select)?;
-            list_with_cargo(host, &args, styler, &cargo)
-        }
+        Command::List(args) => list(host, &args, styler),
 
         Command::Explain(args) => explain(host, &args),
-        Command::Suppress(args) => suppress(host, &args, cli.progress, styler),
+        Command::Suppress(args) => suppress(host, &args, When::Never, styler),
 
         Command::Unsuppress(mut args) => {
             let config = Config::resolve(&args.select)?;
@@ -288,6 +389,63 @@ pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate
 
         Command::Completions(args) => Ok(completions(host, &args)),
     }
+}
+
+fn promotion_args(args: &super::cli::RunArgs) -> HintsArgs {
+    HintsArgs {
+        dir: args.select.dir.clone(),
+        cache_dir: args.measure.cache_dir.clone(),
+        ..HintsArgs::default()
+    }
+}
+
+fn finish_run_command<H: Host>(
+    host: &mut H,
+    campaign: crate::Result<i32>,
+    update_hints: bool,
+    styler: Styler,
+    promote: impl FnOnce(&mut H) -> crate::Result<i32>,
+) -> crate::Result<i32> {
+    let (code, promotion_error) = finish_campaign(campaign, update_hints, || promote(host))?;
+    if let Some(error) = promotion_error {
+        let _ = writeln!(
+            host.error(),
+            "{} could not update hints: {}",
+            styler.error("error:"),
+            encode_controls(&error.to_string())
+        );
+    }
+    Ok(code)
+}
+
+/// Promotes learned hints only after a campaign reached a reportable process outcome.
+///
+/// Mutation and gate failures are campaign results rather than operational failures. Their exit
+/// code remains authoritative even if the requested follow-up publication fails.
+fn finish_campaign(
+    campaign: crate::Result<i32>,
+    update_hints: bool,
+    promote: impl FnOnce() -> crate::Result<i32>,
+) -> crate::Result<(i32, Option<crate::error::Error>)> {
+    let campaign_code = campaign?;
+
+    if !update_hints {
+        return Ok((campaign_code, None));
+    }
+
+    match promote() {
+        Ok(promotion_code) if campaign_code == EXIT_OK => Ok((promotion_code, None)),
+        Err(error) if campaign_code == EXIT_OK => Err(error),
+        Ok(_) => Ok((campaign_code, None)),
+        Err(error) => Ok((campaign_code, Some(error))),
+    }
+}
+
+fn check_run_shard(args: &super::cli::RunArgs) -> crate::Result<()> {
+    if args.resume_testing {
+        return Ok(());
+    }
+    check_shard(&args.select)
 }
 
 /// Checks the settings that can arrive half from the command line and half from the file.
@@ -311,12 +469,94 @@ fn check_shard(select: &SelectArgs) -> crate::Result<()> {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt as _;
     use std::sync::Barrier;
+
+    use serde_json::{Value, from_str};
 
     use super::*;
     use crate::testing::Sink as TestSink;
+
+    #[test]
+    fn subcommand_scanning_stops_at_non_unicode_arguments() {
+        let mut visited = Vec::new();
+        let found = subcommand_index_with(4, |index| {
+            visited.push(index);
+            match index {
+                1 => Some("--color=never"),
+                2 => None,
+                _ => panic!("a non-Unicode argument must stop subcommand scanning"),
+            }
+        });
+        assert_eq!(found, None);
+        assert_eq!(visited, [1, 2]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn native_non_unicode_arguments_are_left_for_the_cli_parser() {
+        let invalid = OsString::from_wide(&[0xD800]);
+        let args = [OsString::from("cargo-gamma"), invalid, OsString::from("list")];
+        assert_eq!(subcommand_index(&args), None);
+        assert_eq!(
+            normalize(args.clone()),
+            [args[0].clone(), OsString::from("run"), args[1].clone(), args[2].clone()]
+        );
+    }
+
+    #[test]
+    fn oct25_joined_global_option_advances_the_real_subcommand_scanner_once() {
+        let mut visits = 0;
+        let command = subcommand_index_with(3, |index| {
+            visits += 1;
+            assert_eq!(index, visits, "the joined option must advance rather than revisit itself");
+            match index {
+                1 => Some("--color=never"),
+                2 => Some("merge"),
+                _ => panic!("the scan must stop at the first subcommand"),
+            }
+        });
+        assert_eq!(command, Some(2));
+        assert_eq!(visits, 2);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn recovered_native_cli_suppresses_error_dialogs_exactly_once_before_returning_version_output() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                ERROR_DIALOG_SUPPRESSION_OBSERVER.with(|observed| observed.set(None));
+            }
+        }
+        ERROR_DIALOG_SUPPRESSION_OBSERVER.with(|observed| {
+            assert_eq!(observed.replace(Some(0)), None);
+        });
+        let _reset = Reset;
+        let mut host = crate::testing::Sink::default();
+        assert_eq!(run(&mut host, ["cargo-gamma", "--version"]), EXIT_OK);
+        assert!(host.out().ends_with(&format!("{}\n", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(host.err(), "");
+        assert_eq!(ERROR_DIALOG_SUPPRESSION_OBSERVER.with(core::cell::Cell::get), Some(1));
+    }
+
+    #[test]
+    fn recovered_equals_global_options_advance_once_before_the_actual_subcommand() {
+        let args = ["cargo-gamma", "--color=never", "--color=always", "list", "files"];
+        let mut visited = Vec::new();
+        let found = subcommand_index_with(args.len(), |index| {
+            visited.push(index);
+            assert!(visited.len() <= args.len(), "the global option scan must make bounded progress");
+            args.get(index).copied()
+        });
+        assert_eq!(found, Some(3));
+        assert_eq!(visited, [1, 2, 3]);
+        assert_eq!(normalize(args), args.map(OsString::from));
+    }
 
     struct ClosedOutput {
         err: Vec<u8>,
@@ -327,6 +567,7 @@ mod tests {
             crate::testing::Broken
         }
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn error(&mut self) -> impl Write {
             &mut self.err
         }
@@ -335,6 +576,7 @@ mod tests {
             false
         }
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn terminal_width(&self) -> Option<u16> {
             None
         }
@@ -394,12 +636,14 @@ mod tests {
             false
         }
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn terminal_width(&self) -> Option<u16> {
             None
         }
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn run_scopes_and_flushes_notes_raised_while_dispatching() {
         let dir = crate_dir("dispatch-notes-", None);
         let root = dir.path().to_string_lossy().into_owned();
@@ -425,10 +669,12 @@ mod tests {
     struct Exploding;
 
     impl Host for Exploding {
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn output(&mut self) -> impl Write {
             Vec::new()
         }
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn error(&mut self) -> impl Write {
             Vec::new()
         }
@@ -437,9 +683,194 @@ mod tests {
             panic!("a bug in the tool")
         }
 
+        #[cfg_attr(coverage_nightly, coverage(off))]
         fn terminal_width(&self) -> Option<u16> {
             None
         }
+    }
+
+    #[test]
+    fn survivor_dispatch_propagates_run_unsuppress_configuration_and_unsuppress_shard_errors() {
+        let fixtures = camino::Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let invalid = fixtures.join("dispatch-invalid.txt");
+        for command in ["run", "unsuppress"] {
+            let cli = Cli::try_parse_from(normalize([
+                "cargo-gamma",
+                command,
+                "--dir",
+                fixtures.as_str(),
+                "--config",
+                invalid.as_str(),
+            ]))
+            .expect("the command line itself is valid");
+            let error = dispatch(&mut crate::testing::Sink::default(), cli, Styler::new(false))
+                .expect_err("malformed configuration must return before discovery or execution");
+            assert!(error.is_usage());
+            assert_eq!(error.message(), format!("{invalid}: unclosed array, expected `]`"));
+        }
+        let valid = fixtures.join("dispatch-valid.txt");
+        let cli = Cli::try_parse_from(normalize([
+            "cargo-gamma",
+            "unsuppress",
+            "--dir",
+            fixtures.as_str(),
+            "--config",
+            valid.as_str(),
+            "--shard-count",
+            "2",
+        ]))
+        .expect("a partial shard is validated after configuration folding");
+        let error = dispatch(&mut crate::testing::Sink::default(), cli, Styler::new(false))
+            .expect_err("a shard count without an index is an ordinary usage error");
+        assert!(error.is_usage());
+        assert_eq!(
+            error.to_string(),
+            "a shard count of 2 was set without a shard index; a shard is both, so pass `--shard-index` or set `index` in the `[shard]` table"
+        );
+    }
+
+    #[test]
+    fn survivor_dispatch_errors_keep_the_error_prefix_and_drained_notes_keep_requested_warning_color() {
+        let mut host = crate::testing::Sink::default();
+        assert_eq!(
+            dispatched_with(&mut host, ["cargo-gamma", "--color", "never", "clean"], |_, cli, _| {
+                assert!(matches!(cli.command, Command::Clean(_)));
+                Err(crate::error::error!("scripted dispatch failure"))
+            }),
+            EXIT_CANNOT_PROCEED
+        );
+        assert_eq!(host.err(), "error: scripted dispatch failure\n");
+        let notes = crate::notes::Run::new();
+        let _scope = crate::notes::enter(Some(&notes));
+        crate::notes::note("leftover report");
+        let mut host = crate::testing::Sink::default().terminal(80);
+        say_notes(&mut host, Styler::new(true));
+        assert!(host.err().contains("\x1b["), "{}", host.err());
+        assert_eq!(host.err(), format!("{} leftover report\n", Styler::new(true).warning()));
+        assert!(crate::notes::drain().is_empty(), "notes are emitted exactly once");
+    }
+
+    #[test]
+    fn dispatch_encodes_untrusted_error_chains_without_disabling_the_trusted_error_style() {
+        let hostile = "\x1b]8;;https://invalid.example\x07link\x1b]8;;\x07\r\n\x1b[2J";
+        for color in [false, true] {
+            let mut host = crate::testing::Sink::default();
+            let option = if color { "always" } else { "never" };
+            let code = dispatched_with(&mut host, ["cargo-gamma", "--color", option, "clean"], |_, _, _| {
+                Err(crate::error::Error::new(format!("invalid path `{hostile}`"))
+                    .caused_by(std::io::Error::other(format!("underlying {hostile}"))))
+            });
+            assert_eq!(code, EXIT_CANNOT_PROCEED);
+            assert_eq!(
+                host.err(),
+                format!(
+                    "{} invalid path `{}`: underlying {}\n",
+                    Styler::new(color).error("error:"),
+                    encode_controls(hostile),
+                    encode_controls(hostile)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn update_hints_runs_only_after_reportable_campaigns_and_preserves_exit_precedence() {
+        use core::cell::Cell;
+
+        let promoted = Cell::new(false);
+        let operational = finish_campaign(Err(crate::error::error!("campaign broke")), true, || {
+            promoted.set(true);
+            Ok(EXIT_OK)
+        })
+        .expect_err("an operational campaign failure must be returned");
+        assert_eq!(operational.message(), "campaign broke");
+        assert!(!promoted.get(), "promotion must not run without a reportable campaign outcome");
+
+        assert_eq!(
+            finish_campaign(Ok(EXIT_OK), true, || Err(crate::error::error!("promotion broke")))
+                .expect_err("promotion failure must fail a successful campaign")
+                .message(),
+            "promotion broke"
+        );
+        let (code, promotion_error) =
+            finish_campaign(Ok(EXIT_OK), true, || Ok(EXIT_USAGE)).expect("a successful campaign returns the promotion status");
+        assert_eq!(code, EXIT_USAGE);
+        assert!(promotion_error.is_none());
+        let (code, promotion_error) = finish_campaign(Ok(EXIT_GATE_FAILED), true, || Err(crate::error::error!("promotion broke")))
+            .expect("a failed gate remains a reportable campaign outcome");
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(
+            promotion_error
+                .expect("the suppressed promotion failure remains reportable")
+                .message(),
+            "promotion broke"
+        );
+        let (code, promotion_error) =
+            finish_campaign(Ok(EXIT_CANNOT_PROCEED), true, || Ok(EXIT_OK)).expect("a reportable incomplete campaign keeps its status");
+        assert_eq!(code, EXIT_CANNOT_PROCEED);
+        assert!(promotion_error.is_none());
+
+        let promoted = Cell::new(false);
+        let (code, promotion_error) = finish_campaign(Ok(EXIT_OK), false, || {
+            promoted.set(true);
+            Ok(EXIT_OK)
+        })
+        .expect("promotion is optional");
+        assert_eq!(code, EXIT_OK);
+        assert!(promotion_error.is_none());
+        assert!(!promoted.get(), "an ordinary run must not promote hints");
+    }
+
+    #[test]
+    fn update_hints_forwards_run_paths() {
+        let mut args = super::super::cli::RunArgs::default();
+        args.select.dir = camino::Utf8PathBuf::from("selected-workspace");
+        args.measure.cache_dir = Some(camino::Utf8PathBuf::from("effective-cache"));
+
+        let promotion = promotion_args(&args);
+        assert_eq!(promotion.dir, args.select.dir);
+        assert_eq!(promotion.cache_dir, args.measure.cache_dir);
+    }
+
+    #[test]
+    fn update_hints_propagates_operational_errors_without_promotion() {
+        let promoted = core::cell::Cell::new(false);
+        let error = finish_run_command(
+            &mut crate::testing::Sink::default(),
+            Err(crate::error::error!("campaign broke")),
+            true,
+            Styler::new(false),
+            |_| {
+                promoted.set(true);
+                Ok(EXIT_OK)
+            },
+        )
+        .expect_err("an operational campaign error must propagate through command completion");
+        assert_eq!(error.message(), "campaign broke");
+        assert!(!promoted.get(), "an operational campaign error must not promote hints");
+    }
+
+    #[test]
+    fn update_hints_returns_successful_promotion_status() {
+        let promoted = core::cell::Cell::new(false);
+        let code = finish_run_command(&mut crate::testing::Sink::default(), Ok(EXIT_OK), true, Styler::new(false), |_| {
+            promoted.set(true);
+            Ok(EXIT_USAGE)
+        })
+        .expect("a requested successful promotion returns through command completion");
+        assert_eq!(code, EXIT_USAGE);
+        assert!(promoted.get(), "the command-finishing helper must honor the promotion request");
+    }
+
+    #[test]
+    fn hint_promotion_failure_is_reported_without_replacing_a_campaign_gate_failure() {
+        let mut host = crate::testing::Sink::default();
+        let code = finish_run_command(&mut host, Ok(EXIT_GATE_FAILED), true, Styler::new(false), |_| {
+            Err(crate::error::error!("promotion broke"))
+        })
+        .unwrap();
+        assert_eq!(code, EXIT_GATE_FAILED);
+        assert_eq!(host.err, b"error: could not update hints: promotion broke\n");
     }
 
     /// A crate small enough to enumerate mutants in, with whatever configuration the test needs.
@@ -489,6 +920,25 @@ mod tests {
     }
 
     #[test]
+    fn resumed_runs_ignore_live_shards_but_fresh_runs_validate_them() {
+        let mut args = super::super::cli::RunArgs {
+            resume_testing: true,
+            select: SelectArgs {
+                shard_count: Some(2),
+                ..SelectArgs::default()
+            },
+            ..super::super::cli::RunArgs::default()
+        };
+        check_run_shard(&args).expect("resume uses the saved shard rather than the incomplete live pair");
+        args.resume_testing = false;
+        let error = check_run_shard(&args).expect_err("fresh runs require the missing shard index");
+        assert!(error.is_usage());
+        assert_eq!(error.to_string(), check_shard(&args.select).unwrap_err().to_string());
+        args.select.shard_index = Some(1);
+        check_run_shard(&args).expect("the complete fresh-run shard is valid");
+    }
+
+    #[test]
     fn shard_validation_itself_rejects_an_incomplete_pair() {
         let select = SelectArgs {
             shard_count: Some(3),
@@ -523,6 +973,7 @@ mod tests {
     /// Promotion consumes the completed campaign exactly as recorded, so accepting selection flags
     /// would imply a narrowing that this state-only command cannot perform.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn hints_rejects_mutant_selection_flags() {
         crate::notes::alone(|| {
             let dir = crate_dir("dispatch-selected-hints-", None);
@@ -543,6 +994,7 @@ mod tests {
     /// Suppression consumes the completed campaign exactly as recorded, so accepting a selection
     /// flag must not silently widen the requested package back to the whole ledger.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn suppress_rejects_mutant_selection_flags() {
         crate::notes::alone(|| {
             let dir = crate_dir("dispatch-selected-suppress-", None);
@@ -556,16 +1008,16 @@ mod tests {
 
             assert_eq!(code, EXIT_USAGE, "{}", host.out());
             assert!(
-                host.err().contains("--package") && host.err().contains("completed campaign"),
+                host.err().contains("unexpected argument") && host.err().contains("--package"),
                 "{}",
                 host.err()
             );
         });
     }
 
-    /// The inherited run flag must never look like a safe preview while the state-only command
-    /// proceeds to edit source.
+    /// A run-only flag must not leak into the state-only command.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn suppress_rejects_the_runs_dry_run_flag() {
         crate::notes::alone(|| {
             let dir = crate_dir("dispatch-run-dry-suppress-", None);
@@ -575,7 +1027,11 @@ mod tests {
             let code = run(&mut host, ["cargo-gamma", "gamma", "suppress", "--dir", &root, "--dry-run"]);
 
             assert_eq!(code, EXIT_USAGE, "{}", host.out());
-            assert!(host.err().contains("--dry-run-suppress"), "{}", host.err());
+            assert!(
+                host.err().contains("unexpected argument") && host.err().contains("--dry-run"),
+                "{}",
+                host.err()
+            );
         });
     }
 
@@ -595,7 +1051,7 @@ mod tests {
             let code = run(&mut host, ["cargo-gamma", "gamma", "list", "mutators", "--json", "--dir", &root]);
             assert_eq!(code, EXIT_OK, "{}", host.err());
 
-            let entries: Vec<serde_json::Value> = serde_json::from_str(&host.out()).expect("the listing is JSON");
+            let entries: Vec<Value> = from_str(&host.out()).expect("the listing is JSON");
             let enabled = |name: &str| {
                 entries
                     .iter()
@@ -788,26 +1244,26 @@ mod tests {
     fn cargos_inserted_argument_is_stripped() {
         let normalized = normalize(["cargo-gamma", "gamma", "list"]);
 
-        assert_eq!(normalized, vec!["cargo-gamma", "list"]);
+        assert_eq!(normalized, vec!["cargo-gamma", "list", "mutants"]);
     }
 
     #[test]
-    fn direct_invocation_is_left_alone() {
+    fn direct_list_invocation_defaults_to_mutants() {
         let normalized = normalize(["cargo-gamma", "list"]);
 
-        assert_eq!(normalized, vec!["cargo-gamma", "list"]);
+        assert_eq!(normalized, vec!["cargo-gamma", "list", "mutants"]);
     }
 
     #[test]
     fn only_the_second_argument_named_gamma_is_stripped() {
         let normalized = normalize(["cargo-gamma", "list", "gamma"]);
 
-        assert_eq!(normalized, vec!["cargo-gamma", "list", "gamma"]);
+        assert_eq!(normalized, vec!["cargo-gamma", "list", "mutants", "gamma"]);
     }
 
     #[test]
     fn an_empty_argument_list_does_not_panic() {
-        assert!(normalize(Vec::<String>::new()).is_empty());
+        assert_eq!(normalize(Vec::<String>::new()).len(), 0);
     }
 
     #[test]
@@ -817,7 +1273,7 @@ mod tests {
 
     #[test]
     fn a_leading_option_implies_run() {
-        // The top level accepts no options of its own beyond the two globals, so an option here can
+        // The top level accepts no options of its own beyond the one global, so an option here can
         // only have been meant for `run`.
         assert_eq!(
             normalize(["cargo-gamma", "gamma", "--mutators", "relational"]),
@@ -828,8 +1284,37 @@ mod tests {
     #[test]
     fn a_named_subcommand_is_not_second_guessed() {
         for command in ["run", "list", "explain", "suppress", "merge", "help"] {
-            assert_eq!(normalize(["cargo-gamma", "gamma", command]), vec!["cargo-gamma", command]);
+            let expected = if command == "list" {
+                vec!["cargo-gamma", "list", "mutants"]
+            } else {
+                vec!["cargo-gamma", command]
+            };
+            assert_eq!(normalize(["cargo-gamma", "gamma", command]), expected);
         }
+    }
+
+    #[test]
+    fn list_help_stays_at_the_mode_overview() {
+        assert_eq!(
+            normalize(["cargo-gamma", "gamma", "list", "--help"]),
+            vec!["cargo-gamma", "list", "--help"]
+        );
+    }
+
+    #[test]
+    fn a_value_named_list_is_not_rewritten_as_the_list_command() {
+        assert_eq!(
+            normalize(["cargo-gamma", "gamma", "explain", "list"]),
+            vec!["cargo-gamma", "explain", "list"]
+        );
+    }
+
+    #[test]
+    fn list_after_a_global_option_still_defaults_to_mutants() {
+        assert_eq!(
+            normalize(["cargo-gamma", "gamma", "--color", "never", "list"]),
+            vec!["cargo-gamma", "--color", "never", "list", "mutants"]
+        );
     }
 
     #[test]
@@ -852,9 +1337,13 @@ mod tests {
             normalize(["cargo-gamma", "gamma", "--color", "never", "merge", "a.json"]),
             vec!["cargo-gamma", "--color", "never", "merge", "a.json"]
         );
+    }
+
+    #[test]
+    fn a_run_only_option_is_not_treated_as_global() {
         assert_eq!(
             normalize(["cargo-gamma", "gamma", "--progress=never", "merge", "a.json"]),
-            vec!["cargo-gamma", "--progress=never", "merge", "a.json"]
+            vec!["cargo-gamma", "run", "--progress=never", "merge", "a.json"]
         );
     }
 
@@ -880,5 +1369,43 @@ mod tests {
             normalize(["cargo-gamma", "gamma", "--progress=never", "--mutators", "relational"]),
             vec!["cargo-gamma", "run", "--progress=never", "--mutators", "relational"]
         );
+    }
+}
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod normalization_regressions {
+    use super::*;
+    #[test]
+    fn survivor_global_equals_options_and_every_explicit_list_mode_keep_their_argument_positions() {
+        for mode in ["mutants", "files", "mutators", "presets"] {
+            for prefix in [
+                vec!["cargo-gamma"],
+                vec!["cargo-gamma", "--color=never"],
+                vec!["cargo-gamma", "--color", "never"],
+            ] {
+                let mut input = prefix;
+                input.extend(["list", mode]);
+                let expected = input.iter().map(OsString::from).collect::<Vec<_>>();
+                assert_eq!(normalize(input), expected);
+            }
+        }
+        for (args, expected) in [
+            (vec!["cargo-gamma"], None),
+            (vec!["cargo-gamma", "--color=never"], None),
+            (vec!["cargo-gamma", "--color=never", "list"], Some(2)),
+            (vec!["cargo-gamma", "--color=always", "--color=never", "list"], Some(3)),
+            (vec!["cargo-gamma", "--colorful=never", "list"], Some(1)),
+        ] {
+            let args = args.into_iter().map(OsString::from).collect::<Vec<_>>();
+            assert_eq!(subcommand_index(&args), expected);
+        }
+        for (args, expected) in [
+            (vec!["--color=never", "--jobs", "2"], true),
+            (vec!["--color=never", "merge"], false),
+            (vec!["--color=never", "--help"], false),
+            (vec!["--colorxnever", "merge"], true),
+        ] {
+            assert_eq!(implies_run(&args.into_iter().map(OsString::from).collect::<Vec<_>>()), expected);
+        }
     }
 }

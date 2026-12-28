@@ -1,0 +1,18 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The "Helix" recipe from crates/cargo-spellotron/docs/EDITORS.md, verbatim, used by the client test
+# in this directory. `run.sh` copies it into an isolated $XDG_CONFIG_HOME/helix and puts the real
+# binary on PATH as `spellotron`, so the bare command below resolves exactly as it would for a
+# person who followed the page.
+[language-server.spellotron]
+command = "spellotron"
+args = ["lsp"]
+
+[[language]]
+name = "rust"
+language-servers = ["rust-analyzer", "spellotron"]
+
+[[language]]
+name = "markdown"
+language-servers = ["marksman", "spellotron"]

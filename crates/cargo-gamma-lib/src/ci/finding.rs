@@ -66,6 +66,7 @@ pub(super) fn describe(mutant: &Mutant) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::testing::ci_fixture::{mutant, root};
@@ -88,6 +89,19 @@ mod tests {
         assert_eq!(found[1].line, 3);
         assert_eq!(found[2].line, 4);
         assert_eq!(found[3].line, 6);
+    }
+
+    #[test]
+    fn every_finding_kind_has_specific_explanatory_text() {
+        for (outcome, phrase) in [
+            (Outcome::NoCoverage, "No test reaches"),
+            (Outcome::Timeout, "timed out"),
+            (Outcome::OutOfMemory, "memory limit"),
+            (Outcome::Survived, "no test failed"),
+        ] {
+            let finding = mutant("/w/src/a.rs", 1, "relational.gt_to_ge", outcome);
+            assert!(describe(&finding).contains(phrase), "{}", describe(&finding));
+        }
     }
 
     #[test]
@@ -126,7 +140,7 @@ mod tests {
             "two files must not share one name"
         );
 
-        let (log, _truncation) = sarif(&mutants, &root(), Level::Note).expect("a sarif log");
+        let (log, _truncation) = sarif(&mutants, &root(), Level::Note);
         let document: serde_json::Value = serde_json::from_str(&log).expect("valid json");
         let uris: Vec<String> = document["runs"][0]["results"]
             .as_array()

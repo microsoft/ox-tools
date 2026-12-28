@@ -17,12 +17,15 @@
 //! See [`updates.md §7`](../../docs/design/updates.md) for the proposed-file
 //! protocol.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use ohno::{AppError, IntoAppError as _, bail};
 
 use crate::decision::Decision;
+#[cfg(any(test, feature = "test-util"))]
 use crate::io::resolve_existing_case_insensitive;
 use crate::manifest::{Manifest, RegionKey};
 
@@ -71,11 +74,16 @@ pub struct PlanItem {
     /// The full host-file body after a region write or removal.
     /// `None` for owned files; only owned files can produce proposals.
     pub spliced_host: Option<String>,
-    /// Checksum of [`Self::rendered`], populated when `rendered` is
-    /// `Some`. The manifest records it for `Write`, `Propose` and `InSync`
-    /// whenever it is present, so a decision that leaves it `None` leaves
-    /// the previously recorded checksum untouched.
+    /// Checksum of catalog-owned content. Repository-file patches and
+    /// marker-only repairs do not record a checksum. The manifest records
+    /// it for `Write`, `Propose` and `InSync` whenever it is present, so a
+    /// decision that leaves it `None` leaves the previous checksum untouched.
     pub rendered_checksum: Option<String>,
+    /// Structural JSON array selector whose provenance must be retained in
+    /// the manifest. `None` for every other plan item.
+    pub(crate) json_array_path: Option<Vec<String>>,
+    /// Whether this region must retain JSONC-aware marker scanning.
+    pub(crate) json_scanner: bool,
 }
 
 impl PlanItem {
@@ -91,6 +99,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
     }
     /// Construct a plan item for an in-sync, skipped, or leave-alone
@@ -104,6 +114,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -113,7 +125,7 @@ impl PlanItem {
     /// stale `L` from older binary versions (e.g. before line-ending
     /// normalization landed) gets self-healed once the file is observed
     /// in sync with the current template. Without this, a subsequent
-    /// template change would mis-classify as `Propose` instead of
+    /// template change would misclassify as `Propose` instead of
     /// `Write` because the algorithm would see `F ≠ L` and assume user
     /// customization.
     #[must_use]
@@ -124,6 +136,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -136,6 +150,22 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(checksum),
+            json_array_path: None,
+            json_scanner: false,
+        }
+    }
+
+    /// Patch an existing repository-owned file without recording whole-file ownership.
+    #[must_use]
+    pub(crate) fn patch_file(path: impl Into<String>, rendered: String) -> Self {
+        Self {
+            target: Target::File { path: path.into() },
+            decision: Decision::Write,
+            rendered: Some(rendered),
+            spliced_host: None,
+            rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -155,6 +185,8 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -170,6 +202,8 @@ impl PlanItem {
             rendered: Some(body),
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -184,6 +218,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -201,6 +237,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
     }
 
@@ -216,7 +254,22 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_json_array_path(mut self, path: Vec<String>) -> Self {
+        self.json_array_path = Some(path);
+        self.json_scanner = true;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_json_scanner(mut self) -> Self {
+        self.json_scanner = true;
+        self
     }
 }
 
@@ -224,6 +277,9 @@ impl PlanItem {
 #[derive(Debug, Default)]
 pub struct Plan {
     items: Vec<PlanItem>,
+    json_array_paths: BTreeMap<RegionKey, Vec<String>>,
+    json_scanner_hosts: BTreeSet<String>,
+    json_scanner_hosts_authoritative: bool,
     notes: Vec<String>,
     refusals: Vec<String>,
     manifest_update_required: bool,
@@ -266,7 +322,42 @@ impl Plan {
         &self.items
     }
 
-    /// Record whether applying this plan would change `.anvil.lock`.
+    pub(crate) fn set_json_scanner_hosts(&mut self, hosts: BTreeSet<String>) {
+        self.json_scanner_hosts = hosts;
+        self.json_scanner_hosts_authoritative = true;
+    }
+
+    pub(crate) fn retain_json_array_path(&mut self, host: String, id: String, path: Vec<String>) {
+        self.json_array_paths.insert(RegionKey { host, id }, path);
+    }
+
+    pub(crate) fn region_has_checksum_update(&self, host: &str, id: &str) -> bool {
+        self.items.iter().any(|item| {
+            item.rendered_checksum.is_some()
+                && matches!(
+                    &item.target,
+                    Target::Region {
+                        host: item_host,
+                        id: item_id
+                    } if item_host == host && item_id == id
+                )
+        })
+    }
+
+    pub(crate) fn region_tracking_removed(&self, host: &str, id: &str) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item.decision, Decision::Remove | Decision::OrphanedKept)
+                && matches!(
+                    &item.target,
+                    Target::Region {
+                        host: item_host,
+                        id: item_id
+                    } if item_host == host && item_id == id
+                )
+        })
+    }
+
+    /// Record whether applying this plan would change `.anvil/manifest.toml`.
     pub(crate) fn set_manifest_update_required(&mut self, required: bool) {
         self.manifest_update_required = required;
     }
@@ -288,8 +379,7 @@ impl Plan {
     ///
     /// When `previous_manifest` is provided, `Write` items are split
     /// into "Will create" (no prior manifest entry) and "Will update"
-    /// (existing entry getting refreshed) per
-    /// [`updates.md §9`](../../docs/design/updates.md). The stale-entries
+    /// (existing entry getting refreshed). The stale-entries
     /// section enumerates manifest entries that were present before
     /// this run but are no longer in the plan; these are purged on
     /// non-dry-run application (see [`Plan::apply`]).
@@ -306,13 +396,14 @@ impl Plan {
         for item in &self.items {
             match item.decision {
                 Decision::Write => {
-                    let existed = previous_manifest.is_some_and(|m| match &item.target {
-                        Target::File { path } => m.files.contains_key(path),
-                        Target::Region { host, id } => m.regions.contains_key(&RegionKey {
-                            host: host.clone(),
-                            id: id.clone(),
-                        }),
-                    });
+                    let existed = matches!(&item.target, Target::File { .. }) && item.rendered_checksum.is_none()
+                        || previous_manifest.is_some_and(|m| match &item.target {
+                            Target::File { path } => m.files.contains_key(path),
+                            Target::Region { host, id } => m.regions.contains_key(&RegionKey {
+                                host: host.clone(),
+                                id: id.clone(),
+                            }),
+                        });
                     if existed {
                         updates.push(item);
                     } else {
@@ -339,7 +430,7 @@ impl Plan {
 
         if self.manifest_update_required {
             let _ = writeln!(out, "Manifest update required: 1 item(s)");
-            let _ = writeln!(out, "  - .anvil.lock");
+            let _ = writeln!(out, "  - .anvil/manifest.toml");
         }
         if !in_syncs.is_empty() {
             let _ = writeln!(out, "Unchanged: {} item(s)", in_syncs.len());
@@ -368,8 +459,7 @@ impl Plan {
     /// - `Propose` items write a `.anvil-proposed` sibling and
     ///   bump the manifest entry to the new template checksum so
     ///   subsequent runs see the divergence as resolved
-    ///   (`LeaveAlone`) until the template moves again — see
-    ///   the [update protocol](../../docs/design/updates.md).
+    ///   (`LeaveAlone`) until the template moves again.
     /// - `InSync` items refresh their manifest checksum; `LeaveAlone`
     ///   items preserve their existing manifest entries.
     /// - Stale entries — items present in `previous_manifest` but not
@@ -387,39 +477,60 @@ impl Plan {
     /// items must carry a spliced host. These invariants are enforced
     /// by the `PlanItem::*` constructors, so violations only happen if
     /// callers build `PlanItem` directly with inconsistent fields.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn apply(&self, repo_root: &Path, previous_manifest: &Manifest) -> Result<Manifest, AppError> {
         self.apply_files(repo_root)?;
         Ok(self.projected_manifest(previous_manifest))
     }
 
-    /// Apply only the owned-file and managed-region changes.
+    /// Apply owned-file changes, managed-region changes, and repository-file patches.
     ///
     /// Manifest projection is deliberately separate so dry-run and real
-    /// application calculate the same next `.anvil.lock`.
+    /// application calculate the same next `.anvil/manifest.toml`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn apply_files(&self, repo_root: &Path) -> Result<(), AppError> {
+        self.apply_files_with(
+            repo_root,
+            (resolve_existing_case_insensitive, contained_path, write_file, |path| {
+                std::fs::remove_file(path)
+            }),
+        )
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "the expects encode invariants enforced by the PlanItem constructors"
     )]
-    pub(crate) fn apply_files(&self, repo_root: &Path) -> Result<(), AppError> {
+    pub(crate) fn apply_files_with(
+        &self,
+        repo_root: &Path,
+        operations: (
+            impl FnMut(&Path, &str) -> Result<String, AppError>,
+            impl FnMut(&Path, &str) -> Result<PathBuf, AppError>,
+            impl FnMut(&Path, &str) -> Result<(), AppError>,
+            impl FnMut(&Path) -> std::io::Result<()>,
+        ),
+    ) -> Result<(), AppError> {
+        let (mut resolve, mut contained, mut write, mut remove) = operations;
         for item in &self.items {
             match (&item.target, item.decision) {
                 (Target::File { path }, Decision::Write) => {
                     let content = item.rendered.as_ref().expect("Write decision must carry rendered content");
-                    write_file(&contained_path(repo_root, path)?, content)?;
+                    write(&contained(repo_root, path)?, content)?;
                 }
                 (Target::File { path }, Decision::Propose) => {
                     let content = item.rendered.as_ref().expect("Propose decision must carry rendered content");
-                    write_file(&contained_path(repo_root, &format!("{path}.anvil-proposed"))?, content)?;
+                    write(&contained(repo_root, &format!("{path}.anvil-proposed"))?, content)?;
                 }
                 (Target::Region { host, .. }, Decision::Write) => {
                     let spliced = item.spliced_host.as_ref().expect("region Write must carry spliced host");
-                    write_file(&contained_path(repo_root, host)?, spliced)?;
+                    write(&contained(repo_root, host)?, spliced)?;
                 }
                 (Target::Region { .. }, Decision::Propose) => unreachable!("only owned files can propose"),
                 (Target::File { path }, Decision::Remove) => {
-                    let actual_path = resolve_existing_case_insensitive(repo_root, path);
-                    let abs = contained_path(repo_root, &actual_path)?;
-                    if let Err(e) = std::fs::remove_file(&abs)
+                    let actual_path = resolve(repo_root, path)?;
+                    let abs = contained(repo_root, &actual_path)?;
+                    if let Err(e) = remove(&abs)
                         && e.kind() != std::io::ErrorKind::NotFound
                     {
                         return Err::<(), _>(e).into_app_err_with(|| format!("failed to remove {}", abs.display()));
@@ -427,8 +538,8 @@ impl Plan {
                 }
                 (Target::Region { host, .. }, Decision::Remove) => {
                     let spliced = item.spliced_host.as_ref().expect("region Remove must carry spliced host");
-                    let actual_host = resolve_existing_case_insensitive(repo_root, host);
-                    write_file(&contained_path(repo_root, &actual_host)?, spliced)?;
+                    let actual_host = resolve(repo_root, host)?;
+                    write(&contained(repo_root, &actual_host)?, spliced)?;
                 }
                 (_, Decision::InSync | Decision::LeaveAlone | Decision::OrphanedKept) => {}
             }
@@ -445,9 +556,22 @@ impl Plan {
             catalog_checksum: previous_manifest.catalog_checksum.clone(),
             files: previous_manifest.files.clone(),
             regions: previous_manifest.regions.clone(),
+            json_array_paths: previous_manifest.json_array_paths.clone(),
+            json_scanner_hosts: if self.json_scanner_hosts_authoritative {
+                self.json_scanner_hosts.clone()
+            } else {
+                previous_manifest.json_scanner_hosts.clone()
+            },
         };
+        next.json_array_paths
+            .extend(self.json_array_paths.iter().map(|(key, path)| (key.clone(), path.clone())));
 
         for item in &self.items {
+            if item.json_scanner
+                && let Target::Region { host, .. } = &item.target
+            {
+                next.json_scanner_hosts.insert(host.clone());
+            }
             match item.decision {
                 Decision::Write | Decision::Propose | Decision::InSync => {
                     if let Some(checksum) = &item.rendered_checksum {
@@ -456,13 +580,14 @@ impl Plan {
                                 next.files.insert(path.clone(), checksum.clone());
                             }
                             Target::Region { host, id } => {
-                                next.regions.insert(
-                                    RegionKey {
-                                        host: host.clone(),
-                                        id: id.clone(),
-                                    },
-                                    checksum.clone(),
-                                );
+                                let key = RegionKey {
+                                    host: host.clone(),
+                                    id: id.clone(),
+                                };
+                                next.regions.insert(key.clone(), checksum.clone());
+                                if let Some(path) = &item.json_array_path {
+                                    next.json_array_paths.insert(key, path.clone());
+                                }
                             }
                         }
                     }
@@ -472,10 +597,12 @@ impl Plan {
                         next.files.remove(path);
                     }
                     Target::Region { host, id } => {
-                        next.regions.remove(&RegionKey {
+                        let key = RegionKey {
                             host: host.clone(),
                             id: id.clone(),
-                        });
+                        };
+                        next.regions.remove(&key);
+                        next.json_array_paths.remove(&key);
                     }
                 },
                 Decision::LeaveAlone => {}
@@ -515,7 +642,7 @@ fn write_section(out: &mut String, header: &str, items: &[&PlanItem]) {
 ///
 /// Returns an error if the repository root cannot be resolved, or if the path
 /// resolves outside it.
-fn contained_path(repo_root: &Path, relpath: &str) -> Result<PathBuf, AppError> {
+pub(crate) fn contained_path(repo_root: &Path, relpath: &str) -> Result<PathBuf, AppError> {
     let abs = repo_root.join(relpath);
     let root = repo_root
         .canonicalize()
@@ -545,13 +672,18 @@ fn contained_path(repo_root: &Path, relpath: &str) -> Result<PathBuf, AppError> 
                 return Err(error).into_app_err_with(|| format!("failed to resolve {} while checking containment", probe.display()));
             }
         }
+        // #[gamma::skip(stmt.delete_assign, reason = "without advancing to the parent, a missing target path is canonicalized forever")]
         probe = probe
             .parent()
             .expect("the walk reaches a filesystem root, which always resolves, before running out of components");
     }
 }
 
-fn write_file(path: &Path, content: &str) -> Result<(), AppError> {
+pub(crate) fn write_file(path: &Path, content: &str) -> Result<(), AppError> {
+    write_file_with(path, content, write_temporary_file)
+}
+
+fn write_file_with(path: &Path, content: &str, write_temporary: impl FnOnce(&Path, &str) -> Result<(), AppError>) -> Result<(), AppError> {
     let parent = path
         .parent()
         .expect("write_file targets are always repo-root-joined paths, which always have a parent");
@@ -570,9 +702,15 @@ fn write_file(path: &Path, content: &str) -> Result<(), AppError> {
             return Err(e).into_app_err_with(|| format!("failed to clear the temporary file {}", tmp.display()));
         }
     }
-    std::fs::write(&tmp, content).into_app_err_with(|| format!("failed to write {}", tmp.display()))?;
+    write_temporary(&tmp, content)?;
     std::fs::rename(&tmp, path).into_app_err_with(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
+}
+
+fn write_temporary_file(path: &Path, content: &str) -> Result<(), AppError> {
+    // Keep the raw write as a separate boundary so its failure context can be
+    // tested deterministically without filesystem fault injection.
+    fs::write(path, content).into_app_err_with(|| format!("failed to write {}", path.display()))
 }
 
 fn make_temp_path(path: &Path) -> PathBuf {
@@ -587,6 +725,75 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn ordinary_plan_items_never_claim_structural_json_ownership() {
+        let target = || Target::Region {
+            host: "settings.json".to_owned(),
+            id: "ordinary".to_owned(),
+        };
+        for item in [
+            PlanItem::repair_region("settings.json", "ordinary", "repaired".to_owned()),
+            PlanItem::noop(target(), Decision::LeaveAlone),
+            PlanItem::insync(target(), "checksum".to_owned()),
+            PlanItem::write_file("owned.json", "{}".to_owned(), "checksum".to_owned()),
+            PlanItem::patch_file("repository.json", "{}".to_owned()),
+            PlanItem::propose_file("owned.json", "{}".to_owned(), "checksum".to_owned()),
+            PlanItem::write_region(
+                "settings.json",
+                "ordinary",
+                "body".to_owned(),
+                "host".to_owned(),
+                "checksum".to_owned(),
+            ),
+            PlanItem::remove_file("owned.json"),
+            PlanItem::remove_region("settings.json", "ordinary", "remaining".to_owned()),
+            PlanItem::orphaned_kept(target()),
+        ] {
+            assert_eq!(item.json_array_path, None, "{item:?}");
+            assert!(!item.json_scanner, "{item:?}");
+            let mut plan = Plan::default();
+            plan.push(item);
+            let next = plan.projected_manifest(&Manifest::default());
+            assert!(next.json_array_paths.is_empty());
+            assert!(next.json_scanner_hosts.is_empty());
+        }
+    }
+
+    #[test]
+    fn scanner_provenance_survives_an_ordinary_in_sync_region() {
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::insync(
+                Target::Region {
+                    host: "settings.json".to_owned(),
+                    id: "ordinary".to_owned(),
+                },
+                "checksum".to_owned(),
+            )
+            .with_json_scanner(),
+        );
+        let next = plan.projected_manifest(&Manifest::default());
+        assert_eq!(next.json_scanner_hosts, BTreeSet::from(["settings.json".to_owned()]));
+        assert!(next.json_array_paths.is_empty());
+        assert_eq!(next.region_checksum("settings.json", "ordinary"), Some("checksum"));
+    }
+
+    #[test]
+    fn checksum_update_requires_a_matching_region_with_a_rendered_checksum() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::repair_region("config.json", "settings", "{}".to_owned()));
+        plan.push(PlanItem::insync(
+            Target::Region {
+                host: "config.json".to_owned(),
+                id: "other".to_owned(),
+            },
+            "checksum".to_owned(),
+        ));
+
+        assert!(!plan.region_has_checksum_update("config.json", "settings"));
+        assert!(plan.region_has_checksum_update("config.json", "other"));
+    }
 
     /// Only owned files propose: a managed region's proposal would be a sidecar
     /// nobody can apply, because moving it over the host would replace the
@@ -608,6 +815,8 @@ mod tests {
             rendered: Some("[advisories]\n".to_owned()),
             spliced_host: None,
             rendered_checksum: None,
+            json_array_path: None,
+            json_scanner: false,
         });
 
         drop(plan.apply_files(tmp.path()));
@@ -691,6 +900,15 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "canonicalizes a missing path; miri isolation forbids it")]
+    #[test]
+    fn a_missing_repository_root_returns_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-repository");
+        let err = contained_path(&missing, "file.txt").unwrap_err();
+        assert!(err.to_string().contains("failed to resolve the repository root"), "{err}");
+    }
+
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn a_path_that_resolves_outside_the_repository_is_refused() {
@@ -770,6 +988,101 @@ mod tests {
         let plan = Plan::default();
         assert!(!plan.has_changes());
         assert_eq!(plan.dry_run_exit_code(), 0);
+        assert_eq!(plan.summary(None), "cargo-anvil plan: 0 item(s)\n");
+    }
+
+    #[test]
+    fn repository_file_patches_apply_without_claiming_ownership() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::patch_file(".github/dependabot.yml", "patched".to_owned()));
+        assert_eq!(plan.dry_run_exit_code(), 1);
+        assert_eq!(
+            plan.summary(None),
+            "cargo-anvil plan: 1 item(s)\nWill update: 1 item(s)\n  - .github/dependabot.yml\n"
+        );
+        assert_eq!(plan.projected_manifest(&Manifest::default()), Manifest::default());
+
+        let root = Path::new("memory");
+        let mut written = false;
+        plan.apply_files_with(
+            root,
+            (
+                |_, path| Ok(path.to_owned()),
+                |root, path| Ok(root.join(path)),
+                |path, text| {
+                    assert_eq!(path, root.join(".github/dependabot.yml"));
+                    assert_eq!(text, "patched");
+                    written = true;
+                    Ok(())
+                },
+                |_| panic!("patching a repository file must never delete anything"),
+            ),
+        )
+        .unwrap();
+        assert!(written);
+    }
+
+    #[test]
+    fn survivor_repository_patches_and_untracked_region_repairs_have_distinct_summaries() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::patch_file(".github/dependabot.yml", "patched".to_owned()));
+        plan.push(PlanItem::repair_region("config.toml", "settings", "repaired".to_owned()));
+        assert_eq!(
+            plan.summary(None),
+            concat!(
+                "cargo-anvil plan: 2 item(s)\n",
+                "Will create: 1 item(s)\n  - config.toml [settings]\n",
+                "Will update: 1 item(s)\n  - .github/dependabot.yml\n",
+            )
+        );
+    }
+
+    #[test]
+    fn plan_item_constructors_set_only_their_documented_payloads() {
+        let cases = [
+            PlanItem::repair_region("host", "id", "spliced".to_owned()),
+            PlanItem::noop(Target::File { path: "noop".to_owned() }, Decision::LeaveAlone),
+            PlanItem::insync(Target::File { path: "sync".to_owned() }, "sync-sum".to_owned()),
+            PlanItem::write_file("write", "body".to_owned(), "body-sum".to_owned()),
+            PlanItem::patch_file("repository", "patch".to_owned()),
+            PlanItem::propose_file("propose", "proposal".to_owned(), "proposal-sum".to_owned()),
+            PlanItem::write_region(
+                "host",
+                "id",
+                "region-body".to_owned(),
+                "region-splice".to_owned(),
+                "region-sum".to_owned(),
+            ),
+            PlanItem::remove_file("remove"),
+            PlanItem::remove_region("host", "id", "removed-splice".to_owned()),
+            PlanItem::orphaned_kept(Target::File { path: "orphan".to_owned() }),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|item| {
+                (
+                    item.decision,
+                    item.rendered.as_deref(),
+                    item.spliced_host.as_deref(),
+                    item.rendered_checksum.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (Decision::Write, None, Some("spliced"), None),
+                (Decision::LeaveAlone, None, None, None),
+                (Decision::InSync, None, None, Some("sync-sum")),
+                (Decision::Write, Some("body"), None, Some("body-sum")),
+                (Decision::Write, Some("patch"), None, None),
+                (Decision::Propose, Some("proposal"), None, Some("proposal-sum")),
+                (Decision::Write, Some("region-body"), Some("region-splice"), Some("region-sum")),
+                (Decision::Remove, None, None, None),
+                (Decision::Remove, None, Some("removed-splice"), None),
+                (Decision::OrphanedKept, None, None, None),
+            ]
+        );
     }
 
     #[test]
@@ -801,7 +1114,7 @@ mod tests {
 
         assert!(plan.has_changes());
         assert_eq!(plan.dry_run_exit_code(), 1);
-        assert!(plan.summary(None).contains(".anvil.lock"));
+        assert!(plan.summary(None).contains(".anvil/manifest.toml"));
     }
 
     #[test]
@@ -980,7 +1293,7 @@ mod tests {
         // a different hash function (e.g. pre-line-ending-normalization),
         // and the current binary observes F == T (InSync), the manifest
         // L gets self-healed to the current T. Without this refresh,
-        // the next template change would mis-classify as Propose
+        // the next template change would misclassify as Propose
         // because the algorithm would see F ≠ L and assume user
         // customization.
         let tmp = TempDir::new().unwrap();
@@ -1214,7 +1527,7 @@ mod tests {
         // a non-NotFound error that must propagate (not be absorbed like the
         // idempotent already-gone case).
         let tmp = TempDir::new().unwrap();
-        std::fs::create_dir(tmp.path().join("blocked")).unwrap();
+        fs::create_dir(tmp.path().join("blocked")).unwrap();
         let mut prev = Manifest::default();
         prev.set_file("blocked", "sha256:old");
         let mut plan = Plan::default();
@@ -1233,5 +1546,211 @@ mod tests {
         let target = tmp.path().join("occupied").join("child.txt");
         let err = write_file(&target, "data").unwrap_err();
         assert!(err.to_string().contains("failed to create parent directory"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn apply_returns_a_write_failure_instead_of_panicking() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("blocked")).unwrap();
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_file("blocked", "data".to_owned(), "sha256:data".to_owned()));
+
+        let err = plan.apply(tmp.path(), &Manifest::default()).unwrap_err();
+        assert!(err.to_string().contains("failed to rename"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn owned_file_write_propagates_containment_failure() {
+        let tmp = TempDir::new().unwrap();
+        let missing_root = tmp.path().join("missing");
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_file("file.txt", "data".to_owned(), "sha256:data".to_owned()));
+
+        let err = plan.apply_files(&missing_root).unwrap_err();
+        assert!(err.to_string().contains("failed to resolve the repository root"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn proposed_file_propagates_containment_failure() {
+        let tmp = TempDir::new().unwrap();
+        let missing_root = tmp.path().join("missing");
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file(
+            "file.txt",
+            "proposal".to_owned(),
+            "sha256:proposal".to_owned(),
+        ));
+
+        let err = plan.apply_files(&missing_root).unwrap_err();
+        assert!(err.to_string().contains("failed to resolve the repository root"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn proposed_file_propagates_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("file.txt.anvil-proposed.anvil-tmp")).unwrap();
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file(
+            "file.txt",
+            "proposal".to_owned(),
+            "sha256:proposal".to_owned(),
+        ));
+
+        let err = plan.apply_files(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("failed to clear the temporary file"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn region_write_propagates_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("Justfile.anvil-tmp")).unwrap();
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_region(
+            "Justfile",
+            "anvil-imports",
+            "body".to_owned(),
+            "spliced".to_owned(),
+            "sha256:body".to_owned(),
+        ));
+
+        let err = plan.apply_files(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("failed to clear the temporary file"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn region_removal_propagates_write_failure() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("Justfile.anvil-tmp")).unwrap();
+        let mut plan = Plan::default();
+        plan.push(PlanItem::remove_region("Justfile", "anvil-imports", "spliced".to_owned()));
+
+        let err = plan.apply_files(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("failed to clear the temporary file"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn temporary_write_failure_is_returned_instead_of_panicking() {
+        let tmp = TempDir::new().unwrap();
+        let err = write_temporary_file(tmp.path(), "data").unwrap_err();
+        assert!(err.to_string().contains("failed to write"), "{err}");
+    }
+
+    #[test]
+    fn region_and_removal_plans_preserve_resolution_and_containment_failures() {
+        let root = Path::new("scripted-repository");
+        for resolution_failure in [false, true] {
+            for (item, path, resolves) in [
+                (
+                    PlanItem::write_region("host", "id", "body".into(), "spliced".into(), "checksum".into()),
+                    "host",
+                    false,
+                ),
+                (PlanItem::remove_region("host", "id", "spliced".into()), "host", true),
+                (PlanItem::remove_file("file"), "file", true),
+            ] {
+                if resolution_failure && !resolves {
+                    continue;
+                }
+                let expected = if resolution_failure {
+                    "scripted case-resolution failure"
+                } else {
+                    "scripted containment failure"
+                };
+                let kind = if resolution_failure {
+                    std::io::ErrorKind::NotFound
+                } else {
+                    std::io::ErrorKind::PermissionDenied
+                };
+                let mut calls = Vec::new();
+                let mut plan = Plan::default();
+                plan.push(item);
+                let error = plan
+                    .apply_files_with(
+                        root,
+                        (
+                            |actual_root, actual_path| {
+                                assert!(resolves, "region writes must not resolve existing paths");
+                                assert_eq!(actual_root, root);
+                                assert_eq!(actual_path, path);
+                                calls.push("resolve");
+                                if resolution_failure {
+                                    Err(AppError::new(std::io::Error::new(kind, expected)))
+                                } else {
+                                    Ok(format!("resolved-{path}"))
+                                }
+                            },
+                            |actual_root, actual_path| {
+                                assert!(!resolution_failure, "a resolution failure must stop containment checks");
+                                assert_eq!(actual_root, root);
+                                assert_eq!(actual_path, if resolves { format!("resolved-{path}") } else { path.to_owned() });
+                                Err(AppError::new(std::io::Error::new(kind, expected)))
+                            },
+                            |_, _| panic!("resolution or containment failure must stop writes"),
+                            |_| panic!("resolution or containment failure must stop removals"),
+                        ),
+                    )
+                    .expect_err("invalid repository roots return errors instead of panicking");
+                assert_eq!(error.message(), expected);
+                assert_eq!(
+                    error
+                        .find_source::<std::io::Error>()
+                        .expect("the injected cause is retained")
+                        .kind(),
+                    kind
+                );
+                assert_eq!(calls, if resolves { vec!["resolve"] } else { Vec::new() });
+            }
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn temporary_write_error_stops_atomic_replacement_and_preserves_destination() {
+        let tmp = TempDir::new().expect("repository fixture exists");
+        let destination = tmp.path().join("owned.txt");
+        fs::write(&destination, "original").expect("owned destination exists");
+        let error = write_file_with(&destination, "replacement", |path, contents| {
+            assert_eq!(path, make_temp_path(&destination));
+            assert_eq!(contents, "replacement");
+            Err(ohno::app_err!("injected temporary write failure"))
+        })
+        .expect_err("temporary write errors return instead of panicking");
+        assert!(error.to_string().contains("injected temporary write failure"), "{error}");
+        assert_eq!(fs::read_to_string(&destination).expect("destination remains readable"), "original");
+    }
+    #[test]
+    fn regression_structural_provenance_and_tracking_are_projected_without_io() {
+        let target = Target::Region {
+            host: "config.json".to_owned(),
+            id: "entries".to_owned(),
+        };
+        let item = PlanItem::insync(target.clone(), "checksum".to_owned()).with_json_array_path(vec!["items".to_owned()]);
+        assert!(item.json_scanner);
+        assert_eq!(item.json_array_path, Some(vec!["items".to_owned()]));
+        let mut previous = Manifest::default();
+        previous.json_scanner_hosts.insert("previous.json".to_owned());
+        let mut plan = Plan::default();
+        plan.push(item);
+        assert_eq!(
+            plan.projected_manifest(&previous).json_scanner_hosts,
+            BTreeSet::from(["config.json".to_owned(), "previous.json".to_owned()])
+        );
+        assert!(!plan.region_tracking_removed("config.json", "entries"));
+        plan.push(PlanItem::orphaned_kept(target));
+        assert!(plan.region_tracking_removed("config.json", "entries"));
+        assert!(!plan.region_tracking_removed("other.json", "entries"));
+        assert!(!plan.region_tracking_removed("config.json", "other"));
+        plan.set_json_scanner_hosts(BTreeSet::new());
+        assert_eq!(
+            plan.projected_manifest(&previous).json_scanner_hosts,
+            BTreeSet::from(["config.json".to_owned()])
+        );
     }
 }

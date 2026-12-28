@@ -17,6 +17,8 @@
 //!
 //! [`Display`]: std::fmt::Display
 
+use crate::json_records::RecordPosition;
+
 /// Top-level error returned from every fallible function in the
 /// `cargo-each` crate.
 ///
@@ -30,13 +32,25 @@
     LoadMetadataError,
     UnknownSelectorError,
     InvalidFilterExpressionError,
+    InvalidTargetMetadataError,
     InvalidTargetKindError,
+    MissingTargetPerPackageError,
     PlaceholderMisuseError,
     ChdirConflictsWithOnceError,
     JobsConflictWithOnceError,
     PackageFileReadError,
     PackageFileUtf8Error,
     InvalidPackageFileLineError,
+    JsonInputConflictError,
+    JsonInputRequiredError,
+    JsonLinesFileReadError,
+    JsonLinesFileUtf8Error,
+    JsonArrayFileReadError,
+    JsonArrayShapeError,
+    JsonParseError,
+    JsonRecordShapeError,
+    JsonRecordFieldError,
+    JsonRecordWorkDirError,
     WorkspaceManifestReadError,
     WorkspaceManifestParseError,
     WorkspaceRustVersionError
@@ -57,12 +71,20 @@ pub(crate) struct UnknownSelectorError {
     pub(crate) selector: String,
 }
 
-/// A `--filter` / `--exclude-filter` expression could not be parsed.
+/// A `--filter` or `--target-filter` expression could not be parsed.
 #[ohno::error]
 #[display("invalid filter expression `{expression}`: {reason}")]
 pub(crate) struct InvalidFilterExpressionError {
     pub(crate) expression: String,
     pub(crate) reason: String,
+}
+
+/// A metadata value used by `name-in-metadata:` is not a string array.
+#[ohno::error]
+#[display("package `{package}` metadata `{key}` must be an array of strings when used by `name-in-metadata:{key}`")]
+pub(crate) struct InvalidTargetMetadataError {
+    pub(crate) package: String,
+    pub(crate) key: String,
 }
 
 /// A `--each-target` value is not a supported Cargo target kind.
@@ -72,6 +94,13 @@ pub(crate) struct InvalidFilterExpressionError {
 )]
 pub(crate) struct InvalidTargetKindError {
     pub(crate) kind: String,
+}
+
+/// Selected packages failed to retain a matching target in per-target mode.
+#[ohno::error]
+#[display("`--require-target-per-package` found selected packages without a matching target: {packages}")]
+pub(crate) struct MissingTargetPerPackageError {
+    pub(crate) packages: String,
 }
 
 /// A placeholder token was used in a mode that does not support it.
@@ -117,6 +146,89 @@ pub(crate) struct InvalidPackageFileLineError {
     pub(crate) path: String,
     pub(crate) line: usize,
     pub(crate) spec: String,
+    pub(crate) reason: String,
+}
+
+/// JSON-record input was combined with a Cargo workspace selection option.
+#[ohno::error]
+#[display("JSON-record mode cannot be combined with `{option}`")]
+pub(crate) struct JsonInputConflictError {
+    pub(crate) option: String,
+}
+
+/// A JSON-only control was supplied without any JSON record input.
+#[ohno::error]
+#[display("`{option}` requires `--json-lines`, `--json-lines-file`, or `--json-array-file`")]
+pub(crate) struct JsonInputRequiredError {
+    pub(crate) option: String,
+}
+
+/// A `--json-lines-file` could not be read.
+#[ohno::error]
+#[display("could not read JSON Lines file `{path}`")]
+#[from(std::io::Error)]
+pub(crate) struct JsonLinesFileReadError {
+    pub(crate) path: String,
+}
+
+/// A `--json-lines-file` was not valid UTF-8.
+#[ohno::error]
+#[display("JSON Lines file `{path}` is not valid UTF-8")]
+#[from(std::str::Utf8Error)]
+pub(crate) struct JsonLinesFileUtf8Error {
+    pub(crate) path: String,
+}
+
+/// A `--json-array-file` could not be read as UTF-8 text.
+#[ohno::error]
+#[display("could not read JSON array file `{path}`")]
+#[from(std::io::Error)]
+pub(crate) struct JsonArrayFileReadError {
+    pub(crate) path: String,
+}
+
+/// A `--json-array-file` contained a different kind of JSON value.
+#[ohno::error]
+#[display("JSON input in {source} must be an array")]
+pub(crate) struct JsonArrayShapeError {
+    pub(crate) source: String,
+}
+
+/// JSON Lines or JSON array input could not be parsed.
+#[ohno::error]
+#[display("invalid JSON in {source} at line {line}, column {column}: {reason}")]
+pub(crate) struct JsonParseError {
+    pub(crate) source: String,
+    pub(crate) line: usize,
+    pub(crate) column: usize,
+    pub(crate) reason: String,
+}
+
+/// A record was valid JSON but not an object.
+#[ohno::error]
+#[display("JSON record in {source} at {position} must be an object")]
+pub(crate) struct JsonRecordShapeError {
+    pub(crate) source: String,
+    pub(crate) position: RecordPosition,
+}
+
+/// A JSON placeholder referenced a missing or non-string field.
+#[ohno::error]
+#[display("cannot expand `{{json:{key}}}` for {source} {position}: {reason}")]
+pub(crate) struct JsonRecordFieldError {
+    pub(crate) source: String,
+    pub(crate) position: RecordPosition,
+    pub(crate) key: String,
+    pub(crate) reason: String,
+}
+
+/// A selected JSON record could not provide its requested working directory.
+#[ohno::error]
+#[display("cannot derive JSON working directory from `{path}` for {source} {position}: {reason}")]
+pub(crate) struct JsonRecordWorkDirError {
+    pub(crate) source: String,
+    pub(crate) position: RecordPosition,
+    pub(crate) path: String,
     pub(crate) reason: String,
 }
 
@@ -181,6 +293,15 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("nope"));
         assert!(rendered.contains("target kind"));
+    }
+
+    #[test]
+    fn missing_target_requirement_lists_packages() {
+        let err = MissingTargetPerPackageError::new("alpha@1.0.0, beta@2.0.0".to_owned());
+        assert_eq!(
+            err.to_string(),
+            "`--require-target-per-package` found selected packages without a matching target: alpha@1.0.0, beta@2.0.0"
+        );
     }
 
     #[test]

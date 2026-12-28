@@ -17,7 +17,7 @@ use clap::{Args, Parser};
 #[derive(Parser, Debug)]
 #[command(name = "cargo", bin_name = "cargo")]
 pub(crate) enum CargoCli {
-    /// Run a command over a cargo-style selection of workspace members.
+    /// Run a command over Cargo workspace members or JSON records.
     Each(EachArgs),
 }
 
@@ -25,20 +25,22 @@ pub(crate) enum CargoCli {
 #[derive(Args, Debug, Clone)]
 #[command(
     version,
-    about = "Run a command over a cargo-style selection of workspace members",
-    long_about = "Resolve a cargo-style package selection (-p/--package, --workspace, --exclude), \
-                  optionally filter it with Boolean expressions over Cargo metadata, and run a command over the result \
-                  — once per member, once per matching Cargo target, or once for the whole set."
+    about = "Run a command over Cargo workspace members or JSON records",
+    long_about = "Resolve either a cargo-style package selection (-p/--package, --workspace, --exclude) \
+                  with optional Cargo metadata filters, or JSON records, then run a command once per member, \
+                  matching Cargo target, whole selected set, or JSON record."
 )]
 #[expect(clippy::struct_excessive_bools, reason = "each bool is an independent clap CLI flag")]
 pub(crate) struct EachArgs {
     // --- selection (mirrors cargo build) ---
     /// Select a workspace member. Repeatable. Accepts a name, a
-    /// `name@version` spec, or a Unix glob (`tokio-*`).
+    /// `name@version` spec, a Unix glob (`tokio-*`), or a source-qualified
+    /// Cargo package ID. Input forms may be mixed.
     #[arg(short = 'p', long = "package", value_name = "SPEC")]
     pub(crate) packages: Vec<String>,
 
     /// Read package specs from a UTF-8 file, one per nonempty line.
+    /// Accepts mixed name/version specs and source-qualified package IDs.
     /// Repeatable; specs are unioned with --package.
     #[arg(long = "package-file", value_name = "PATH")]
     pub(crate) package_files: Vec<PathBuf>,
@@ -55,23 +57,50 @@ pub(crate) struct EachArgs {
     #[arg(long)]
     pub(crate) none: bool,
 
+    /// Parse one JSON object per nonempty line and run the command once per
+    /// record. Repeatable. JSON mode bypasses Cargo workspace selection.
+    #[arg(long = "json-lines", value_name = "JSONL")]
+    pub(crate) json_lines: Vec<String>,
+
+    /// Read JSON Lines records from a UTF-8 file. Repeatable and may be
+    /// combined with --json-lines; inline values are processed before files.
+    #[arg(long = "json-lines-file", value_name = "PATH")]
+    pub(crate) json_lines_files: Vec<PathBuf>,
+
+    /// Read one JSON array of objects from a UTF-8 file. Repeatable; array
+    /// files are processed after any JSON Lines inputs.
+    #[arg(long = "json-array-file", value_name = "PATH")]
+    pub(crate) json_array_files: Vec<PathBuf>,
+
+    /// Keep only JSON records matching this Boolean expression. Repeatable;
+    /// expressions are AND-combined. Atoms are dotted paths (`executable`)
+    /// or typed equality checks (`profile.test=true`).
+    #[arg(long = "json-filter", value_name = "EXPR")]
+    pub(crate) json_filters: Vec<String>,
+
+    /// Run each JSON-record command from the directory in this dotted string
+    /// field.
+    #[arg(long = "json-work-dir", value_name = "DOTTED_PATH", conflicts_with = "json_work_dir_parent")]
+    pub(crate) json_work_dir: Option<String>,
+
+    /// Run each JSON-record command from the parent directory of the path in
+    /// this dotted string field.
+    #[arg(long = "json-work-dir-parent", value_name = "DOTTED_PATH", conflicts_with = "json_work_dir")]
+    pub(crate) json_work_dir_parent: Option<String>,
+
     // --- filtering ---
     /// Keep only members matching this Boolean expression. Repeatable;
     /// expressions are AND-combined. Supports `not`, `and`, `or`, and
-    /// parentheses over predicates such as `target-kind:<kind>`,
+    /// parentheses over predicates such as `doctest`, `target-kind:<kind>`,
     /// `publishable`, `feature:<name>`, `dep:<name>`, and
     /// `metadata:<key>[=<value>]`.
     #[arg(long = "filter", value_name = "EXPR")]
     pub(crate) filters: Vec<String>,
 
-    /// Drop members matching this Boolean expression. Repeatable; expressions
-    /// are OR-combined. Same expression grammar as --filter; exclusion wins.
-    #[arg(long = "exclude-filter", value_name = "EXPR")]
-    pub(crate) exclude_filters: Vec<String>,
-
     // --- execution ---
     /// Run the command exactly once for the whole set (skip when empty)
-    /// instead of once per member. Use `{packages}` to inject the selection.
+    /// instead of once per member. Use `{packages}` for name/version selection
+    /// flags or `{cargo-specs}` for source-qualified selection flags.
     #[arg(long)]
     pub(crate) once: bool,
 
@@ -80,9 +109,18 @@ pub(crate) struct EachArgs {
     #[arg(long = "each-target", value_name = "KIND", conflicts_with = "once")]
     pub(crate) each_targets: Vec<String>,
 
-    /// Retain targets requiring this feature. Repeatable; AND-combined.
-    #[arg(long, value_name = "FEATURE", requires = "each_targets")]
-    pub(crate) target_required_feature: Vec<String>,
+    /// Keep only targets matching this Boolean expression.
+    ///
+    /// Repeatable; expressions are AND-combined. Supports `not`, `and`, `or`, and
+    /// parentheses over `name:<glob>`, `required-feature:<name>`, and
+    /// `name-in-metadata:<dotted.key>`.
+    #[arg(long = "target-filter", value_name = "EXPR", requires = "each_targets")]
+    pub(crate) target_filters: Vec<String>,
+
+    /// Require every selected package to retain at least one target after
+    /// target-kind and target-expression filtering.
+    #[arg(long, requires = "each_targets")]
+    pub(crate) require_target_per_package: bool,
 
     /// Run each per-package command from that member's crate root (the
     /// directory containing its Cargo.toml) instead of the current directory.
@@ -94,10 +132,11 @@ pub(crate) struct EachArgs {
     #[arg(long)]
     pub(crate) keep_going: bool,
 
-    /// Run at most N per-package or per-target commands concurrently. Use
-    /// `auto` to detect available parallelism once. Defaults to 1. Buffered
-    /// output is redirected to unique temporary files and emitted in plan order.
-    /// Only an effective count above 1 disconnects child standard input for capture.
+    /// Run at most N per-package, per-target, or JSON-record commands
+    /// concurrently. Use `auto` to detect available parallelism once. Defaults
+    /// to 1. Buffered output is redirected to unique temporary files and
+    /// emitted in plan order. Only an effective count above 1 disconnects child
+    /// standard input for capture.
     #[arg(long, default_value_t = NonZeroUsize::MIN, value_name = "N|auto", value_parser = parse_jobs)]
     pub(crate) jobs: NonZeroUsize,
 
@@ -174,7 +213,8 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use clap::{CommandFactory, Parser as _};
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
     use super::*;
 
@@ -188,6 +228,44 @@ mod tests {
         let CargoCli::Each(args) =
             CargoCli::try_parse_from(["cargo", "each", "--", "echo"]).expect("documented minimal invocation must parse");
         assert_eq!(args.jobs, NonZeroUsize::MIN);
+    }
+
+    #[test]
+    fn exclude_filter_is_not_a_cli_option() {
+        let error = CargoCli::try_parse_from(["cargo", "each", "--exclude-filter", "bin", "--", "echo"])
+            .expect_err("the redundant exclusion-specific option must stay removed");
+        assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+    }
+
+    #[test]
+    fn target_filter_exclusion_and_legacy_options_are_not_cli_options() {
+        for option in ["--exclude-target-filter", "--target-required-feature"] {
+            let error = CargoCli::try_parse_from(["cargo", "each", "--each-target", "test", option, "loom", "--", "echo"])
+                .expect_err("target filtering has one Boolean-expression option");
+            assert_eq!(error.kind(), ErrorKind::UnknownArgument);
+        }
+    }
+
+    #[test]
+    fn target_requirement_requires_target_mode() {
+        let error = CargoCli::try_parse_from(["cargo", "each", "--require-target-per-package", "--", "echo"])
+            .expect_err("the per-package target invariant only applies in target mode");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            error.to_string(),
+            "error: the following required arguments were not provided:\n  --each-target <KIND>\n\nUsage: cargo each --each-target <KIND> --require-target-per-package -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+        );
+    }
+
+    #[test]
+    fn target_filter_requires_target_mode() {
+        let error = CargoCli::try_parse_from(["cargo", "each", "--target-filter", "name:unit", "--", "echo"])
+            .expect_err("target filtering requires per-target mode");
+        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            error.to_string(),
+            "error: the following required arguments were not provided:\n  --each-target <KIND>\n\nUsage: cargo each --each-target <KIND> --target-filter <EXPR> -- <COMMAND>...\n\nFor more information, try '--help'.\n"
+        );
     }
 
     #[test]
@@ -232,8 +310,19 @@ mod tests {
 
     #[test]
     fn rejects_zero_malformed_and_overflowing_durations() {
-        for value in ["0s", "1", "1h", "-1s", "1.5s", "ms", "18446744073709551615m"] {
-            assert!(parse_duration(value).is_err(), "{value}");
+        let parse_overflow = format!("{}s", u128::from(u64::MAX) + 1);
+        let multiplication_overflow = format!("{}m", u64::MAX);
+        for (value, expected) in [
+            ("0s", "duration must be greater than zero"),
+            ("1", "expected a positive integer followed by `ms`, `s`, or `m`"),
+            ("1h", "expected a positive integer followed by `ms`, `s`, or `m`"),
+            ("-1s", "expected a positive integer followed by `ms`, `s`, or `m`"),
+            ("1.5s", "expected a positive integer followed by `ms`, `s`, or `m`"),
+            ("ms", "expected a positive integer followed by `ms`, `s`, or `m`"),
+            (&parse_overflow, "duration is too large: number too large to fit in target type"),
+            (&multiplication_overflow, "duration is too large"),
+        ] {
+            assert_eq!(parse_duration(value).expect_err(value), expected, "{value}");
         }
     }
 

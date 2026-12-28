@@ -1,12 +1,74 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#![cfg(not(miri))]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 
 //! Unit tests for internal helpers reachable through the `internals` facade.
 //!
 //! These live here rather than beside their implementations because they touch nothing the
 //! facade does not already expose, so they compile against the crate as a consumer does.
+
+mod diagnostics {
+    use core::time::Duration;
+
+    use cargo_gamma_lib::internals::commands::{RunArgs, diagnostic_bundle};
+    use cargo_gamma_lib::internals::diag::{Bundle, Context, Redaction, to_json};
+    use cargo_gamma_lib::internals::discover::Plan;
+    use rustc_hash::FxHashMap;
+
+    fn bundle(args: &RunArgs) -> Bundle {
+        let plan = Plan {
+            root: "workspace".into(),
+            files: Vec::new(),
+            mutants: Vec::new(),
+            suppressed: 0,
+            idle: Vec::new(),
+            sharded_out: 0,
+            settled_out: 0,
+            digests: FxHashMap::default(),
+            skipped: Vec::new(),
+            reach: FxHashMap::default(),
+            specs: FxHashMap::default(),
+        };
+        let context = Context {
+            cargo_profile: Some("ignored-profile"),
+            cores: 4,
+            jobs: 2,
+            wall: Duration::ZERO,
+            mutators: Vec::new(),
+            shard: None,
+            scratch_bytes: None,
+            redaction: Redaction::Names,
+            version: "fixture",
+        };
+        diagnostic_bundle(args, &plan, None, context, Some("fixture-toolchain".into()), Some("-C opt-level=1"))
+    }
+
+    #[test]
+    fn diagnostic_bundle_reports_the_effective_requested_cargo_profile() {
+        let mut args = RunArgs::default();
+        for (profile, extra, expected) in [
+            (None, vec!["--profile".into(), "custom-profile".into()], "custom-profile"),
+            (Some("selected-profile".into()), Vec::new(), "selected-profile"),
+            (None, Vec::new(), "gamma-default"),
+        ] {
+            args.measure.profile = profile;
+            args.measure.cargo_args = extra;
+            let bundle = bundle(&args);
+            assert_eq!(bundle.config.cargo_profile.as_deref(), Some(expected));
+            let json: serde_json::Value = serde_json::from_str(&to_json(&bundle)).unwrap();
+            assert_eq!(json["config"]["cargoProfile"], expected);
+        }
+    }
+
+    #[test]
+    fn diagnostic_bundle_forwards_supplied_environment_observations() {
+        let bundle = bundle(&RunArgs::default());
+        assert_eq!(bundle.host.toolchain.as_deref(), Some("fixture-toolchain"));
+        assert!(bundle.host.rustflags_set);
+    }
+}
 
 mod identity {
     use camino::Utf8Path;
@@ -69,8 +131,9 @@ mod identity {
     /// The identity of a site pins the whole normalization-plus-hash pipeline, not just the hash.
     ///
     /// `identifiers_are_stable_across_versions` pins ids over already-normalized text, so it proves
-    /// nothing about `normalize_site_text` — the function whose entire job is to make an id survive
-    /// a `cargo fmt`. If someone taught normalization to lowercase identifiers, to keep comments,
+    /// nothing about `normalize_site_text`, which collapses whitespace runs and removes comments,
+    /// but preserves separator presence and punctuation. Arbitrary `cargo fmt` changes are not
+    /// identity-preserving. If someone taught normalization to lowercase identifiers, to keep comments,
     /// or to collapse whitespace differently, `"a + b"` would still hash to the same bytes and that
     /// test would stay green while every real-world id silently moved. This one closes that gap: it
     /// feeds *raw*, un-normalized site text — one case per normalization branch — through the same

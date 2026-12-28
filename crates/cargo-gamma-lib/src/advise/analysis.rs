@@ -3,7 +3,6 @@
 
 //! Turning a completed run into measured findings and per-family yields.
 
-use core::cmp::Ordering;
 use core::time::Duration;
 
 use camino::Utf8Path;
@@ -158,8 +157,7 @@ pub fn yields(mutants: &[Mutant]) -> Vec<Yield> {
     rows.sort_by(|left, right| {
         right
             .per_cpu_hour()
-            .partial_cmp(&left.per_cpu_hour())
-            .unwrap_or(Ordering::Equal)
+            .total_cmp(&left.per_cpu_hour())
             .then_with(|| left.family.cmp(&right.family))
     });
 
@@ -280,8 +278,9 @@ fn unoptimized_execution(timing: &Timing, profile: CargoProfile<'_>) -> Option<F
             "the build is paid once, while the selected test code is executed for every mutant".to_owned(),
         ],
         remedy: "if the named test targets are CPU-bound, compare a representative shard with the \
-                 documented optimized profile: `cargo gamma run --profile gamma`. Keep that profile \
-                 fixed for every shard whose reports will be merged."
+                 optimized default. Omit an explicit profile from `cargo gamma run`. \
+                 Remove `profile` overrides from `gamma.toml`. Remove profile flags from its `cargo-args` too. \
+                 Keep that profile fixed for every shard whose reports will be merged."
             .to_owned(),
         cost: "optimization makes the build slower, does not help I/O-bound tests, and can change \
                verdicts through code generation; scores from different profiles are not comparable"
@@ -303,7 +302,7 @@ fn long_run(timing: &Timing) -> Option<Finding> {
         return None;
     }
 
-    let shards = (timing.wall.as_secs_f64() / TARGET_SHARD.as_secs_f64()).ceil().max(2.0);
+    let shards = (timing.wall.as_secs_f64() / TARGET_SHARD.as_secs_f64()).ceil();
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -346,7 +345,7 @@ fn timeouts(summary: Summary, mutants: &[Mutant]) -> Option<Finding> {
         ),
         detail: vec![format!("{} of CPU time spent waiting for them", human(spent))],
         remedy: "a mutant that hangs is a mutant the suite detected, so this is signal, not \
-                 failure — it is just expensive signal. `cargo gamma suppress` writes suppressions \
+                 failure — it is just expensive signal. `cargo gamma suppress --eligible timeout --apply` writes suppressions \
                  for them so the next run does not pay again."
             .to_owned(),
         cost: "a suppressed timeout leaves the score unchanged today, but stops being retested, so \
@@ -368,7 +367,7 @@ fn out_of_memory(summary: Summary, mutants: &[Mutant]) -> Option<Finding> {
     let files: HashSet<&Utf8Path> = stopped.iter().map(|mutant| &*mutant.file).collect();
 
     let located = match files.iter().copied().next() {
-        Some(only) if files.len() == 1 && stopped.len() == 1 => format!("the one is in {only}"),
+        Some(only) if stopped.len() == 1 => format!("the one is in {only}"),
         Some(only) if files.len() == 1 => format!("all {} are in {only}", stopped.len()),
         _ => format!("spread across {} files, so no one site explains them", files.len()),
     };
@@ -404,7 +403,8 @@ fn out_of_memory(summary: Summary, mutants: &[Mutant]) -> Option<Finding> {
                  measure` reports each binary's peak without stopping anything, and \
                  `--memory-multiplier` or `--memory-headroom` widen the ceiling if the baseline it \
                  came from was unrepresentative. A site that is genuinely allowed to allocate this \
-                 much is eligible for `cargo gamma suppress` by default."
+                 much is eligible for suppression by default; run `cargo gamma suppress --eligible \
+                 outofmem --apply` to write the suppression."
             .to_owned(),
         cost: "a widened ceiling stops bounding the runaway allocation it was there to catch, and a \
                suppressed site stops being retested, so a later edit that makes it allocate without \
@@ -433,7 +433,7 @@ fn unviable(summary: Summary) -> Option<Finding> {
             "each withdrawal round is a full rebuild of the instrumented tree".to_owned(),
             "they are excluded from the score, so the cost bought nothing".to_owned(),
         ],
-        remedy: "`cargo gamma suppress --eligible unviable` records them in the source so later runs \
+        remedy: "`cargo gamma suppress --eligible unviable --apply` records them in the source so later runs \
                  skip them without discovering their unviability again. If they cluster in one \
                  operator, narrow `--mutators` instead."
             .to_owned(),
@@ -552,9 +552,49 @@ fn uncovered(summary: Summary) -> Option<Finding> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::testing::advise_fixture::{binary, find, mutant, timing};
+
+    #[test]
+    fn survivor_run_analysis_keeps_named_profiles_and_filters_timeout_cpu() {
+        let mutants = [
+            mutant("a.rs", "arith.add_to_sub", Outcome::Timeout, 100),
+            mutant("a.rs", "arith.add_to_sub", Outcome::Survived, 900),
+        ];
+        for (profile, expected) in [
+            (None, true),
+            (Some("test"), true),
+            (Some("dev"), true),
+            (Some("release"), false),
+            (Some("gamma"), false),
+        ] {
+            let findings = analyze_run(&mutants, &timing(1, 1, 100), profile, &[]);
+            assert_eq!(find(&findings, "unoptimized-execution").is_some(), expected, "{profile:?}");
+            if let Some(finding) = find(&findings, "unoptimized-execution") {
+                let name = profile.unwrap_or("Cargo's default test profile");
+                assert_eq!(finding.headline, format!("98% of the run was mutant execution under {name}"));
+            }
+            let timeout = find(&findings, "timeouts").unwrap();
+            assert!(timeout.detail.iter().any(|line| line.contains("100ms")), "{timeout:?}");
+            assert!(!timeout.detail.iter().any(|line| line.contains("1.0s")), "{timeout:?}");
+        }
+    }
+
+    #[test]
+    fn analysis_reports_subsecond_fixed_cost_and_omits_zero_baseline_targets() {
+        let mut subsecond = timing(0, 0, 1);
+        subsecond.wall = Duration::from_millis(500);
+        subsecond.build = Duration::from_millis(400);
+        let finding = fixed_cost(&subsecond).expect("a subsecond run can still spend most of its time building");
+        assert_eq!(finding.headline, "80% of the run was the build and baseline, not mutation testing");
+
+        let binaries = [binary("core", "measured", 12, Some(2)), binary("core", "unmeasured", 0, None)];
+        let findings = analyze_run(&[], &timing(1, 12, 100), Some("release"), &binaries);
+        let finding = find(&findings, "slow-baseline").expect("the measured target exceeds the slow-baseline threshold");
+        assert_eq!(&finding.detail[2..], ["test target `core::measured`: 12.0s baseline, 2 tests"]);
+    }
 
     #[test]
     fn a_healthy_run_produces_no_findings() {
@@ -684,11 +724,34 @@ mod tests {
     }
 
     #[test]
-    fn execution_dominance_under_the_default_profile_suggests_the_gamma_profile() {
+    fn equal_baseline_costs_use_package_and_target_identity_before_truncation() {
+        let mutants = vec![mutant("a.rs", "x", Outcome::Killed, 1)];
+        let binaries = vec![
+            binary("z", "first", 12, None),
+            binary("a", "z", 12, None),
+            binary("a", "a", 12, None),
+            binary("b", "first", 12, None),
+        ];
+        let finding = slow_baseline(&timing(0, 48, 100), &mutants, &binaries).unwrap();
+        assert_eq!(
+            &finding.detail[2..],
+            [
+                "test target `a::a`: 12.0s baseline",
+                "test target `a::z`: 12.0s baseline",
+                "test target `b::first`: 12.0s baseline",
+            ]
+        );
+    }
+
+    #[test]
+    fn execution_dominance_under_the_test_profile_suggests_the_optimized_default() {
         let finding = unoptimized_execution(&timing(10, 5, 100), CargoProfile::Default).expect("execution dominates");
 
         assert_eq!(finding.code, "unoptimized-execution");
-        assert!(finding.remedy.contains("cargo gamma run --profile gamma"), "{}", finding.remedy);
+        assert!(finding.remedy.contains("Omit an explicit profile"), "{}", finding.remedy);
+        for configuration in ["`profile`", "`cargo-args`", "`gamma.toml`"] {
+            assert!(finding.remedy.contains(configuration), "{}", finding.remedy);
+        }
         assert!(finding.remedy.contains("CPU-bound"), "{}", finding.remedy);
         assert!(finding.cost.contains("I/O-bound"), "{}", finding.cost);
         assert!(finding.cost.contains("not comparable"), "{}", finding.cost);
@@ -736,6 +799,11 @@ mod tests {
 
         assert!(finding.headline.contains('2'), "{}", finding.headline);
         assert!(finding.detail[0].contains("60"), "{:?}", finding.detail);
+        assert!(
+            finding.remedy.contains("cargo gamma suppress --eligible timeout --apply"),
+            "{}",
+            finding.remedy
+        );
         assert!(finding.remedy.contains("does not pay again"), "{}", finding.remedy);
     }
 
@@ -780,8 +848,8 @@ mod tests {
         let verify = finding.remedy.find("--memory measure").expect("the remedy must offer measurement");
         let suppress = finding
             .remedy
-            .find("cargo gamma suppress")
-            .expect("the remedy must offer suppression");
+            .find("cargo gamma suppress --eligible outofmem --apply")
+            .expect("the remedy must offer the applying suppression command");
 
         assert!(
             verify < suppress,
@@ -845,7 +913,7 @@ mod tests {
     }
 
     /// Uncovered mutants never ran a test binary, so counting them would dilute the share below the
-    /// threshold and silence a genuinely mis-calibrated ceiling.
+    /// threshold and silence a genuinely miscalibrated ceiling.
     #[test]
     fn uncovered_mutants_do_not_dilute_the_out_of_memory_share() {
         let mut mutants: Vec<Mutant> = (0..47)
@@ -865,7 +933,7 @@ mod tests {
     }
 
     /// Below the population floor a share is arithmetic rather than evidence: five out of forty-five
-    /// is 11%, but a run that small cannot tell a mis-calibrated ceiling from three hungry sites.
+    /// is 11%, but a run that small cannot tell a miscalibrated ceiling from three hungry sites.
     #[test]
     fn a_small_run_never_indicts_the_ceiling_however_large_the_share() {
         let mut mutants: Vec<Mutant> = (0..44)
@@ -906,7 +974,7 @@ mod tests {
                 "they are excluded from the score, so the cost bought nothing",
             ]
         );
-        assert!(finding.remedy.contains("cargo gamma suppress --eligible unviable"));
+        assert!(finding.remedy.contains("cargo gamma suppress --eligible unviable --apply"));
         assert_eq!(finding.cost, "none — an unviable mutant never contributed to the score");
     }
 
@@ -1030,7 +1098,7 @@ mod tests {
 
     #[test]
     fn low_yield_honours_both_inclusive_thresholds_and_zero_execution() {
-        assert!(low_yield(&[], Duration::ZERO).is_empty());
+        assert_eq!(low_yield(&[], Duration::ZERO).len(), 0);
         let mutants = vec![
             mutant("a.rs", "literal.bump", Outcome::Killed, 60_000),
             mutant("a.rs", "other.bump", Outcome::Survived, 1_140_000),
@@ -1038,7 +1106,7 @@ mod tests {
         let findings = low_yield(&mutants, Duration::from_mins(20));
         assert_eq!(findings.len(), 1);
         assert!(findings[0].headline.contains("literal"));
-        assert!(low_yield(&mutants, Duration::from_secs(1201)).is_empty());
+        assert_eq!(low_yield(&mutants, Duration::from_secs(1201)).len(), 0);
     }
 
     #[test]

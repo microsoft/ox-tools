@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
 //! Integration test for the process-global setup the CLI performs before any work happens.
 //!
 //! This binary deliberately holds a *single* test: it installs a process-wide logger (which can
@@ -15,8 +18,11 @@
 
 mod support;
 
+#[gamma::resource("cargo-aprz-cargo-subprocess")]
+mod cargo_subprocess_resource {}
+
 use support::dump::Dump;
-use support::{TestHost, dump_server, dump_url, failing_server, seed_advisory_db};
+use support::{TestHost, dump_server, dump_url, failing_server, seed_advisory_db_at};
 
 /// Exercises the defaults that every other test bypasses: the platform cache directory, an
 /// enabled log level (which installs the logger and disables the progress delay), forced colors
@@ -24,7 +30,7 @@ use support::{TestHost, dump_server, dump_url, failing_server, seed_advisory_db}
 #[tokio::test]
 #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
 async fn cli_uses_the_platform_cache_directory_and_installs_a_logger() {
-    let dump = dump_server(Dump::sample(chrono::Utc::now()).to_tar_gz(), None).await;
+    let dump = dump_server(Dump::sample(jiff::Timestamp::now()).to_tar_gz(), None).await;
     let services = failing_server(404).await;
     let home = tempfile::tempdir().expect("creating a temp dir");
     let cache_root = home.path().join("cache");
@@ -43,7 +49,7 @@ async fn cli_uses_the_platform_cache_directory_and_installs_a_logger() {
         std::env::set_var("XDG_CACHE_HOME", &cache_root);
     }
     let app_cache = cache_root.join("cargo-aprz");
-    seed_advisory_db(&app_cache);
+    seed_advisory_db_at(&app_cache, &services.uri());
 
     let service_uri = services.uri();
     let dump_uri = dump_url(&dump);
@@ -69,7 +75,7 @@ async fn cli_uses_the_platform_cache_directory_and_installs_a_logger() {
         "integration-github-token",
         "--codeberg-url",
         &service_uri,
-        "--advisory-url",
+        "--advisory-archive-url",
         &service_uri,
     ];
     #[cfg(target_os = "windows")]

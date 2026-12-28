@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 #![cfg(not(miri))] // miri can't sandbox FS ops these tests do (TempDir, assert_cmd, etc.)
 #![allow(
     clippy::expect_used,
@@ -176,22 +178,6 @@ yanked = \"warn\"
     let outcome = run(&tmp);
 
     insta::assert_snapshot!("refuses_a_key_both_sides_declare", report(before, &tmp, "deny.toml", &outcome));
-}
-
-/// Separate shipped regions keep Hunspell extras outside the quirks table.
-#[test]
-fn preserves_hunspell_extras_in_their_table() {
-    let before = "\
-[Hunspell]
-transform_regex = [\"^[0-9]+$\"]
-";
-    let tmp = workspace_with("spellcheck.toml", before);
-    let outcome = run(&tmp);
-
-    insta::assert_snapshot!(
-        "preserves_hunspell_extras_in_their_table",
-        report(before, &tmp, "spellcheck.toml", &outcome)
-    );
 }
 
 /// Dotted assignments that share a prefix are one dotted sub-table to the
@@ -485,7 +471,7 @@ fn preserves_a_crlf_host() {
     assert!(!after.replace("\r\n", "").contains('\n'), "the whole host must stay CRLF");
 
     let repeated = run(&tmp);
-    assert!(repeated.plan.refusals().is_empty());
+    assert_eq!(repeated.plan.refusals().len(), 0);
     for item in repeated.plan.items() {
         if matches!(&item.target, Target::Region { host, .. } if host == "deny.toml") {
             assert_eq!(item.decision, cargo_anvil::test_support::Decision::InSync);

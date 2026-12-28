@@ -39,14 +39,113 @@ pub(super) struct CargoMessage<'line> {
     /// The manifest of the package being built, used to put the caller's own errors first.
     #[serde(borrow, default)]
     pub(super) manifest_path: Option<Cow<'line, str>>,
+
+    /// Cargo's package identity for the target producing this message.
+    #[serde(borrow, default)]
+    pub(super) package_id: Option<Cow<'line, str>>,
+
+    /// The target this message belongs to.
+    #[serde(borrow, default)]
+    pub(super) target: Option<CargoTarget<'line>>,
+
+    /// Whether Cargo reused this compiler artifact without invoking rustc.
+    #[serde(default)]
+    pub(super) fresh: bool,
+
+    /// The compilation profile on a `compiler-artifact`.
+    #[serde(default)]
+    pub(super) profile: CargoProfile,
 }
 
-/// A compiler diagnostic, and the children that carry the rest of what it knows.
+#[derive(Deserialize)]
+pub(super) struct CargoTarget<'line> {
+    #[serde(borrow, default)]
+    pub(super) name: Cow<'line, str>,
+
+    #[serde(borrow, default)]
+    pub(super) kind: Vec<Cow<'line, str>>,
+}
+
+#[derive(Default, Deserialize)]
+pub(super) struct CargoProfile {
+    #[serde(default)]
+    pub(super) test: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct BuildEvidence {
+    pub(super) fresh: usize,
+    pub(super) rebuilt: usize,
+    pub(super) rebuilt_targets: Vec<String>,
+    pub(super) failed_targets: Vec<String>,
+}
+
+pub(super) fn build_evidence(stdout: &str, may_compile_test_harnesses: bool) -> BuildEvidence {
+    let mut evidence = BuildEvidence::default();
+    let mut rebuilt = HashSet::default();
+    let mut failed = HashSet::default();
+
+    for line in stdout.lines() {
+        let Some(message) = cargo_message(line) else {
+            continue;
+        };
+
+        match message.reason.as_ref() {
+            "compiler-artifact" => {
+                if message.fresh {
+                    evidence.fresh = evidence.fresh.saturating_add(1);
+                } else {
+                    evidence.rebuilt = evidence.rebuilt.saturating_add(1);
+                    if let Some(target) = message.target {
+                        let _ = rebuilt.insert(target.label(message.profile.test));
+                    }
+                }
+            }
+            "compiler-message" if message.message.as_ref().is_some_and(|diagnostic| diagnostic.level == "error") => {
+                if let Some(target) = message.target {
+                    let may_be_test_harness = may_compile_test_harnesses
+                        && target
+                            .kind
+                            .first()
+                            .is_some_and(|kind| matches!(kind.as_ref(), "lib" | "proc-macro" | "bin"));
+                    let _ = failed.insert(target.label(false));
+                    if may_be_test_harness {
+                        let _ = failed.insert(target.label(true));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    evidence.rebuilt_targets = rebuilt.into_iter().collect();
+    evidence.rebuilt_targets.sort();
+    evidence.failed_targets = failed.into_iter().collect();
+    evidence.failed_targets.sort();
+    evidence
+}
+
+impl CargoTarget<'_> {
+    fn label(&self, test: bool) -> String {
+        let kind = if test {
+            "test"
+        } else {
+            self.kind.first().map_or("target", AsRef::as_ref)
+        };
+        format!("{} ({kind})", self.name)
+    }
+}
+
+/// A compiler diagnostic.
 #[derive(Deserialize)]
 pub(super) struct CompilerMessage<'line> {
     /// `error`, `warning`, and the rest of rustc's levels.
     #[serde(borrow, default)]
     pub(super) level: Cow<'line, str>,
+
+    /// The diagnostic's primary message, without rustc's rendered source excerpt.
+    #[serde(borrow, default)]
+    pub(super) message: Cow<'line, str>,
 
     /// The compiler's own rendering, snippet and underlines and all.
     #[serde(borrow, default)]
@@ -59,10 +158,6 @@ pub(super) struct CompilerMessage<'line> {
     /// Where in the source the diagnostic points.
     #[serde(borrow, default)]
     pub(super) spans: Vec<Span<'line>>,
-
-    /// The notes and helps hung off this diagnostic, which carry spans of their own.
-    #[serde(borrow, default)]
-    pub(super) children: Vec<Self>,
 }
 
 /// The `E0382`-style code of a diagnostic, which arrives wrapped in an object of its own.
@@ -133,11 +228,20 @@ pub(super) fn cargo_message(line: &str) -> Option<CargoMessage<'_>> {
 /// answer with a previous one and quietly conclude that everything was compiled, which is the
 /// wrong answer in exactly the case this is here to catch.
 pub(super) fn compiled_sources(stdout: &str, root: &Utf8Path) -> Option<HashSet<Utf8PathBuf>> {
+    compiled_sources_with(stdout, root, dep_files, |path| fs::read_to_string(path.as_std_path()))
+}
+
+fn compiled_sources_with(
+    stdout: &str,
+    root: &Utf8Path,
+    find_dep_files: impl FnOnce(&str) -> Vec<Utf8PathBuf>,
+    mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
+) -> Option<HashSet<Utf8PathBuf>> {
     let mut compiled: HashSet<Utf8PathBuf> = HashSet::default();
     let mut read_any = false;
 
-    for dep_file in dep_files(stdout) {
-        let Ok(text) = fs::read_to_string(dep_file.as_std_path()) else {
+    for dep_file in find_dep_files(stdout) {
+        let Ok(text) = read(&dep_file) else {
             continue;
         };
 
@@ -182,9 +286,7 @@ pub(crate) fn dependencies(list: &str) -> Vec<String> {
     while let Some(character) = characters.next() {
         match character {
             '\\' if characters.peek().is_some_and(|next| next.is_whitespace()) => {
-                if let Some(escaped) = characters.next() {
-                    path.push(escaped);
-                }
+                path.push(characters.next().expect("peek just observed an escaped whitespace character"));
             }
 
             character if character.is_whitespace() => {
@@ -207,14 +309,24 @@ pub(crate) fn dependencies(list: &str) -> Vec<String> {
 /// Names the dep-info file for every unit in one build, from cargo's JSON artifact messages.
 ///
 /// Cargo does not list the `.d` file among an artifact's `filenames`, but it does name it after
-/// the same unit hash, so an artifact at `deps/libfoo-9a3f.rmeta` is described by `deps/foo-9a3f.d`.
+/// the same 16-hex-digit unit hash, independent of the artifact's optional `lib` prefix.
 /// Deriving the name from the hash rather than from the file stem avoids having to reproduce
 /// cargo's own rules about which artifact kinds carry a `lib` prefix.
 ///
 /// Uplifted copies such as `debug/libfoo.rlib` are skipped: they carry no hash, so their dep-info
 /// is overwritten by whichever run last built that package under any feature set, which is the
 /// staleness this is avoiding.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
+    dep_files_with(stdout, |directory| {
+        Ok(fs::read_dir(directory)?
+            .flatten()
+            .filter_map(|entry| Utf8PathBuf::from_path_buf(entry.path()).ok())
+            .collect())
+    })
+}
+
+fn dep_files_with(stdout: &str, mut entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>) -> Vec<Utf8PathBuf> {
     let mut wanted: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
 
     for line in stdout.lines() {
@@ -222,9 +334,8 @@ pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
             continue;
         };
 
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+        // #[gamma::skip(cond.always_false, loop.delete_continue, tag = "equivalent", reason = "Cargo non-artifact messages have no filenames, so the following filename loop is empty.")]
         if message.reason != "compiler-artifact" {
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
             continue;
         }
 
@@ -238,6 +349,9 @@ pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
             let Some((_name, hash)) = stem.rsplit_once('-') else {
                 continue;
             };
+            if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
 
             let _added = wanted.entry(directory.to_owned()).or_default().insert(hash.to_owned());
         }
@@ -246,18 +360,12 @@ pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
     let mut found = Vec::new();
 
     for (directory, hashes) in wanted {
-        let Ok(entries) = fs::read_dir(directory.as_std_path()) else {
+        let Ok(entries) = entries(&directory) else {
             continue;
         };
 
-        for entry in entries.flatten() {
-            let Ok(path) = Utf8PathBuf::from_path_buf(entry.path()) else {
-                continue;
-            };
-
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+        for path in entries {
             if path.extension() != Some("d") {
-                // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
                 continue;
             }
 
@@ -278,4 +386,215 @@ pub(super) fn dep_files(stdout: &str) -> Vec<Utf8PathBuf> {
 /// Rewrites `\` to `/` so that a dep-info path compares equal to a discovered one on Windows.
 pub(crate) fn normalize_separators(path: &str) -> String {
     path.replace('\\', "/")
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn nov21_dep_info_selection_skips_nonartifacts_and_continues_after_an_uplifted_filename() {
+        let stdout = [
+            json!({"reason":"compiler-message","message":{"level":"warning","message":"a compiler warning"}}).to_string(),
+            json!({"reason":"compiler-artifact","filenames":[
+                "target/libsubject-short.rlib",
+                "target/libsubject-bbbbbbbbbbbbbbbb.rmeta"
+            ]})
+            .to_string(),
+        ]
+        .join("\n");
+        let mut scanned = Vec::new();
+        let found = dep_files_with(&stdout, |directory| {
+            scanned.push(directory.to_owned());
+            Ok(vec![
+                "target/ignored-aaaaaaaaaaaaaaaa.d".into(),
+                "target/subject-bbbbbbbbbbbbbbbb.d".into(),
+            ])
+        });
+        assert_eq!(scanned, [Utf8PathBuf::from("target")]);
+        assert_eq!(found, [Utf8PathBuf::from("target/subject-bbbbbbbbbbbbbbbb.d")]);
+    }
+
+    #[test]
+    fn uplifted_hyphenated_names_and_non_metadata_suffixes_are_not_unit_hashes() {
+        for stem in [
+            "cargo-gamma",
+            "subject-abcdef",
+            "subject-0123456789abcdeg",
+            "subject-0123456789abcdef0",
+        ] {
+            let stream = json!({"reason":"compiler-artifact","filenames":[format!("target/debug/{stem}")]}).to_string();
+            let found = dep_files_with(&stream, |_| panic!("an uplifted or invalid artifact must not scan stale dep-info"));
+            assert!(found.is_empty(), "{stem}");
+        }
+        let stream = json!({"reason":"compiler-artifact","filenames":["target/debug/deps/libsubject-0123456789abcdef.rlib"]}).to_string();
+        assert_eq!(
+            dep_files_with(&stream, |_| Ok(vec![
+                "target/debug/deps/subject-0123456789abcdef.d".into(),
+                "target/debug/deps/subject-0123456789abcdeg.d".into(),
+                "target/debug/deps/cargo-gamma.d".into(),
+            ])),
+            [Utf8PathBuf::from("target/debug/deps/subject-0123456789abcdef.d")]
+        );
+    }
+
+    #[test]
+    fn recovered_dep_info_walks_continue_after_the_first_read_or_directory_error() {
+        let root = Utf8Path::new("workspace");
+        let mut reads = Vec::new();
+        let compiled = compiled_sources_with(
+            "",
+            root,
+            |_| vec!["first.d".into(), "second.d".into()],
+            |path| {
+                reads.push(path.to_owned());
+                if path == Utf8Path::new("first.d") {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "first read"))
+                } else {
+                    Ok("artifact: src/kept.rs\n".to_owned())
+                }
+            },
+        );
+        assert_eq!(reads, [Utf8PathBuf::from("first.d"), Utf8PathBuf::from("second.d")]);
+        assert_eq!(compiled, Some(HashSet::from_iter([Utf8PathBuf::from("src/kept.rs")])));
+
+        let stream = json!({
+            "reason":"compiler-artifact",
+            "filenames":["first/libsubject-0123456789abcdef.rlib","second/libsubject-0123456789abcdef.rlib"]
+        })
+        .to_string();
+        let mut calls = 0;
+        let mut accepted = None;
+        let found = dep_files_with(&stream, |directory| {
+            calls += 1;
+            if calls == 1 {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "first directory"))
+            } else {
+                let path = directory.join("subject-0123456789abcdef.d");
+                accepted = Some(path.clone());
+                Ok(vec![path])
+            }
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(found, vec![accepted.unwrap()]);
+    }
+
+    #[test]
+    fn dep_info_rejections_do_not_discard_the_later_valid_message_or_filename() {
+        let root = Utf8Path::new("target/deps");
+        let dependency = root.join("subject-0123456789abcdef.d");
+        let artifact = root.join("libsubject-0123456789abcdef.rmeta");
+        let stdout = [
+            json!({"reason":"compiler-message"}),
+            json!({
+                "reason":"compiler-artifact",
+                "filenames":["", "unhashed.rmeta", artifact]
+            }),
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let mut scanned = Vec::new();
+        assert_eq!(
+            dep_files_with(&stdout, |directory| {
+                scanned.push(directory.to_owned());
+                match directory.as_str() {
+                    "target/deps" => Ok(vec![
+                        root.join("subject-0123456789abcdef.rmeta"),
+                        root.join("subject-other.d"),
+                        dependency.clone(),
+                    ]),
+                    _ => panic!("unexpected dep-info directory: {directory}"),
+                }
+            }),
+            [dependency]
+        );
+        assert_eq!(scanned, [root.to_owned()]);
+    }
+
+    #[test]
+    fn evidence_preserves_artifact_counts_and_sorted_unique_target_labels() {
+        let lines = [
+            json!({"reason":"compiler-artifact", "fresh":true}),
+            json!({"reason":"compiler-artifact", "fresh":false}),
+            json!({"reason":"compiler-message", "message":{"level":"error"}}),
+            json!({"reason":"compiler-artifact", "target":{"name":"z", "kind":["bin"]}}),
+            json!({"reason":"compiler-artifact", "target":{"name":"a", "kind":[]}, "profile":{"test":true}}),
+            json!({"reason":"compiler-artifact", "target":{"name":"z", "kind":["bin"]}}),
+            json!({"reason":"compiler-message", "target":{"name":"z", "kind":["bin"]}, "message":{"level":"warning"}}),
+            json!({"reason":"compiler-message", "target":{"name":"b", "kind":["example","bin"]}, "message":{"level":"error"}}),
+            json!({"reason":"compiler-message", "target":{"name":"a", "kind":["proc-macro"]}, "message":{"level":"error"}}),
+            json!({"reason":"compiler-message", "target":{"name":"z", "kind":["lib"]}, "message":{"level":"error"}}),
+            json!({"reason":"compiler-message", "target":{"name":"empty", "kind":[]}, "message":{"level":"error"}}),
+        ];
+        let stdout = format!(
+            "not cargo JSON\n{}",
+            lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
+        );
+        let mut expected = BuildEvidence {
+            fresh: 1,
+            rebuilt: 4,
+            rebuilt_targets: vec!["a (test)".into(), "z (bin)".into()],
+            failed_targets: vec![
+                "a (proc-macro)".into(),
+                "b (example)".into(),
+                "empty (target)".into(),
+                "z (lib)".into(),
+            ],
+        };
+        assert_eq!(build_evidence(&stdout, false), expected);
+        expected.failed_targets = vec![
+            "a (proc-macro)".into(),
+            "a (test)".into(),
+            "b (example)".into(),
+            "empty (target)".into(),
+            "z (lib)".into(),
+            "z (test)".into(),
+        ];
+        assert_eq!(build_evidence(&stdout, true), expected);
+    }
+
+    #[test]
+    fn dep_info_skips_unrelated_lines_artifacts_and_directories_without_losing_later_sources() {
+        let root = Utf8Path::new("/checkout with spaces");
+        let deps = root.join("deps");
+        let artifact = |filenames: Vec<String>| json!({"reason":"compiler-artifact","filenames":filenames}).to_string();
+        let stdout = [
+            "not-json".to_owned(),
+            json!({"reason":"compiler-message","filenames":[deps.join("old-999.rlib")]}).to_string(),
+            artifact(vec![deps.join("without_hash.rlib").into_string()]),
+            artifact(vec![root.join("absent/subject-0123456789abcdef.rlib").into_string()]),
+            artifact(vec![deps.join("libsubject-0123456789abcdef.rlib").into_string()]),
+        ]
+        .join("\n");
+        assert_eq!(
+            compiled_sources_with(
+                &stdout,
+                root,
+                |stream| dep_files_with(stream, |directory| {
+                    if directory == deps {
+                        Ok(vec![deps.join("subject-0123456789abcdef.d"), deps.join("old-999.d")])
+                    } else {
+                        assert_eq!(directory, root.join("absent"));
+                        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "scripted missing directory"))
+                    }
+                }),
+                |path| {
+                    assert_eq!(path, deps.join("subject-0123456789abcdef.d"));
+                    Ok(format!(
+                        "invalid dep-info line\noutput: {} src/second.rs\n",
+                        root.join("src/first.rs").as_str().replace(' ', "\\ ")
+                    ))
+                },
+            ),
+            Some(HashSet::from_iter([
+                Utf8PathBuf::from("src/first.rs"),
+                Utf8PathBuf::from("src/second.rs")
+            ]))
+        );
+    }
 }

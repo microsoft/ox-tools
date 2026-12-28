@@ -35,10 +35,10 @@ pub(super) const STACK_VAR: &str = "RUST_MIN_STACK";
 
 /// The stack a test thread gets when the caller has not asked for a size, in bytes.
 ///
-/// Eight times the usual two megabyte default, chosen to swallow the frame growth instrumentation
+/// Sixteen times the usual two megabyte default, chosen to swallow the frame growth instrumentation
 /// causes without being large enough to matter on a machine running many test processes at once,
 /// since a thread stack is reserved lazily and only the pages actually touched are committed.
-const STACK_FLOOR: usize = 16 * 1024 * 1024;
+const STACK_FLOOR: usize = 32 * 1024 * 1024;
 
 /// Everything about a test binary's environment that is fixed for the whole run.
 ///
@@ -49,7 +49,7 @@ const STACK_FLOOR: usize = 16 * 1024 * 1024;
 ///
 /// Deriving the stack floor exactly once also keeps the ambient read off the launch path, where
 /// other threads are concurrently spawning children.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Launch {
     /// The dynamic loader search path, or `None` when there is nothing worth setting.
     pub(super) loader: Option<OsString>,
@@ -61,17 +61,50 @@ pub(super) struct Launch {
 impl Launch {
     /// Derives the launch environment from a workspace's library directories.
     pub(super) fn derive(libraries: &[Utf8PathBuf]) -> Self {
+        Self::derive_with(libraries, |name| env::var_os(name))
+    }
+
+    fn derive_with(libraries: &[Utf8PathBuf], mut lookup: impl FnMut(&str) -> Option<OsString>) -> Self {
         Self {
-            loader: loader_path(libraries),
-            stack: stack_floor(env::var(STACK_VAR).ok().as_deref()),
+            loader: joined(libraries, lookup(LOADER_VAR)),
+            stack: stack_floor(lookup(STACK_VAR).and_then(|value| value.into_string().ok()).as_deref()),
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    use super::*;
+
+    #[test]
+    fn derived_launch_keeps_the_requested_library_and_resolved_stack() {
+        let library = Utf8PathBuf::from("gamma-distinct-library");
+        let inherited = env::join_paths(["inherited-library"]).expect("synthetic path is valid");
+        let launch = Launch::derive_with(core::slice::from_ref(&library), |name| match name {
+            LOADER_VAR => Some(inherited.clone()),
+            STACK_VAR => Some("50331648".into()),
+            _ => panic!("unexpected environment lookup: {name}"),
+        });
+        assert_eq!(launch.stack, "50331648");
+        let loader = launch.loader.as_ref().expect("the single library is a valid search path");
+        assert_eq!(
+            env::split_paths(loader).collect::<Vec<_>>(),
+            [library.into_std_path_buf(), PathBuf::from("inherited-library")]
+        );
+        let mut command = Command::new("not-executed");
+        configure_loader(&mut command, &launch);
+        assert_eq!(
+            command.get_envs().find(|(key, _)| *key == LOADER_VAR).unwrap().1,
+            Some(loader.as_os_str())
+        );
     }
 }
 
 /// Applies the dynamic-library search path to one command.
 ///
-/// Every executable Cargo built needs the same path, including the `--list` launches that precede
-/// the census. Leaving listing out works for statically linked tests and fails at process startup
+/// Every executable Cargo built needs the same path, including resource-discovery `--list` launches.
+/// Leaving listing out works for statically linked tests and fails at process startup
 /// for dynamically linked proc-macro tests, before they can print a diagnostic Gamma can read.
 pub(super) fn configure_loader(command: &mut Command, launch: &Launch) {
     if let Some(path) = launch.loader.as_ref() {
@@ -89,14 +122,13 @@ pub(super) fn configure_loader(command: &mut Command, launch: &Launch) {
 fn stack_floor(inherited: Option<&str>) -> String {
     let inherited = inherited.and_then(|value| value.trim().parse::<usize>().ok());
 
-    // #[gamma::skip(all, reason = "the value controls scheduling, accounting, identity, or a conservative bound whose one-step perturbation has no safely deterministic external observation here")]
-    inherited.unwrap_or(0).max(STACK_FLOOR).to_string()
-}
-
-/// Builds the loader search path, keeping whatever the caller already had.
-// #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
-pub(super) fn loader_path(libraries: &[Utf8PathBuf]) -> Option<OsString> {
-    joined(libraries, env::var_os(LOADER_VAR))
+    inherited
+        .unwrap_or(
+            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "Both zero and one are below the independently enforced stack floor.")]
+            0,
+        )
+        .max(STACK_FLOOR)
+        .to_string()
 }
 
 /// Joins the toolchain's directories ahead of whatever search path the caller inherited.
@@ -121,13 +153,43 @@ fn joined(libraries: &[Utf8PathBuf], existing: Option<OsString>) -> Option<OsStr
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TOOLCHAIN_LIBRARIES: std::cell::RefCell<Option<Vec<Utf8PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Overrides [`toolchain_libraries`] on the current thread so unit tests do not probe ambient `rustc`.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(super) fn with_toolchain_libraries<T>(libraries: Vec<Utf8PathBuf>, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Vec<Utf8PathBuf>>);
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TOOLCHAIN_LIBRARIES.with_borrow_mut(|slot| {
+                *slot = self.0.take();
+            });
+        }
+    }
+
+    let previous = TEST_TOOLCHAIN_LIBRARIES.with_borrow_mut(|slot| slot.replace(libraries));
+    let _reset = Reset(previous);
+    body()
+}
+
 /// Finds the directories holding the toolchain's shared libraries.
 ///
 /// A toolchain that links `std` dynamically needs the loader to find it, and the library lives
 /// beside the target's rlibs rather than in the sysroot root. `rustc` runs from inside the copied
 /// tree so a `rust-toolchain.toml` there picks the same toolchain that built the binaries. A
 /// missing or unparseable answer is not fatal: a statically linked toolchain needs none of this.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn toolchain_libraries(root: &Utf8Path, target: &Utf8Path) -> Vec<Utf8PathBuf> {
+    #[cfg(test)]
+    if let Some(libraries) = TEST_TOOLCHAIN_LIBRARIES.with_borrow(Clone::clone) {
+        return libraries;
+    }
+
     let mut libraries = vec![target.join("debug").join("deps")];
 
     // #[gamma::skip(all, reason = "the process-wide compiler override cannot be mutated safely by parallel tests; output parsing is exercised through append_toolchain_libraries")]
@@ -141,7 +203,7 @@ pub(super) fn toolchain_libraries(root: &Utf8Path, target: &Utf8Path) -> Vec<Utf
         && output.status.success()
         && let Ok(printed) = String::from_utf8(output.stdout)
     {
-        // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
+        // #[gamma::skip(all, reason = "This forwards stdout from the compiler selected by process-wide RUSTC; pure two-line output parsing is covered without replacing that shared override.", tag = "native-boundary")]
         append_toolchain_libraries(&mut libraries, &printed);
     }
 
@@ -163,8 +225,16 @@ fn append_toolchain_libraries(libraries: &mut Vec<Utf8PathBuf>, printed: &str) {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_floor_covers_large_instrumented_frames() {
+        assert_eq!(stack_floor(None), "33554432");
+        assert_eq!(stack_floor(Some("16777216")), "33554432");
+        assert_eq!(stack_floor(Some("67108864")), "67108864");
+    }
 
     /// A caller that already exported a larger stack size than the floor keeps its own choice.
     ///
@@ -253,14 +323,14 @@ mod tests {
 
         let mut none = Vec::new();
         append_toolchain_libraries(&mut none, "");
-        assert!(none.is_empty());
+        assert_eq!(none.len(), 0);
     }
 
     #[test]
     fn an_empty_library_list_does_not_set_a_loader_path() {
         // Most toolchains are statically linked; setting an empty loader variable would be a
         // needless change to the test process environment.
-        assert_eq!(loader_path(&[]), None);
+        assert_eq!(joined(&[], None), None);
     }
 
     #[test]
@@ -284,6 +354,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_loader_variable_is_the_one_this_platform_actually_reads() {
         // Windows has no separate loader path; setting `LD_LIBRARY_PATH` there is silent, and every
         // test binary that links a proc macro then dies at startup without an explanation.

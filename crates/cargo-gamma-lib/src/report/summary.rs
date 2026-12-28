@@ -31,7 +31,8 @@ pub struct Listings {
     /// List every mutant that could not be compiled.
     pub unviable: bool,
 
-    /// Whether the live display already named the survivors and timeouts as they happened.
+    /// Whether the live display already named survivors, timeouts, and out-of-memory outcomes as
+    /// they happened.
     ///
     /// When it did, repeating them here prints every finding twice on one screen and buries the
     /// `Found` and `Summary` lines between the two copies. When it did not — output is piped, or
@@ -67,7 +68,7 @@ pub struct Stats {
     /// Test-binary subprocesses launched while evaluating mutants.
     pub launches: usize,
 
-    /// Exact and generalized hint probes that killed their mutant.
+    /// Exact-hint and inferred-test probes that killed their mutant.
     pub successful_hints: usize,
 }
 
@@ -128,39 +129,16 @@ fn outcome_blocks(plan: &Plan, styler: Styler, listings: Listings) -> Vec<(Strin
     blocks
 }
 
-/// Names the mutants this run did not itself test, as a tail for the summary line.
+/// Names mutants outside this shard as a tail for the summary line.
 ///
-/// Each of these changes what the total is a total of, so leaving them out entirely would make the
-/// score look like it covered more than it did. None of them is a finding about the code, so each
-/// appears only when it is not zero, and a clean run gets nothing.
-///
-/// Settled mutants are the subtle one: they *are* in the score, carried at the verdict an earlier
-/// report gave them, and they are named here only so the reader knows this run did not re-run them.
-///
-/// Two kinds are never named here. Unviable mutants are a fact about what the compiler would accept
-/// rather than about what the tests check, and they are withdrawn automatically. Unbuilt ones sit
-/// behind conditional compilation the run's feature selection left switched off. Both run to
-/// thousands on a large workspace — numbers nobody acts on, on the one line everybody reads. `-V`
-/// lists them and `--diag` counts them. Suppressed mutants are left out for the same reason: one
-/// directive on a dense function accounts for hundreds of them, so the figure reads as a count of
-/// annotations and misleads far more than it informs.
-// #[gamma::skip(all, reason = "the zero defaults are identity elements in the rendered exclusion sum and exact nonzero listings are covered by summary tests")]
+/// Cached verdicts and other internal exclusions remain in diagnostics rather than the summary.
+// #[gamma::skip(all, reason = "zero and nonzero shard counts and the absence of cached-verdict bookkeeping are covered by summary tests")]
 fn excluded(plan: &Plan) -> String {
-    let mut parts: Vec<String> = Vec::new();
-
-    if plan.sharded_out > 0 {
-        parts.push(format!("{} outside this shard", plan.sharded_out));
-    }
-
-    if plan.settled_out > 0 {
-        parts.push(format!("{} already settled", plan.settled_out));
-    }
-
-    if parts.is_empty() {
+    if plan.sharded_out == 0 {
         return String::new();
     }
 
-    format!(", {}", parts.join(", "))
+    format!(", {} outside this shard", plan.sharded_out)
 }
 
 /// Names the flakes, when a run produced any.
@@ -237,8 +215,8 @@ pub fn summarize<H: Host>(host: &mut H, plan: &Plan, styler: Styler, listings: L
 
     // One line for the whole result. Everything a run knows about itself — what it built, what it
     // could not compile, what it was told to skip — is bookkeeping about how the number was
-    // reached, and a reader who wants that has `--estimate` and the advice artifact. What is left is the
-    // number and the counts that change what it is a number out of.
+    // reached, and a reader who wants that has the advice artifact. What is left is the number and
+    // the counts that change what it is a number out of.
     //
     // A surviving mutant is one a test ran and did not notice, and nothing else. An uncovered mutant
     // also costs score, but no test reached it, so counting it as a survivor would send the reader
@@ -306,7 +284,7 @@ pub fn summarize<H: Host>(host: &mut H, plan: &Plan, styler: Styler, listings: L
     if suppressible {
         writeln!(
             stream,
-            "{note} Run `cargo gamma suppress` to automatically suppress timed-out and out-of-memory mutants"
+            "{note} Run `cargo gamma suppress` to preview automatic suppression of timed-out and out-of-memory mutants"
         )?;
     }
 
@@ -328,9 +306,9 @@ pub fn summarize<H: Host>(host: &mut H, plan: &Plan, styler: Styler, listings: L
 /// Reports anything about the mechanics of the run that the user has to know about.
 ///
 /// Only the exceptional is reported. What a build cost and what budget a mutant was given are
-/// answers to questions nobody asked, and `--estimate` and the advice artifact exist for runs where
-/// somebody did; what is left here is the handful of things a run had to do differently from what
-/// was asked of it.
+/// answers to questions nobody asked, and the advice artifact exists for runs where somebody did;
+/// what is left here is the handful of things a run had to do differently from what was asked of
+/// it.
 ///
 /// This goes to the diagnostic stream, not to the results stream, because it is information about
 /// the run rather than a finding about the code, and a script parsing results should not have to
@@ -339,13 +317,7 @@ pub fn summarize<H: Host>(host: &mut H, plan: &Plan, styler: Styler, listings: L
 /// # Errors
 ///
 /// Returns an error if the stream cannot be written.
-pub fn session_notes<H: Host>(
-    host: &mut H,
-    session: &Session,
-    _hints_missing: bool,
-    _has_suppressible_mutants: bool,
-    styler: Styler,
-) -> Result<()> {
+pub fn session_notes<H: Host>(host: &mut H, session: &Session, styler: Styler) -> Result<()> {
     let mut stream = host.error();
 
     if session.widened {
@@ -357,19 +329,11 @@ pub fn session_notes<H: Host>(
         )?;
     }
 
-    if session.filtered > 0 {
-        writeln!(
-            stream,
-            "{} {} not consulted, so a survivor here may be one they would have caught",
-            styler.note("Oracle"),
-            quantity(session.filtered, "test target")
-        )?;
-    }
-
     Ok(())
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::time::Duration;
 
@@ -393,6 +357,65 @@ mod tests {
             replacement: "a >= b".to_owned().into(),
             outcome,
             ..fixtures::mutant()
+        }
+    }
+
+    #[test]
+    fn survivor_all_summary_helpers_keep_requested_color_and_skipped_writer_failures() {
+        let mut population = plan();
+        population.mutants = [
+            Outcome::Survived,
+            Outcome::Timeout,
+            Outcome::OutOfMemory,
+            Outcome::Flaky,
+            Outcome::Killed,
+            Outcome::CompileError,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, outcome)| mutant(index + 1, outcome))
+        .collect();
+        let blocks = outcome_blocks(
+            &population,
+            Styler::new(true),
+            Listings {
+                killed: true,
+                unviable: true,
+                ..Listings::default()
+            },
+        );
+        assert_eq!(blocks.len(), 6);
+        for ((label, _), expected) in blocks.iter().take(5).zip(["SURVIVED", "TIMEOUT", "OUTOFMEM", "FLAKY", "killed"]) {
+            assert!(label.contains("\u{1b}["), "{label:?}");
+            assert!(label.contains(expected), "{label:?}");
+        }
+        assert_eq!(blocks[5].0, "    unviable", "this outcome deliberately has no color style");
+        population.skipped = vec!["a.rs: nests deeper".to_owned(), "b.rs: incomplete\nsource".to_owned()];
+        let mut host = Sink::default();
+        skipped(&mut host, &population, Styler::new(true)).expect("the warning renders");
+        assert!(host.err().contains("\u{1b}["));
+        assert!(
+            host.err()
+                .contains("2 files could not be analyzed:\n  a.rs: nests deeper\n  b.rs: incomplete\\nsource\n")
+        );
+        fails_at_every_line(3, |host| skipped(host, &population, Styler::new(false)));
+    }
+
+    #[test]
+    fn filtered_targets_do_not_change_session_notes_or_color() {
+        for widened in [false, true] {
+            let mut expected = Sink::default();
+            session_notes(&mut expected, &session(widened), Styler::new(true)).expect("notes render");
+            for filtered in [0, 1, 3] {
+                let mut session = session(widened);
+                session.filtered = filtered;
+                let mut host = Sink::default();
+                session_notes(&mut host, &session, Styler::new(true)).expect("notes render");
+                assert!(!host.err().contains("Oracle"));
+                assert_eq!(host.err().contains("Scope"), widened);
+                assert_eq!(host.err(), expected.err());
+                assert_eq!(host.err().contains("\u{1b}["), widened);
+            }
         }
     }
 
@@ -451,6 +474,56 @@ mod tests {
     }
 
     #[test]
+    fn survivor_outcome_blocks_keep_diagnostic_and_optional_listing_order_without_empty_sections() {
+        let mut population = plan();
+        population.mutants = [
+            Outcome::CompileError,
+            Outcome::Killed,
+            Outcome::Flaky,
+            Outcome::OutOfMemory,
+            Outcome::Timeout,
+            Outcome::Survived,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, outcome)| mutant(index + 1, outcome))
+        .collect();
+        for announced in [false, true] {
+            let listings = Listings {
+                killed: true,
+                unviable: true,
+                announced,
+                ..Listings::default()
+            };
+            let blocks = outcome_blocks(&population, Styler::new(false), listings);
+            let expected: &[&str] = if announced {
+                &["FLAKY", "killed", "unviable"]
+            } else {
+                &["SURVIVED", "TIMEOUT", "OUTOFMEM", "FLAKY", "killed", "unviable"]
+            };
+            assert!(
+                blocks.iter().map(|(label, _)| label.trim()).eq(expected.iter().copied()),
+                "{blocks:?}: expected {expected:?}"
+            );
+            assert!(blocks.iter().all(|(_, rows)| rows.len() == 1));
+        }
+        population.mutants.clear();
+        assert_eq!(
+            outcome_blocks(
+                &population,
+                Styler::new(false),
+                Listings {
+                    killed: true,
+                    unviable: true,
+                    ..Listings::default()
+                }
+            )
+            .len(),
+            0
+        );
+    }
+
+    #[test]
     fn every_skipped_file_is_written_to_the_diagnostic_stream() {
         let mut host = Sink::default();
         let mut plan = plan();
@@ -475,7 +548,10 @@ mod tests {
         assert_eq!(excluded(&population), ", 2 outside this shard");
 
         population.settled_out = 3;
-        assert_eq!(excluded(&population), ", 2 outside this shard, 3 already settled");
+        assert_eq!(excluded(&population), ", 2 outside this shard");
+
+        population.sharded_out = 0;
+        assert_eq!(excluded(&population), "");
     }
 
     #[test]
@@ -538,6 +614,8 @@ mod tests {
 
     fn session(widened: bool) -> Session {
         Session {
+            functions: crate::HashMap::default(),
+            profile: None,
             ordering: OrderingHints::default(),
             census: Vec::new(),
             baseline: Duration::from_secs(1),
@@ -560,22 +638,6 @@ mod tests {
         }
     }
 
-    /// A narrowed oracle changes what a survivor means, so it cannot be left to the reader to guess.
-    #[test]
-    fn an_oracle_that_lost_test_targets_says_how_many() {
-        let mut host = Sink::default();
-        let narrowed = Session {
-            filtered: 3,
-            ..session(false)
-        };
-
-        session_notes(&mut host, &narrowed, false, false, Styler::new(false)).expect("notes");
-
-        let printed = String::from_utf8(host.err).expect("utf-8");
-
-        assert!(printed.contains("3 test targets not consulted"), "{printed}");
-    }
-
     #[test]
     fn an_oracle_that_kept_every_target_says_nothing_about_it() {
         assert!(!notes(false).contains("Oracle"), "{}", notes(false));
@@ -584,7 +646,7 @@ mod tests {
     fn notes(widened: bool) -> String {
         let mut host = Sink::default();
 
-        session_notes(&mut host, &session(widened), false, false, Styler::new(false)).expect("notes");
+        session_notes(&mut host, &session(widened), Styler::new(false)).expect("notes");
 
         String::from_utf8(host.err).expect("utf-8")
     }
@@ -633,10 +695,30 @@ mod tests {
                 "Summary: 2 mutants (1 killed, 0 survived, 1 timed out, 0 out of memory, 0 uncovered => 50.0%)\n",
                 "Note   : 1 superfluous skip directive could be removed with `cargo gamma unsuppress --apply`\n",
                 "  src/a.rs:9: skip(relational) — the site no longer produces a mutant\n",
-                "Note   : Run `cargo gamma suppress` to automatically suppress timed-out and out-of-memory mutants\n",
+                "Note   : Run `cargo gamma suppress` to preview automatic suppression of timed-out and out-of-memory mutants\n",
                 "Note   : Run `cargo gamma hints` to update your hint file and accelerate subsequent cargo-gamma runs\n",
             )
         );
+    }
+
+    #[test]
+    fn idle_footer_names_every_directive_and_is_absent_when_none_are_idle() {
+        let mut population = plan();
+        let quiet = rendered_with(&population, Listings::default());
+        assert!(!quiet.contains("superfluous skip"));
+        population.idle = (1..=3)
+            .map(|line| crate::suppress::Idle {
+                file: format!("src/m{line}.rs").into(),
+                line,
+                selectors: "arith".into(),
+                reason: None,
+            })
+            .collect();
+        let text = rendered_with(&population, Listings::default());
+        assert!(text.contains("3 superfluous skip directives"), "{text}");
+        for line in 1..=3 {
+            assert!(text.contains(&format!("src/m{line}.rs:{line}: skip(arith)")), "{text}");
+        }
     }
 
     #[test]
@@ -754,7 +836,9 @@ mod tests {
 
         let text = rendered_with(&population, Listings::default());
 
-        assert!(text.ends_with("Note   : Run `cargo gamma suppress` to automatically suppress timed-out and out-of-memory mutants\n"));
+        assert!(
+            text.ends_with("Note   : Run `cargo gamma suppress` to preview automatic suppression of timed-out and out-of-memory mutants\n")
+        );
     }
 
     #[test]
@@ -896,7 +980,7 @@ mod tests {
 
         settled.unbounded = Some("no cgroup delegation".to_owned());
 
-        session_notes(&mut host, &settled, false, false, Styler::new(false)).expect("notes");
+        session_notes(&mut host, &settled, Styler::new(false)).expect("notes");
 
         let text = String::from_utf8(host.err).expect("utf-8");
 
@@ -919,16 +1003,16 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_still_names_mutants_already_settled_out_of_the_run() {
-        let mut plan = plan();
+    fn cached_verdict_counts_do_not_change_scored_or_untested_summary_output() {
+        for outcome in [Outcome::Killed, Outcome::CompileError] {
+            let mut plan = plan();
+            plan.mutants = vec![mutant(1, outcome)];
+            let expected = rendered(&plan, false);
 
-        plan.settled_out = 5;
+            plan.settled_out = 5;
 
-        let text = rendered(&plan, false);
-
-        // Settled mutants were deliberately excluded from this run, and that changes the
-        // denominator a reader would otherwise infer from the workspace.
-        assert!(text.contains("5 already settled"), "{text}");
+            assert_eq!(rendered(&plan, false), expected);
+        }
     }
 
     #[test]
@@ -1135,41 +1219,40 @@ mod tests {
         fails_at_every_line(1, |host| summarize(host, &plan, Styler::new(false), listings));
     }
 
+    #[test]
+    fn footer_writer_failures_propagate_after_stats_idle_directives_and_advice() {
+        let mut population = plan();
+        population.idle = vec![crate::suppress::Idle {
+            file: "src/a.rs".into(),
+            line: 1,
+            selectors: "all".into(),
+            reason: None,
+        }];
+        let listings = Listings {
+            promotable: Some(true),
+            suppressible: Some(true),
+            stats: Some(Stats {
+                elapsed: Duration::from_secs(1),
+                binaries: 1,
+                launches: 1,
+                successful_hints: 0,
+            }),
+            ..Listings::default()
+        };
+        for tested in [true, false] {
+            if !tested {
+                population.mutants.clear();
+            }
+            let mut complete = Sink::default();
+            summarize(&mut complete, &population, Styler::new(false), listings).unwrap();
+            let lines = complete.out().lines().count() + complete.err().lines().count();
+            fails_at_every_line(lines, |host| summarize(host, &population, Styler::new(false), listings));
+        }
+    }
+
     /// And on the diagnostic stream carrying the session notes.
     #[test]
     fn a_closed_diagnostic_stream_fails_the_session_notes() {
-        fails_at_every_line(1, |host| session_notes(host, &session(true), false, false, Styler::new(false)));
-    }
-
-    /// `session_notes` writes separate lines for each exceptional session condition
-    /// to say about, and every one of those writes ends in the same `?`. A pipe can close between
-    /// any two lines just as easily as before the first, so a suite that only ever closed it at
-    /// the very start would leave two more `?` operators that had never been shown to propagate
-    /// rather than silently swallow a write failure partway through the notes.
-    #[test]
-    fn a_pipe_that_closes_partway_through_fails_whichever_note_was_writing() {
-        let session = Session {
-            ordering: OrderingHints::default(),
-            census: Vec::new(),
-            baseline: Duration::from_secs(1),
-            baseline_wall: Duration::from_secs(1),
-            tests: None,
-            quiet: Duration::ZERO,
-            stall: None,
-            build: Duration::from_secs(3),
-            metered: false,
-            unbounded: Some("no cgroup delegation".to_owned()),
-            withdrawn: 0,
-            rounds: 1,
-            rounds_taken: Vec::new(),
-            binaries: Vec::new(),
-            peak: None,
-            scratch: Utf8PathBuf::new(),
-            filtered: 2,
-            widened: true,
-            phases: Phases::default(),
-        };
-
-        fails_at_every_line(2, |host| session_notes(host, &session, true, true, Styler::new(false)));
+        fails_at_every_line(1, |host| session_notes(host, &session(true), Styler::new(false)));
     }
 }

@@ -21,6 +21,10 @@ loads configuration, and coordinates the remaining stages. Each later stage
 operates on typed data produced by the previous stage rather than reading source
 systems directly.
 
+The published executable is a thin process adapter over the library command
+dispatcher. It writes normal and diagnostic output to the corresponding process
+streams and terminates with status 1 when command execution reports an error.
+
 ## Fact collection
 
 Fact providers retrieve independent views of each crate from crates.io, source
@@ -31,13 +35,16 @@ from a legitimate zero value.
 
 Collection is asynchronous where providers can run independently. Source-code
 analysis is grouped by repository so crates from the same repository share the
-clone and repository-level work.
+clone and repository-level work. Source analysis does not follow filesystem
+links and reads only regular Rust source files whose metadata is within the
+configured per-file size limit.
 
 ### Service addresses
 
 Each provider talks to a service at a base address that defaults to the public
 production service: the crates.io database dump, docs.rs, Codecov, the GitHub
-and Codeberg REST APIs, and the RustSec advisory database repository.
+and Codeberg REST APIs, and a gzip-compressed tar archive of the RustSec advisory
+database.
 
 Every address is individually overridable, so the tool can run against a local
 mirror, an internally hosted service such as GitHub Enterprise, or a mock server
@@ -52,12 +59,22 @@ and testing rather than everyday use:
 | Codecov | `--coverage-url` | `APRZ_COVERAGE_URL` |
 | GitHub | `--github-url` | `APRZ_GITHUB_URL` |
 | Codeberg | `--codeberg-url` | `APRZ_CODEBERG_URL` |
-| RustSec advisory database | `--advisory-url` | `APRZ_ADVISORY_URL` |
+| RustSec advisory database archive | `--advisory-archive-url` | `APRZ_ADVISORY_ARCHIVE_URL` |
 
 An override replaces only the address of the service it names; every other
 service continues to use its default. Overriding an address does not change how
 the corresponding provider interprets the responses it receives, so a substitute
 service must speak the same protocol as the one it replaces.
+
+The advisory endpoint defaults to
+`https://github.com/RustSec/advisory-db/archive/refs/heads/main.tar.gz`. It is an
+archive URL, not a Git repository URL. The former `--advisory-url` and
+`APRZ_ADVISORY_URL` overrides are removed rather than interpreted heuristically.
+Mirrors must serve a `.tar.gz` containing `crates/`, either at its root or beneath
+one enclosing directory. Downloads follow HTTP(S) redirects and publish only a
+successfully extracted and parsed database, preserving the previous database on
+failure. Advisory collection does not require Git. See the implementation
+crate's [HTTP and advisory contract](../../cargo-aprz-lib/docs/design/README.md#http-and-advisory-acquisition).
 
 ### GitHub credential discovery
 
@@ -127,6 +144,17 @@ typed data or a negative-cache result. Each provider has its own configurable
 time-to-live. Expired, corrupt, or explicitly ignored entries are treated as
 cache misses. Repository clones and the RustSec database are kept in their
 provider partitions alongside synchronization metadata.
+
+The crates.io download tables encode dates as day counts from the Unix epoch.
+Counts outside Jiff's representable date range cannot be emitted by the table
+writer and are treated as malformed cache rows. Such rows are ignored rather
+than being reinterpreted as epoch-dated download activity. APRZ represents
+instants with Jiff timestamps; calendar dates are interpreted in UTC for
+download-table encoding and date-only metric values. The HTML report header
+and rate-limit display use local time; the CEL `now` value retains the local
+offset. The CEL timestamp feature still requires a Chrono conversion at the
+expression-evaluation boundary. Local offsets of 24 hours or more cannot be
+represented by CEL and cause an evaluation error.
 
 The process takes an advisory lock on the cache root before collection so two
 instances do not concurrently mutate shared cache state.
@@ -220,7 +248,7 @@ with its computed metrics and risk, but it does not cause the command to fail.
 Issue activity is reported in two families. The `issue` metrics count every issue
 in the repository. The `bug` metrics count the subset whose labels match the
 configured `bug_labels` patterns, so bug counts are always bounded by the
-corresponding issue counts. Modelling bugs as a subset rather than partitioning
+corresponding issue counts. Modeling bugs as a subset rather than partitioning
 issues into bug and non-bug families preserves the established meaning of the
 existing issue metrics, so expressions written against them keep measuring what
 they measured before bug metrics existed.
@@ -228,7 +256,7 @@ they measured before bug metrics existed.
 Label matching uses case-insensitive regular expressions matched anywhere within
 the label, so conventional prefixed labels such as `C-bug` and `type: bug` match
 the default patterns without per-repository configuration, while a repository
-with an unusual labelling scheme can be described precisely with an anchored
+with an unusual labeling scheme can be described precisely with an anchored
 pattern such as `^(c|kind)[-/]bug$`. The patterns are compiled once per run into
 a single regex set: a repository can carry thousands of issues, each with several
 labels, so compiling per comparison would be wasteful. Invalid patterns are
@@ -237,7 +265,7 @@ Issues with no labels are not treated as bugs: inferring defects
 from unlabeled issues would overcount discussion-heavy repositories. The cost of
 that choice is that repositories which do not label issues report no bugs at all,
 which a bug-based check would read as healthy. The `labeled_issue_ratio` metric
-exposes labelling coverage so expressions can distinguish an absence of bugs from
+exposes labeling coverage so expressions can distinguish an absence of bugs from
 an absence of labels.
 
 The hosting cache stores raw issue records rather than computed statistics.

@@ -1,0 +1,49 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# Downloadable plain word lists. These are metadata only: spellotron fetches the listed bytes
+# directly from an immutable upstream revision and verifies both size and SHA-256 before use.
+
+[[vocabulary]]
+id = "companies"
+description = "Company and organization names"
+revision = "streetsidesoftware/cspell-dicts@d8d2fdb3bc87667f9bab084e1ee2ee053e013286"
+source = "https://github.com/streetsidesoftware/cspell-dicts/tree/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/companies"
+license = "MIT"
+license-url = "https://github.com/streetsidesoftware/cspell-dicts/blob/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/companies/LICENSE"
+url = "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/companies/dict/companies.txt"
+sha256 = "20ef6f72663a40b599c26e4d76a961873bc1743511d5a8a3f9ff1e438e035274"
+bytes = 17298
+
+[[vocabulary]]
+id = "computing-acronyms"
+description = "Computing abbreviations and acronyms"
+revision = "streetsidesoftware/cspell-dicts@d8d2fdb3bc87667f9bab084e1ee2ee053e013286"
+source = "https://github.com/streetsidesoftware/cspell-dicts/tree/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms"
+license = "MIT"
+license-url = "https://github.com/streetsidesoftware/cspell-dicts/blob/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms/LICENSE"
+url = "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms/dict/computing-acronyms.txt"
+sha256 = "3654d7893d7803ec3682c9ffa19a0bff092e4cb6d4caef7d41804c37e3baf18a"
+bytes = 555
+
+[[vocabulary]]
+id = "rust-crates"
+description = "Common Rust crate names"
+revision = "streetsidesoftware/cspell-dicts@d8d2fdb3bc87667f9bab084e1ee2ee053e013286"
+source = "https://github.com/streetsidesoftware/cspell-dicts/tree/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/rust"
+license = "MIT"
+license-url = "https://github.com/streetsidesoftware/cspell-dicts/blob/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/rust/LICENSE"
+url = "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/rust/src/crates.txt"
+sha256 = "19f7cdb14a5e2d8017c5378d8643fa2011369ff2a6f787c792152e65a7ebe9be"
+bytes = 2457
+
+[[vocabulary]]
+id = "software-tools"
+description = "Software tools, services, and package managers"
+revision = "streetsidesoftware/cspell-dicts@d8d2fdb3bc87667f9bab084e1ee2ee053e013286"
+source = "https://github.com/streetsidesoftware/cspell-dicts/tree/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms"
+license = "MIT"
+license-url = "https://github.com/streetsidesoftware/cspell-dicts/blob/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms/LICENSE"
+url = "https://raw.githubusercontent.com/streetsidesoftware/cspell-dicts/d8d2fdb3bc87667f9bab084e1ee2ee053e013286/dictionaries/software-terms/dict/software-tools.txt"
+sha256 = "470ae1d2e633670e7f4ea8da2e5e9185e204937163ca4a30e650edc1388d6f32"
+bytes = 4872

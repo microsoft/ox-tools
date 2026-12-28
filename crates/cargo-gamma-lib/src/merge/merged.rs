@@ -3,7 +3,8 @@
 
 //! What a merge concluded: the merged report plus the numbers that make it trustworthy.
 
-use std::collections::BTreeSet;
+use core::fmt;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::elements::Report;
 
@@ -22,9 +23,9 @@ use crate::elements::Report;
 pub(crate) const MAX_SHARDS: u32 = 65_536;
 
 /// What a merge concluded.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct Merged {
-    /// The merged report, ready to render.
+    /// The merged report, ready to render when every filtered verdict has a compatible presentation.
     pub report: Option<Report>,
 
     /// Mutants with a verdict inside the freshness window.
@@ -38,6 +39,9 @@ pub struct Merged {
 
     /// Mutants seen in a report but never actually run.
     pub never_tested: usize,
+
+    /// Current flaky verdicts, rendered with their identity and recorded evidence.
+    pub flaky: Vec<String>,
 
     /// Distinct shard indices seen.
     pub shards_seen: BTreeSet<u32>,
@@ -60,6 +64,10 @@ pub struct Merged {
     /// Valid mutants, the denominator of the score.
     pub valid: usize,
 
+    /// Presentable verdicts the merge cannot grade, such as not-built mutants and runtime errors.
+    /// Pending and flaky verdicts are tracked separately.
+    pub ungradeable: usize,
+
     /// Verdicts dropped because the code they were formed against no longer exists.
     ///
     /// A mutant's identity is content-addressed, so editing the code it was generated from gives
@@ -71,15 +79,48 @@ pub struct Merged {
 
     /// Files whose withdrawals could not be checked because no input supplied a complete population.
     ///
-    /// Sharded and previously merged reports can both describe incomplete populations, so their
+    /// Sharded, filtered, legacy, and previously merged reports can describe incomplete populations, so their
     /// silence about an id says nothing about whether that code still exists.
     pub unchecked: usize,
 
-    /// Verdicts omitted because their mutation presentation does not fit the selected source.
-    pub incompatible: usize,
+    /// Omitted verdict counts by file, when their presentations do not fit the selected source.
+    pub(crate) incompatible_files: BTreeMap<String, usize>,
+
+    /// Filtered verdicts without a compatible presentation, which would be lost by staging.
+    pub unpresentable_filtered: usize,
+}
+
+impl fmt::Debug for Merged {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(core::any::type_name::<Self>())
+            .field("report_present", &self.report.is_some())
+            .field("fresh", &self.fresh)
+            .field("stale", &self.stale)
+            .field("freshness_unavailable", &self.freshness_unavailable)
+            .field("never_tested", &self.never_tested)
+            .field("flaky", &self.flaky.len())
+            .field("shards_seen", &self.shards_seen.len())
+            .field("shard_count", &self.shard_count)
+            .field("inconsistent", &self.inconsistent.len())
+            .field("identity_incompatible", &self.identity_incompatible.len())
+            .field("detected", &self.detected)
+            .field("valid", &self.valid)
+            .field("ungradeable", &self.ungradeable)
+            .field("withdrawn", &self.withdrawn)
+            .field("unchecked", &self.unchecked)
+            .field("incompatible", &self.incompatible())
+            .field("incompatible_files", &self.incompatible_files.len())
+            .field("unpresentable_filtered", &self.unpresentable_filtered)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Merged {
+    pub(crate) fn incompatible(&self) -> usize {
+        self.incompatible_files.values().sum()
+    }
+
     /// The merged mutation score, as a percentage.
     ///
     /// Answers 100% for an empty population rather than dividing by zero, which is the only sensible
@@ -102,15 +143,20 @@ impl Merged {
 
     /// The merged mutation score, or `None` when nothing was scored.
     ///
-    /// [`Self::score`] answers 100% for an empty population, which is the right thing to print and a
-    /// catastrophic thing to hand a threshold: `--min-score 100` against a merge that scored nothing
-    /// is not a gate that passed but a gate that never ran, and the two have to be distinguishable at
-    /// the one place the difference decides an exit code. This mirrors
-    /// [`Summary::scored`](crate::model::Summary::scored) so the merge gate refuses an empty
-    /// population structurally rather than by relying on the printed score being unflattering.
+    /// [`Self::score`] answers 100% for an empty population, which is the right thing to print but
+    /// not sufficient to determine whether a threshold ran. This mirrors
+    /// [`Summary::scored`](crate::model::Summary::scored).
     #[must_use]
     pub fn scored(&self) -> Option<f64> {
-        (self.valid > 0).then(|| self.score())
+        (self.valid > 0 && self.unpresentable_filtered == 0).then(|| self.score())
+    }
+
+    /// Identifies an empty or deliberately excluded-only retained population with no unresolved evidence.
+    ///
+    /// This does not certify shard completeness or apply any configured thresholds.
+    #[must_use]
+    pub fn has_vacuous_gate_population(&self) -> bool {
+        self.valid == 0 && self.unpresentable_filtered == 0 && self.never_tested == 0 && self.flaky.is_empty() && self.ungradeable == 0
     }
 
     /// How much of the rotation the inputs covered, as a percentage.
@@ -147,10 +193,30 @@ impl Merged {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::fixtures;
     use crate::fixtures::{mutant_result_at as mutant, report_with as report};
+
+    #[test]
+    fn survivor_rotation_zero_one_and_missing_first_shard_have_distinct_coverage() {
+        for (count, seen, expected, missing) in [
+            (None, Vec::new(), 100.0, Vec::new()),
+            (Some(0), Vec::new(), 100.0, Vec::new()),
+            (Some(1), Vec::new(), 0.0, vec![0]),
+            (Some(1), vec![0], 100.0, Vec::new()),
+            (Some(4), vec![1, 3], 50.0, vec![0, 2]),
+        ] {
+            let merged = Merged {
+                shard_count: count,
+                shards_seen: seen.into_iter().collect(),
+                ..Merged::default()
+            };
+            assert!((merged.coverage() - expected).abs() < f64::EPSILON);
+            assert_eq!(merged.missing_shards(), missing);
+        }
+    }
 
     #[test]
     fn rotation_coverage_reports_the_shards_that_were_missed() {
@@ -181,7 +247,7 @@ mod tests {
 
         assert!(merged.shards_seen.is_empty());
         assert!((merged.coverage() - 100.0).abs() < f64::EPSILON);
-        assert!(merged.missing_shards().is_empty());
+        assert_eq!(merged.missing_shards().len(), 0);
     }
 
     /// A count no read path would have accepted still costs a bounded amount to report on.

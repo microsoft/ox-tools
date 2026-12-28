@@ -73,8 +73,7 @@ pub fn by_repo(specs: impl IntoIterator<Item = CrateSpec>) -> HashMap<RepoSpec, 
 
 impl Display for CrateSpec {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-        write!(f, "{}@{}", self.name(), self.version())?;
-        Ok(())
+        write!(f, "{}@{}", self.name(), self.version())
     }
 }
 
@@ -92,6 +91,7 @@ impl Ord for CrateSpec {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use url::Url;
 

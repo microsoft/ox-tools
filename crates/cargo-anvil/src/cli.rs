@@ -52,9 +52,9 @@ pub struct Cli {
     /// Override the single-tool guard and switch this repository to this tool.
     ///
     /// A repository is managed by exactly one anvil-family tool, recorded as
-    /// `tool` in `.anvil.lock`. If that field names a *different* tool, the
+    /// `tool` in `.anvil/manifest.toml`. If that field names a *different* tool, the
     /// run refuses (writing nothing, even under `--dry-run`). `--force` lifts
-    /// that guard and proceeds as a normal update, rewriting the lock's
+    /// that guard and proceeds as a normal update, rewriting the manifest's
     /// provenance to this tool on save.
     #[arg(long)]
     pub force: bool,
@@ -111,8 +111,6 @@ impl Cli {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use clap::Parser as _;
-
     use super::*;
 
     /// A minimal catalog (no artifacts) for exercising the parse path. Its
@@ -130,7 +128,7 @@ mod tests {
     #[test]
     fn parse_no_args() {
         let cli = Cli::parse_from(["cargo-anvil"]);
-        assert!(cli.backends.is_empty());
+        assert_eq!(cli.backends.len(), 0);
         assert!(!cli.no_backends);
         assert!(!cli.dry_run);
     }

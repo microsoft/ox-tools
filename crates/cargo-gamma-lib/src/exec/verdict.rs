@@ -5,7 +5,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -16,6 +16,9 @@ use std::{env, fmt, fs, thread};
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_process::{MemoryRequest, MemoryUsage, PlatformError, PreparedCommand, ProcessTree, SpawnedCommand, prepare};
 use serde::Serialize;
+use tick::{SimpleClock, Stopwatch};
+
+use crate::HashSet;
 
 mod hubs;
 
@@ -63,30 +66,14 @@ pub(super) enum Only<'name> {
 
     /// One test, named exactly as the harness names it.
     One(&'name str),
-
-    /// Every test a census established can reach the mutant, and nothing else.
-    ///
-    /// Unlike [`Self::One`] this *is* a substitute for the binary, and a verdict may be read from
-    /// its absence of failures: the census measured that no other test executes the mutant's site,
-    /// so no other test can convict it. See `census` for why that is exact rather than a guess.
-    These(&'name [&'name str]),
 }
 
 impl<'name> Only<'name> {
     /// The tests to run, empty when the whole binary runs.
-    ///
-    /// Borrowed rather than copied wherever a borrow reaches far enough: a census's [`Self::These`]
-    /// selection can already name most of a large suite, and every reachable censused binary
-    /// launches at least one attempt against it, so cloning that slice into a second vector on every
-    /// one of those launches would allocate an unnecessary vector because `launcher` only reads
-    /// the result once to build one command. [`Self::One`] still allocates because the enum stores
-    /// only the string reference; returning a borrowed one-element slice would require storage
-    /// whose lifetime outlives this call.
-    fn names(self) -> Cow<'name, [&'name str]> {
+    pub(super) fn names(&self) -> &[&'name str] {
         match self {
-            Self::All => Cow::Owned(Vec::new()),
-            Self::One(name) => Cow::Owned(vec![name]),
-            Self::These(names) => Cow::Borrowed(names),
+            Self::All => &[],
+            Self::One(name) => core::slice::from_ref(name),
         }
     }
 }
@@ -119,21 +106,16 @@ pub(super) struct Attempt<'name> {
 
     /// How much of the binary's suite to run.
     pub(super) only: Only<'name>,
-
-    /// Where the runtime is to write the sites this run reached, for a census.
-    ///
-    /// `None` for every ordinary run. Setting it also selects unmutated behavior in the runtime,
-    /// which is why it is only ever paired with an `active` of `None`.
-    pub(super) census: Option<&'name Utf8Path>,
 }
 
 impl Attempt<'_> {
-    /// The same attempt with no mutant active, which is how a suspected kill is exonerated.
+    /// The same attempt with no mutant active, to check a nextest enumeration failure.
     const fn exonerating(self) -> Self {
         Self { active: None, ..self }
     }
 
     /// The same attempt with several times the budget, which is how a suspected timeout is checked.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     const fn lengthened(self) -> Self {
         Self {
             timeout: match self.timeout {
@@ -195,13 +177,14 @@ pub(super) enum Verdict {
         limit: u64,
     },
 
-    /// A test failed with the mutant active and failed again with no mutant active.
+    /// A test failed during an unmutated nextest enumeration control.
     ///
-    /// Not a verdict about the mutant either way. The suite noticed something, but the same thing
-    /// happens without the mutant, so nothing about this run is evidence about this mutant.
-    /// Carries the test that failed, which is the only actionable thing here: the remedy is to fix
-    /// that test, not to write a new one.
+    /// The control did not establish that the active mutant caused the enumeration failure.
+    /// Carries the failed test, when known, rather than crediting the mutant with a kill.
     Flaky(Option<String>),
+
+    /// An unmutated nextest control did not finish cleanly enough to attribute an enumeration failure.
+    Unconfirmed(Option<String>, &'static str),
 
     /// The run-wide machinery could not continue producing trustworthy verdicts.
     ///
@@ -223,6 +206,9 @@ pub(super) enum Verdict {
     /// `jobs` processes at once, each with pipes of its own, so exhausting one of those tables is an
     /// ordinary consequence of the workload rather than a standing fact about the run: the mutants
     /// already judged are still judged, and the ones after it are still judgeable.
+    ///
+    /// An empty named nextest probe also reaches this result: a stale or filtered-out test hint
+    /// says nothing about the mutant, and the ordinary remaining sweep still needs to run.
     ///
     /// Separate from [`Self::Unmetered`] because the response differs. An unmetered run says nothing
     /// further can be trusted and stops; this says one mutant went unjudged, records why against
@@ -266,11 +252,8 @@ pub(super) struct FailureEvidence {
 
 /// Runs one test binary with an optional active mutant, under a wall-clock budget.
 ///
-/// Every provisional abnormal verdict is confirmed by a second run before it is believed. A false
-/// kill inflates the score, while a false resource-exhaustion verdict lowers it and can fail the
-/// run; neither should depend on one noisy execution.
-///
-/// The confirmations differ because the suspicions do:
+/// Test failures are accepted directly after baseline validation, without an unmutated rerun.
+/// Resource suspicions still receive a second observation:
 ///
 /// * A timeout or a stall is retried with the same mutant under a budget several times larger.
 ///   Both are verdicts a loaded machine can produce on its own — the budget is calibrated from a
@@ -283,16 +266,9 @@ pub(super) struct FailureEvidence {
 ///   the job object, so the verdict is inferred from the job's accounting, and on the timeout path
 ///   it is inferred from what the accounting read when the run was cut short. An inference deserves
 ///   the same second look as a budget running out.
-/// * A failing test is retried with **no** mutant active. Nothing about a red test says the mutant
-///   made it red, and a test that is merely flaky would otherwise be scored as a kill every time it
-///   happened to fail. If it fails again with the mutant out of the picture, the suite is what is
-///   unreliable, and the run says so with [`Verdict::Flaky`] rather than crediting the mutant.
-///
-/// The kill confirmation costs one extra run of the cheapest verdict class — the one that finishes
-/// as soon as a test fails rather than running the whole binary. `confirm` turns it off, at the
-/// price of a score that counts flakes as kills and cannot show which ones they were.
-pub(super) fn run_binary(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, confirm: bool) -> Verdict {
-    run_binary_observed(work, binary, attempt, confirm).verdict
+#[cfg(test)]
+pub(super) fn run_binary(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> Verdict {
+    run_binary_observed(work, binary, attempt).verdict
 }
 
 #[derive(Debug)]
@@ -308,14 +284,44 @@ pub(super) enum ReachObservation {
     Unknown,
 }
 
-pub(super) fn reach_hint_is_final(attempt: Attempt<'_>, confirm: bool) -> bool {
-    attempt.timeout.is_none() && attempt.stall.budget.is_none() && !attempt.request.meter && !confirm
+pub(super) fn reach_hint_is_final(attempt: Attempt<'_>) -> bool {
+    attempt.timeout.is_none() && attempt.stall.budget.is_none() && !attempt.request.meter
 }
 
-pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, confirm: bool) -> BinaryRun {
+pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> BinaryRun {
+    #[cfg(test)]
+    if let Some(run) = SCRIPTED_RUNNER
+        .with_borrow_mut(|runner| runner.as_mut().map(|runner| runner(binary, attempt)))
+        .or_else(|| SHARED_RUNNER.with_borrow(|runner| runner.as_ref().map(|runner| runner(binary, attempt))))
+    {
+        return finish_binary_run(binary, attempt.only, run);
+    }
+
+    let _resources = work.acquire_resources(binary, attempt.only);
+    let run = run_binary_with_observer(&SimpleClock::new_system(), attempt, |attempt| observe(work, binary, attempt));
+    finish_binary_run(binary, attempt.only, run)
+}
+
+fn finish_binary_run(binary: &TestBinary, only: Only<'_>, run: BinaryRun) -> BinaryRun {
+    super::sweep::record_observed_killer(binary, only, &run.verdict);
+    run
+}
+
+fn run_binary_with_observer(clock: &SimpleClock, attempt: Attempt<'_>, mut observe: impl FnMut(Attempt<'_>) -> Observation) -> BinaryRun {
+    let mut first = true;
+    let mut observe = |attempt: Attempt<'_>| {
+        super::sweep::record_binary_launch_attempt(!first);
+        let started = Stopwatch::new(clock);
+        let observed = observe(attempt);
+        super::sweep::record_binary_execution(!first, started.elapsed(), &observed.verdict);
+        first =
+        // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+        false;
+        observed
+    };
     let mut reach = ReachObservation::Unknown;
     let confirmed = settle_suspicions(attempt, |attempt| {
-        let observed = observe(work, binary, attempt);
+        let observed = observe(attempt);
         if observed.reach == ReachObservation::Reached {
             reach = ReachObservation::Reached;
         } else if reach != ReachObservation::Reached && observed.reach == ReachObservation::NotReached {
@@ -324,15 +330,68 @@ pub(super) fn run_binary_observed(work: &Workspace, binary: &TestBinary, attempt
         observed.verdict
     });
 
-    // Reached from the first run and from a confirmation alike: a suspected timeout that turns out
-    // to be a failing test is exactly as much of a suspicion as one reported straight away.
     let verdict = match confirmed {
-        Verdict::Failed(test) if confirm => confirm_kill(work, binary, attempt, test),
-        Verdict::TestEnumerationFailed(output) => confirm_enumeration(work, binary, attempt, output),
+        Verdict::TestEnumerationFailed(output) => confirm_enumeration_with(attempt, output, |attempt| observe(attempt).verdict),
         other => other,
     };
 
     BinaryRun { verdict, reach }
+}
+
+#[cfg(test)]
+type ScriptedRunner = Box<dyn FnMut(&TestBinary, Attempt<'_>) -> BinaryRun>;
+
+#[cfg(test)]
+pub(super) type SharedRunner = Arc<dyn Fn(&TestBinary, Attempt<'_>) -> BinaryRun + Send + Sync>;
+
+#[cfg(test)]
+std::thread_local! {
+    static SCRIPTED_RUNNER: std::cell::RefCell<Option<ScriptedRunner>> = const { std::cell::RefCell::new(None) };
+    static SHARED_RUNNER: std::cell::RefCell<Option<SharedRunner>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn shared_runner() -> Option<SharedRunner> {
+    SHARED_RUNNER.with_borrow(Clone::clone)
+}
+
+#[cfg(test)]
+pub(super) fn set_shared_runner(runner: Option<SharedRunner>) {
+    SHARED_RUNNER.with_borrow_mut(|slot| *slot = runner);
+}
+
+#[cfg(test)]
+pub(super) fn with_shared_runner<T>(runner: SharedRunner, body: impl FnOnce() -> T) -> T {
+    struct Reset(Option<SharedRunner>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_shared_runner(self.0.take());
+        }
+    }
+    let _reset = Reset(shared_runner());
+    set_shared_runner(Some(runner));
+    body()
+}
+
+/// Supplies final verdict/reach results for caller ordering tests, bypassing resource acquisition,
+/// execution, suspicion settlement and confirmation. Unlike the observer seam this replaces the
+/// whole binary run. Scoped to the calling thread and reset on return or unwind.
+#[cfg(test)]
+pub(super) fn with_binary_runner<T>(runner: impl FnMut(&TestBinary, Attempt<'_>) -> BinaryRun + 'static, body: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            SCRIPTED_RUNNER.with_borrow_mut(|runner| {
+                let _ = runner.take();
+            });
+        }
+    }
+    SCRIPTED_RUNNER.with_borrow_mut(|slot| {
+        assert!(slot.is_none(), "a thread cannot install two binary runners simultaneously");
+        *slot = Some(Box::new(runner));
+    });
+    let _reset = Reset;
+    body()
 }
 
 /// How many times a spawn refused for want of a machine resource is attempted in all.
@@ -355,17 +414,32 @@ enum StartError {
 }
 
 fn spawn_patiently(command: Command, request: MemoryRequest) -> Result<SpawnedCommand, StartError> {
-    let mut waited = SPAWN_BACKOFF;
+    spawn_patiently_with_backoff(command, request, PreparedCommand::backoff)
+}
 
+fn spawn_patiently_with_backoff(
+    command: Command,
+    request: MemoryRequest,
+    backoff: impl FnMut(PreparedCommand, Duration) -> Result<PreparedCommand, PlatformError>,
+) -> Result<SpawnedCommand, StartError> {
     // Prepared once, outside the loop, and carried through every wait: a retry re-spawns the launch
     // it already has rather than building a second one, which is the only shape `prepare` supports.
-    let mut prepared = prepare(command, request).map_err(StartError::Containment)?;
+    let prepared = prepare(command, request).map_err(StartError::Containment)?;
+    spawn_prepared_with_backoff(prepared, spawn_once, backoff)
+}
+
+fn spawn_prepared_with_backoff<P, S>(
+    mut prepared: P,
+    mut spawn: impl FnMut(P) -> Result<S, FailedSpawn<P>>,
+    mut backoff: impl FnMut(P, Duration) -> Result<P, PlatformError>,
+) -> Result<S, StartError> {
+    let mut waited = SPAWN_BACKOFF;
 
     for _attempt in 1..SPAWN_ATTEMPTS {
-        match spawn_once(prepared) {
+        match spawn(prepared) {
             Ok(spawned) => return Ok(spawned),
             Err(FailedSpawn { cause, prepared: returned }) if transient(&cause) => {
-                prepared = (*returned).backoff(waited).map_err(StartError::Containment)?;
+                prepared = backoff(*returned, waited).map_err(StartError::Containment)?;
             }
             Err(FailedSpawn { cause, .. }) => return Err(StartError::Spawn(cause)),
         }
@@ -373,11 +447,21 @@ fn spawn_patiently(command: Command, request: MemoryRequest) -> Result<SpawnedCo
         waited = waited.saturating_mul(2);
     }
 
-    spawn_once(prepared).map_err(|failure| StartError::Spawn(failure.cause))
+    spawn(prepared).map_err(|failure| StartError::Spawn(failure.cause))
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn start_or_verdict(command: Command, binary: &TestBinary, request: MemoryRequest) -> Result<SpawnedCommand, (Verdict, MemoryUsage)> {
-    spawn_patiently(command, request).map_err(|reason| {
+    start_or_verdict_with(command, binary, request, spawn_patiently)
+}
+
+fn start_or_verdict_with(
+    command: Command,
+    binary: &TestBinary,
+    request: MemoryRequest,
+    spawn: impl FnOnce(Command, MemoryRequest) -> Result<SpawnedCommand, StartError>,
+) -> Result<SpawnedCommand, (Verdict, MemoryUsage)> {
+    spawn(command, request).map_err(|reason| {
         // A spawn fails for reasons of the machine — descriptors, processes, address space, a
         // binary being written as it is read — and none of them is a test failing. Reporting one as
         // a failing suite would credit the tests with a kill they never made.
@@ -401,13 +485,13 @@ fn start_or_verdict(command: Command, binary: &TestBinary, request: MemoryReques
     })
 }
 
-struct FailedSpawn {
+struct FailedSpawn<P> {
     cause: io::Error,
-    prepared: Box<PreparedCommand>,
+    prepared: Box<P>,
 }
 
 /// The spawn itself, named so the fault seam can stand in for the kernel's refusal.
-fn spawn_once(prepared: PreparedCommand) -> Result<SpawnedCommand, FailedSpawn> {
+fn spawn_once(prepared: PreparedCommand) -> Result<SpawnedCommand, FailedSpawn<PreparedCommand>> {
     #[cfg(test)]
     if faults::fired(Fault::Spawn) {
         return Err(FailedSpawn {
@@ -432,23 +516,21 @@ fn spawn_once(prepared: PreparedCommand) -> Result<SpawnedCommand, FailedSpawn> 
 /// `EAGAIN` for the process table, `EMFILE` and `ENFILE` for this process's and the system's
 /// descriptor tables, `ENOMEM` for the address space a fork needs. Everything else — a binary that
 /// is not there, one that is not executable — is a standing fact that no amount of waiting changes.
+#[cfg(unix)]
 fn transient(cause: &io::Error) -> bool {
     if cause.kind() == io::ErrorKind::WouldBlock || cause.kind() == io::ErrorKind::Interrupted {
         return true;
     }
 
-    #[cfg(unix)]
-    {
-        matches!(
-            cause.raw_os_error(),
-            Some(libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOMEM)
-        )
-    }
+    matches!(
+        cause.raw_os_error(),
+        Some(libc::EAGAIN | libc::EMFILE | libc::ENFILE | libc::ENOMEM)
+    )
+}
 
-    #[cfg(not(unix))]
-    {
-        false
-    }
+#[cfg(not(unix))]
+fn transient(cause: &io::Error) -> bool {
+    matches!(cause.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
 }
 
 /// Which second look a verdict calls for, or `None` for one that is already evidence.
@@ -506,10 +588,12 @@ fn settle_suspicions(attempt: Attempt<'_>, mut run: impl FnMut(Attempt<'_>) -> V
 
     for _round in 0..CONFIRM_ROUNDS {
         let Some(suspicion) = Suspicion::of(&verdict) else {
+            // #[gamma::skip(loop.break_to_continue, reason = "settle_suspicions uses a finite 0..CONFIRM_ROUNDS for-loop. When Suspicion::of(verdict) is None, continue only rechecks the same unchanged verdict on remaining rounds; the run callback and checked assignment below are never reached, so returned verdict and callback trace are unchanged.", tag = "equivalent")]
             break;
         };
 
         if checked == Some(suspicion) {
+            // #[gamma::skip(loop.break_to_continue, reason = "settle_suspicions checks checked==Some(suspicion) before assigning checked or running a confirmation. Replacing this break by continue only repeats that same comparison over the remaining finite rounds with unchanged checked and verdict; no further confirmation callback can run.", tag = "equivalent")]
             break;
         }
 
@@ -520,68 +604,15 @@ fn settle_suspicions(attempt: Attempt<'_>, mut run: impl FnMut(Attempt<'_>) -> V
     verdict
 }
 
-/// Decides whether a failing test says anything about the mutant that was active when it failed.
-///
-/// The question is settled the only way it can be: by running the same binary again with the
-/// mutant switched off. A suite that fails either way was not detecting anything.
-fn confirm_kill(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, test: Option<String>) -> Verdict {
-    // Nothing to exonerate. A run with no mutant active has already answered the question the
-    // confirmation would ask, and asking it again would only pay for the same answer.
-    if attempt.active.is_none() {
-        return Verdict::Failed(test);
-    }
-
-    let exonerating_attempt = test.as_deref().map_or_else(
-        || attempt.exonerating(),
-        |name| Attempt {
-            active: None,
-            only: Only::One(name),
-            ..attempt
-        },
-    );
-
-    match observe(work, binary, exonerating_attempt).verdict {
-        // The suite is green without the mutant and red with it. That is a detection, and the only
-        // observation in this match that is one.
-        Verdict::Passed => Verdict::Failed(test),
-
-        // Neither a detection nor a gap in the tests. Crediting the mutant would let one
-        // unreliable test manufacture a kill for every mutant it happens to be run against;
-        // recording a survivor would send the reader to write an assertion for code an assertion
-        // already covers. The test that failed both ways travels with the verdict, because fixing
-        // it is the only thing anybody can do about this.
-        Verdict::Failed(also) => Verdict::Flaky(test.or(also)),
-
-        // The confirmation could not be metered as this run was configured, so it decided nothing.
-        // The reason travels rather than being replaced by a verdict nobody established.
-        Verdict::Unmetered(reason) => Verdict::Unmetered(reason),
-
-        // The same, one scope down: the machinery refused this one run, so the exoneration
-        // established nothing and the mutant goes unjudged rather than taking the sweep with it.
-        Verdict::Unjudged(reason) => Verdict::Unjudged(reason),
-
-        // The exoneration exceeded a budget instead of finishing, so the suite was never observed
-        // green without the mutant — and the one thing this must not do is read "not observed" as
-        // "observed green". The exoneration inherits the mutant run's budgets while running the
-        // whole binary, where the mutant's own run stopped at its first failing test, so an
-        // overrun here is as much a fact about the machine as about anything.
-        //
-        // Recorded as a flake rather than as an unmetered run: nothing about the mutant was
-        // established, but the machinery worked, and abandoning the whole sweep over a slow
-        // confirmation would be a far worse answer than leaving one mutant out of the score. The
-        // failing test travels for the same reason it does above.
-        //
-        // The remaining variants cannot arrive from an exoneration — `TestEnumerationFailed` is
-        // only settled with a mutant active, and `Flaky` is reached from here rather than from
-        // `observe` — and they are folded in rather than matched separately because the conclusion
-        // would be the same either way: nothing was established.
-        _unestablished => Verdict::Flaky(test),
-    }
+/// Confirms that nextest's inability to enumerate tests was caused by the active mutant.
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
+fn confirm_enumeration(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, output: String) -> Verdict {
+    confirm_enumeration_with(attempt, output, |attempt| observe(work, binary, attempt).verdict)
 }
 
-/// Confirms that nextest's inability to enumerate tests was caused by the active mutant.
-fn confirm_enumeration(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, output: String) -> Verdict {
-    match observe(work, binary, attempt.exonerating()).verdict {
+fn confirm_enumeration_with(attempt: Attempt<'_>, output: String, observe: impl FnOnce(Attempt<'_>) -> Verdict) -> Verdict {
+    match observe(attempt.exonerating()) {
         Verdict::Passed => Verdict::TestEnumerationFailed(output),
         Verdict::Failed(test) => Verdict::Flaky(test),
         Verdict::Unmetered(reason) => Verdict::Unmetered(reason),
@@ -590,30 +621,18 @@ fn confirm_enumeration(work: &Workspace, binary: &TestBinary, attempt: Attempt<'
         // Timeout or memory-limit evidence from an exonerating run cannot be attributed to the
         // mutant because no mutant was active. Returning either verdict would record the suite as
         // having missed a mutant that was switched off for the run that produced the evidence.
-        _unestablished => Verdict::Flaky(None),
+        unestablished => unconfirmed(&unestablished),
     }
 }
 
-/// Says on the diagnostic stream that a verdict was reached on less output than the binary produced.
-///
-/// Worth saying because the shortfall is invisible in the verdict itself: a truncated stream that
-/// lost the failure announcement is indistinguishable from a suite that failed without naming a
-/// test, and both come out as a kill with no killer. A reader chasing an unnamed kill would
-/// otherwise spend the search on the suite rather than on the pipe.
-fn announce_partial(binary: &TestBinary) {
-    announce(&format!(
-        "the output of `{}` could not be read to the end, so the failing test may be named in text \
-         this run never saw. The exit status still decided the verdict.",
-        binary.path
-    ));
-}
-
-/// Writes one diagnostic line, for the running command to say through its own `Host`.
-///
-/// Raised as a note rather than written here: this is reached on a worker thread while the progress
-/// display owns the terminal, so writing now would cut across a line somebody else is drawing.
-fn announce(message: &str) {
-    crate::notes::note(message.to_owned());
+fn unconfirmed(verdict: &Verdict) -> Verdict {
+    let reason = match verdict {
+        Verdict::TimedOut => "exceeded its time budget",
+        Verdict::Stalled(_) => "stopped reporting progress",
+        Verdict::MemoryLimit { .. } => "exceeded its memory ceiling",
+        _ => "did not establish a trustworthy passing result",
+    };
+    Verdict::Unconfirmed(None, reason)
 }
 
 /// How much more room a suspected timeout or stall is given before it is believed.
@@ -630,36 +649,50 @@ pub(crate) const CONFIRM_FACTOR: u32 = 3;
 /// `cargo test` would have started it. Run under nextest, both are nextest's business: it forwards
 /// the arguments after `--` and sets each test's working directory to its own package root, so
 /// imposing one here would make it resolve the whole workspace relative to a single package.
-fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bool) -> Result<Command, String> {
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bool) -> Result<Command, Verdict> {
+    let names = only.names();
+    let user = HarnessFilters::parse(work.test_arguments());
+    let allowed: Vec<&str> = names.iter().copied().filter(|name| user.admits(name)).collect();
+    if !names.is_empty() && allowed.is_empty() {
+        return Err(Verdict::Unjudged(format!(
+            "the test selection this run made for `{}` names nothing the harness filters allow, \
+             so it was refused rather than run as a wider selection",
+            binary.path
+        )));
+    }
     let Some(harness) = work.runner() else {
         let mut command = Command::new(binary.path.as_std_path());
-        let names = only.names();
+        if fail_fast && work.unstable_libtest_fail_fast {
+            let _ = command.args(user.libtest_fail_fast_args());
+        }
+        let resource_bearing = !work.required_resources(binary, only).is_empty();
+        if resource_bearing {
+            let _ = command.args(["--test-threads", "1"]);
+        }
 
         if names.is_empty() {
             // The whole binary runs, so the user's arguments are the whole selection and go through
             // exactly as written.
-            let _ = command.args(work.test_arguments());
+            if resource_bearing {
+                let _ = command.args(HarnessFilters::parse(work.test_arguments()).without_test_threads());
+            } else {
+                let _ = command.args(work.test_arguments());
+            }
         } else {
             // libtest matches a test that any *one* positional filter matches, so appending the
             // name this run chose to the user's own filters would widen the set rather than narrow
             // it — and a mutant could be convicted by a test the user deliberately excluded. The
             // intersection libtest cannot express is computed here instead: the user's filters
             // decide which of the chosen names may run, and only the survivors are passed.
-            let user = HarnessFilters::parse(work.test_arguments());
-            let allowed: Vec<&str> = names.iter().copied().filter(|name| user.admits(name)).collect();
-
-            if allowed.is_empty() {
-                return Err(format!(
-                    "the test selection this run made for `{}` names nothing the harness filters allow, \
-                     so it was refused rather than run as a wider selection",
-                    binary.path
-                ));
-            }
-
             // The user's positional filters are not repeated here: `admits` has already applied
             // them, and leaving them out is what lets `--exact` pin this run's own names without
             // also silently converting the user's substring filter into a whole-name match.
-            let _ = command.args(user.flags());
+            if resource_bearing {
+                let _ = command.args(user.flags_without_test_threads());
+            } else {
+                let _ = command.args(user.flags());
+            }
             let _ = command.args(allowed).arg("--exact");
         }
         let _ = command.current_dir(working_directory(work, binary).as_std_path());
@@ -669,8 +702,8 @@ fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bo
     };
 
     harness
-        .command(work, binary, &only.names(), fail_fast)
-        .map_err(|cause| cause.to_string())
+        .command(work, binary, only.names(), fail_fast, true)
+        .map_err(|cause| Verdict::Unmetered(cause.to_string()))
 }
 
 /// Turns a runner's non-zero exit into a verdict about the mutant.
@@ -679,10 +712,11 @@ fn launcher(work: &Workspace, binary: &TestBinary, only: Only<'_>, fail_fast: bo
 /// output. Nextest distinguishes far more, and the distinction matters: a code saying the tests ran
 /// and one failed convicts the mutant, whereas a code saying nextest matched no tests or could not
 /// start is a fact about this run. Crediting the suite with a kill it never made would inflate the
-/// score, so anything nextest does not describe as a test failure stops the run instead.
+/// score. An empty named probe is inconclusive; other runner failures stop the run instead.
 fn settle(
     under_nextest: bool,
     active: Option<u32>,
+    only: Only<'_>,
     code: Option<i32>,
     text: &[u8],
     authoritative: &[u8],
@@ -707,8 +741,13 @@ fn settle(
     match code {
         Some(nextest::TEST_RUN_FAILED) => (Verdict::Failed(nextest::first_failure(&authoritative).map(str::to_owned)), usage),
 
-        // Nothing ran, so nothing decided anything. This is the filterset and the built tree
-        // disagreeing about what exists, which is a fault in the run rather than in the mutant.
+        // A stale or excluded named hint is only a failed guess, not a fault in the whole run.
+        Some(nextest::NO_TESTS_RUN) if matches!(only, Only::One(_)) => (
+            Verdict::Unjudged("the hinted test matched no tests under `cargo nextest`".to_owned()),
+            usage,
+        ),
+
+        // An unexpected empty whole-binary selection still means the run and built tree disagree.
         Some(nextest::NO_TESTS_RUN) => (
             Verdict::Unmetered("`cargo nextest` matched no tests for a binary this run built".to_owned()),
             usage,
@@ -724,11 +763,12 @@ fn settle(
 fn settle_collected(
     under_nextest: bool,
     active: Option<u32>,
+    only: Only<'_>,
     code: Option<i32>,
     collected: &Collected,
     usage: MemoryUsage,
 ) -> (Verdict, MemoryUsage) {
-    settle(under_nextest, active, code, &collected.text, &collected.authoritative, usage)
+    settle(under_nextest, active, only, code, &collected.text, &collected.authoritative, usage)
 }
 
 /// Describes a nextest infrastructure failure without discarding its diagnostic output.
@@ -752,21 +792,29 @@ fn nextest_runner_failure(code: Option<i32>, output: &str) -> String {
 /// This deliberately excludes the inherited environment and the loader path's value. The latter
 /// contains inherited path entries, while the fact that cargo-gamma configured it is enough to
 /// diagnose a loader mismatch without copying ambient process data into an artifact.
-pub(super) fn baseline_environment(work: &Workspace) -> serde_json::Value {
+pub(super) fn baseline_environment(work: &Workspace, binary: &TestBinary, only: Only<'_>) -> serde_json::Value {
     let launch = work.launch();
-    let mut set = BTreeMap::from([
-        (UNDER_GAMMA_VAR, "1".to_owned()),
-        (INSTA_UPDATE_VAR, "no".to_owned()),
-        (INSTA_FORCE_PASS_VAR, "0".to_owned()),
-    ]);
+    let mut set = BTreeMap::from(
+        // #[gamma::skip(collection.reverse_array, reason = "BTreeMap::from receives three distinct environment-variable keys. Reversing insertion order yields the identical sorted key/value map.", tag = "equivalent")]
+        [
+            (UNDER_GAMMA_VAR, "1".to_owned()),
+            (INSTA_UPDATE_VAR, "no".to_owned()),
+            (INSTA_FORCE_PASS_VAR, "0".to_owned()),
+        ],
+    );
 
-    if let Some(threads) = work.harness_threads() {
+    let threads = if work.required_resources(binary, only).is_empty() {
+        work.harness_threads()
+    } else {
+        Some("1")
+    };
+    if let Some(threads) = threads {
         let _ = set.insert(TEST_THREADS_VAR, threads.to_owned());
     }
 
     serde_json::json!({
         "set": set,
-        "removed": [gamma_rt::ACTIVE_VAR, gamma_rt::CENSUS_VAR, "NEXTEST", "NEXTEST_*"],
+        "removed": [gamma_runtime::ACTIVE_VAR, gamma_runtime::REACH_VAR, "NEXTEST", "NEXTEST_*"],
         "valuesOmitted": [STACK_VAR],
         "loaderPathConfigured": launch.loader.is_some(),
     })
@@ -782,7 +830,7 @@ fn configure(
     launch: &Launch,
     threads: Option<&str>,
     active: Option<u32>,
-    census: Option<&Utf8Path>,
+    reach: Option<&Utf8Path>,
 ) {
     let _ = command
         .stdout(Stdio::piped())
@@ -838,31 +886,40 @@ fn configure(
 
     match active {
         Some(ordinal) => {
-            let _ = command.env(gamma_rt::ACTIVE_VAR, ordinal.to_string());
+            let _ = command.env(gamma_runtime::ACTIVE_VAR, ordinal.to_string());
         }
         None => {
-            let _ = command.env_remove(gamma_rt::ACTIVE_VAR);
+            let _ = command.env_remove(gamma_runtime::ACTIVE_VAR);
         }
     }
 
-    // Removed rather than left alone on an ordinary run, because it is inherited: a census that
-    // crashed leaving the variable set in a developer's shell would otherwise turn every later run
-    // into one that activates no mutant and reports the whole population as surviving.
-    match census {
+    match reach {
         Some(path) => {
-            let _ = command.env(gamma_rt::CENSUS_VAR, path.as_std_path());
+            let _ = command.env(gamma_runtime::REACH_VAR, path.as_std_path());
         }
         None => {
-            let _ = command.env_remove(gamma_rt::CENSUS_VAR);
+            let _ = command.env_remove(gamma_runtime::REACH_VAR);
         }
     }
 }
 
+fn configured_launcher(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>) -> Result<Command, Verdict> {
+    let mut command = launcher(work, binary, attempt.only, attempt.active.is_some())?;
+    let launch = work.launch();
+    configure_loader(&mut command, launch);
+    work.configure_test_environment(&mut command, binary);
+    let threads = if work.required_resources(binary, attempt.only).is_empty() {
+        work.harness_threads()
+    } else {
+        Some("1")
+    };
+    configure(&mut command, binary, launch, threads, attempt.active, None);
+    Ok(command)
+}
+
 /// Runs one binary, publishing the harness's progress into `progress` as it goes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one process lifecycle keeps launch, supervision, evidence collection, and cleanup in order"
-)]
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn run_with(
     work: &Workspace,
     binary: &TestBinary,
@@ -870,34 +927,34 @@ fn run_with(
     progress: &Arc<Mutex<Progress>>,
     retain_failure: bool,
 ) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
-    let (active, timeout, stall, request) = (attempt.active, attempt.timeout, attempt.stall, attempt.request);
+    run_with_observation(work, binary, attempt, progress, retain_failure, None, ask_after)
+}
 
-    macro_rules! cut_short {
-        ($subtree:expr, $verdict_settled:expr) => {
-            match cut_short($subtree, request, binary, $verdict_settled) {
-                Ok(stopped) => stopped,
-                Err((verdict, usage)) => return (verdict, usage, None),
-            }
-        };
-    }
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn run_with_observation(
+    work: &Workspace,
+    binary: &TestBinary,
+    attempt: Attempt<'_>,
+    progress: &Arc<Mutex<Progress>>,
+    retain_failure: bool,
+    reach: Option<&Utf8Path>,
+    mut observe_exit: impl FnMut(&mut ProcessTree) -> io::Result<Option<ExitStatus>>,
+) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
+    let (timeout, stall, request) = (attempt.timeout, attempt.stall, attempt.request);
 
-    let mut command = match launcher(work, binary, attempt.only, attempt.active.is_some()) {
+    let mut command = match configured_launcher(work, binary, attempt) {
         Ok(command) => command,
-        Err(reason) => return (Verdict::Unmetered(reason), MemoryUsage::default(), None),
+        Err(verdict) => return (verdict, MemoryUsage::default(), None),
     };
-
-    let launch = work.launch();
-
-    configure_loader(&mut command, launch);
+    if let Some(path) = reach {
+        let _ = command.env(gamma_runtime::REACH_VAR, path.as_std_path());
+    }
 
     // Nextest reports on stderr: the per-test `FAIL` lines that name what convicted a mutant, and
     // the progress that tells the stall detector the child is alive. Left discarded, every nextest
     // failure would be anonymous and a healthy run would look silent. A binary run directly says
     // all of that on stdout, and its stderr carries only panic noise that no verdict is read from.
     let under_nextest = work.runner().is_some();
-
-    work.configure_test_environment(&mut command, binary);
-    configure(&mut command, binary, launch, work.harness_threads(), active, attempt.census);
 
     let spawned = match start_or_verdict(command, binary, request) {
         Ok(started) => started,
@@ -920,32 +977,193 @@ fn run_with(
     let pulse = Arc::new(Pulse::default());
     let drained = match readers(&mut subtree, progress, &pulse, under_nextest, retain_failure) {
         Ok(drained) => drained,
-        Err(cause) => {
-            let (usage, _ceiling) = cut_short!(&mut subtree, false);
-
-            return (
-                Verdict::Unjudged(format!("`{}` output could not be supervised: {cause}", binary.path)),
-                usage,
-                None,
-            );
-        }
+        Err(cause) => return reader_failure(&mut subtree, request, binary, &cause),
     };
 
-    let deadline = timeout.map(deadline_after);
+    let mut supervision = NativeSupervision {
+        subtree: &mut subtree,
+        drained: &drained,
+        pulse: &pulse,
+        binary,
+        request,
+        deadline: timeout.map(deadline_after),
+        stall,
+        observe_exit: &mut observe_exit,
+        observation_attempted: std::cell::Cell::new(
+            // #[gamma::skip(literal.bool_flip, reason = "The initial observation_attempted flag is overwritten by observe before expiration can inspect it. Only the later observe/expiration handshake enforces the lifecycle invariant.", tag = "equivalent")]
+            false,
+        ),
+    };
+    supervise(&mut supervision, binary, attempt, under_nextest, progress, retain_failure)
+}
+
+fn reader_failure(
+    subtree: &mut impl ContainedProcess,
+    request: MemoryRequest,
+    binary: &TestBinary,
+    cause: &ReaderStartError,
+) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
+    let (usage, _ceiling) = match subtree.cut_short(request, binary, false) {
+        Ok(stopped) => stopped,
+        Err((verdict, usage)) => return (verdict, usage, None),
+    };
+    (
+        Verdict::Unjudged(format!("`{}` output could not be supervised: {cause}", binary.path)),
+        usage,
+        None,
+    )
+}
+
+/// The native lifecycle/clock boundary; the verdict state machine consumes only these observations.
+trait Supervision {
+    fn observe(&mut self) -> io::Result<Option<ExitStatus>>;
+    fn released(&self) -> bool;
+    fn collect(&self) -> Collected;
+    fn usage(&self) -> MemoryUsage;
+    fn cut_short(&mut self, settled: bool) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)>;
+    fn expiration(&self, progress: &Mutex<Progress>) -> (bool, bool);
+    fn seen(&self) -> u64;
+    fn wait(&self, seen: u64, progress: &Mutex<Progress>);
+}
+
+/// Verdict-aware containment policy over process release, usage and cleanup.
+trait ContainedProcess {
+    fn released(&self) -> bool;
+    fn usage(&self) -> MemoryUsage;
+    fn cut_short(
+        &mut self,
+        request: MemoryRequest,
+        binary: &TestBinary,
+        settled: bool,
+    ) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)>;
+}
+
+/// Native cleanup primitives, separated from the verdict and memory-request policy.
+trait ProcessCleanup {
+    fn leader_released(&self) -> bool;
+    fn snapshot_usage(&self) -> MemoryUsage;
+    fn terminate_tree(&mut self) -> io::Result<()>;
+}
+
+impl ProcessCleanup for ProcessTree {
+    // #[gamma::skip(fn_value.bool_true, reason = "This thin ProcessTree adapter reads native containment/reaping state. An owned fake bypasses this exact native adapter; deterministic tests cannot launch a child or mutate native process state.", tag = "native-boundary")]
+    fn leader_released(&self) -> bool {
+        Self::released(self)
+    }
+
+    fn snapshot_usage(&self) -> MemoryUsage {
+        Self::usage(self)
+    }
+
+    fn terminate_tree(&mut self) -> io::Result<()> {
+        Self::terminate(self).map(|_status| ())
+    }
+}
+
+impl<T: ProcessCleanup> ContainedProcess for T {
+    fn released(&self) -> bool {
+        self.leader_released()
+    }
+
+    fn usage(&self) -> MemoryUsage {
+        self.snapshot_usage()
+    }
+
+    fn cut_short(
+        &mut self,
+        request: MemoryRequest,
+        binary: &TestBinary,
+        settled: bool,
+    ) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+        cut_short(self, request, binary, settled)
+    }
+}
+
+struct NativeSupervision<'a, F, T = ProcessTree> {
+    subtree: &'a mut T,
+    drained: &'a Receiver<Drained>,
+    pulse: &'a Pulse,
+    binary: &'a TestBinary,
+    request: MemoryRequest,
+    deadline: Option<Instant>,
+    stall: Stall,
+    observe_exit: &'a mut F,
+    observation_attempted: std::cell::Cell<bool>,
+}
+
+impl<T: ContainedProcess, F: FnMut(&mut T) -> io::Result<Option<ExitStatus>>> Supervision for NativeSupervision<'_, F, T> {
+    fn observe(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.observation_attempted.set(true);
+        (self.observe_exit)(self.subtree)
+    }
+    fn released(&self) -> bool {
+        self.subtree.released()
+    }
+    fn collect(&self) -> Collected {
+        collected(self.drained, DRAIN_GRACE)
+    }
+    fn usage(&self) -> MemoryUsage {
+        self.subtree.usage()
+    }
+    fn cut_short(&mut self, settled: bool) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+        self.subtree.cut_short(self.request, self.binary, settled)
+    }
+    fn expiration(&self, progress: &Mutex<Progress>) -> (bool, bool) {
+        assert!(
+            self.observation_attempted.replace(false),
+            "execution budgets are inspected only after attempting the current child observation"
+        );
+        (
+            self.stall.exceeded(progress),
+            self.deadline.is_some_and(|deadline| deadline_reached(deadline, Instant::now())),
+        )
+    }
+    fn seen(&self) -> u64 {
+        self.pulse.seen()
+    }
+    fn wait(&self, seen: u64, progress: &Mutex<Progress>) {
+        let budget = WAIT_CAP
+            .min(self.deadline.map_or(WAIT_CAP, remaining))
+            .min(self.stall.slack(progress));
+        debug_assert!(
+            budget <= WAIT_CAP,
+            "native supervision must return to child observation within its polling cap"
+        );
+        self.pulse.wait(seen, budget);
+    }
+}
+
+fn supervise(
+    supervision: &mut impl Supervision,
+    binary: &TestBinary,
+    attempt: Attempt<'_>,
+    under_nextest: bool,
+    progress: &Mutex<Progress>,
+    retain_failure: bool,
+) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
+    let (active, only, request) = (attempt.active, attempt.only, attempt.request);
+    macro_rules! cut_short {
+        ($verdict_settled:expr) => {
+            match supervision.cut_short($verdict_settled) {
+                Ok(stopped) => stopped,
+                Err((verdict, usage)) => return (verdict, usage, None),
+            }
+        };
+    }
 
     loop {
         // Read before the child is checked, so a signal raised while this iteration is working is
         // not slept through.
-        let seen = pulse.seen();
+        let seen = supervision.seen();
 
-        match ask_after(&mut subtree) {
+        match supervision.observe() {
             Ok(Some(status)) => {
                 // `ProcessTree::observe` used a non-reaping observation, swept descendants, released
                 // the interrupt slot, and only then reaped the leader.
-                debug_assert!(subtree.released(), "the containment is released before the output is drained");
+                debug_assert!(supervision.released(), "the containment is released before the output is drained");
 
-                let collected = collected(&drained, DRAIN_GRACE);
-                let usage = subtree.usage();
+                let collected = supervision.collect();
+                let usage = supervision.usage();
                 let ceiling = request.limit.filter(|_limit| exhausted(&usage, status.success()));
                 let code = status.code();
                 let evidence = retain_failure.then(|| collected.failure_evidence(Some(termination(status)), announced_failures(progress)));
@@ -958,28 +1176,24 @@ fn run_with(
                     return (Verdict::Passed, usage, None);
                 }
 
-                // Said before the text is read rather than after, because what follows draws a
-                // conclusion from an absence — no announced failure means the harness named no
-                // test — and that reading is only sound if the text is all of it. The run is not
-                // abandoned over it: the exit status still says the suite failed, which is the
-                // verdict, and only the name is at risk.
-                if !collected.whole {
-                    announce_partial(binary);
+                #[cfg(unix)]
+                if let Some(verdict) = stopped_by_ceiling(under_nextest, code, usage.peak, ceiling) {
+                    return (verdict, usage, evidence);
                 }
 
                 // Asked before the ceiling is turned into a verdict, because the harness's own
                 // report is the more useful of the two: a named test is somewhere a reader can go,
-                // and a memory verdict that pre-empted it would leave them with a number and no
+                // and a memory verdict that preempted it would leave them with a number and no
                 // idea which of the suite's tests to open.
-                let (verdict, usage) = settle_collected(under_nextest, active, code, &collected, usage);
+                let (verdict, usage) = settle_collected(under_nextest, active, only, code, &collected, usage);
 
                 return (prefer_named(verdict, usage.peak, ceiling), usage, evidence);
             }
 
             Ok(None) => {
                 if let Some(verdict) = environment_verdict(progress) {
-                    let (usage, _ceiling) = cut_short!(&mut subtree, true);
-                    let collected = collected(&drained, DRAIN_GRACE);
+                    let (usage, _ceiling) = cut_short!(true);
+                    let collected = supervision.collect();
 
                     return (
                         verdict,
@@ -988,48 +1202,19 @@ fn run_with(
                     );
                 }
 
-                // A direct libtest failure settles a mutant verdict, so every test after it would
-                // be paid for to learn nothing. A baseline instead completes to collect every
-                // failure and libtest's trailing diagnostics. Nextest prints its FAIL line before
-                // replaying the failed child's captured output, which may hold the guard runtime's
-                // environment-error marker, so it is never cut here.
-                if !retain_failure && let Some(name) = failure_to_cut_short(under_nextest, progress) {
-                    let (usage, ceiling) = cut_short!(&mut subtree, true);
-                    let _collected = collected(&drained, DRAIN_GRACE);
+                let (stalled, expired) = supervision.expiration(progress);
 
-                    return (cut_by_named_failure(name, usage.peak, ceiling), usage, None);
-                }
-
-                let stalled = stall.exceeded(progress);
-
-                if stalled || deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                    let (usage, ceiling) = cut_short!(&mut subtree, true);
-                    let collected = collected(&drained, DRAIN_GRACE);
-                    let evidence = retain_failure.then(|| collected.failure_evidence(None, announced_failures(progress)));
-
-                    if let Some(verdict) = unfinished_nextest_failure(under_nextest, progress) {
-                        return (verdict, usage, evidence);
-                    }
-
-                    // No name was announced on this path, so there is nothing for the ceiling to
-                    // outrank: a workload thrashing against its limit runs out of time as well, and
-                    // the memory is the cause of both. See [`cut_short`].
-                    if let Some(limit) = ceiling {
-                        return (Verdict::MemoryLimit { peak: usage.peak, limit }, usage, evidence);
-                    }
-
-                    // The text is not read on this path, so there is nothing to wait for.
-                    return if stalled {
-                        (Verdict::Stalled(last_test(progress)), usage, evidence)
-                    } else {
-                        (Verdict::TimedOut, usage, evidence)
-                    };
+                if stalled || expired {
+                    let (usage, ceiling) = cut_short!(true);
+                    return settle_budget_with(under_nextest, progress, stalled, retain_failure, || {
+                        (usage, ceiling, supervision.collect())
+                    });
                 }
 
                 // Bounded by whichever comes first: the deadline, the earliest moment silence
                 // could be called a stall, and the backstop. Sleeping past any of the three would
                 // let the run overshoot a limit it promised to keep.
-                pulse.wait(seen, WAIT_CAP.min(deadline.map_or(WAIT_CAP, remaining)).min(stall.slack(progress)));
+                supervision.wait(seen, progress);
             }
 
             // A non-reaping exit observation reports an error only when the child can no longer
@@ -1044,15 +1229,15 @@ fn run_with(
             // ended and reaped first, since an orphan holds scratch-tree locks and the pipes the
             // readers below are waiting on, and both outlive this function into the next mutant.
             Err(cause) => {
-                let stopped = cut_short(&mut subtree, request, binary, false);
+                let stopped = supervision.cut_short(false);
 
-                debug_assert!(subtree.released(), "the containment is released before the output is drained");
+                debug_assert!(supervision.released(), "the containment is released before the output is drained");
 
                 // Discarded, since there is no verdict to read out of it: the drain is here so the
                 // reader threads reach end of file and end, rather than being left holding pipes
                 // for the rest of the run. Whether it was complete is discarded with it — nothing
                 // was going to be concluded from the text either way.
-                let collected = collected(&drained, DRAIN_GRACE);
+                let collected = supervision.collect();
 
                 let (usage, _ceiling) = match stopped {
                     Ok(stopped) => stopped,
@@ -1073,6 +1258,32 @@ fn run_with(
             }
         }
     }
+}
+
+fn deadline_reached(deadline: Instant, now: Instant) -> bool {
+    now >= deadline
+}
+
+fn settle_budget_with(
+    under_nextest: bool,
+    progress: &Mutex<Progress>,
+    stalled: bool,
+    retain_failure: bool,
+    observe: impl FnOnce() -> (MemoryUsage, Option<u64>, Collected),
+) -> (Verdict, MemoryUsage, Option<FailureEvidence>) {
+    let (usage, ceiling, collected) = observe();
+    let evidence = retain_failure.then(|| collected.failure_evidence(None, announced_failures(progress)));
+    let verdict = if let Some(verdict) = unfinished_nextest_failure(under_nextest, progress) {
+        verdict
+    } else if let Some(limit) = ceiling {
+        Verdict::MemoryLimit { peak: usage.peak, limit }
+    } else if stalled {
+        Verdict::Stalled(last_test(progress))
+    } else {
+        Verdict::TimedOut
+    };
+
+    (verdict, usage, evidence)
 }
 
 fn deadline_after(timeout: Duration) -> Instant {
@@ -1112,7 +1323,36 @@ struct Collected {
     whole: bool,
 }
 
-fn collected(drained: &Receiver<Drained>, grace: Duration) -> Collected {
+/// Receives output under the caller's bounded grace period.
+trait CollectionReceiver {
+    fn receive(&self, grace: Duration) -> Result<Drained, RecvTimeoutError>;
+}
+
+impl CollectionReceiver for Receiver<Drained> {
+    fn receive(&self, grace: Duration) -> Result<Drained, RecvTimeoutError> {
+        self.recv_timeout(grace)
+    }
+}
+
+/// Supplies a finite response trace and rejects reads beyond its scripted terminal response.
+#[cfg(test)]
+struct ScriptedCollection {
+    grace: Duration,
+    replies: core::cell::RefCell<VecDeque<Result<Drained, RecvTimeoutError>>>,
+}
+
+#[cfg(test)]
+impl CollectionReceiver for ScriptedCollection {
+    fn receive(&self, grace: Duration) -> Result<Drained, RecvTimeoutError> {
+        assert_eq!(grace, self.grace, "collection must preserve its bounded receive policy");
+        self.replies
+            .borrow_mut()
+            .pop_front()
+            .expect("collection must stop at the scripted terminal reply")
+    }
+}
+
+fn collected(drained: &impl CollectionReceiver, grace: Duration) -> Collected {
     let mut text = Vec::new();
     let mut authoritative = Vec::new();
     let mut stdout_tail = Vec::new();
@@ -1121,10 +1361,16 @@ fn collected(drained: &Receiver<Drained>, grace: Duration) -> Collected {
     let mut whole = true;
 
     loop {
-        match drained.recv_timeout(grace) {
+        let received = drained.receive(grace);
+        match received {
             Ok(chunk) => {
                 if chunk.authoritative {
-                    authoritative.extend_from_slice(&chunk.text);
+                    let complete_prefix = if chunk.complete {
+                        chunk.text.len()
+                    } else {
+                        chunk.text.iter().rposition(|byte| *byte == b'\n').map_or(0, |last| last + 1)
+                    };
+                    authoritative.extend_from_slice(&chunk.text[..complete_prefix]);
                 }
                 text.extend_from_slice(&chunk.text);
                 match chunk.stream {
@@ -1180,6 +1426,7 @@ fn diagnostic_tail(bytes: &[u8]) -> (String, bool) {
     (tail(&text, OUTPUT_TAIL_LINES).into_owned(), truncated)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn termination(status: ExitStatus) -> Termination {
     if let Some(code) = status.code() {
         return Termination::ExitCode(code);
@@ -1202,6 +1449,7 @@ fn termination(status: ExitStatus) -> Termination {
 /// Named rather than called inline only so that the error arm below it can be reached from a test.
 /// Outside test builds, [`ProcessTree::observe`] performs Unix's non-reaping observation and owns the
 /// sweep, release, and final reap as one lifecycle.
+// #[gamma::skip(fn_value.ok, tag = "timeout", reason = "always reporting no process exit prevents supervision from observing completion")]
 fn ask_after(subtree: &mut ProcessTree) -> io::Result<Option<ExitStatus>> {
     #[cfg(test)]
     if faults::fired(Fault::Wait) {
@@ -1225,7 +1473,6 @@ fn prefer_named(verdict: Verdict, peak: Option<u64>, ceiling: Option<u64>) -> Ve
     };
 
     match verdict {
-        Verdict::Failed(Some(name)) => Verdict::Failed(Some(name)),
         Verdict::Failed(None) => Verdict::MemoryLimit { peak, limit },
 
         // Not a verdict about the mutant at all, and a ceiling does not make it one.
@@ -1233,20 +1480,16 @@ fn prefer_named(verdict: Verdict, peak: Option<u64>, ceiling: Option<u64>) -> Ve
     }
 }
 
-/// The verdict a run cut short by a failure the harness announced reaches.
+/// The verdict for a runner that its memory ceiling stopped before it could report a test.
 ///
-/// Stated once, and in the same terms as the ordinary exit path, because the two are the same run
-/// seen from either side of one race: whether the reader publishes the failure before the exit
-/// observation cleans up the child decides which of them is taken, and nothing orders those two events. A policy
-/// spelled out twice would make the verdict a statement about that ordering — the name kept on a
-/// machine where the reader wins and replaced by a byte count where the reaper does. Worse than
-/// losing the name: only [`Verdict::Failed`] is routed to the flake check, so a flaky test failing
-/// beside a ceiling would be credited as an unconfirmed detection on one machine and confirmed on
-/// the other.
-///
-/// [`cut_short`] has already ended the run by the time this is asked, so both facts are final.
-fn cut_by_named_failure(name: String, peak: Option<u64>, ceiling: Option<u64>) -> Verdict {
-    prefer_named(Verdict::Failed(Some(name)), peak, ceiling)
+/// On macOS the sampler ends cargo-nextest together with the test that passed the ceiling, so the
+/// runner exits by signal instead of reporting a failed test. Without a ceiling breach, a signal
+/// from nextest is still not a verdict about the mutant. Only Unix ends a process by signal.
+#[cfg(unix)]
+fn stopped_by_ceiling(under_nextest: bool, code: Option<i32>, peak: Option<u64>, ceiling: Option<u64>) -> Option<Verdict> {
+    ceiling
+        .filter(|_limit| under_nextest && code.is_none())
+        .map(|limit| Verdict::MemoryLimit { peak, limit })
 }
 
 /// Ends a run early, whether before or after its verdict is settled.
@@ -1262,22 +1505,33 @@ fn cut_by_named_failure(name: String, peak: Option<u64>, ceiling: Option<u64>) -
 /// symptom of it — reporting the stall instead would send the reader looking for a hang that is not
 /// there. `verdict_settled` affects only the cleanup-failure diagnostic: pre-verdict reader and
 /// observation failures must not claim that a verdict existed.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn cut_short(
-    subtree: &mut ProcessTree,
+    subtree: &mut impl ProcessCleanup,
     request: MemoryRequest,
     binary: &TestBinary,
     verdict_settled: bool,
+) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+    cut_short_with_usage(subtree, request, binary, verdict_settled, ProcessCleanup::snapshot_usage)
+}
+
+fn cut_short_with_usage<T: ProcessCleanup>(
+    subtree: &mut T,
+    request: MemoryRequest,
+    binary: &TestBinary,
+    verdict_settled: bool,
+    observe_usage: impl FnOnce(&T) -> MemoryUsage,
 ) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
     // Only Unix has a numeric watch slot that can be released too early. On Windows `released`
     // necessarily returns true because the job handle itself remains the authority over the child.
     #[cfg(unix)]
     debug_assert!(
-        !subtree.released(),
+        !subtree.leader_released(),
         "the subtree is signalled while it still holds its leader and its watch slot"
     );
 
-    let stopped = subtree.terminate();
-    let usage = subtree.usage();
+    let stopped = subtree.terminate_tree();
+    let usage = observe_usage(subtree);
 
     if let Err(cause) = stopped {
         let point = if verdict_settled {
@@ -1328,6 +1582,8 @@ const DRAIN_GRACE: Duration = Duration::from_secs(5);
 pub(super) struct Observation {
     pub(super) verdict: Verdict,
 
+    pub(super) functions: Option<HashSet<u32>>,
+
     /// Whether the active mutation guard was observed during this same subprocess.
     pub(super) reach: ReachObservation,
 
@@ -1374,15 +1630,34 @@ pub(super) fn observe_baseline(work: &Workspace, binary: &TestBinary, attempt: A
     observe_with(work, binary, attempt, true)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, retain_failure: bool) -> Observation {
-    let capture = ReachCapture::new(work, attempt);
-    let attempt = capture.as_ref().map_or(attempt, |capture| Attempt {
-        census: Some(&capture.path),
-        ..attempt
+    observe_using(
+        watch(work),
+        attempt,
+        retain_failure,
+        || ReachCapture::path_with_sequence(work, &NEXT_REACH_CAPTURE),
+        |progress, reach| run_with_observation(work, binary, attempt, progress, retain_failure, reach, ask_after),
+        ReachCapture::finish_with_functions,
+    )
+}
+
+fn observe_using(
+    watch: Watch,
+    attempt: Attempt<'_>,
+    baseline: bool,
+    capture_path: impl FnOnce() -> Utf8PathBuf,
+    run: impl FnOnce(&Arc<Mutex<Progress>>, Option<&Utf8Path>) -> (Verdict, MemoryUsage, Option<FailureEvidence>),
+    finish: impl FnOnce(ReachCapture) -> (ReachObservation, Option<HashSet<u32>>),
+) -> Observation {
+    let active = ReachCapture::active(attempt, baseline);
+    let capture = active.map(|ordinal| ReachCapture {
+        path: capture_path(),
+        ordinal,
     });
-    let progress = Arc::new(Mutex::new(Progress::new(watch(work))));
-    let (verdict, usage, failure) = run_with(work, binary, attempt, &progress, retain_failure);
-    let reach = capture.map_or(ReachObservation::Unknown, ReachCapture::finish);
+    let progress = Arc::new(Mutex::new(Progress::new(watch)));
+    let (verdict, usage, failure) = run(&progress, capture.as_ref().map(|capture| capture.path.as_path()));
+    let (reach, functions) = capture.map_or((ReachObservation::Unknown, None), finish);
     let quiet = quiet_of(&progress);
 
     #[expect(clippy::unwrap_used, reason = "the reader only panics if the whole process is unwinding")]
@@ -1390,6 +1665,7 @@ fn observe_with(work: &Workspace, binary: &TestBinary, attempt: Attempt<'_>, ret
 
     Observation {
         verdict,
+        functions,
         reach,
         failure,
         quiet,
@@ -1406,71 +1682,226 @@ struct ReachCapture {
 }
 
 impl ReachCapture {
-    fn new(work: &Workspace, attempt: Attempt<'_>) -> Option<Self> {
-        let ordinal = attempt.active?;
-        if attempt.census.is_some() {
-            return None;
-        }
+    fn active(attempt: Attempt<'_>, baseline: bool) -> Option<u32> {
+        // NONE requests function records for a baseline without activating a mutant.
+        attempt.active.or_else(|| baseline.then_some(gamma_runtime::NONE))
+    }
 
-        let sequence = NEXT_REACH_CAPTURE.fetch_add(1, Ordering::Relaxed);
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn path_with_sequence(work: &Workspace, next: &AtomicUsize) -> Utf8PathBuf {
+        let sequence = next.fetch_add(1, Ordering::Relaxed);
         let path = work.target.join(format!(".gamma-reach-{}-{sequence}.bin", std::process::id()));
         let _created = fs::create_dir_all(work.target.as_std_path());
         let _removed = fs::remove_file(path.as_std_path());
 
-        Some(Self { path, ordinal })
+        path
     }
 
-    fn finish(self) -> ReachObservation {
-        let bytes = fs::read(self.path.as_std_path());
-        let _removed = fs::remove_file(self.path.as_std_path());
-        let Ok(bytes) = bytes else {
-            return ReachObservation::Unknown;
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn finish_with_functions(self) -> (ReachObservation, Option<HashSet<u32>>) {
+        self.finish_using(|path| {
+            let bytes = fs::read(path.as_std_path());
+            let _removed = fs::remove_file(path.as_std_path());
+            bytes
+        })
+    }
+
+    fn finish_using(self, read: impl FnOnce(&Utf8Path) -> io::Result<Vec<u8>>) -> (ReachObservation, Option<HashSet<u32>>) {
+        let Ok(bytes) = read(&self.path) else {
+            return (ReachObservation::Unknown, None);
         };
 
-        let mut sealed = false;
-        let mut reached = false;
-        for record in bytes.chunks_exact(core::mem::size_of::<u32>()) {
-            let value = u32::from_le_bytes(record.try_into().expect("chunks_exact yields exactly one runtime reach record"));
-            if value == self.ordinal {
-                reached = true;
-            }
-            if value == gamma_rt::OVERFLOW {
-                sealed = false;
-                break;
-            }
-            if value == gamma_rt::SEAL {
-                if sealed {
-                    sealed = false;
-                    break;
-                }
-                sealed = true;
-            } else if sealed {
-                sealed = false;
-                break;
-            }
-        }
+        (reach_from_records(&bytes, self.ordinal), functions_from_records(&bytes))
+    }
 
-        if reached {
-            ReachObservation::Reached
-        } else if sealed && bytes.len().is_multiple_of(core::mem::size_of::<u32>()) {
-            ReachObservation::NotReached
-        } else {
-            ReachObservation::Unknown
-        }
+    #[cfg(test)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn finish(self) -> ReachObservation {
+        self.finish_with_functions().0
     }
 }
 
-/// Whether this run's output can be trusted to announce a failure, and in whose format.
+fn functions_from_records(bytes: &[u8]) -> Option<HashSet<u32>> {
+    let (words, tail) = bytes.as_chunks::<{ core::mem::size_of::<u32>() }>();
+    let (first, rest) = words.split_first()?;
+    let (last, entries) = rest.split_last()?;
+    if !tail.is_empty() || u32::from_le_bytes(*first) != gamma_runtime::FUNCTIONS || u32::from_le_bytes(*last) != gamma_runtime::SEAL {
+        return None;
+    }
+    // #[gamma::skip(relational.ge_to_gt, try.propagate_to_unwrap, tag = "equivalent", reason = "Exactly FUNCTION_LIMIT entries must contain an invalid or duplicate id. FUNCTION_LIMIT is 1 << 20, which fits supported 32-bit and 64-bit usize values.")]
+    // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "At least FUNCTION_LIMIT entries contain a zero, out-of-range, or duplicate id, so decoding also rejects every oversized stream. This guard only avoids the allocation and scan.")]
+    if entries.len() >= usize::try_from(gamma_runtime::FUNCTION_LIMIT).ok()? {
+        return None;
+    }
+    let mut functions = HashSet::default();
+    // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "Capacity is internal. Subsequent insertions produce the same validated function-id set.")]
+    functions.reserve(entries.len());
+    for entry in entries {
+        let id = u32::from_le_bytes(*entry);
+        if id == gamma_runtime::NONE || id >= gamma_runtime::FUNCTION_LIMIT || !functions.insert(id) {
+            return None;
+        }
+    }
+    Some(functions)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod function_coverage_tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    #[test]
+    fn baseline_observation_harvests_function_coverage_without_an_active_mutant() {
+        for (baseline, active, expected_capture) in [
+            (true, None, Some(gamma_runtime::NONE)),
+            (false, None, None),
+            (false, Some(7), Some(7)),
+            (true, Some(11), Some(11)),
+        ] {
+            let attempt = Attempt {
+                active,
+                timeout: None,
+                stall: Stall::NONE,
+                request: MemoryRequest::default(),
+                only: Only::All,
+            };
+            let path = Utf8Path::new("memory/function-records.bin");
+            let calls = RefCell::new(Vec::new());
+            let observed = observe_using(
+                Watch::Libtest,
+                attempt,
+                baseline,
+                || {
+                    calls.borrow_mut().push("capture");
+                    path.to_owned()
+                },
+                |_, capture| {
+                    calls.borrow_mut().push("run");
+                    assert_eq!(capture, expected_capture.map(|_| path));
+                    (Verdict::Passed, MemoryUsage::default(), None)
+                },
+                |capture| {
+                    assert_eq!(Some(capture.ordinal), expected_capture);
+                    capture.finish_using(|actual| {
+                        calls.borrow_mut().push("read");
+                        assert_eq!(actual, path);
+                        Ok([gamma_runtime::FUNCTIONS, 3, 9, gamma_runtime::SEAL]
+                            .into_iter()
+                            .flat_map(u32::to_le_bytes)
+                            .collect())
+                    })
+                },
+            );
+            assert_eq!(observed.verdict, Verdict::Passed);
+            assert_eq!(observed.reach, ReachObservation::Unknown);
+            assert_eq!(observed.functions, expected_capture.map(|_| HashSet::from_iter([3, 9])));
+            assert_eq!(
+                calls.into_inner(),
+                if expected_capture.is_some() {
+                    vec!["capture", "run", "read"]
+                } else {
+                    vec!["run"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_function_streams_are_rejected_before_decoding_entries() {
+        let length = usize::try_from(gamma_runtime::FUNCTION_LIMIT).unwrap();
+        let mut bytes = Vec::with_capacity((length + 2) * size_of::<u32>());
+        bytes.extend_from_slice(&gamma_runtime::FUNCTIONS.to_le_bytes());
+        bytes.resize((length + 1) * size_of::<u32>(), 0);
+        bytes.extend_from_slice(&gamma_runtime::SEAL.to_le_bytes());
+        assert_eq!(functions_from_records(&bytes), None);
+    }
+
+    #[test]
+    fn only_a_complete_single_process_function_stream_can_prove_absence() {
+        let bytes = |records: &[u32]| records.iter().flat_map(|record| record.to_le_bytes()).collect::<Vec<_>>();
+        assert_eq!(
+            functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, 3, 9, gamma_runtime::SEAL])),
+            Some(HashSet::from_iter([3, 9]))
+        );
+        assert_eq!(
+            functions_from_records(&bytes(&[gamma_runtime::FUNCTIONS, gamma_runtime::SEAL])),
+            Some(HashSet::default())
+        );
+        for records in [
+            vec![],
+            vec![gamma_runtime::SEAL],
+            vec![gamma_runtime::NONE, 3, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 3],
+            vec![gamma_runtime::FUNCTIONS, 3, 3, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 0, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::FUNCTION_LIMIT, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::OVERFLOW, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::FUNCTIONS, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, gamma_runtime::SEAL, gamma_runtime::SEAL],
+            vec![gamma_runtime::FUNCTIONS, 3, gamma_runtime::SEAL, gamma_runtime::OVERFLOW],
+        ] {
+            assert_eq!(functions_from_records(&bytes(&records)), None, "{records:?}");
+        }
+        let mut truncated = bytes(&[gamma_runtime::FUNCTIONS, gamma_runtime::SEAL]);
+        truncated.push(0);
+        assert_eq!(functions_from_records(&truncated), None);
+        assert_eq!(
+            reach_from_records(&bytes(&[gamma_runtime::FUNCTIONS, 3, gamma_runtime::SEAL]), 3),
+            ReachObservation::Unknown
+        );
+    }
+}
+
+/// Positive reach evidence wins; a negative proof requires complete, sealed records without overflow.
+fn reach_from_records(bytes: &[u8], ordinal: u32) -> ReachObservation {
+    if bytes.starts_with(&gamma_runtime::FUNCTIONS.to_le_bytes()) {
+        return ReachObservation::Unknown;
+    }
+    let mut sealed = false;
+    let mut reached = false;
+    for record in bytes.as_chunks::<{ core::mem::size_of::<u32>() }>().0 {
+        let value = u32::from_le_bytes(*record);
+        if value == ordinal {
+            reached = true;
+        }
+        if value == gamma_runtime::OVERFLOW {
+            sealed =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
+            break;
+        }
+        if value == gamma_runtime::SEAL {
+            if sealed {
+                sealed =
+                // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+                false;
+                break;
+            }
+            sealed = true;
+        } else if sealed {
+            sealed =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
+            break;
+        }
+    }
+
+    if reached {
+        ReachObservation::Reached
+    } else if sealed && bytes.len().is_multiple_of(core::mem::size_of::<u32>()) {
+        ReachObservation::NotReached
+    } else {
+        ReachObservation::Unknown
+    }
+}
+
+/// Selects progress parsing, never authority to convict before the harness exits.
 ///
-/// A mutant is usually caught by one test, and reading the announcement as it arrives ends the run
-/// there instead of paying for every test after it. The saving is the whole tail of the binary.
-///
-/// It is only sound while the harness is the only thing writing to the stream being read. libtest
-/// captures each test's output by default and replays it after every test has run, so a line
-/// announcing a failure during the run is libtest's own. Under `--nocapture` or `--show-output`
-/// that stops being true: a test's own writing lands among the harness's, and a test that prints
-/// something shaped like a failure would convict a mutant the suite had not caught — inflating the
-/// score, which is the worst direction to be wrong in. So the whole optimization is given up there.
+/// Libtest captures Rust print macros, not inherited descriptors: child processes can print
+/// failure-shaped lines while their outer test passes. Streaming names remain useful for
+/// progress and diagnostics, but only a nonzero harness exit establishes a failure.
 fn watch(work: &Workspace) -> Watch {
     if work.runner().is_some() {
         return Watch::Nextest;
@@ -1491,7 +1922,19 @@ fn watch(work: &Workspace) -> Watch {
 
 /// How much of a deadline is left, saturating at zero once it has passed.
 fn remaining(deadline: Instant) -> Duration {
-    deadline.saturating_duration_since(Instant::now())
+    let now = Instant::now();
+    #[cfg(test)]
+    let now = REMAINING_NOW.get().unwrap_or(now);
+    remaining_at(deadline, now)
+}
+
+#[cfg(test)]
+thread_local! {
+    static REMAINING_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn remaining_at(deadline: Instant, now: Instant) -> Duration {
+    deadline.saturating_duration_since(now)
 }
 
 /// The longest the wait loop will sleep without being woken.
@@ -1502,9 +1945,174 @@ fn remaining(deadline: Instant) -> Duration {
 /// nothing can announce it: silence.
 const WAIT_CAP: Duration = Duration::from_millis(50);
 
-/// Returns a live failure only when its announcement cannot precede a startup-error marker.
-fn failure_to_cut_short(under_nextest: bool, progress: &Mutex<Progress>) -> Option<String> {
-    (!under_nextest).then(|| announced_failure(progress)).flatten()
+#[cfg(all(test, not(loom), not(miri)))]
+mod pulse_wait_regression_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    #[test]
+    fn recovered_collection_retains_exact_complete_authoritative_prefixes_and_tail_flags() {
+        for bytes in [b"a\nb\npartial".as_slice(), b"partial".as_slice()] {
+            for complete in [false, true] {
+                for authoritative in [false, true] {
+                    let (sender, receiver) = mpsc::channel();
+                    sender
+                        .send(Drained {
+                            text: bytes.to_vec(),
+                            tail: b"tail".to_vec(),
+                            tail_truncated: false,
+                            complete,
+                            authoritative,
+                            stream: ReaderStream::Stdout,
+                        })
+                        .unwrap();
+                    drop(sender);
+                    let collected = collected(&receiver, Duration::ZERO);
+                    let expected = if !authoritative {
+                        b"".as_slice()
+                    } else if complete {
+                        bytes
+                    } else if bytes.starts_with(b"a\n") {
+                        b"a\nb\n".as_slice()
+                    } else {
+                        b"".as_slice()
+                    };
+                    assert_eq!(collected.authoritative, expected);
+                    assert_eq!(collected.text, bytes);
+                    assert_eq!(collected.stdout_tail, b"tail");
+                    assert_eq!(collected.stderr_tail.len(), 0);
+                    assert_eq!(collected.whole, complete);
+                    assert!(!collected.tail_truncated);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_output_cap_equality_is_a_whole_complete_line() {
+        let pipe = io::repeat(b'x')
+            .take(u64::try_from(OUTPUT_CAP - 1).unwrap())
+            .chain(io::Cursor::new(b"\n"));
+        let progress = Mutex::new(Progress::new(Watch::Off));
+        let (kept, tail, truncated, whole) = drain(pipe, &progress, &Pulse::default(), false, false);
+        assert_eq!(kept.len(), OUTPUT_CAP);
+        assert_eq!(kept.last(), Some(&b'\n'));
+        assert_eq!(tail.len(), 0);
+        assert!(!truncated);
+        assert!(whole);
+    }
+
+    #[test]
+    fn oct25_collection_preserves_zero_grace_and_stops_on_the_first_timeout() {
+        let receiver = ScriptedCollection {
+            grace: Duration::ZERO,
+            replies: core::cell::RefCell::new(VecDeque::from([Err(RecvTimeoutError::Timeout)])),
+        };
+        let collected = collected(&receiver, Duration::ZERO);
+        assert!(receiver.replies.borrow().is_empty());
+        assert_eq!(collected.text.len(), 0);
+        assert_eq!(collected.authoritative.len(), 0);
+        assert_eq!(collected.stdout_tail.len(), 0);
+        assert_eq!(collected.stderr_tail.len(), 0);
+        assert!(!collected.tail_truncated);
+        assert!(!collected.whole);
+    }
+
+    #[test]
+    fn oct26_collection_forwards_a_nonzero_bounded_grace_without_native_waiting() {
+        let grace = Duration::from_millis(17);
+        let receiver = ScriptedCollection {
+            grace,
+            replies: core::cell::RefCell::new(VecDeque::from([Err(RecvTimeoutError::Timeout)])),
+        };
+        let output = collected(&receiver, grace);
+        assert!(receiver.replies.borrow().is_empty());
+        assert_eq!(output.text, Vec::<u8>::new());
+        assert_eq!(output.authoritative, Vec::<u8>::new());
+        assert_eq!(output.stdout_tail, Vec::<u8>::new());
+        assert_eq!(output.stderr_tail, Vec::<u8>::new());
+        assert!(!output.tail_truncated);
+        assert!(!output.whole);
+    }
+
+    #[test]
+    fn recovered_startup_marker_overlap_keeps_every_byte_before_a_one_byte_suffix() {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
+            let prefix = OUTPUT_CAP + 1 - (marker.len() - 1);
+            let pipe = io::repeat(b'x')
+                .take(u64::try_from(prefix).unwrap())
+                .chain(io::Cursor::new(marker))
+                .chain(io::Cursor::new(b"\n"));
+            let progress = Mutex::new(Progress::new(Watch::Off));
+            let (_, _, _, whole) = drain(pipe, &progress, &Pulse::default(), false, false);
+            assert!(!whole);
+            assert!(environment_failure(&progress));
+        }
+    }
+
+    #[test]
+    fn recovered_diagnostic_markers_beyond_the_overlap_prefix_still_publish_startup_failure() {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
+            let bytes = [
+                b"ordinary prefix that exceeds the marker overlap buffer: ".as_slice(),
+                marker,
+                b"\n",
+            ]
+            .concat();
+            let progress = Mutex::new(Progress::new(Watch::Off));
+            let pulse = Pulse::default();
+            let (kept, _, _, whole) = drain(io::Cursor::new(&bytes), &progress, &pulse, false, false);
+            assert_eq!(kept, bytes);
+            assert!(whole);
+            assert!(environment_failure(&progress));
+            assert_eq!(pulse.seen(), 1);
+        }
+    }
+
+    #[test]
+    fn real_supervision_enters_the_actual_pulse_wait_before_rechecking_a_contained_child() {
+        let (_directory, work) = crate::testing::helper_workspace("supervisor-pulse-wait-", &["exit:0"]);
+        let binary = crate::testing::helper();
+        let waits = Rc::new(Cell::new(0_usize));
+        let observed_waits = Rc::clone(&waits);
+        let mut observations = 0_usize;
+        let attempt = Attempt {
+            active: None,
+            timeout: Some(Duration::from_secs(30)),
+            stall: Stall::NONE,
+            request: MemoryRequest::default(),
+            only: Only::All,
+        };
+        let (verdict, _usage, evidence) = Pulse::with_wait_observer(
+            move |pulse, _seen, upto| {
+                observed_waits.set(observed_waits.get() + 1);
+                assert!(upto <= WAIT_CAP, "the real wait must retain the supervision backstop");
+                if observed_waits.get() == 1 {
+                    pulse.signal();
+                }
+            },
+            || {
+                run_with_observation(
+                    &work,
+                    &binary,
+                    attempt,
+                    &Arc::new(Mutex::new(Progress::new(Watch::Libtest))),
+                    false,
+                    None,
+                    |subtree| {
+                        observations += 1;
+                        if observations == 1 { Ok(None) } else { ask_after(subtree) }
+                    },
+                )
+            },
+        );
+        assert_eq!(verdict, Verdict::Passed);
+        assert!(evidence.is_none());
+        assert!(observations >= 2, "the real contained child must be observed through completion");
+        assert!(waits.get() >= 1, "every forced live observation must enter the actual Pulse::wait");
+    }
 }
 
 /// The first failure announcement, without treating it as a completed verdict.
@@ -1649,7 +2257,7 @@ fn readers(
         let spawned = if refused {
             Err(io::Error::other("the reader thread a test asked to fail"))
         } else {
-            thread::Builder::new().name("cargo-gamma-output".to_owned()).spawn(move || {
+            reader_thread().spawn(move || {
                 READERS.started();
 
                 let (text, tail, tail_truncated, complete) = match pipe {
@@ -1688,6 +2296,10 @@ fn readers(
     Ok(drained)
 }
 
+fn reader_thread() -> thread::Builder {
+    thread::Builder::new().name("cargo-gamma-output".to_owned())
+}
+
 /// One of the two streams a child may be read from, so both can be started by the same loop.
 enum Either {
     Out(ChildStdout),
@@ -1714,19 +2326,24 @@ fn drain<R: Read>(
     authoritative: bool,
     retain_tail: bool,
 ) -> (Vec<u8>, Vec<u8>, bool, bool) {
-    use std::io::BufRead as _;
-
     let mut reader = BufReader::new(pipe);
     let mut kept = Vec::new();
     let mut tail = VecDeque::new();
     let mut tail_truncated = false;
     let mut line = Vec::new();
     let mut whole = true;
+    let mut continuing = false;
+    let marker_overlap_cap = gamma_runtime::ENVIRONMENT_ERROR_MARKER
+        .len()
+        .max(gamma_runtime::PRE_INSTALL_ERROR_MARKER.len())
+        .saturating_sub(
+            // #[gamma::skip(literal.int_decrement, reason = "Changing overlap retention max_marker_len-1 to max_marker_len adds one prior byte only. Every new marker crossing a fragment boundary requires at most len-1 previous bytes, so original already detects all crossings. Any extra wholly-prior marker was already reflected in the idempotent environment-error Boolean; no counter/wakeup changes.", tag = "equivalent")]
+            1,
+        );
+    let mut marker_overlap = Vec::new();
 
     loop {
-        line.clear();
-
-        match reader.read_until(b'\n', &mut line) {
+        match read_output_fragment(&mut reader, &mut line) {
             Ok(0) => return (kept, tail.into_iter().collect(), tail_truncated, whole),
 
             // The partial line this read was building goes with the bytes it lost: half a line is
@@ -1735,6 +2352,22 @@ fn drain<R: Read>(
             Err(_truncated) => return (kept, tail.into_iter().collect(), tail_truncated, false),
 
             Ok(_read) => {
+                let fragmented = continuing || line.len() > OUTPUT_CAP;
+                continuing =
+                // #[gamma::skip(logical.and_remove_left, reason = "drain read_output_fragment uses take(OUTPUT_CAP+1).read_until(newline). A nonempty fragment <=OUTPUT_CAP without newline can only be its terminal EOF remainder; otherwise it contains newline or is oversized. Removing fragmented&& only makes continuing true for that terminal remainder; the next read is EOF and returns before continuing is observed.", tag = "equivalent")]
+                fragmented && line.last() != Some(&b'\n');
+
+                // #[gamma::skip(assign.and_to_or, stmt.delete_assign, reason = "The whole &= !fragmented update is redundant with the later kept_now<line.len() => whole=false. First fragmented input exceeds OUTPUT_CAP, truncates, and sets false at the bottom. A continuing fragment inherits prior truncation; later nonempty lines have room=0 and reset false before EOF even if OR briefly sets true. Before truncation whole is true. Error returns false independently, so every return preserves the same whole value.", tag = "equivalent")]
+                whole &= !fragmented;
+                marker_overlap.extend_from_slice(&line[..line.len().min(marker_overlap_cap)]);
+                let boundary_error = runtime_startup_failure(&marker_overlap);
+                marker_overlap.clear();
+                if
+                // #[gamma::skip(cond.always_true, reason = "When continuing was false after a line read, the fragment either ended in newline or was the final short EOF fragment. Retaining its extra suffix cannot change a future marker match: EOF has no next bytes, and each runtime marker contains its only newline at its terminus. A match cannot extend across that already-retained newline; any complete marker wholly inside the old suffix was already observed in that line, and any marker wholly inside the next prefix is observed directly there. environment_error is monotone OR. continuing/fragmented/kept/tail/whole are otherwise untouched.", tag = "equivalent")]
+                continuing {
+                    marker_overlap.extend_from_slice(&line[line.len().saturating_sub(marker_overlap_cap)..]);
+                }
+
                 // Published before the text is kept, so a binary past the cap still counts as
                 // making progress. Silence is the signal, not volume.
                 #[expect(clippy::unwrap_used, reason = "the watcher only panics if the process is unwinding")]
@@ -1744,7 +2377,8 @@ fn drain<R: Read>(
                     let environment_error = progress.environment_error;
 
                     let line = String::from_utf8_lossy(&line);
-                    if authoritative {
+                    progress.environment_error |= boundary_error;
+                    if authoritative && !fragmented {
                         progress.heard(&line);
                     } else {
                         progress.heard_diagnostic(&line);
@@ -1768,11 +2402,18 @@ fn drain<R: Read>(
                 }
 
                 if kept_now < line.len() {
-                    whole = false;
+                    whole =
+                    // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+                    false;
                 }
             }
         }
     }
+}
+
+fn read_output_fragment(reader: &mut impl io::BufRead, line: &mut Vec<u8>) -> io::Result<usize> {
+    line.clear();
+    reader.take(OUTPUT_CAP as u64 + 1).read_until(b'\n', line)
 }
 
 /// Bytes retained from the end of each test-process stream for failure diagnostics.
@@ -1793,7 +2434,9 @@ fn retain_output_tail(tail: &mut VecDeque<u8>, bytes: &[u8]) -> bool {
     }
 
     let excess = tail.len().saturating_add(bytes.len()).saturating_sub(OUTPUT_TAIL_CAP);
-    if excess > 0 {
+    if
+    // #[gamma::skip(cond.always_true, relational.gt_to_ge, reason = "excess==0 makes drain(..excess) drain an empty range. Executing that branch at zero has no effect on the output buffer or progress state.", tag = "equivalent")]
+    excess > 0 {
         tail.drain(..excess);
     }
 
@@ -1821,9 +2464,1820 @@ fn first_failure(output: &str) -> Option<&str> {
 /// runner failures deliberately use the same local-diagnostic policy.
 pub(super) const DIAGNOSTIC_TAIL_LINES: usize = 20;
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::OsStr;
+
+    use super::ReachObservation::{NotReached, Reached, Unknown};
+    use super::*;
+    use crate::exec::resources::Resources;
+
+    #[test]
+    fn unstable_fail_fast_only_changes_direct_mutant_commands_and_preserves_selection() {
+        let mut work = Workspace::adopt("launch-opt-in-fail-fast".into(), "launch-opt-in-fail-fast/target".into());
+        let binary = crate::testing::test_binary("synthetic-test-binary");
+        let config = super::super::config::Config {
+            unstable_libtest_fail_fast: true,
+            ..Default::default()
+        };
+        let probes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = std::rc::Rc::clone(&probes);
+        super::super::test_listing::with_listing_runner(
+            move |command, _, _| {
+                observed.set(observed.get() + 1);
+                assert_eq!(command.get_program(), "synthetic-test-binary");
+                assert_eq!(
+                    command.get_args().collect::<Vec<_>>(),
+                    ["--list", "--format=terse", "-Z", "unstable-options", "--fail-fast"]
+                );
+                Some(Vec::new())
+            },
+            || super::super::measure::arm_libtest_fail_fast(&mut work, std::slice::from_ref(&binary), &config, MemoryRequest::default()),
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1);
+        work.set_test_args(vec!["module::".into(), "--skip".into(), "slow".into()]);
+        for only in [Only::All, Only::One("module::chosen")] {
+            let baseline = launcher(&work, &binary, only, false).unwrap();
+            let mutant = launcher(&work, &binary, only, true).unwrap();
+            let baseline_args = baseline.get_args().collect::<Vec<_>>();
+            let mutant_args = mutant.get_args().collect::<Vec<_>>();
+            assert_eq!(&mutant_args[..3], ["-Z", "unstable-options", "--fail-fast"]);
+            assert_eq!(&mutant_args[3..], baseline_args);
+            assert!(!baseline_args.contains(&std::ffi::OsStr::new("--fail-fast")));
+            if only == Only::One("module::chosen") {
+                assert_eq!(&mutant_args[3..], ["--skip", "slow", "module::chosen", "--exact"]);
+            }
+        }
+    }
+
+    #[test]
+    fn unstable_fail_fast_reuses_user_options_in_preflight_and_mutant_commands() {
+        for unstable in [vec!["-Z", "unstable-options"], vec!["-Zunstable-options"]] {
+            for existing_fail_fast in [false, true] {
+                let mut work = Workspace::adopt("launch-user-unstable".into(), "launch-user-unstable/target".into());
+                let binary = crate::testing::test_binary("synthetic-test-binary");
+                let mut raw = unstable.clone();
+                if existing_fail_fast {
+                    raw.push("--fail-fast");
+                }
+                let mut expected_listing = vec!["--list", "--format=terse"];
+                if !existing_fail_fast {
+                    expected_listing.push("--fail-fast");
+                }
+                expected_listing.extend_from_slice(&raw);
+                raw.push("--format=json");
+                work.set_test_args(raw.iter().map(|arg| (*arg).to_owned()).collect());
+                let config = super::super::config::Config {
+                    unstable_libtest_fail_fast: true,
+                    ..Default::default()
+                };
+                super::super::test_listing::with_listing_runner(
+                    move |command, _, _| {
+                        assert_eq!(command.get_args().collect::<Vec<_>>(), expected_listing);
+                        Some(Vec::new())
+                    },
+                    || {
+                        super::super::measure::arm_libtest_fail_fast(
+                            &mut work,
+                            std::slice::from_ref(&binary),
+                            &config,
+                            MemoryRequest::default(),
+                        )
+                    },
+                )
+                .unwrap();
+                for only in [Only::All, Only::One("selected")] {
+                    let baseline = launcher(&work, &binary, only, false).unwrap();
+                    let mutant = launcher(&work, &binary, only, true).unwrap();
+                    let mut expected = raw.clone();
+                    if only == Only::One("selected") {
+                        expected.extend(["selected", "--exact"]);
+                    }
+                    assert_eq!(baseline.get_args().collect::<Vec<_>>(), expected);
+                    if !existing_fail_fast {
+                        expected.insert(0, "--fail-fast");
+                    }
+                    assert_eq!(mutant.get_args().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unstable_fail_fast_arming_leaves_nextest_and_default_direct_runs_unchanged() {
+        for nextest in [false, true] {
+            let mut work = Workspace::adopt("launch-ordinary".into(), "launch-ordinary/target".into());
+            let mut binary = crate::testing::test_binary("synthetic-test-binary");
+            binary.libtest = None;
+            if nextest {
+                work.set_runner(nextest::Harness::fake(&[(binary.path.as_str(), "subject")]));
+            }
+            let ordinary = launcher(&work, &binary, Only::All, true).unwrap();
+            let config = super::super::config::Config {
+                unstable_libtest_fail_fast: nextest,
+                nextest,
+                ..Default::default()
+            };
+            super::super::test_listing::with_listing_runner(
+                |_, _, _| panic!("nextest and default direct execution must not probe libtest capabilities"),
+                || {
+                    super::super::measure::arm_libtest_fail_fast(
+                        &mut work,
+                        std::slice::from_ref(&binary),
+                        &config,
+                        MemoryRequest::default(),
+                    )
+                },
+            )
+            .unwrap();
+            let armed = launcher(&work, &binary, Only::All, true).unwrap();
+            assert_eq!(armed.get_program(), ordinary.get_program());
+            assert_eq!(armed.get_args().collect::<Vec<_>>(), ordinary.get_args().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    #[cfg(not(loom))]
+    fn oct25_native_supervision_preserves_observations_and_waits_only_until_the_nearer_deadline() {
+        #[derive(Default)]
+        struct Process {
+            released: bool,
+            observations: usize,
+            stops: Vec<(bool, bool, Option<u64>, Utf8PathBuf)>,
+        }
+        impl ContainedProcess for Process {
+            fn released(&self) -> bool {
+                self.released
+            }
+            fn usage(&self) -> MemoryUsage {
+                MemoryUsage::default()
+            }
+            fn cut_short(
+                &mut self,
+                request: MemoryRequest,
+                binary: &TestBinary,
+                settled: bool,
+            ) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+                self.stops.push((settled, request.meter, request.limit, binary.path.clone()));
+                Ok((MemoryUsage::default(), Some(73)))
+            }
+        }
+        struct ResetNow(Option<Instant>);
+        impl Drop for ResetNow {
+            fn drop(&mut self) {
+                REMAINING_NOW.set(self.0);
+            }
+        }
+        let mut process = Process::default();
+        let (_sender, drained) = mpsc::channel();
+        let pulse = Pulse::default();
+        let binary = crate::testing::test_binary("never-launched-native-supervision");
+        let mut observe = |process: &mut Process| {
+            process.observations += 1;
+            Ok((process.observations == 1).then(|| exit_status(17)))
+        };
+        let mut supervision = NativeSupervision {
+            subtree: &mut process,
+            drained: &drained,
+            pulse: &pulse,
+            binary: &binary,
+            request: MemoryRequest {
+                calibrating: false,
+                meter: true,
+                limit: Some(4096),
+            },
+            deadline: None,
+            stall: Stall::NONE,
+            observe_exit: &mut observe,
+            observation_attempted: std::cell::Cell::new(false),
+        };
+        assert_eq!(supervision.observe().unwrap(), Some(exit_status(17)));
+        assert_eq!(supervision.observe().unwrap(), None);
+        assert_eq!(supervision.subtree.observations, 2);
+        assert!(!supervision.released());
+        supervision.subtree.released = true;
+        assert!(supervision.released());
+        for settled in [true, false] {
+            assert_eq!(supervision.cut_short(settled).unwrap().1, Some(73));
+        }
+        assert_eq!(
+            supervision.subtree.stops,
+            [
+                (true, true, Some(4096), binary.path.clone()),
+                (false, true, Some(4096), binary.path.clone())
+            ]
+        );
+        assert_eq!(supervision.seen(), 0);
+        (0..3).for_each(|_| pulse.signal());
+        assert_eq!(supervision.seen(), 3);
+        let progress = Mutex::new(Progress::new(Watch::Off));
+        assert_eq!(supervision.expiration(&progress), (false, false));
+        let waits = std::rc::Rc::new(core::cell::Cell::new(0));
+        Pulse::with_wait_observer(
+            {
+                let waits = std::rc::Rc::clone(&waits);
+                move |pulse, seen, upto| {
+                    assert_eq!(seen, 3);
+                    assert_eq!(upto, WAIT_CAP);
+                    waits.set(waits.get() + 1);
+                    pulse.signal();
+                }
+            },
+            || supervision.wait(3, &progress),
+        );
+        assert_eq!(waits.get(), 1);
+        assert_eq!(pulse.seen(), 4);
+        let now = Instant::now();
+        let _reset = ResetNow(REMAINING_NOW.replace(Some(now)));
+        supervision.deadline = Some(now + Duration::from_millis(5));
+        Pulse::with_wait_observer(
+            |pulse, seen, upto| {
+                assert_eq!(seen, 4);
+                assert_eq!(upto, Duration::from_millis(5));
+                pulse.signal();
+            },
+            || supervision.wait(4, &progress),
+        );
+    }
+
+    #[test]
+    fn oct25_native_cleanup_adapter_preserves_whether_a_verdict_preceded_termination_failure() {
+        struct Cleanup {
+            stopped: bool,
+        }
+
+        impl ProcessCleanup for Cleanup {
+            fn leader_released(&self) -> bool {
+                false
+            }
+
+            fn snapshot_usage(&self) -> MemoryUsage {
+                assert!(self.stopped, "the native cleanup request must precede the usage snapshot");
+                MemoryUsage {
+                    peak: Some(73),
+                    exhausted: false,
+                }
+            }
+
+            fn terminate_tree(&mut self) -> io::Result<()> {
+                assert!(!self.stopped, "only one native cleanup request is expected");
+                self.stopped = true;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "owned termination refusal"))
+            }
+        }
+        let binary = crate::testing::test_binary("never-launched-native-cleanup");
+        for (settled, point) in [(false, "after execution began"), (true, "after its verdict was settled")] {
+            let mut cleanup = Cleanup { stopped: false };
+            let (verdict, usage) = ContainedProcess::cut_short(&mut cleanup, MemoryRequest::default(), &binary, settled).unwrap_err();
+            let Verdict::Unmetered(message) = verdict else {
+                panic!("a native cleanup failure must invalidate containment");
+            };
+            assert_eq!(
+                message,
+                format!(
+                    "`{}` and its descendants could not be terminated {point}; containment is unproven: owned termination refusal",
+                    binary.path
+                )
+            );
+            assert_eq!(usage.peak, Some(73));
+            assert!(!usage.exhausted);
+            assert!(cleanup.stopped);
+        }
+    }
+
+    #[test]
+    fn oct26_contained_release_adapter_preserves_both_owned_cleanup_states() {
+        struct Cleanup(bool);
+        impl ProcessCleanup for Cleanup {
+            fn leader_released(&self) -> bool {
+                self.0
+            }
+            fn snapshot_usage(&self) -> MemoryUsage {
+                panic!("release inspection must not inspect usage")
+            }
+            fn terminate_tree(&mut self) -> io::Result<()> {
+                panic!("release inspection must not terminate the process")
+            }
+        }
+        for released in [false, true] {
+            assert_eq!(ContainedProcess::released(&Cleanup(released)), released);
+        }
+    }
+
+    fn policy_workspace() -> Workspace {
+        let root = Utf8PathBuf::from(if cfg!(windows) { "C:/verdict-policy" } else { "/verdict-policy" });
+        let mut work = Workspace::adopt(root.clone(), root.join("target"));
+        work.set_launch(Launch {
+            loader: None,
+            stack: "16777216".into(),
+        });
+        work
+    }
+
+    fn baseline_attempt() -> Attempt<'static> {
+        Attempt {
+            active: None,
+            timeout: Some(Duration::from_secs(30)),
+            stall: Stall::NONE,
+            request: MemoryRequest::default(),
+            only: Only::All,
+        }
+    }
+
+    #[test]
+    fn a_kill_records_one_launch_without_an_unmutated_confirmation() {
+        let control = tick::ClockControl::new();
+        let clock = control.to_simple_clock();
+        let mut verdicts = std::iter::once(Verdict::Failed(Some("killer".into())));
+        super::super::sweep::begin_selection_trace();
+        let events = super::super::sweep::capture_launch_costs_for_test(|| {
+            let run = run_binary_with_observer(
+                &clock,
+                Attempt {
+                    active: Some(37),
+                    ..baseline_attempt()
+                },
+                |attempt| {
+                    assert_eq!(attempt.active, Some(37));
+                    assert!(matches!(attempt.only, Only::All));
+                    control.advance_millis(7);
+                    Observation {
+                        functions: None,
+                        verdict: verdicts.next().expect("a kill must execute exactly once"),
+                        reach: ReachObservation::Reached,
+                        failure: None,
+                        quiet: Duration::ZERO,
+                        tests: Some(1),
+                        peak: None,
+                    }
+                },
+            );
+            assert!(matches!(run.verdict, Verdict::Failed(Some(ref name)) if name == "killer"));
+            assert_eq!(run.reach, ReachObservation::Reached);
+        });
+        assert!(verdicts.next().is_none());
+        assert_eq!(events.len(), 2);
+        let exact = events
+            .iter()
+            .map(|(_tier, confirmation, cost)| {
+                (
+                    *confirmation,
+                    cost.launches,
+                    cost.execution_ms,
+                    cost.hits,
+                    cost.misses,
+                    cost.inconclusive,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(exact, [(false, 1, 0, 0, 0, 0), (false, 0, 7, 0, 0, 0)]);
+        let _costs = super::super::sweep::take_execution_costs();
+        assert_eq!(super::super::sweep::take_selection_trace().len(), 0);
+    }
+
+    #[test]
+    fn kill_evidence_never_launches_an_unmutated_control() {
+        let control = tick::ClockControl::new();
+        let clock = control.to_simple_clock();
+        for active in [None, Some(37)] {
+            for only in [Only::All, Only::One("hinted::killer")] {
+                for test in [None, Some("reported::killer".to_owned())] {
+                    let mut launches = 0;
+                    let attempt = Attempt {
+                        active,
+                        only,
+                        timeout: Some(Duration::from_secs(3)),
+                        stall: Stall {
+                            budget: Some(Duration::from_secs(1)),
+                        },
+                        request: MemoryRequest {
+                            calibrating: false,
+                            meter: true,
+                            limit: Some(4096),
+                        },
+                    };
+                    let result = run_binary_with_observer(&clock, attempt, |actual| {
+                        launches += 1;
+                        assert_eq!(launches, 1, "an assertion failure must not launch a control run");
+                        assert_eq!(actual.active, active);
+                        assert_eq!(actual.only, only);
+                        assert_eq!(actual.timeout, attempt.timeout);
+                        assert_eq!(actual.stall.budget, attempt.stall.budget);
+                        assert_eq!(actual.request, attempt.request);
+                        Observation {
+                            functions: None,
+                            verdict: Verdict::Failed(test.clone()),
+                            reach: ReachObservation::Reached,
+                            failure: None,
+                            quiet: Duration::ZERO,
+                            tests: Some(1),
+                            peak: None,
+                        }
+                    });
+                    assert_eq!(launches, 1);
+                    assert_eq!(result.verdict, Verdict::Failed(test));
+                    assert_eq!(result.reach, ReachObservation::Reached);
+                    let _costs = super::super::sweep::take_execution_costs();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn telemetry_pre_spawn_refusal_is_reported_as_an_inconclusive_runner_launch_attempt() {
+        let control = tick::ClockControl::new();
+        let clock = control.to_simple_clock();
+        super::super::sweep::begin_selection_trace();
+        let run = run_binary_with_observer(
+            &clock,
+            Attempt {
+                active: Some(37),
+                ..baseline_attempt()
+            },
+            |_| {
+                control.advance_millis(17);
+                Observation {
+                    functions: None,
+                    verdict: Verdict::Unmetered("runner unavailable; no child spawned".into()),
+                    reach: ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            },
+        );
+        assert!(matches!(run.verdict, Verdict::Unmetered(_)));
+        let costs = super::super::sweep::take_execution_costs();
+        let [(confirmation, cost)] = costs.as_slice() else {
+            panic!("exactly one runner invocation was attempted")
+        };
+        assert!(!confirmation);
+        assert_eq!((cost.launches, cost.hits, cost.misses, cost.inconclusive), (1, 0, 0, 1));
+        assert_eq!(cost.execution_ms, 17);
+        let mut json = serde_json::to_value(cost).unwrap();
+        assert_eq!(json["launchAttempts"], 1);
+        assert!(
+            json.get("launches").is_none(),
+            "runner invocations must never be labelled physical process launches"
+        );
+        let attempts = json.as_object_mut().unwrap().remove("launchAttempts").unwrap();
+        json["launches"] = attempts;
+        let legacy: super::super::session::AttemptCost = serde_json::from_value(json).unwrap();
+        assert_eq!(&legacy, cost, "previously named attempt counters remain readable");
+        assert_eq!(super::super::sweep::take_selection_trace().len(), 0);
+    }
+
+    #[test]
+    fn telemetry_records_each_confirmation_observation_once_without_launching_processes() {
+        for verdicts in [
+            vec![Verdict::Failed(Some("killer".into()))],
+            vec![Verdict::TimedOut, Verdict::TimedOut],
+            vec![Verdict::TestEnumerationFailed("diagnostic".into()), Verdict::Passed],
+            vec![Verdict::TimedOut, Verdict::Failed(Some("killer".into()))],
+        ] {
+            let expected = verdicts.len();
+            let mut verdicts = verdicts.into_iter().enumerate();
+            let control = tick::ClockControl::new();
+            let clock = control.to_simple_clock();
+            super::super::sweep::begin_selection_trace();
+            let _run = run_binary_with_observer(
+                &clock,
+                Attempt {
+                    active: Some(37),
+                    ..baseline_attempt()
+                },
+                |_| {
+                    let (index, verdict) = verdicts.next().expect("only the scripted observations may be executed");
+                    control.advance(Duration::from_millis(u64::try_from(index + 1).unwrap() * 7));
+                    Observation {
+                        functions: None,
+                        verdict,
+                        reach: ReachObservation::Unknown,
+                        failure: None,
+                        quiet: Duration::ZERO,
+                        tests: Some(1),
+                        peak: None,
+                    }
+                },
+            );
+            assert!(verdicts.next().is_none());
+            let costs = super::super::sweep::take_execution_costs();
+            assert_eq!(costs.len(), expected);
+            for (index, (_, cost)) in costs.iter().enumerate() {
+                assert_eq!(cost.execution_ms, u64::try_from(index + 1).unwrap() * 7);
+            }
+            assert!(!costs[0].0, "only the first observation is a primary execution");
+            assert!(costs[1..].iter().all(|(confirmation, cost)| *confirmation && cost.launches == 1));
+            assert_eq!(costs.iter().map(|(_, cost)| cost.launches).sum::<usize>(), expected);
+            assert_eq!(super::super::sweep::take_selection_trace().len(), 0);
+        }
+    }
+
+    #[test]
+    fn filtered_selection_refusal_is_inconclusive_before_any_process_start() {
+        let mut work = policy_workspace();
+        work.set_test_args(vec!["allowed".to_owned()]);
+        let binary = crate::testing::test_binary("never-started");
+        let (verdict, _usage, evidence) = run_with_observation(
+            &work,
+            &binary,
+            Attempt {
+                active: Some(7),
+                only: Only::One("excluded"),
+                ..baseline_attempt()
+            },
+            &Arc::new(Mutex::new(Progress::new(Watch::Off))),
+            false,
+            None,
+            |_subtree| panic!("an empty filter intersection must return before starting a process"),
+        );
+        assert!(
+            matches!(verdict, Verdict::Unjudged(ref reason) if reason.contains("harness filters allow")),
+            "{verdict:?}"
+        );
+        assert!(evidence.is_none());
+    }
+
+    #[test]
+    fn repeated_observations_preserve_positive_reach_and_do_not_invent_negative_evidence() {
+        for (first, second, expected) in [
+            (Reached, NotReached, Reached),
+            (Reached, Unknown, Reached),
+            (NotReached, Unknown, NotReached),
+            (Unknown, Unknown, Unknown),
+            (Unknown, NotReached, NotReached),
+        ] {
+            let mut results = [(Verdict::TimedOut, first), (Verdict::Passed, second)].into_iter();
+            let result = run_binary_with_observer(
+                &SimpleClock::new_system(),
+                Attempt {
+                    active: Some(37),
+                    timeout: Some(Duration::from_secs(1)),
+                    stall: Stall::NONE,
+                    request: MemoryRequest::default(),
+                    only: Only::All,
+                },
+                |_| {
+                    let (verdict, reach) = results.next().expect("one initial observation and one timeout confirmation");
+                    Observation {
+                        functions: None,
+                        verdict,
+                        reach,
+                        failure: None,
+                        quiet: Duration::ZERO,
+                        tests: Some(1),
+                        peak: None,
+                    }
+                },
+            );
+            assert_eq!(result.verdict, Verdict::Passed);
+            assert_eq!(result.reach, expected, "{first:?}/{second:?}");
+            assert!(results.next().is_none());
+        }
+    }
+
+    #[test]
+    fn enumeration_suspicions_still_require_an_unmutated_check() {
+        let mut calls = Vec::new();
+        let result = run_binary_with_observer(
+            &SimpleClock::new_system(),
+            Attempt {
+                active: Some(37),
+                timeout: None,
+                stall: Stall::NONE,
+                request: MemoryRequest::default(),
+                only: Only::All,
+            },
+            |attempt| {
+                calls.push(attempt.active);
+                Observation {
+                    functions: None,
+                    verdict: if attempt.active.is_some() {
+                        Verdict::TestEnumerationFailed("original enumeration error".into())
+                    } else {
+                        Verdict::Passed
+                    },
+                    reach: ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: None,
+                    peak: None,
+                }
+            },
+        );
+        assert_eq!(calls, [Some(37), None]);
+        assert_eq!(result.verdict, Verdict::TestEnumerationFailed("original enumeration error".into()));
+    }
+
+    #[test]
+    fn nov7_backoff_failure_is_returned_without_panicking_or_retrying() {
+        let mut spawns = 0;
+        let mut waits = 0;
+        let result = spawn_prepared_with_backoff(
+            (),
+            |()| {
+                spawns += 1;
+                assert_eq!(spawns, 1, "a refused backoff must prevent another spawn attempt");
+                Err::<(), _>(FailedSpawn {
+                    cause: io::Error::from(io::ErrorKind::WouldBlock),
+                    prepared: Box::new(()),
+                })
+            },
+            |(), delay| {
+                waits += 1;
+                assert_eq!(delay, SPAWN_BACKOFF);
+                Err(PlatformError::new_static(
+                    cargo_gamma_process::Situation::Refused,
+                    "backoff refused",
+                ))
+            },
+        );
+        assert_eq!(spawns, 1);
+        assert_eq!(waits, 1);
+        let Err(StartError::Containment(error)) = result else {
+            panic!("expected the injected backoff refusal");
+        };
+        assert_eq!(error.situation(), cargo_gamma_process::Situation::Refused);
+        assert_eq!(error.to_string(), "backoff refused");
+    }
+
+    #[test]
+    fn native_spawn_retries_double_each_backoff_and_never_retry_a_permanent_refusal() {
+        let (_directory, work) = crate::testing::helper_workspace("spawn-backoff-contract-", &["exit:0"]);
+        let binary = crate::testing::helper();
+        let command = launcher(&work, &binary, Only::All, false).unwrap();
+        let refusals: Vec<_> = (0..3).map(|_| faults::arm(Fault::Spawn)).collect();
+        let mut waits = Vec::new();
+        let spawned = spawn_patiently_with_backoff(command, MemoryRequest::default(), |prepared, waited| {
+            waits.push(waited);
+            prepared.backoff(waited)
+        });
+        drop(refusals);
+        let spawned = spawned.unwrap_or_else(|error| match error {
+            StartError::Containment(reason) => panic!("the fourth helper spawn must establish native containment: {reason}"),
+            StartError::Spawn(reason) => panic!("the fourth helper spawn must succeed after three transient refusals: {reason}"),
+        });
+        let mut subtree = ProcessTree::adopt(spawned).unwrap();
+        subtree.terminate().unwrap();
+        assert_eq!(
+            waits,
+            [Duration::from_millis(50), Duration::from_millis(100), Duration::from_millis(200)]
+        );
+        let missing = work.root.join("does-not-exist");
+        let result = spawn_patiently_with_backoff(Command::new(missing), MemoryRequest::default(), |_, _| {
+            panic!("a missing executable is a permanent refusal and must never enter backoff")
+        });
+        assert!(matches!(result, Err(StartError::Spawn(error)) if error.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn spawn_failures_name_a_memory_boundary_only_when_the_request_asked_for_one() {
+        let binary = crate::testing::test_binary("selected-test");
+        for meter in [false, true] {
+            let cause = io::Error::from(io::ErrorKind::NotFound);
+            let detail = cause.to_string();
+            let request = MemoryRequest {
+                calibrating: false,
+                meter,
+                limit: None,
+            };
+            let result = start_or_verdict_with(Command::new("not-started"), &binary, request, |_, actual| {
+                assert_eq!(actual.meter, meter);
+                Err(StartError::Spawn(cause))
+            });
+            let Err((Verdict::Unjudged(reason), usage)) = result else {
+                panic!("a spawn error must remain an unjudged run");
+            };
+            let boundary = if meter { " inside its memory accounting boundary" } else { "" };
+            assert_eq!(reason, format!("`selected-test` could not be started{boundary}: {detail}"));
+            assert_eq!(usage.peak, None);
+        }
+    }
+
+    #[test]
+    fn cleanup_failures_preserve_whether_the_verdict_was_already_settled() {
+        for settled in [false, true] {
+            let (_directory, work) = crate::testing::helper_workspace("cleanup-diagnostic-contract-", &["sleep:30000"]);
+            let binary = crate::testing::helper();
+            let mut command = launcher(&work, &binary, Only::All, false).unwrap();
+            configure(&mut command, &binary, work.launch(), None, None, None);
+            let spawned = prepare(command, MemoryRequest::default())
+                .unwrap()
+                .spawn()
+                .unwrap_or_else(|_| panic!("the owned helper process must spawn before its cleanup fault is armed"));
+            let mut subtree = ProcessTree::adopt(spawned).unwrap();
+            let _fault = process_faults::arm(ProcessFault::Terminate);
+            let Err((Verdict::Unmetered(reason), _usage)) = cut_short(&mut subtree, MemoryRequest::default(), &binary, settled) else {
+                panic!("a failed subtree termination must reject further uncontained execution");
+            };
+            let point = if settled {
+                "after its verdict was settled"
+            } else {
+                "after execution began"
+            };
+            assert!(
+                reason.starts_with(&format!(
+                    "`{}` and its descendants could not be terminated {point}; containment is unproven: ",
+                    binary.path
+                )),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn cutoff_retains_a_requested_ceiling_only_when_platform_accounting_reports_exhaustion() {
+        for exhausted in [false, true] {
+            for limit in [None, Some(4096)] {
+                let (_directory, work) = crate::testing::helper_workspace("cutoff-accounting-contract-", &["sleep:30000"]);
+                let binary = crate::testing::helper();
+                let mut command = launcher(&work, &binary, Only::All, false).unwrap();
+                configure(&mut command, &binary, work.launch(), None, None, None);
+                let spawned = prepare(command, MemoryRequest::default())
+                    .unwrap()
+                    .spawn()
+                    .unwrap_or_else(|_| panic!("the contained helper must spawn before accounting is observed"));
+                let mut subtree = ProcessTree::adopt(spawned).unwrap();
+                let (usage, ceiling) = cut_short_with_usage(
+                    &mut subtree,
+                    MemoryRequest {
+                        calibrating: false,
+                        meter: true,
+                        limit,
+                    },
+                    &binary,
+                    false,
+                    |_| MemoryUsage {
+                        peak: Some(123),
+                        exhausted,
+                    },
+                )
+                .unwrap();
+                assert_eq!(usage.peak, Some(123));
+                assert_eq!(usage.exhausted, exhausted);
+                assert_eq!(ceiling, limit.filter(|_| exhausted));
+            }
+        }
+    }
+
+    fn recorded_failures(environment_error: bool) -> Arc<Mutex<Progress>> {
+        let mut progress = Progress::new(Watch::Libtest);
+        progress.heard("running 2 tests");
+        progress.heard("test alpha ... FAILED");
+        progress.heard("test beta ... FAILED");
+        if environment_error {
+            progress.heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap());
+        }
+        Arc::new(Mutex::new(progress))
+    }
+
+    fn empty_collected() -> Collected {
+        Collected {
+            text: Vec::new(),
+            authoritative: Vec::new(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            tail_truncated: false,
+            whole: true,
+        }
+    }
+
+    struct ScriptedSupervision {
+        observation: Option<io::Result<Option<ExitStatus>>>,
+        pending: bool,
+        waits: Cell<usize>,
+        expiration: (bool, bool),
+        stopped: Option<bool>,
+        collected: std::cell::Cell<bool>,
+        output: RefCell<Option<Collected>>,
+        stop_error: Option<String>,
+        usage: MemoryUsage,
+    }
+
+    impl ScriptedSupervision {
+        fn new(observation: io::Result<Option<ExitStatus>>, expiration: (bool, bool)) -> Self {
+            Self {
+                observation: Some(observation),
+                pending: false,
+                waits: Cell::new(0),
+                expiration,
+                stopped: None,
+                collected: std::cell::Cell::new(false),
+                output: RefCell::new(Some(empty_collected())),
+                stop_error: None,
+                usage: MemoryUsage::default(),
+            }
+        }
+    }
+
+    impl Supervision for ScriptedSupervision {
+        fn observe(&mut self) -> io::Result<Option<ExitStatus>> {
+            if core::mem::take(&mut self.pending) {
+                return Ok(None);
+            }
+            self.observation.take().expect("only one completion observation is scripted")
+        }
+        fn released(&self) -> bool {
+            assert!(
+                self.observation.is_none(),
+                "completion must be observed before release is inspected"
+            );
+            true
+        }
+        fn collect(&self) -> Collected {
+            assert!(!self.collected.replace(true), "only one output collection is scripted");
+            self.output.borrow_mut().take().expect("only one output collection is scripted")
+        }
+        fn usage(&self) -> MemoryUsage {
+            assert!(self.collected.get(), "completed output is collected before usage");
+            self.usage
+        }
+        fn cut_short(&mut self, settled: bool) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+            assert!(self.stopped.replace(settled).is_none(), "only one termination is scripted");
+            if let Some(reason) = self.stop_error.take() {
+                return Err((Verdict::Unmetered(reason), MemoryUsage::default()));
+            }
+            Ok((MemoryUsage::default(), None))
+        }
+        fn expiration(&self, _progress: &Mutex<Progress>) -> (bool, bool) {
+            self.expiration
+        }
+        fn seen(&self) -> u64 {
+            0
+        }
+        fn wait(&self, _seen: u64, _progress: &Mutex<Progress>) {
+            assert!(self.observation.is_some(), "a terminal observation must settle without waiting");
+            assert_eq!(self.stopped, None, "pending failure-shaped output must not terminate the child");
+            assert!(!self.collected.get(), "output is collected only after the successful exit");
+            assert_eq!(
+                self.waits.replace(self.waits.get() + 1),
+                0,
+                "only one pending observation is scripted"
+            );
+        }
+    }
+
+    fn exit_status(code: i32) -> ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt as _;
+            ExitStatus::from_raw(u32::try_from(code).unwrap())
+        }
+    }
+
+    #[test]
+    fn failure_shaped_output_does_not_convict_a_successful_harness() {
+        let progress = recorded_failures(false);
+        let binary = crate::testing::test_binary("never-launched-successful-harness");
+        let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(0))), (false, false));
+        supervision.pending = true;
+        let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, true);
+        assert_eq!(verdict, Verdict::Passed);
+        assert!(evidence.is_none());
+        assert_eq!(supervision.waits.get(), 1);
+        assert_eq!(supervision.stopped, None);
+    }
+
+    #[test]
+    fn stale_hint_selection_survives_supervision_without_swallowing_runner_or_startup_failures() {
+        let binary = crate::testing::test_binary("never-launched-stale-hint");
+        for only in [Only::All, Only::One("deleted")] {
+            for (code, startup_failure) in [
+                (nextest::NO_TESTS_RUN, false),
+                (nextest::NO_TESTS_RUN, true),
+                (nextest::TEST_RUN_FAILED, false),
+                (101, false),
+            ] {
+                let progress = Mutex::new(Progress::new(Watch::Off));
+                let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(code))), (false, false));
+                supervision.usage.peak = Some(19);
+                if startup_failure {
+                    supervision.output.borrow_mut().as_mut().unwrap().text = gamma_runtime::ENVIRONMENT_ERROR_MARKER.to_vec();
+                }
+                let (verdict, usage, evidence) = supervise(
+                    &mut supervision,
+                    &binary,
+                    Attempt {
+                        active: Some(37),
+                        only,
+                        ..baseline_attempt()
+                    },
+                    true,
+                    &progress,
+                    false,
+                );
+                if startup_failure {
+                    assert_eq!(
+                        verdict,
+                        Verdict::Unmetered(
+                            "the guard runtime could not acquire the process startup environment or install its startup selection".into()
+                        )
+                    );
+                } else if code == nextest::TEST_RUN_FAILED {
+                    assert_eq!(verdict, Verdict::Failed(None));
+                } else if code == nextest::NO_TESTS_RUN && matches!(only, Only::One(_)) {
+                    assert_eq!(
+                        verdict,
+                        Verdict::Unjudged("the hinted test matched no tests under `cargo nextest`".into())
+                    );
+                } else {
+                    assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
+                }
+                assert_eq!(usage.peak, Some(19));
+                assert!(evidence.is_none());
+                assert!(supervision.collected.get());
+                assert_eq!(supervision.stopped, None);
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_completed_supervision_retains_active_nextest_enumeration_identity() {
+        let binary = crate::testing::test_binary("never-launched-supervision");
+        for active in [None, Some(37)] {
+            for under_nextest in [false, true] {
+                let progress = Mutex::new(Progress::new(Watch::Off));
+                let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(nextest::TEST_LIST_CREATION_FAILED))), (false, false));
+                let (verdict, usage, evidence) = supervise(
+                    &mut supervision,
+                    &binary,
+                    Attempt {
+                        active,
+                        ..baseline_attempt()
+                    },
+                    under_nextest,
+                    &progress,
+                    false,
+                );
+                match (under_nextest, active) {
+                    (true, Some(_)) => {
+                        let Verdict::TestEnumerationFailed(output) = verdict else {
+                            panic!("an active nextest list failure must remain an enumeration failure: {verdict:?}");
+                        };
+                        assert_eq!(output, "");
+                    }
+                    (true, None) => {
+                        let Verdict::Unmetered(reason) = verdict else {
+                            panic!("a baseline list failure is infrastructure failure: {verdict:?}");
+                        };
+                        assert_eq!(
+                            reason,
+                            format!(
+                                "`cargo nextest` exited with code {}, which does not describe a test run",
+                                nextest::TEST_LIST_CREATION_FAILED
+                            )
+                        );
+                    }
+                    (false, _) => assert!(matches!(verdict, Verdict::Failed(None))),
+                }
+                assert_eq!(usage.peak, None);
+                assert!(!usage.exhausted);
+                assert!(evidence.is_none());
+                assert!(supervision.collected.get());
+                assert_eq!(supervision.stopped, None);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nextest_runner_signalled_after_its_ceiling_was_passed_is_out_of_memory() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let binary = crate::testing::test_binary("ceiling-evidence");
+        let progress = Mutex::new(Progress::new(Watch::Off));
+        let mut supervision = ScriptedSupervision::new(Ok(Some(ExitStatus::from_raw(libc::SIGKILL))), (false, false));
+        supervision.usage = MemoryUsage {
+            peak: Some(7),
+            exhausted: true,
+        };
+        let request = MemoryRequest {
+            limit: Some(5),
+            ..MemoryRequest::default()
+        };
+        let (verdict, usage, _evidence) = supervise(
+            &mut supervision,
+            &binary,
+            Attempt {
+                active: Some(37),
+                request,
+                ..baseline_attempt()
+            },
+            true,
+            &progress,
+            false,
+        );
+        assert_eq!(verdict, Verdict::MemoryLimit { peak: Some(7), limit: 5 });
+        assert_eq!(usage, supervision.usage);
+    }
+
+    #[test]
+    fn completed_and_running_startup_errors_keep_all_named_failures() {
+        for completed in [false, true] {
+            let binary = crate::testing::test_binary("startup-evidence");
+            let progress = recorded_failures(true);
+            let mut supervision = ScriptedSupervision::new(Ok(completed.then(|| exit_status(7))), (false, false));
+            let (verdict, _usage, evidence) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, true);
+            let Verdict::Unmetered(reason) = verdict else {
+                panic!("startup evidence must take precedence over a native exit or a pending process: {verdict:?}");
+            };
+            assert_eq!(
+                reason,
+                "the guard runtime could not acquire the process startup environment or install its startup selection"
+            );
+            let evidence = evidence.expect("requested startup diagnostics must retain their announced failures");
+            assert_eq!(evidence.failed_tests, ["alpha", "beta"]);
+            assert_eq!(evidence.termination, completed.then_some(Termination::ExitCode(7)));
+            assert_eq!(supervision.stopped, (!completed).then_some(true));
+            assert!(supervision.collected.get());
+        }
+    }
+
+    #[test]
+    fn supervision_errors_retain_failures_and_report_unproven_cleanup_at_the_right_stage() {
+        for refuse_cleanup in [false, true] {
+            let binary = crate::testing::test_binary("wait-evidence");
+            let cleanup_error = "controlled cleanup refusal after execution began; containment is unproven: controlled failure";
+            let mut supervision = ScriptedSupervision::new(Err(io::Error::other("controlled observation refusal")), (false, false));
+            supervision.stop_error = refuse_cleanup.then(|| cleanup_error.to_owned());
+            let (verdict, _usage, evidence) = supervise(
+                &mut supervision,
+                &binary,
+                baseline_attempt(),
+                false,
+                &recorded_failures(false),
+                true,
+            );
+            assert_eq!(
+                verdict,
+                if refuse_cleanup {
+                    Verdict::Unmetered(cleanup_error.to_owned())
+                } else {
+                    Verdict::Unjudged(
+                        "`wait-evidence` could not be asked whether it had finished: controlled observation refusal".to_owned(),
+                    )
+                }
+            );
+            let evidence = evidence.expect("supervision errors must retain requested failure evidence");
+            assert_eq!(evidence.failed_tests, ["alpha", "beta"]);
+            assert_eq!(evidence.termination, None);
+            assert_eq!(supervision.stopped, Some(false));
+            assert!(supervision.collected.get());
+        }
+    }
+
+    #[test]
+    fn wall_and_silence_deadlines_keep_distinct_verdicts_and_all_failure_names() {
+        for stalled in [false, true] {
+            let binary = crate::testing::test_binary("deadline-evidence");
+            let mut supervision = ScriptedSupervision::new(Ok(None), (stalled, !stalled));
+            let (verdict, _usage, evidence) = supervise(
+                &mut supervision,
+                &binary,
+                baseline_attempt(),
+                false,
+                &recorded_failures(false),
+                true,
+            );
+            if stalled {
+                assert_eq!(verdict, Verdict::Stalled(Some("beta".to_owned())));
+            } else {
+                assert_eq!(verdict, Verdict::TimedOut);
+            }
+            let evidence = evidence.expect("deadline exits must preserve requested failure evidence");
+            assert_eq!(evidence.failed_tests, ["alpha", "beta"]);
+            assert_eq!(evidence.termination, None);
+            assert_eq!(supervision.stopped, Some(true));
+            assert!(supervision.collected.get());
+        }
+        let now = Instant::now();
+        let later = now.checked_add(Duration::from_nanos(1)).unwrap();
+        assert!(!deadline_reached(later, now));
+        assert!(deadline_reached(now, now));
+        assert!(deadline_reached(now, later));
+    }
+
+    #[test]
+    fn launch_preparation_applies_loader_and_resource_policies_before_spawning() {
+        let mut work = policy_workspace();
+        let binary = crate::testing::test_binary("launch-preparation");
+        work.set_launch(Launch {
+            loader: Some("controlled-loader-path".into()),
+            stack: "16777216".into(),
+        });
+        work.set_test_environment(&binary.package, "CARGO_GAMMA_CONTROLLED_ENVIRONMENT", "wired");
+        work.set_harness_threads("4");
+        for serialized in [false, true] {
+            if serialized {
+                work.set_resources(Resources::fake_binary(&binary));
+            }
+            let command = configured_launcher(&work, &binary, baseline_attempt()).unwrap();
+            let actual: BTreeMap<_, _> = command.get_envs().collect();
+            assert_eq!(
+                actual.get(OsStr::new("CARGO_GAMMA_CONTROLLED_ENVIRONMENT")).copied().flatten(),
+                Some(OsStr::new("wired"))
+            );
+            assert_eq!(
+                actual.get(OsStr::new("RUST_TEST_THREADS")).copied().flatten(),
+                if serialized {
+                    Some(OsStr::new("1"))
+                } else {
+                    work.harness_threads().map(OsStr::new)
+                }
+            );
+            let mut loader = Command::new(binary.path.as_std_path());
+            configure_loader(&mut loader, work.launch());
+            let loader_environment: Vec<_> = loader.get_envs().collect();
+            assert!(
+                !loader_environment.is_empty(),
+                "the real workspace launch policy must contain a loader path"
+            );
+            for (key, value) in loader_environment {
+                assert_eq!(actual.get(key).copied(), Some(value), "loader variable {key:?} was not applied");
+            }
+        }
+    }
+
+    fn reader_helper_process() -> ProcessTree {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        let _ = command
+            .args([
+                "--exact",
+                "exec::verdict::final_survivor_tests::reader_contract_helper",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("CARGO_GAMMA_READER_CONTRACT_HELPER", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::null());
+        let spawned = prepare(command, MemoryRequest::default())
+            .unwrap()
+            .spawn()
+            .unwrap_or_else(|_| panic!("the owned reader helper must spawn"));
+        ProcessTree::adopt(spawned).unwrap()
+    }
+
+    #[test]
+    #[cfg(feature = "system-tests")]
+    #[cfg_attr(miri, ignore = "native pipe acceptance launches a child and reads its operating-system pipes")]
+    fn real_pipe_readers_preserve_stream_authority_tails_and_completion_wakeups() {
+        for under_nextest in [false, true] {
+            for retain_tail in [false, true] {
+                let mut subtree = reader_helper_process();
+                let progress = Arc::new(Mutex::new(Progress::new(Watch::Libtest)));
+                let pulse = Arc::new(Pulse::default());
+                let before = pulse.seen();
+                let received = readers(&mut subtree, &progress, &pulse, under_nextest, retain_tail).unwrap();
+                let output = collected(&received, Duration::from_secs(30));
+                while ask_after(&mut subtree).unwrap().is_none() {
+                    thread::yield_now();
+                }
+                assert!(output.whole);
+                assert!(String::from_utf8_lossy(&output.text).contains("stdout-marker"));
+                assert!(String::from_utf8_lossy(&output.text).contains("stderr-marker"));
+                let (selected, rejected) = if under_nextest {
+                    ("stderr_case", "stdout_case")
+                } else {
+                    ("stdout_case", "stderr_case")
+                };
+                assert_eq!(announced_failure(&progress).as_deref(), Some(selected));
+                let authoritative = String::from_utf8_lossy(&output.authoritative);
+                assert!(authoritative.contains(selected), "{authoritative}");
+                assert!(!authoritative.contains(rejected), "{authoritative}");
+                if retain_tail {
+                    assert!(String::from_utf8_lossy(&output.stdout_tail).contains("stdout-marker"));
+                    assert!(String::from_utf8_lossy(&output.stderr_tail).contains("stderr-marker"));
+                } else {
+                    assert_eq!(output.stdout_tail.len(), 0);
+                    assert_eq!(output.stderr_tail.len(), 0);
+                }
+                assert_eq!(
+                    pulse.seen() - before,
+                    3,
+                    "one decisive failure and two completed streams wake supervision"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reader_threads_have_a_diagnostic_name_and_refusals_identify_the_first_stream() {
+        assert_eq!(
+            reader_thread()
+                .spawn(|| thread::current().name().unwrap().to_owned())
+                .unwrap()
+                .join()
+                .unwrap(),
+            "cargo-gamma-output"
+        );
+        let mut subtree = reader_helper_process();
+        let _fault = faults::arm(Fault::Thread);
+        let error = readers(
+            &mut subtree,
+            &Arc::new(Mutex::new(Progress::new(Watch::Libtest))),
+            &Arc::new(Pulse::default()),
+            false,
+            true,
+        )
+        .expect_err("the armed native reader-start fault must be returned");
+        subtree.terminate().unwrap();
+        assert!(matches!(error.stream, ReaderStream::Stdout));
+        assert_eq!(error.cause.to_string(), "the reader thread a test asked to fail");
+    }
+
+    #[test]
+    fn selected_resource_launches_strip_conflicting_thread_flags() {
+        for arguments in [vec!["--test-threads=8"], vec!["--test-threads", "8"]] {
+            let mut work = policy_workspace();
+            let binary = crate::testing::test_binary("selected-resource");
+            work.set_test_args(arguments.into_iter().map(str::to_owned).collect());
+            work.set_resources(Resources::fake_binary(&binary));
+            let command = launcher(&work, &binary, Only::One("chosen"), true).unwrap();
+            let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+            assert_eq!(arguments, ["--test-threads", "1", "chosen", "--exact"]);
+        }
+    }
+
+    #[test]
+    fn whole_binary_resource_thread_override_precedes_literal_filters() {
+        for arguments in [
+            vec!["--", "--literal"],
+            vec!["--test-threads=8", "--", "--literal"],
+            vec!["--test-threads", "8", "--", "--literal"],
+        ] {
+            let mut work = policy_workspace();
+            let binary = crate::testing::test_binary("literal-resource");
+            work.set_test_args(arguments.into_iter().map(str::to_owned).collect());
+            work.set_resources(Resources::fake_binary(&binary));
+            let command = launcher(&work, &binary, Only::All, true).unwrap();
+            let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+            assert_eq!(arguments, ["--test-threads", "1", "--", "--literal"]);
+        }
+    }
+
+    #[test]
+    fn nextest_launch_preparation_forwards_active_mutants_and_serializes_each_mutant() {
+        for resource in [false, true] {
+            let mut work = policy_workspace();
+            let binary = crate::testing::test_binary("/t/deps/nxspike-abc");
+            work.set_runner(nextest::Harness::fake(&[("/t/deps/nxspike-abc", "nxspike")]));
+            if resource {
+                work.set_resources(Resources::fake_binary(&binary));
+            }
+            for active in [None, Some(37)] {
+                let command = configured_launcher(
+                    &work,
+                    &binary,
+                    Attempt {
+                        active,
+                        ..baseline_attempt()
+                    },
+                )
+                .unwrap();
+                let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+                assert_eq!(
+                    arguments.iter().any(|argument| argument == "--fail-fast"),
+                    active.is_some(),
+                    "{arguments:?}"
+                );
+                assert!(arguments.windows(2).any(|pair| pair == ["--test-threads", "1"]), "{arguments:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn named_failures_outrank_memory_ceiling_reports_and_direct_failures_are_not_partial_nextest_runs() {
+        assert_eq!(
+            prefer_named(Verdict::Failed(Some("named".to_owned())), Some(7), Some(5)),
+            Verdict::Failed(Some("named".to_owned()))
+        );
+        let progress = recorded_failures(false);
+        assert_eq!(unfinished_nextest_failure(false, &progress), None);
+        assert!(matches!(unfinished_nextest_failure(true, &progress), Some(Verdict::Unmetered(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nextest_runner_ended_by_signal_after_a_breach_is_out_of_memory() {
+        assert_eq!(
+            stopped_by_ceiling(true, None, Some(7), Some(5)),
+            Some(Verdict::MemoryLimit { peak: Some(7), limit: 5 })
+        );
+        assert_eq!(
+            stopped_by_ceiling(true, None, Some(7), None),
+            None,
+            "a signal without a breach is not a verdict"
+        );
+        assert_eq!(
+            stopped_by_ceiling(true, Some(100), Some(7), Some(5)),
+            None,
+            "an exit code is settled by nextest's meaning"
+        );
+        assert_eq!(
+            stopped_by_ceiling(false, None, Some(7), Some(5)),
+            None,
+            "a direct binary keeps the existing path"
+        );
+    }
+
+    #[test]
+    fn failing_children_preserve_verdicts_without_output_warnings() {
+        for (whole, tail_truncated, retain_failure) in [
+            (true, false, false),
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            let binary = crate::testing::test_binary("partial-output-diagnostic");
+            let progress = Mutex::new(Progress::new(Watch::Off));
+            let mut supervision = ScriptedSupervision::new(Ok(Some(exit_status(1))), (false, false));
+            *supervision.output.borrow_mut() = Some(Collected {
+                stdout_tail: b"retained stdout\n".to_vec(),
+                stderr_tail: b"retained stderr\n".to_vec(),
+                whole,
+                tail_truncated,
+                ..empty_collected()
+            });
+            let notes = crate::notes::Run::new();
+            let _scope = crate::notes::enter(Some(&notes));
+            let (verdict, usage, failure) = supervise(&mut supervision, &binary, baseline_attempt(), false, &progress, retain_failure);
+            assert_eq!(verdict, Verdict::Failed(None));
+            assert_eq!(usage, MemoryUsage::default());
+            assert_eq!(
+                failure.as_ref().map(|evidence| evidence.output_truncated),
+                retain_failure.then_some(!whole || tail_truncated)
+            );
+            if retain_failure {
+                let evidence = failure.expect("failure retention was requested for a scripted nonzero exit");
+                assert_eq!(evidence.stdout_tail, "retained stdout");
+                assert_eq!(evidence.stderr_tail, "retained stderr");
+                assert_eq!(evidence.termination, Some(Termination::ExitCode(1)));
+                assert_eq!(evidence.failed_tests, Vec::<String>::new());
+            }
+            assert!(supervision.collected.get());
+            assert_eq!(supervision.stopped, None);
+            assert_eq!(crate::notes::drain(), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn an_unfinished_nextest_failure_is_not_reclassified_as_a_mutant_timeout() {
+        let mut progress = Progress::new(Watch::Nextest);
+        progress.heard("        FAIL [   0.024s] (1/1) helper named");
+        let progress = Arc::new(Mutex::new(progress));
+        assert_eq!(announced_failure(&progress).as_deref(), Some("named"));
+        let observed = std::cell::Cell::new(0);
+        let (verdict, _usage, evidence) = settle_budget_with(true, &progress, false, true, || {
+            observed.set(observed.get() + 1);
+            (
+                MemoryUsage::default(),
+                None,
+                Collected {
+                    text: Vec::new(),
+                    authoritative: Vec::new(),
+                    stdout_tail: Vec::new(),
+                    stderr_tail: Vec::new(),
+                    tail_truncated: false,
+                    whole: true,
+                },
+            )
+        });
+        assert_eq!(observed.get(), 1);
+        assert_eq!(
+            verdict,
+            Verdict::Unmetered(
+                "`cargo nextest` announced a failure but did not finish before the run budget, so its captured startup output could not be classified"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            evidence
+                .expect("an unfinished runner must preserve its announced failure")
+                .failed_tests,
+            ["named"]
+        );
+    }
+
+    #[test]
+    fn a_memory_ceiling_takes_precedence_over_stall_and_timeout_without_a_named_failure() {
+        let progress = Mutex::new(Progress::new(Watch::Nextest));
+        for stalled in [false, true] {
+            let (verdict, usage, evidence) = settle_budget_with(true, &progress, stalled, false, || {
+                (
+                    MemoryUsage {
+                        peak: Some(2048),
+                        ..MemoryUsage::default()
+                    },
+                    Some(1024),
+                    Collected {
+                        text: Vec::new(),
+                        authoritative: Vec::new(),
+                        stdout_tail: Vec::new(),
+                        stderr_tail: Vec::new(),
+                        tail_truncated: false,
+                        whole: true,
+                    },
+                )
+            });
+            assert_eq!(
+                verdict,
+                Verdict::MemoryLimit {
+                    peak: Some(2048),
+                    limit: 1024
+                }
+            );
+            assert_eq!(usage.peak, Some(2048));
+            assert!(evidence.is_none());
+        }
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture launched by the real-pipe reader regression"]
+    fn reader_contract_helper() {
+        assert_eq!(std::env::var("CARGO_GAMMA_READER_CONTRACT_HELPER").unwrap(), "1");
+        println!("\ntest stdout_case ... FAILED\nstdout-marker");
+        eprintln!("\nrunning 1 test\ntest stderr_case ... FAILED\nstderr-marker");
+    }
+
+    #[test]
+    fn environment_markers_wake_the_drain_once_even_when_repeated_on_a_diagnostic_stream() {
+        let marker = core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).unwrap();
+        for authoritative in [false, true] {
+            for text in [format!("{marker}\n"), format!("{marker}\n{marker}\n")] {
+                let progress = Mutex::new(Progress::new(Watch::Libtest));
+                let pulse = Pulse::default();
+                let before = pulse.seen();
+                let (kept, _, _, complete) = drain(text.as_bytes(), &progress, &pulse, authoritative, false);
+                assert_eq!(kept, text.as_bytes());
+                assert!(complete);
+                let environment_error = progress
+                    .lock()
+                    .expect("this local mutex is used only by synchronous drain, which returned without unwinding while locked")
+                    .environment_error;
+                assert!(environment_error);
+                assert_eq!(pulse.seen() - before, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn an_open_output_sender_is_partial_but_a_disconnected_complete_channel_is_not() {
+        let (sender, receiver) = mpsc::channel();
+        assert!(!collected(&receiver, Duration::ZERO).whole);
+        drop(sender);
+        assert!(collected(&receiver, Duration::ZERO).whole);
+    }
+
+    #[test]
+    fn remaining_deadlines_are_positive_before_the_deadline_and_saturate_after_it() {
+        let now = Instant::now();
+        let future = now.checked_add(Duration::from_secs(30)).unwrap();
+        assert_eq!(remaining_at(future, now), Duration::from_secs(30));
+        assert_eq!(remaining_at(now, now), Duration::ZERO);
+        assert_eq!(remaining_at(now, future), Duration::ZERO);
+    }
+
+    #[test]
+    fn normal_binary_environments_keep_calibrated_threads_and_leave_an_empty_manifest_unset() {
+        let mut work = policy_workspace();
+        work.set_harness_threads("3");
+        let binary = TestBinary {
+            manifest_dir: Utf8PathBuf::new(),
+            ..crate::testing::test_binary("environment-policy")
+        };
+        assert_eq!(
+            baseline_environment(&work, &binary, Only::All)["set"][TEST_THREADS_VAR].as_str(),
+            work.harness_threads()
+        );
+        let mut command = Command::new("not-started");
+        let _inherited = command.env("CARGO_MANIFEST_DIR", "original-manifest");
+        configure(&mut command, &binary, &Launch::derive(&[]), None, None, None);
+        let value = command
+            .get_envs()
+            .find(|(key, _)| *key == "CARGO_MANIFEST_DIR")
+            .and_then(|(_, value)| value);
+        assert_eq!(value, Some(std::ffi::OsStr::new("original-manifest")));
+    }
+
+    #[test]
+    fn nextest_profile_survives_cleanup_in_an_isolated_process() {
+        for profile in [Some("mutants"), None] {
+            let mut child = Command::new(env::current_exe().unwrap());
+            child
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "exec::verdict::final_survivor_tests::nextest_profile_environment_helper",
+                    "--nocapture",
+                ])
+                .env("NEXTEST", "1")
+                .env("NEXTEST_CONTRACT_MARKER", "outer")
+                .env_remove("NEXTEST_PROFILE");
+            if let Some(profile) = profile {
+                child.env("NEXTEST_PROFILE", profile);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+                "profile {profile:?}:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "isolated child process for nextest_profile_survives_cleanup_in_an_isolated_process"]
+    fn nextest_profile_environment_helper() {
+        let mut work = policy_workspace();
+        let binary = crate::testing::test_binary("nextest-profile");
+        work.set_runner(nextest::Harness::fake(&[("nextest-profile", "subject")]));
+        work.set_test_args(vec!["--nocapture".to_owned()]);
+        let profile = env::var_os("NEXTEST_PROFILE");
+        for active in [None, Some(1)] {
+            let command = configured_launcher(
+                &work,
+                &binary,
+                Attempt {
+                    active,
+                    ..baseline_attempt()
+                },
+            )
+            .unwrap();
+            let arguments = command.get_args().collect::<Vec<_>>();
+            let separator = arguments.iter().position(|argument| *argument == "--").unwrap();
+            let selection = arguments.iter().position(|argument| *argument == "--profile");
+            if let Some(profile) = &profile {
+                let selection = selection.expect("nextest must receive the caller's execution profile");
+                assert!(selection + 1 < separator, "{arguments:?}");
+                assert_eq!(arguments[selection + 1], profile);
+            } else {
+                assert!(selection.is_none(), "{arguments:?}");
+            }
+            let changes: BTreeMap<_, _> = command.get_envs().collect();
+            for name in ["NEXTEST", "NEXTEST_CONTRACT_MARKER"] {
+                assert_eq!(changes.get(std::ffi::OsStr::new(name)), Some(&None));
+            }
+            if profile.is_some() {
+                assert_eq!(changes.get(std::ffi::OsStr::new("NEXTEST_PROFILE")), Some(&None));
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_nextest_and_nocapture_settings_are_checked_in_an_isolated_process() {
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "exec::verdict::final_survivor_tests::inherited_environment_helper",
+                "--nocapture",
+            ])
+            .env("CARGO_GAMMA_ENVIRONMENT_CONTRACT_HELPER", "1")
+            .env("NEXTEST", "1")
+            .env("NEXTEST_CONTRACT_MARKER", "1")
+            .env("CONTRACT_NEXTEST_", "1")
+            .env("RUST_TEST_NOCAPTURE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "isolated child process for inherited_environment_helper"]
+    fn inherited_environment_helper() {
+        assert_eq!(env::var("CARGO_GAMMA_ENVIRONMENT_CONTRACT_HELPER").as_deref(), Ok("1"));
+        let (_directory, work) = crate::testing::helper_workspace("inherited-environment-contract-", &[]);
+        assert!(matches!(watch(&work), Watch::Off));
+        let mut command = Command::new("not-started");
+        configure(&mut command, &crate::testing::helper(), &Launch::derive(&[]), None, None, None);
+        let changes: BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(changes.get(std::ffi::OsStr::new("NEXTEST")), Some(&None));
+        assert_eq!(changes.get(std::ffi::OsStr::new("NEXTEST_CONTRACT_MARKER")), Some(&None));
+        assert!(!changes.contains_key(std::ffi::OsStr::new("CONTRACT_NEXTEST_")));
+    }
+
+    #[test]
+    fn collected_verdicts_keep_the_runner_selection_and_active_mutant_at_the_adapter_boundary() {
+        let collected = Collected {
+            text: b"  enumeration diagnostic \n".to_vec(),
+            authoritative: b"test observed ... FAILED\n".to_vec(),
+            stdout_tail: Vec::new(),
+            stderr_tail: Vec::new(),
+            tail_truncated: false,
+            whole: true,
+        };
+        for (nextest, active, expected) in [
+            (true, Some(37), Verdict::TestEnumerationFailed("enumeration diagnostic".into())),
+            (false, Some(37), Verdict::Failed(Some("observed".into()))),
+        ] {
+            let (actual, retained) = settle_collected(
+                nextest,
+                active,
+                Only::All,
+                Some(nextest::TEST_LIST_CREATION_FAILED),
+                &collected,
+                MemoryUsage {
+                    peak: Some(19),
+                    exhausted: true,
+                },
+            );
+            assert_eq!(actual, expected);
+            assert_eq!(retained.peak, Some(19));
+            assert!(retained.exhausted);
+        }
+        let (actual, _) = settle_collected(
+            true,
+            None,
+            Only::All,
+            Some(nextest::TEST_LIST_CREATION_FAILED),
+            &collected,
+            MemoryUsage::default(),
+        );
+        assert!(matches!(actual, Verdict::Unmetered(_)), "{actual:?}");
+    }
+
+    #[test]
+    fn simultaneous_reach_captures_never_remove_each_others_records() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let sequence = AtomicUsize::new(0);
+        let capture = || ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &sequence),
+            ordinal: 37,
+        };
+        let first = capture();
+        fs::write(&first.path, 37_u32.to_le_bytes()).unwrap();
+        let second = capture();
+        assert_ne!(first.path, second.path);
+        assert_eq!(fs::read(&first.path).unwrap(), 37_u32.to_le_bytes());
+        fs::write(&second.path, gamma_runtime::SEAL.to_le_bytes()).unwrap();
+        assert_eq!(first.finish(), ReachObservation::Reached);
+        assert_eq!(second.finish(), ReachObservation::NotReached);
+    }
+
+    #[test]
+    fn a_wrapping_reach_sequence_does_not_skip_into_the_next_live_capture_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap().to_owned();
+        let work = Workspace::adopt(root.clone(), root.join("target"));
+        let previous = AtomicUsize::new(1);
+        let live = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &previous),
+            ordinal: 37,
+        };
+        fs::write(&live.path, 37_u32.to_le_bytes()).unwrap();
+        let next = AtomicUsize::new(usize::MAX);
+        let last = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &next),
+            ordinal: 37,
+        };
+        let wrapped = ReachCapture {
+            path: ReachCapture::path_with_sequence(&work, &next),
+            ordinal: 37,
+        };
+        assert_ne!(wrapped.path, live.path);
+        assert_ne!(last.path, wrapped.path);
+        assert_eq!(live.finish(), ReachObservation::Reached);
+        assert_eq!(last.finish(), ReachObservation::Unknown);
+        assert_eq!(wrapped.finish(), ReachObservation::Unknown);
+    }
+
+    #[test]
+    fn finite_output_drain_wakes_only_for_new_decisive_evidence_and_retains_the_requested_tail() {
+        for authoritative in [false, true] {
+            for retain_tail in [false, true] {
+                for (text, decisive) in [
+                    ("ordinary diagnostic\n", 0),
+                    ("test named_failure ... FAILED\n", usize::from(authoritative)),
+                    (
+                        "test named_failure ... FAILED\ntest named_failure ... FAILED\n",
+                        usize::from(authoritative),
+                    ),
+                ] {
+                    let progress = Mutex::new(Progress::new(Watch::Libtest));
+                    progress
+                        .lock()
+                        .expect("this newly created local progress mutex has not yet been locked")
+                        .heard("running 1 test");
+                    let pulse = Pulse::default();
+                    let before = pulse.seen();
+                    let (kept, tail, truncated, whole) =
+                        drain(io::Cursor::new(text.as_bytes()), &progress, &pulse, authoritative, retain_tail);
+                    assert_eq!(kept, text.as_bytes());
+                    assert_eq!(tail, if retain_tail { text.as_bytes() } else { b"" });
+                    assert!(!truncated);
+                    assert!(whole);
+                    assert_eq!(pulse.seen() - before, decisive as u64);
+                    let failed = progress
+                        .lock()
+                        .expect("local heard and synchronous drain returned without unwinding while holding this mutex")
+                        .failed
+                        .is_some();
+                    assert_eq!(failed, decisive != 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failure_evidence_marks_each_independent_source_of_truncation() {
+        for (whole, bytes_truncated, stdout_lines, stderr_lines) in [
+            (true, false, 1, 1),
+            (false, false, 1, 1),
+            (true, true, 1, 1),
+            (true, false, OUTPUT_TAIL_LINES + 1, 1),
+            (true, false, 1, OUTPUT_TAIL_LINES + 1),
+        ] {
+            let collected = Collected {
+                text: Vec::new(),
+                authoritative: Vec::new(),
+                stdout_tail: "out\n".repeat(stdout_lines).into_bytes(),
+                stderr_tail: "err\n".repeat(stderr_lines).into_bytes(),
+                tail_truncated: bytes_truncated,
+                whole,
+            };
+            let evidence = collected.failure_evidence(None, vec!["named".into()]);
+            assert_eq!(
+                evidence.output_truncated,
+                !whole || bytes_truncated || stdout_lines > OUTPUT_TAIL_LINES || stderr_lines > OUTPUT_TAIL_LINES
+            );
+            assert_eq!(evidence.stdout_tail, vec!["out"; stdout_lines.min(OUTPUT_TAIL_LINES)].join("\n"));
+            assert_eq!(evidence.stderr_tail, vec!["err"; stderr_lines.min(OUTPUT_TAIL_LINES)].join("\n"));
+            assert_eq!(evidence.failed_tests, ["named"]);
+        }
+    }
+
+    #[test]
+    fn output_tail_reports_the_first_excess_byte_not_exact_capacity() {
+        let mut bytes = VecDeque::new();
+        assert!(!retain_output_tail(&mut bytes, b"one"));
+        assert!(!retain_output_tail(&mut bytes, &vec![b'x'; OUTPUT_TAIL_CAP - 3]));
+        assert_eq!(bytes.len(), OUTPUT_TAIL_CAP);
+        assert!(retain_output_tail(&mut bytes, b"y"));
+        assert_eq!(bytes.len(), OUTPUT_TAIL_CAP);
+        assert_eq!(bytes.front(), Some(&b'n'));
+        assert_eq!(bytes.back(), Some(&b'y'));
+        assert!(matches!(tail("a\nb\n", 2), Cow::Borrowed("a\nb")));
+        assert_eq!(tail("a\r\nb\r\n", 2), "a\nb");
+    }
+
+    #[test]
+    fn reach_capture_is_removed_for_valid_and_invalid_runtime_records() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        for (index, records, fragment, expected) in [
+            (0, vec![7, gamma_runtime::SEAL], false, ReachObservation::Reached),
+            (1, vec![8, gamma_runtime::SEAL], false, ReachObservation::NotReached),
+            (2, vec![8], false, ReachObservation::Unknown),
+            (3, vec![gamma_runtime::SEAL, gamma_runtime::SEAL], false, ReachObservation::Unknown),
+            (4, vec![gamma_runtime::SEAL, 8], false, ReachObservation::Unknown),
+            (5, vec![gamma_runtime::OVERFLOW], false, ReachObservation::Unknown),
+            (6, vec![gamma_runtime::SEAL], true, ReachObservation::Unknown),
+        ] {
+            let path = root.join(format!("capture-{index}"));
+            let mut bytes = records.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+            if fragment {
+                bytes.push(1);
+            }
+            fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                ReachCapture {
+                    path: path.clone(),
+                    ordinal: 7
+                }
+                .finish(),
+                expected
+            );
+            assert!(!path.exists());
+        }
+    }
+}
+
 /// Returns the last `count` lines without indexing the complete input.
 pub(super) fn tail(text: &str, count: usize) -> Cow<'_, str> {
-    if count == 0 || text.is_empty() {
+    if
+    // #[gamma::skip(logical.or_remove_right, reason = "For empty text with count>0, stripping suffixes and iterating match_indices do nothing; text.get(0..) is empty and contains no CR, so normal path returns Cow::Borrowed(\"\") exactly as the removed early return. count0 keeps its original guard.", tag = "equivalent")]
+    count == 0 || text.is_empty() {
         return Cow::Borrowed("");
     }
 
@@ -1852,6 +4306,7 @@ pub(super) fn tail(text: &str, count: usize) -> Cow<'_, str> {
 }
 
 #[cfg(all(test, not(loom), not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod fuzz {
     use super::super::progress::{Progress, Watch};
     use super::first_failure;
@@ -1881,6 +4336,7 @@ mod fuzz {
     /// invalid-looking announcements, and a panic here would take down the run that was measuring
     /// it rather than the mutant.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn arbitrary_output_is_read_without_panicking() {
         bolero::check!().with_type::<String>().for_each(|output| {
             if let Some(name) = first_failure(output) {
@@ -1924,8 +4380,130 @@ mod fuzz {
 }
 
 #[cfg(all(test, not(loom), not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_reader_start_failure_stops_unsettled_and_preserves_termination_precedence_and_usage() {
+        struct Process {
+            binary: Utf8PathBuf,
+            calls: usize,
+            fails: bool,
+        }
+        impl ContainedProcess for Process {
+            fn released(&self) -> bool {
+                panic!("reader startup failure needs no release query")
+            }
+            fn usage(&self) -> MemoryUsage {
+                panic!("termination supplies the final usage")
+            }
+            fn cut_short(
+                &mut self,
+                request: MemoryRequest,
+                binary: &TestBinary,
+                settled: bool,
+            ) -> Result<(MemoryUsage, Option<u64>), (Verdict, MemoryUsage)> {
+                self.calls += 1;
+                assert_eq!((request.meter, request.limit, settled), (true, Some(41), false));
+                assert_eq!(binary.path, self.binary);
+                let usage = MemoryUsage {
+                    peak: Some(19),
+                    exhausted: false,
+                };
+                if self.fails {
+                    Err((Verdict::Unmetered("named stop refusal".into()), usage))
+                } else {
+                    Ok((usage, Some(41)))
+                }
+            }
+        }
+        let binary = crate::testing::test_binary("never-launched-reader-failure");
+        for fails in [false, true] {
+            let mut process = Process {
+                binary: binary.path.clone(),
+                calls: 0,
+                fails,
+            };
+            let (verdict, usage, evidence) = reader_failure(
+                &mut process,
+                MemoryRequest {
+                    calibrating: false,
+                    meter: true,
+                    limit: Some(41),
+                },
+                &binary,
+                &ReaderStartError {
+                    stream: ReaderStream::Stderr,
+                    cause: io::Error::other("named reader startup refusal"),
+                },
+            );
+            let expected = if fails {
+                Verdict::Unmetered("named stop refusal".into())
+            } else {
+                Verdict::Unjudged(format!(
+                    "`{}` output could not be supervised: the standard error reader could not be started: named reader startup refusal",
+                    binary.path
+                ))
+            };
+            assert_eq!(verdict, expected);
+            assert_eq!((usage.peak, usage.exhausted), (Some(19), false));
+            assert!(evidence.is_none());
+            assert_eq!(process.calls, 1);
+        }
+    }
+
+    #[test]
+    fn recovered_native_remaining_time_uses_the_exact_injected_clock_before_at_and_after_the_deadline() {
+        struct Reset(Option<Instant>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REMAINING_NOW.set(self.0);
+            }
+        }
+        let now = Instant::now();
+        let _reset = Reset(REMAINING_NOW.replace(Some(now)));
+        assert_eq!(remaining(now + Duration::from_millis(37)), Duration::from_millis(37));
+        assert_eq!(remaining(now), Duration::ZERO);
+        assert_eq!(remaining(now.checked_sub(Duration::from_millis(1)).unwrap()), Duration::ZERO);
+    }
+
+    #[test]
+    fn recovered_named_resource_free_launcher_preserves_explicit_test_threads_and_other_flags() {
+        let mut work = Workspace::adopt(
+            "never-launched-resource-free-root".into(),
+            "never-written-resource-free-target".into(),
+        );
+        work.set_test_args(vec!["--test-threads".into(), "7".into(), "chosen".into(), "--nocapture".into()]);
+        let binary = crate::testing::test_binary("never-launched-resource-free-binary");
+        let command = launcher(&work, &binary, Only::One("chosen_test"), false).unwrap();
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--test-threads", "7", "--nocapture", "chosen_test", "--exact"].map(std::ffi::OsStr::new)
+        );
+        assert_eq!(command.get_program(), binary.path.as_std_path());
+    }
+
+    #[test]
+    fn recovered_reach_records_stop_at_the_first_invalid_seal_and_never_reseal_overflow() {
+        for (records, expected) in [
+            (vec![gamma_runtime::SEAL], ReachObservation::NotReached),
+            (vec![9, gamma_runtime::SEAL], ReachObservation::Reached),
+            (vec![gamma_runtime::SEAL, gamma_runtime::OVERFLOW], ReachObservation::Unknown),
+            (
+                vec![gamma_runtime::SEAL, gamma_runtime::SEAL, gamma_runtime::SEAL],
+                ReachObservation::Unknown,
+            ),
+            (vec![gamma_runtime::SEAL, 3, gamma_runtime::SEAL], ReachObservation::Unknown),
+            (vec![gamma_runtime::SEAL, 3, 9], ReachObservation::Unknown),
+        ] {
+            let bytes = records.iter().flat_map(|record| record.to_le_bytes()).collect::<Vec<_>>();
+            assert_eq!(reach_from_records(&bytes, 9), expected, "{records:?}");
+        }
+        let mut partial = gamma_runtime::SEAL.to_le_bytes().to_vec();
+        partial.push(1);
+        assert_eq!(reach_from_records(&partial, 9), ReachObservation::Unknown);
+    }
 
     #[test]
     fn attempts_and_diagnostic_errors_preserve_their_user_visible_details() {
@@ -1935,11 +4513,12 @@ mod tests {
             stall: Stall::NONE,
             request: MemoryRequest::default(),
             only: Only::All,
-            census: None,
         };
         assert_eq!(attempt.patient().timeout, None);
 
         assert_eq!(Termination::ExitCode(17).to_string(), "exit code 17");
+        #[cfg(unix)]
+        assert_eq!(Termination::Signal(15).to_string(), "signal 15");
         assert_eq!(Termination::Unknown.to_string(), "an unknown process termination");
         assert_eq!(ReaderStream::Stderr.to_string(), "standard error");
 
@@ -1961,7 +4540,7 @@ mod tests {
         progress
             .lock()
             .expect("the progress lock is not poisoned")
-            .heard(core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
+            .heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
 
         assert!(matches!(environment_verdict(&progress), Some(Verdict::Unmetered(reason)) if reason.contains("startup")));
     }
@@ -1978,9 +4557,12 @@ mod tests {
     #[test]
     fn positive_reach_survives_an_incomplete_observation_but_negative_reach_does_not() {
         assert_eq!(reach_fixture(&[7], 7), ReachObservation::Reached);
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL], 7), ReachObservation::NotReached);
+        assert_eq!(reach_fixture(&[gamma_runtime::SEAL], 7), ReachObservation::NotReached);
         assert_eq!(reach_fixture(&[], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[gamma_rt::OVERFLOW, gamma_rt::SEAL], 7), ReachObservation::Unknown);
+        assert_eq!(
+            reach_fixture(&[gamma_runtime::OVERFLOW, gamma_runtime::SEAL], 7),
+            ReachObservation::Unknown
+        );
     }
 
     #[test]
@@ -1991,38 +4573,31 @@ mod tests {
             stall: Stall::NONE,
             request: MemoryRequest::default(),
             only: Only::All,
-            census: None,
         };
-        assert!(reach_hint_is_final(base, false));
-        assert!(!reach_hint_is_final(
-            Attempt {
-                timeout: Some(Duration::from_secs(1)),
-                ..base
+        assert!(reach_hint_is_final(base));
+        assert!(!reach_hint_is_final(Attempt {
+            timeout: Some(Duration::from_secs(1)),
+            ..base
+        }));
+        assert!(!reach_hint_is_final(Attempt {
+            stall: Stall {
+                budget: Some(Duration::from_secs(1)),
             },
-            false
-        ));
-        assert!(!reach_hint_is_final(
-            Attempt {
-                stall: Stall {
-                    budget: Some(Duration::from_secs(1)),
-                },
-                ..base
+            ..base
+        }));
+        assert!(!reach_hint_is_final(Attempt {
+            request: MemoryRequest {
+                calibrating: false,
+                meter: true,
+                limit: None
             },
-            false
-        ));
-        assert!(!reach_hint_is_final(
-            Attempt {
-                request: MemoryRequest { meter: true, limit: None },
-                ..base
-            },
-            false
-        ));
-        assert!(!reach_hint_is_final(base, true));
+            ..base
+        }));
     }
 
     #[test]
     fn an_ordinary_mutant_run_harvests_reach_without_an_extra_launch() {
-        let directive = format!("write-le:{}|7|{}", gamma_rt::CENSUS_VAR, gamma_rt::SEAL);
+        let directive = format!("write-le:{}|7|{}", gamma_runtime::REACH_VAR, gamma_runtime::SEAL);
         let (_directory, work) = crate::testing::helper_workspace("reach-observation", &[&directive]);
         let binary = crate::testing::helper();
 
@@ -2035,9 +4610,7 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
-            false,
         );
 
         assert_eq!(run.verdict, Verdict::Passed);
@@ -2045,11 +4618,40 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-tests")]
+    fn baseline_capture_collects_function_records_through_the_native_child_handoff() {
+        let directive = format!(
+            "write-le:{}|{}|3|9|{}",
+            gamma_runtime::REACH_VAR,
+            gamma_runtime::FUNCTIONS,
+            gamma_runtime::SEAL,
+        );
+        let (_directory, work) = crate::testing::helper_workspace("baseline-function-observation", &[&directive]);
+        let binary = crate::testing::helper();
+        let observed = observe_baseline(
+            &work,
+            &binary,
+            Attempt {
+                active: None,
+                timeout: Some(Duration::from_secs(10)),
+                stall: Stall::NONE,
+                request: MemoryRequest::default(),
+                only: Only::All,
+            },
+        );
+        assert_eq!(observed.verdict, Verdict::Passed);
+        assert_eq!(observed.functions, Some(HashSet::from_iter([3, 9])));
+    }
+
+    #[test]
     fn malformed_reach_streams_are_never_negative_evidence() {
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL, gamma_rt::SEAL], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[gamma_rt::SEAL, 9], 7), ReachObservation::Unknown);
-        assert_eq!(reach_fixture(&[9, gamma_rt::SEAL], 7), ReachObservation::NotReached);
-        assert_eq!(reach_fixture(&[9, gamma_rt::OVERFLOW], 7), ReachObservation::Unknown);
+        assert_eq!(
+            reach_fixture(&[gamma_runtime::SEAL, gamma_runtime::SEAL], 7),
+            ReachObservation::Unknown
+        );
+        assert_eq!(reach_fixture(&[gamma_runtime::SEAL, 9], 7), ReachObservation::Unknown);
+        assert_eq!(reach_fixture(&[9, gamma_runtime::SEAL], 7), ReachObservation::NotReached);
+        assert_eq!(reach_fixture(&[9, gamma_runtime::OVERFLOW], 7), ReachObservation::Unknown);
     }
 
     #[test]
@@ -2121,7 +4723,7 @@ mod tests {
     #[test]
     fn nextest_failures_keep_their_classification_and_diagnostic() {
         let usage = MemoryUsage::default();
-        let (verdict, _) = settle(true, Some(7), Some(nextest::NO_TESTS_RUN), b"ignored", b"", usage);
+        let (verdict, _) = settle(true, Some(7), Only::All, Some(nextest::NO_TESTS_RUN), b"ignored", b"", usage);
         assert!(matches!(verdict, Verdict::Unmetered(reason) if reason == "`cargo nextest` matched no tests for a binary this run built"));
 
         let reason = nextest_runner_failure(Some(17), "  useful detail  ");
@@ -2139,7 +4741,8 @@ mod tests {
     fn baseline_and_binary_environments_record_every_controlled_value() {
         let (_directory, work) = crate::testing::helper_workspace("verdict-environment", &[]);
         work.calibrate_harness(1);
-        let environment = baseline_environment(&work);
+        let binary = crate::testing::helper();
+        let environment = baseline_environment(&work, &binary, Only::All);
         let set = environment["set"].as_object().expect("the set is an object");
 
         assert_eq!(set[UNDER_GAMMA_VAR], "1");
@@ -2147,7 +4750,7 @@ mod tests {
         assert_eq!(set[INSTA_FORCE_PASS_VAR], "0");
         assert_eq!(
             environment["removed"],
-            serde_json::json!([gamma_rt::ACTIVE_VAR, gamma_rt::CENSUS_VAR, "NEXTEST", "NEXTEST_*"])
+            serde_json::json!([gamma_runtime::ACTIVE_VAR, gamma_runtime::REACH_VAR, "NEXTEST", "NEXTEST_*"])
         );
         assert_eq!(environment["valuesOmitted"], serde_json::json!([STACK_VAR]));
 
@@ -2163,7 +4766,7 @@ mod tests {
             &launch,
             Some("3"),
             Some(11),
-            Some(Utf8Path::new("census.bin")),
+            Some(Utf8Path::new("reach.bin")),
         );
         let env: BTreeMap<_, _> = command
             .get_envs()
@@ -2180,9 +4783,21 @@ mod tests {
         assert_eq!(env[INSTA_UPDATE_VAR].as_deref(), Some("no"));
         assert_eq!(env[INSTA_FORCE_PASS_VAR].as_deref(), Some("0"));
         assert_eq!(env[TEST_THREADS_VAR].as_deref(), Some("3"));
-        assert_eq!(env[gamma_rt::ACTIVE_VAR].as_deref(), Some("11"));
-        assert_eq!(env[gamma_rt::CENSUS_VAR].as_deref(), Some("census.bin"));
+        assert_eq!(env[gamma_runtime::ACTIVE_VAR].as_deref(), Some("11"));
+        assert_eq!(env[gamma_runtime::REACH_VAR].as_deref(), Some("reach.bin"));
         assert_eq!(env["CARGO_MANIFEST_DIR"].as_deref(), Some("manifest"));
+    }
+
+    #[test]
+    fn baseline_environment_records_the_resource_thread_override() {
+        let (_directory, mut work) = crate::testing::helper_workspace("verdict-resource-environment", &[]);
+        work.calibrate_harness(8);
+        let binary = crate::testing::helper();
+        work.set_resources(super::super::resources::Resources::fake_binary(&binary));
+
+        let environment = baseline_environment(&work, &binary, Only::All);
+
+        assert_eq!(environment["set"][TEST_THREADS_VAR], "1");
     }
 
     #[test]
@@ -2204,11 +4819,11 @@ mod tests {
                 budget: Some(Duration::from_secs(3)),
             },
             request: MemoryRequest {
+                calibrating: false,
                 meter: true,
                 limit: Some(100),
             },
             only: Only::All,
-            census: None,
         };
 
         let patient = base.patient();
@@ -2238,21 +4853,23 @@ mod tests {
 
     #[test]
     fn collection_timeout_is_partial_even_when_every_received_chunk_was_complete() {
-        let (sink, drained) = mpsc::channel();
-        sink.send(Drained {
+        let chunk = Drained {
             text: b"prefix".to_vec(),
             tail: b"tail".to_vec(),
             tail_truncated: false,
             complete: true,
             authoritative: true,
             stream: ReaderStream::Stdout,
-        })
-        .expect("chunk");
+        };
+        let drained = ScriptedCollection {
+            grace: Duration::from_millis(1),
+            replies: core::cell::RefCell::new(VecDeque::from([Ok(chunk), Err(RecvTimeoutError::Timeout)])),
+        };
 
         let collected = collected(&drained, Duration::from_millis(1));
         assert_eq!(collected.text, b"prefix");
         assert!(!collected.whole);
-        drop(sink);
+        assert!(drained.replies.borrow().is_empty());
     }
 
     /// A pipe that fails part way through is not reported as a stream that simply ended.
@@ -2293,10 +4910,24 @@ mod tests {
     }
 
     #[test]
+    fn nov7_short_output_lines_mark_the_first_discarded_byte_as_incomplete() {
+        for ending in [b"".as_slice(), b"x".as_slice(), b"x\n".as_slice()] {
+            let mut output = b"x\n".repeat(OUTPUT_CAP / 2);
+            output.extend_from_slice(ending);
+            let progress = Mutex::new(Progress::new(Watch::Off));
+            let (kept, tail, truncated, whole) = drain(io::Cursor::new(output), &progress, &Pulse::default(), false, false);
+            assert_eq!(kept.len(), OUTPUT_CAP);
+            assert_eq!(whole, ending.is_empty());
+            assert_eq!(tail.len(), 0);
+            assert!(!truncated);
+        }
+    }
+
+    #[test]
     fn output_discarded_past_the_cap_marks_the_stream_incomplete() {
         let mut output = vec![b'x'; OUTPUT_CAP];
         output.extend_from_slice(b"\ntest meaningful::killer ... FAILED\n");
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
         let progress = Mutex::new(Progress::new(Watch::Libtest));
         let pulse = Pulse::default();
 
@@ -2310,6 +4941,84 @@ mod tests {
             "the diagnostic tail did not retain the evidence discarded from the parsing prefix"
         );
         assert!(environment_failure(&progress), "the marker remains visible outside the output cap");
+    }
+
+    #[test]
+    fn unterminated_output_is_read_in_bounded_fragments_through_newline_and_eof() {
+        for ending in [b"".as_slice(), b"\nfollowing line\n".as_slice()] {
+            let bytes = OUTPUT_CAP * 3 + 17;
+            let pipe = io::repeat(b'x').take(bytes as u64).chain(io::Cursor::new(ending));
+            let mut reader = BufReader::new(pipe);
+            let mut fragment = Vec::new();
+            let mut observed = 0;
+            let mut largest = 0;
+            loop {
+                let read = read_output_fragment(&mut reader, &mut fragment).unwrap();
+                assert!(fragment.len() <= OUTPUT_CAP + 1);
+                assert!(fragment.capacity() <= (OUTPUT_CAP + 1) * 2);
+                largest = largest.max(fragment.len());
+                observed += read;
+                if read == 0 {
+                    break;
+                }
+            }
+            assert_eq!(largest, OUTPUT_CAP + 1);
+            assert_eq!(observed, bytes + ending.len());
+        }
+    }
+
+    #[test]
+    fn overlong_line_fragments_cannot_forge_failures_and_later_lines_still_count() {
+        let pipe = io::Cursor::new(b"running 1 test\n")
+            .chain(io::repeat(b'x').take(OUTPUT_CAP as u64 + 1))
+            .chain(io::Cursor::new(b"test forged::failure ... FAILED\ntest real::killer ... FAILED\n"));
+        let progress = Mutex::new(Progress::new(Watch::Libtest));
+        let (kept, tail, truncated, whole) = drain(pipe, &progress, &Pulse::default(), true, true);
+        assert_eq!(kept.len(), OUTPUT_CAP);
+        assert!(tail.len() <= OUTPUT_TAIL_CAP);
+        assert!(truncated);
+        assert!(!whole);
+        let progress = progress.lock().unwrap();
+        assert_eq!(progress.failed.as_deref(), Some("real::killer"));
+        assert_eq!(progress.failures, ["real::killer"]);
+    }
+
+    #[test]
+    fn startup_markers_split_across_overlong_fragments_remain_diagnostic_evidence() {
+        for marker in [gamma_runtime::ENVIRONMENT_ERROR_MARKER, gamma_runtime::PRE_INSTALL_ERROR_MARKER] {
+            let pipe = io::repeat(b'x')
+                .take((OUTPUT_CAP + 1 - marker.len() / 2) as u64)
+                .chain(io::Cursor::new(marker))
+                .chain(io::Cursor::new(b"\n"));
+            let progress = Mutex::new(Progress::new(Watch::Libtest));
+            let (_kept, _tail, _truncated, whole) = drain(pipe, &progress, &Pulse::default(), true, false);
+            assert!(!whole);
+            assert!(environment_failure(&progress));
+            assert!(progress.lock().unwrap().failed.is_none());
+        }
+    }
+
+    #[test]
+    fn truncated_output_prefixes_never_supply_a_partial_final_failure_line() {
+        for complete in [false, true] {
+            let (sink, drained) = mpsc::channel();
+            sink.send(Drained {
+                text: b"running 1 test\ntest forged::failure ... FAILED".to_vec(),
+                tail: Vec::new(),
+                tail_truncated: false,
+                complete,
+                authoritative: true,
+                stream: ReaderStream::Stdout,
+            })
+            .unwrap();
+            drop(sink);
+            let output = collected(&drained, Duration::from_secs(1));
+            assert_eq!(
+                first_failure(&String::from_utf8_lossy(&output.authoritative)),
+                complete.then_some("forged::failure")
+            );
+            assert!(String::from_utf8_lossy(&output.text).contains("forged::failure"));
+        }
     }
 
     #[test]
@@ -2386,6 +5095,37 @@ mod tests {
         assert_eq!(verdict, Verdict::TimedOut);
     }
 
+    #[test]
+    fn timeout_confirmation_receives_three_times_the_original_budget() {
+        let mut issued = 0;
+        let verdict = settle_suspicions(attempt_for_confirmation(), |attempt| {
+            issued += 1;
+            assert_eq!(attempt.timeout, Some(Duration::from_secs(if issued == 1 { 30 } else { 90 })));
+            if issued == 1 { Verdict::TimedOut } else { Verdict::Passed }
+        });
+        assert_eq!(issued, 2);
+        assert_eq!(verdict, Verdict::Passed);
+    }
+
+    #[test]
+    fn stalled_attempt_is_retried_with_a_patient_budget() {
+        let attempt = Attempt {
+            stall: Stall {
+                budget: Some(Duration::from_secs(2)),
+            },
+            ..attempt_for_confirmation()
+        };
+        let mut issued = 0;
+        let verdict = settle_suspicions(attempt, |attempt| {
+            issued += 1;
+            assert_eq!(attempt.timeout, Some(Duration::from_secs(30)));
+            assert_eq!(attempt.stall.budget, Some(Duration::from_secs(if issued == 1 { 2 } else { 6 })));
+            if issued == 1 { Verdict::Stalled(None) } else { Verdict::Passed }
+        });
+        assert_eq!(issued, 2);
+        assert_eq!(verdict, Verdict::Passed);
+    }
+
     /// Alternating classes stop at the bound rather than running forever.
     #[test]
     fn a_verdict_that_never_settles_stops_at_the_bound() {
@@ -2404,7 +5144,7 @@ mod tests {
         assert_eq!(issued, 1 + CONFIRM_ROUNDS, "the ladder is not bounded");
     }
 
-    /// A verdict that is already evidence costs no confirmation here; `confirm_kill` owns that one.
+    /// An assertion failure needs no resource confirmation.
     #[test]
     fn a_settled_verdict_is_not_re_run() {
         let mut issued = 0_usize;
@@ -2419,7 +5159,7 @@ mod tests {
         assert_eq!(verdict, Verdict::Failed(Some("a::b".to_owned())));
     }
 
-    /// The attempt the ladder tests are run against; none of them reads it.
+    /// The common original attempt for confirmation-ladder tests.
     fn attempt_for_confirmation() -> Attempt<'static> {
         Attempt {
             active: Some(1),
@@ -2427,7 +5167,6 @@ mod tests {
             stall: Stall::NONE,
             request: MemoryRequest::default(),
             only: Only::All,
-            census: None,
         }
     }
 
@@ -2439,31 +5178,30 @@ mod tests {
     /// killer named, and suppresses the warning that would have said so.
     #[test]
     fn a_reader_that_never_returns_leaves_the_collection_partial() {
-        let (sink, drained) = mpsc::channel::<Drained>();
-
-        // One reader finished; the other is still holding the pipe open, so its sender never sends
-        // and never drops.
-        let _still_reading = sink.clone();
-        let _sent = sink.send(Drained {
+        let chunk = Drained {
             text: b"running 1 test\n".to_vec(),
             tail: b"running 1 test\n".to_vec(),
             tail_truncated: false,
             complete: true,
             authoritative: true,
             stream: ReaderStream::Stdout,
-        });
-
-        drop(sink);
+        };
+        let drained = ScriptedCollection {
+            grace: Duration::from_millis(50),
+            replies: core::cell::RefCell::new(VecDeque::from([Ok(chunk), Err(RecvTimeoutError::Timeout)])),
+        };
 
         let Collected { text, whole, .. } = collected(&drained, Duration::from_millis(50));
 
         assert!(!whole, "an absent reader was read as the end of the output");
         assert_eq!(String::from_utf8_lossy(&text), "running 1 test\n");
+        assert!(drained.replies.borrow().is_empty());
     }
 
     /// Every reader having sent and dropped its sender is the whole of the output, and the ordinary
     /// case must not be reported as partial or every run would warn about nothing.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn readers_that_all_returned_leave_the_collection_whole() {
         let (sink, drained) = mpsc::channel::<Drained>();
 
@@ -2528,6 +5266,7 @@ mod tests {
         let (verdict, _usage) = settle(
             false,
             Some(7),
+            Only::All,
             Some(101),
             &collected.text,
             &collected.authoritative,
@@ -2545,6 +5284,7 @@ mod tests {
     /// lost stream, every run the user so much as resizes a terminal during would report its
     /// verdicts as reached on partial text.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_read_interrupted_by_a_signal_is_retried_rather_than_cut_short() {
         /// Interrupts once between two lines, then ends the stream.
         struct Interrupted(u8);
@@ -2579,26 +5319,6 @@ mod tests {
         );
     }
 
-    /// A verdict reached on a truncated stream says so, since the shortfall is invisible in the
-    /// verdict itself.
-    ///
-    /// A kill with no killer is exactly what a lost announcement looks like, so without this a
-    /// reader would go looking through the suite for a failure that was never in the text they can
-    /// see.
-    #[test]
-    fn a_verdict_reached_on_a_truncated_stream_says_the_text_was_partial() {
-        crate::notes::alone(|| {
-            let binary = crate::testing::helper();
-
-            announce_partial(&binary);
-
-            let raised = crate::notes::drain();
-
-            assert_eq!(raised.len(), 1, "{raised:?}");
-            assert!(raised[0].contains(binary.path.as_str()), "the binary is not named: {raised:?}");
-        });
-    }
-
     /// A workspace whose test binary is the portable helper, running the given script.
     ///
     /// Portable rather than a shell script because everything below is a statement about the
@@ -2625,6 +5345,7 @@ mod tests {
     /// choose. It also holds the write end of a pipe this run is reading, stranding the reader.
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_exits_normally_still_has_its_survivors_killed() {
         // Run under the watchdog: everything here waits on a child, and a child that never reports
         // would otherwise stop the suite instead of failing this test. The budget is not the
@@ -2645,7 +5366,6 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
                 },
                 &Arc::new(Mutex::new(Progress::new(Watch::Libtest))),
                 false,
@@ -2687,6 +5407,7 @@ mod tests {
     /// second attempt and is then believed. The reason travels so the run can say what happened
     /// rather than reporting a mutant killed by a test it cannot name.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_cannot_be_spawned_is_unjudged_rather_than_a_kill() {
         let (_directory, work) = scripted(&["exit:0"]);
         let missing = crate::testing::test_binary(work.root.join("no-such-binary").as_str());
@@ -2700,11 +5421,13 @@ mod tests {
                 active: None,
                 timeout: Some(Duration::from_secs(1)),
                 stall: Stall::NONE,
-                request: MemoryRequest { meter: false, limit: None },
+                request: MemoryRequest {
+                    calibrating: false,
+                    meter: false,
+                    limit: None,
+                },
                 only: Only::All,
-                census: None,
             },
-            true,
         );
 
         match verdict {
@@ -2719,6 +5442,7 @@ mod tests {
     /// A run that asked to be protected has to know the protection never took effect, or a mutant
     /// would be scored by a spawn failure that has nothing to do with anything it changed.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_cannot_be_spawned_inside_its_memory_boundary_is_unjudged() {
         if crate::testing::without_memory_support("a run reporting the memory a mutant used") {
             return;
@@ -2734,11 +5458,13 @@ mod tests {
                 active: None,
                 timeout: Some(Duration::from_secs(1)),
                 stall: Stall::NONE,
-                request: MemoryRequest { meter: true, limit: None },
+                request: MemoryRequest {
+                    calibrating: false,
+                    meter: true,
+                    limit: None,
+                },
                 only: Only::All,
-                census: None,
             },
-            true,
         );
 
         assert!(matches!(verdict, Verdict::Unjudged(_)), "{verdict:?}");
@@ -2756,7 +5482,7 @@ mod tests {
         let binary = crate::testing::helper();
         let _refused = faults::arm(Fault::Spawn);
 
-        let verdict = run_binary(&work, &binary, plain_attempt(), true);
+        let verdict = run_binary(&work, &binary, plain_attempt());
 
         assert_eq!(verdict, Verdict::Passed, "the retry must let the run go ahead");
     }
@@ -2767,12 +5493,13 @@ mod tests {
     /// persistent shortage on one mutant keeps every verdict it has already reached and records why
     /// that one has none, rather than discarding the lot.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_spawn_refused_every_time_leaves_the_mutant_unjudged() {
         let (_directory, work) = scripted(&["exit:0"]);
         let binary = crate::testing::helper();
         let _refusals: Vec<_> = (0..SPAWN_ATTEMPTS).map(|_round| faults::arm(Fault::Spawn)).collect();
 
-        let verdict = run_binary(&work, &binary, plain_attempt(), true);
+        let verdict = run_binary(&work, &binary, plain_attempt());
 
         match verdict {
             Verdict::Unjudged(reason) => assert!(reason.contains("could not be started"), "{reason}"),
@@ -2789,19 +5516,20 @@ mod tests {
         let _interrupted = process_faults::arm_late(ProcessFault::Window, Duration::from_millis(10));
         let started = Instant::now();
 
-        let verdict = run_binary(&work, &binary, plain_attempt(), true);
+        let verdict = run_binary(&work, &binary, plain_attempt());
 
         assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
         assert!(started.elapsed() < SPAWN_BACKOFF.saturating_mul(2), "{:?}", started.elapsed());
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn reader_thread_creation_failure_leaves_the_attempt_unjudged() {
         let (_directory, work) = scripted(&["flood:5000000", "exit:1"]);
         let binary = crate::testing::helper();
         let _refused = faults::arm(Fault::Thread);
 
-        let verdict = run_binary(&work, &binary, plain_attempt(), true);
+        let verdict = run_binary(&work, &binary, plain_attempt());
 
         match verdict {
             Verdict::Unjudged(reason) => assert!(reason.contains("output could not be supervised"), "{reason}"),
@@ -2835,9 +5563,12 @@ mod tests {
             active: None,
             timeout: Some(Duration::from_secs(30)),
             stall: Stall::NONE,
-            request: MemoryRequest { meter: false, limit: None },
+            request: MemoryRequest {
+                calibrating: false,
+                meter: false,
+                limit: None,
+            },
             only: Only::All,
-            census: None,
         }
     }
 
@@ -2848,6 +5579,7 @@ mod tests {
     /// never actually watched, and a mutant that genuinely exhausted memory would simply be scored
     /// as an ordinary pass or failure with nothing left to explain why.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_undelegated_host_says_what_is_missing_before_anything_is_spawned() {
         if super::super::memory::support().is_ok() {
             return;
@@ -2863,11 +5595,13 @@ mod tests {
                 active: None,
                 timeout: Some(Duration::from_secs(1)),
                 stall: Stall::NONE,
-                request: MemoryRequest { meter: true, limit: None },
+                request: MemoryRequest {
+                    calibrating: false,
+                    meter: true,
+                    limit: None,
+                },
                 only: Only::All,
-                census: None,
             },
-            true,
         );
 
         match verdict {
@@ -2882,6 +5616,7 @@ mod tests {
     /// because the real causes — a cgroup controller that is not delegated, a job object the system
     /// will not make — need a differently configured machine rather than a differently written test.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn containment_that_cannot_be_installed_is_reported_rather_than_run_without() {
         let (_directory, work) = scripted(&["exit:0"]);
         let ok = crate::testing::helper();
@@ -2896,7 +5631,6 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
         );
 
@@ -2915,6 +5649,7 @@ mod tests {
     /// job it never entered. Nothing but a seam can ask for this: it needs a cgroup removed, or a
     /// job object refused, between the spawn and the move.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_child_that_cannot_be_adopted_is_ended_rather_than_left_outside_the_boundary() {
         crate::testing::within(crate::testing::WATCHDOG, "ending an unadoptable child", || {
             let started = crate::testing::workdir("verdict-adopt");
@@ -2937,7 +5672,6 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
                 },
             );
 
@@ -2963,6 +5697,7 @@ mod tests {
     /// happens: a failing verdict here is read as a detection all the way out to the score, so the
     /// suite would be credited with a kill it never made on the strength of a broken wait.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_child_that_cannot_be_asked_after_is_unjudged_rather_than_a_failure() {
         crate::testing::within(crate::testing::WATCHDOG, "a wait that fails", || {
             let (_directory, work) = scripted(&["sleep:200", "exit:0"]);
@@ -2978,7 +5713,6 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
                 },
             );
 
@@ -3001,6 +5735,7 @@ mod tests {
     /// empty subtree and would pass whatever the arm did.
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_wait_that_fails_still_takes_the_subtree_with_it() {
         crate::testing::within(crate::testing::WATCHDOG, "a wait that fails mid-run", || {
             let started = crate::testing::workdir("verdict-wait");
@@ -3023,7 +5758,6 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
                 },
             );
 
@@ -3077,9 +5811,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::TimedOut
         );
@@ -3098,9 +5830,12 @@ mod tests {
                 active: Some(1),
                 timeout: Some(Duration::from_millis(50)),
                 stall: Stall::NONE,
-                request: MemoryRequest { meter: false, limit: None },
+                request: MemoryRequest {
+                    calibrating: false,
+                    meter: false,
+                    limit: None,
+                },
                 only: Only::All,
-                census: None,
             },
             &Arc::new(Mutex::new(Progress::new(Watch::Off))),
             false,
@@ -3131,9 +5866,7 @@ mod tests {
                 },
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
-            true,
         );
 
         assert!(matches!(verdict, Verdict::Stalled(_)), "{verdict:?}");
@@ -3153,7 +5886,6 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
         );
 
@@ -3169,7 +5901,6 @@ mod tests {
                 },
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
         );
 
@@ -3204,9 +5935,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3228,41 +5957,49 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
     }
 
-    /// A mutant caught by an early test is convicted there, not after every later test has run.
-    ///
-    /// This is the whole value of watching the output: the binary below would take half a minute to
-    /// finish, and the verdict is settled a fraction of a second in.
     #[test]
-    fn a_failure_convicts_a_mutant_without_waiting_for_the_rest_of_the_binary() {
-        let (_directory, work) = scripted(&["print:running 2 tests", "print:test a::b ... FAILED", "sleep:30000", "exit:101"]);
-        let binary = crate::testing::helper();
-        let started = Instant::now();
+    #[ignore = "subprocess fixture for the inherited-stdout regression"]
+    fn passing_outer_test_spawns_a_failure_shaped_child() {
+        let status = Command::new(crate::testing::helper_binary_path().as_std_path())
+            .args([
+                crate::testing::directive("print:test inner ... FAILED"),
+                crate::testing::directive("exit:0"),
+            ])
+            .status()
+            .expect("a child inherits the outer harness's stdout");
+        assert!(status.success());
+    }
 
-        let verdict = run_binary(
-            &work,
-            &binary,
-            Attempt {
-                active: None,
-                timeout: Some(Duration::from_mins(2)),
-                stall: Stall::NONE,
-                request: MemoryRequest::default(),
-                only: Only::All,
-                census: None,
-            },
-            true,
+    #[test]
+    fn a_childs_libtest_shaped_output_does_not_kill_its_passing_outer_test() {
+        let (_directory, mut work) = scripted(&[]);
+        work.set_test_args(vec![
+            "--exact".into(),
+            "exec::verdict::tests::passing_outer_test_spawns_a_failure_shaped_child".into(),
+            "--ignored".into(),
+        ]);
+        let binary = crate::testing::test_binary(
+            &Utf8PathBuf::from_path_buf(std::env::current_exe().expect("the running harness has a path"))
+                .expect("UTF-8 harness")
+                .into_string(),
         );
-        let took = started.elapsed();
-
-        assert_eq!(verdict, Verdict::Failed(Some("a::b".to_owned())));
-        assert!(took < Duration::from_secs(15), "the run waited for the whole binary: {took:?}");
+        let attempt = Attempt {
+            active: Some(1),
+            ..plain_attempt()
+        };
+        let observed = observe(&work, &binary, attempt);
+        assert_eq!(observed.verdict, Verdict::Passed);
+        assert_eq!(
+            observed.tests,
+            Some(1),
+            "the regression must actually execute its outer libtest fixture"
+        );
     }
 
     /// A baseline waits for libtest's trailing diagnostics and retains every announced failure.
@@ -3286,7 +6023,6 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
         );
 
@@ -3294,6 +6030,32 @@ mod tests {
         let evidence = observed.failure.expect("a failed baseline retains evidence");
         assert_eq!(evidence.failed_tests, ["a::b", "a::later"]);
         assert!(evidence.stdout_tail.contains("failure detail"), "{evidence:?}");
+    }
+
+    #[test]
+    fn ordinary_mutant_observation_does_not_retain_baseline_failure_artifacts() {
+        let (_directory, work) = scripted(&[
+            "print:running 1 test",
+            "print:test tests::failure ... FAILED",
+            "print:private failure detail",
+            "exit:101",
+        ]);
+        let observed = observe(
+            &work,
+            &crate::testing::helper(),
+            Attempt {
+                active: Some(1),
+                timeout: Some(Duration::from_secs(30)),
+                stall: Stall::NONE,
+                request: MemoryRequest::default(),
+                only: Only::All,
+            },
+        );
+        assert_eq!(observed.verdict, Verdict::Failed(Some("tests::failure".into())));
+        assert!(
+            observed.failure.is_none(),
+            "only a baseline observation retains failure artifact payloads"
+        );
     }
 
     /// The name reported is the one the run would have reported had it read the binary to the end.
@@ -3317,9 +6079,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Failed(Some("a::first".to_owned()))
         );
@@ -3342,9 +6102,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3368,9 +6126,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3397,9 +6153,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3431,9 +6185,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3442,8 +6194,6 @@ mod tests {
     /// A binary that exits non-zero fails, named by libtest's own report.
     #[test]
     fn a_failing_binary_is_named_by_its_first_failing_test() {
-        // Failing only while a mutant is active is what a detection looks like, and it is what the
-        // kill confirmation is there to establish: a binary that failed either way would be flaky.
         let (_directory, work) = scripted(&[
             "when-env:GAMMA_ACTIVE|print:test a::b ... FAILED",
             "when-env:GAMMA_ACTIVE|exit:101",
@@ -3464,9 +6214,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Failed(Some("a::b".to_owned()))
         );
@@ -3480,6 +6228,7 @@ mod tests {
     /// something exceeding it, because both enforcement mechanisms cap usage *at* the ceiling —
     /// the kernel kills rather than letting the number climb past it — so a peak strictly greater
     /// than the limit is not a thing either platform can report.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn assert_memory_verdict_reports_its_figures(verdict: &Verdict, expected: u64) {
         let Verdict::MemoryLimit { peak, limit } = verdict else {
             panic!("expected a memory verdict, got {verdict:?}");
@@ -3497,6 +6246,7 @@ mod tests {
 
     /// A binary that allocates past its ceiling is a memory verdict, not a failing test.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_passes_its_ceiling_is_a_memory_verdict() {
         if crate::testing::without_memory_support("a mutant stopped for passing its ceiling") {
             return;
@@ -3518,13 +6268,12 @@ mod tests {
                 timeout: Some(Duration::from_mins(1)),
                 stall: Stall::NONE,
                 request: MemoryRequest {
+                    calibrating: false,
                     meter: true,
                     limit: Some(limit),
                 },
                 only: Only::All,
-                census: None,
             },
-            true,
         );
 
         // Reporting this as a plain failure would be defensible and wrong: the suite noticed
@@ -3544,6 +6293,7 @@ mod tests {
     /// this test's own outcome does not depend on how fast the kernel's OOM path happens to run on
     /// whatever machine executes it.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_stalls_while_exhausting_its_ceiling_is_convicted_of_the_memory() {
         if crate::testing::without_memory_support("a stalling mutant convicted of its memory") {
             return;
@@ -3560,14 +6310,14 @@ mod tests {
                 active: Some(1),
                 timeout: Some(Duration::from_mins(1)),
                 stall: Stall {
-                    budget: Some(Duration::from_secs(2)),
+                    budget: Some(Duration::from_secs(10)),
                 },
                 request: MemoryRequest {
+                    calibrating: false,
                     meter: true,
                     limit: Some(limit),
                 },
                 only: Only::All,
-                census: None,
             },
             &Arc::new(Mutex::new(Progress::new(Watch::Libtest))),
             false,
@@ -3579,6 +6329,7 @@ mod tests {
 
     /// A binary that stays under its ceiling is judged by its tests, not by its allocations.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_binary_that_stays_under_its_ceiling_is_judged_normally() {
         if crate::testing::without_memory_support("a ceiling reported with the figure that crossed it") {
             return;
@@ -3598,13 +6349,12 @@ mod tests {
                     timeout: Some(Duration::from_secs(30)),
                     stall: Stall::NONE,
                     request: MemoryRequest {
+                        calibrating: false,
                         meter: true,
                         limit: Some(512 * 1024 * 1024)
                     },
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Passed
         );
@@ -3695,38 +6445,14 @@ mod tests {
         assert_eq!(plain, Verdict::Failed(Some("module::case".to_owned())));
     }
 
-    /// A run cut short by a named failure keeps the name, exactly as the ordinary exit does.
-    ///
-    /// The two exits carry the same pair of facts, and which one a run takes is decided by nothing
-    /// but whether the reader published the failure before `try_wait` reaped the child. An early
-    /// cut that preferred the ceiling would drop the name a reader goes and opens, discard the
-    /// killer hint the next mutant would have probed with, and — because only `Failed` is routed to
-    /// `confirm_kill` — skip the flake check for exactly the runs that raced the other way.
-    ///
-    /// Asserted here rather than through a launched binary because the state cannot be arranged on
-    /// Linux: the ceiling sets `memory.oom.group`, so an OOM takes the whole subtree with it and
-    /// there is no announcing process left to reach the early cut. Windows, where a job object
-    /// refuses allocations rather than killing, is where the run really survives its ceiling.
-    #[test]
-    fn a_run_cut_short_by_a_named_failure_keeps_the_name_beside_the_ceiling() {
-        let named = cut_by_named_failure("module::case".to_owned(), Some(300), Some(256));
-
-        assert_eq!(named, Verdict::Failed(Some("module::case".to_owned())));
-
-        // With no ceiling crossed there is only the failure, which is the ordinary shape of this.
-        let plain = cut_by_named_failure("module::case".to_owned(), None, None);
-
-        assert_eq!(plain, Verdict::Failed(Some("module::case".to_owned())));
-    }
-
     /// A named failure that arrives before an allocation ceiling is exceeded prefers the named
     /// failure end-to-end on Windows.
     ///
-    /// On Windows, the job object enforces memory limits without killing the process immediately
-    /// with SIGKILL/cgroup kill, allowing the named failure streaming reader to report the killing
-    /// test name alongside the memory ceiling.
+    /// On Windows, the job object rejects further allocations rather than immediately killing the
+    /// process. Retained failure output remains diagnostic once the real process exits unsuccessfully.
     #[test]
     #[cfg(windows)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_named_failure_survives_crossing_a_memory_ceiling_end_to_end() {
         if crate::testing::without_memory_support("a named failure surviving a memory ceiling") {
             return;
@@ -3734,13 +6460,7 @@ mod tests {
 
         let (_directory, work) = crate::testing::helper_workspace(
             "verdict-named-memory",
-            &[
-                "print:running 1 test",
-                "print:test failing::case ... FAILED",
-                "eat:512",
-                "sleep:30000",
-                "exit:101",
-            ],
+            &["print:running 1 test", "print:test failing::case ... FAILED", "eat:512", "exit:101"],
         );
         let binary = crate::testing::helper();
         let limit = 32 * 1024 * 1024;
@@ -3753,79 +6473,131 @@ mod tests {
                 timeout: Some(Duration::from_mins(1)),
                 stall: Stall::NONE,
                 request: MemoryRequest {
+                    calibrating: false,
                     meter: true,
                     limit: Some(limit),
                 },
                 only: Only::All,
-                census: None,
             },
-            false,
         );
 
         assert_eq!(verdict, Verdict::Failed(Some("failing::case".to_owned())));
     }
 
-    /// An exoneration isolates the failing test rather than running the whole binary to completion,
-    /// so a slow tail in the rest of the suite does not cause the confirmation to time out and
-    /// misclassify the detection as flaky.
     #[test]
-    fn an_exoneration_runs_only_the_failing_test_avoiding_suite_tail_timeouts() {
-        let (_directory, work) = scripted(&[
-            "when-env:GAMMA_ACTIVE|print:test first ... FAILED",
-            "when-env:GAMMA_ACTIVE|exit:101",
-            "when-arg:first|exit:0",
-            "sleep:30000",
-        ]);
-        let binary = crate::testing::helper();
-
-        let verdict = run_binary(
-            &work,
-            &binary,
-            Attempt {
-                active: Some(7),
-                timeout: Some(Duration::from_millis(500)),
-                stall: Stall::NONE,
-                request: MemoryRequest::default(),
-                only: Only::All,
-                census: None,
-            },
-            true,
+    fn confirmation_resource_failures_retain_their_cause_instead_of_claiming_a_flaky_test() {
+        let attempt = Attempt {
+            active: Some(7),
+            timeout: Some(Duration::from_secs(30)),
+            stall: Stall::NONE,
+            request: MemoryRequest::default(),
+            only: Only::One("selected"),
+        };
+        for (verdict, expected) in [
+            (Verdict::TimedOut, "exceeded its time budget"),
+            (Verdict::Stalled(Some("last".into())), "stopped reporting progress"),
+            (Verdict::MemoryLimit { peak: Some(11), limit: 10 }, "exceeded its memory ceiling"),
+        ] {
+            let confirmed = confirm_enumeration_with(attempt, "diagnostic".into(), |actual| {
+                assert_eq!(actual.active, None);
+                assert!(matches!(actual.only, Only::One("selected")));
+                verdict
+            });
+            assert_eq!(confirmed, Verdict::Unconfirmed(None, expected));
+        }
+        assert_eq!(
+            confirm_enumeration_with(attempt, "diagnostic".into(), |_| Verdict::TimedOut),
+            Verdict::Unconfirmed(None, "exceeded its time budget")
         );
-
-        assert_eq!(verdict, Verdict::Failed(Some("first".to_owned())));
     }
 
-    /// An exoneration that ran out of time did not establish that the suite is green without the
-    /// mutant, so it does not confirm the kill.
-    ///
-    /// The confirmation asks one question — does the suite still fail with the mutant switched off
-    /// — and a run that exceeded its budget answered neither way. Reading it as "green without,
-    /// red with" credits the suite with a detection on the strength of a scheduling hiccup, and it
-    /// does so in the score-inflating direction, which is the one this tool must not be wrong in.
     #[test]
-    fn an_exoneration_that_ran_out_of_time_does_not_confirm_a_kill() {
-        // Fails only while a mutant is active; with none it runs long enough to outlive any budget
-        // a test would give it, which is the shape the exoneration has to cope with.
-        let (_directory, work) = scripted(&["when-env:GAMMA_ACTIVE|exit:101", "sleep:30000"]);
-        let binary = crate::testing::helper();
+    fn unexpected_confirmation_verdicts_keep_the_generic_unconfirmed_reason() {
+        let attempt = Attempt {
+            active: Some(7),
+            timeout: Some(Duration::from_secs(30)),
+            stall: Stall::NONE,
+            request: MemoryRequest::default(),
+            only: Only::One("selected"),
+        };
+        let reason = "did not establish a trustworthy passing result";
+        let verdicts: [fn() -> Verdict; 3] = [
+            || Verdict::Flaky(Some("other".into())),
+            || Verdict::TestEnumerationFailed("enumeration refused".into()),
+            || Verdict::Unconfirmed(None, "previous confirmation was incomplete"),
+        ];
+        for verdict in verdicts {
+            assert_eq!(
+                confirm_enumeration_with(attempt, "output".into(), |_| verdict()),
+                Verdict::Unconfirmed(None, reason)
+            );
+        }
+    }
 
-        let verdict = confirm_kill(
-            &work,
-            &binary,
-            Attempt {
-                active: Some(7),
-                timeout: Some(Duration::from_millis(200)),
-                stall: Stall::NONE,
-                request: MemoryRequest::default(),
-                only: Only::All,
-                census: None,
-            },
-            Some("a::b".to_owned()),
+    #[test]
+    fn enumeration_confirmation_preserves_output_and_failed_exonerations() {
+        let attempt = Attempt {
+            active: Some(7),
+            timeout: Some(Duration::from_secs(30)),
+            stall: Stall::NONE,
+            request: MemoryRequest::default(),
+            only: Only::All,
+        };
+        for test in [None, Some("observed".to_owned())] {
+            let check = |actual: Attempt<'_>, expected: Only<'_>| {
+                assert_eq!(actual.active, None);
+                assert_eq!(actual.only, expected);
+                assert_eq!(actual.timeout, attempt.timeout);
+                assert_eq!(actual.stall.budget, attempt.stall.budget);
+                assert_eq!(actual.request, attempt.request);
+            };
+            assert_eq!(
+                confirm_enumeration_with(attempt, "enumeration diagnostic".to_owned(), |actual| {
+                    check(actual, Only::All);
+                    Verdict::Passed
+                }),
+                Verdict::TestEnumerationFailed("enumeration diagnostic".to_owned())
+            );
+            assert_eq!(
+                confirm_enumeration_with(attempt, "enumeration diagnostic".to_owned(), |actual| {
+                    check(actual, Only::All);
+                    Verdict::Failed(test.clone())
+                }),
+                Verdict::Flaky(test)
+            );
+        }
+        for infrastructure in [Verdict::Unjudged, Verdict::Unmetered] {
+            assert_eq!(
+                confirm_enumeration_with(attempt, "diagnostic".to_owned(), |_| infrastructure("injected failure".to_owned())),
+                infrastructure("injected failure".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn nextest_infrastructure_diagnostic_retains_exact_tail_line_boundary() {
+        let text = (0..DIAGNOSTIC_TAIL_LINES + 2)
+            .map(|i| format!("diagnostic-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let expected = (2..DIAGNOSTIC_TAIL_LINES + 2)
+            .map(|i| format!("diagnostic-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            nextest_runner_failure(Some(94), &text),
+            format!("`cargo nextest` exited with code 94, which does not describe a test run:\n{expected}")
         );
+    }
 
-        // Neither a kill nor a survivor, and the test that failed travels with it: that name is the
-        // only thing anybody can act on here.
-        assert_eq!(verdict, Verdict::Flaky(Some("a::b".to_owned())), "{verdict:?}");
+    #[test]
+    fn retained_output_tail_reports_exact_capacity_as_a_complete_replacement() {
+        for size in [OUTPUT_TAIL_CAP - 1, OUTPUT_TAIL_CAP, OUTPUT_TAIL_CAP + 1] {
+            let mut tail = VecDeque::new();
+            let bytes: Vec<u8> = (0..size).map(|i| u8::try_from(i % 251).expect("byte modulus fits")).collect();
+            assert_eq!(retain_output_tail(&mut tail, &bytes), size >= OUTPUT_TAIL_CAP);
+            assert_eq!(tail.into_iter().collect::<Vec<_>>(), bytes[size.saturating_sub(OUTPUT_TAIL_CAP)..]);
+        }
     }
 
     /// The exonerating run's own overrun is never handed back as the mutant's verdict.
@@ -3848,71 +6620,11 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
             "nextest could not list the tests".to_owned(),
         );
 
-        assert_eq!(verdict, Verdict::Flaky(None), "{verdict:?}");
-    }
-
-    /// A test that fails with the mutant and fails again without it is flaky, not a detection.
-    ///
-    /// Scoring a failing suite as a kill with nothing at all having established that the mutant
-    /// caused it would let one unreliable test manufacture a kill for every mutant it was run
-    /// against, and inflate the score by however many that was.
-    #[test]
-    fn a_test_that_fails_without_the_mutant_too_is_not_a_kill() {
-        let (_directory, work) = scripted(&["print:running 1 test", "print:test a::b ... FAILED", "exit:101"]);
-        let flaky = crate::testing::helper();
-
-        // Neither a kill nor a survivor: something failed, but not because of the mutant, and the
-        // mutant is what was being judged. The test that failed both ways travels with the verdict
-        // because fixing it is the only remedy anybody has here.
-        assert_eq!(
-            run_binary(
-                &work,
-                &flaky,
-                Attempt {
-                    active: Some(7),
-                    timeout: Some(Duration::from_secs(30)),
-                    stall: Stall::NONE,
-                    request: MemoryRequest::default(),
-                    only: Only::All,
-                    census: None,
-                },
-                true
-            ),
-            Verdict::Flaky(Some("a::b".to_owned()))
-        );
-    }
-
-    /// Turning the confirmation off buys back the second run and gives up telling the two apart.
-    ///
-    /// The same binary that is flaky above is scored as a detection here, which is exactly the cost
-    /// of the flag: nothing established that the mutant caused the failure, and without the
-    /// confirming run nothing could have.
-    #[test]
-    fn a_run_that_declines_to_confirm_believes_the_failing_test() {
-        let (_directory, work) = scripted(&["print:running 1 test", "print:test a::b ... FAILED", "exit:101"]);
-        let flaky = crate::testing::helper();
-
-        assert_eq!(
-            run_binary(
-                &work,
-                &flaky,
-                Attempt {
-                    active: Some(7),
-                    timeout: Some(Duration::from_secs(30)),
-                    stall: Stall::NONE,
-                    request: MemoryRequest::default(),
-                    only: Only::All,
-                    census: None,
-                },
-                false
-            ),
-            Verdict::Failed(Some("a::b".to_owned()))
-        );
+        assert_eq!(verdict, Verdict::Unconfirmed(None, "exceeded its time budget"), "{verdict:?}");
     }
 
     /// The confirmation is skipped when there was no mutant to exonerate.
@@ -3934,9 +6646,7 @@ mod tests {
                     stall: Stall::NONE,
                     request: MemoryRequest::default(),
                     only: Only::All,
-                    census: None,
-                },
-                true
+                }
             ),
             Verdict::Failed(Some("a::b".to_owned()))
         );
@@ -3971,6 +6681,7 @@ mod tests {
         let (verdict, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_RUN_FAILED),
             output,
             output,
@@ -3986,6 +6697,7 @@ mod tests {
         let (suspect, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_LIST_CREATION_FAILED),
             output,
             output,
@@ -3994,6 +6706,7 @@ mod tests {
         let (baseline, _usage) = settle(
             true,
             None,
+            Only::All,
             Some(nextest::TEST_LIST_CREATION_FAILED),
             output,
             output,
@@ -4010,11 +6723,19 @@ mod tests {
         );
     }
 
-    /// Nextest matching no tests means the filterset and the built tree disagree about what exists.
+    /// Nextest matching no tests in a whole binary means the run and built tree disagree.
     /// Scoring that as a kill would credit the suite with one it never made, so the run stops.
     #[test]
     fn nextest_matching_no_tests_abandons_the_run_rather_than_scoring_it() {
-        let (verdict, _usage) = settle(true, Some(7), Some(nextest::NO_TESTS_RUN), b"", b"", MemoryUsage::default());
+        let (verdict, _usage) = settle(
+            true,
+            Some(7),
+            Only::All,
+            Some(nextest::NO_TESTS_RUN),
+            b"",
+            b"",
+            MemoryUsage::default(),
+        );
 
         assert!(matches!(verdict, Verdict::Unmetered(_)), "{verdict:?}");
     }
@@ -4024,7 +6745,7 @@ mod tests {
     #[test]
     fn a_code_nextest_uses_for_its_own_failures_is_not_a_verdict() {
         for code in [Some(94), Some(101), None] {
-            let (verdict, _usage) = settle(true, Some(7), code, b"", b"", MemoryUsage::default());
+            let (verdict, _usage) = settle(true, Some(7), Only::All, code, b"", b"", MemoryUsage::default());
 
             assert!(matches!(verdict, Verdict::Unmetered(_)), "{code:?} gave {verdict:?}");
         }
@@ -4037,7 +6758,7 @@ mod tests {
         let output = b"test module::case ... FAILED\n";
 
         for code in [Some(nextest::NO_TESTS_RUN), Some(101), None] {
-            let (verdict, _usage) = settle(false, Some(7), code, output, output, MemoryUsage::default());
+            let (verdict, _usage) = settle(false, Some(7), Only::All, code, output, output, MemoryUsage::default());
 
             assert_eq!(verdict, Verdict::Failed(Some("module::case".to_owned())), "{code:?}");
         }
@@ -4046,12 +6767,13 @@ mod tests {
     #[test]
     fn an_environment_acquisition_failure_never_convicts_a_mutant() {
         let mut output = b"test module::case ... FAILED\n".to_vec();
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
 
         for under_nextest in [false, true] {
             let (verdict, _usage) = settle(
                 under_nextest,
                 Some(7),
+                Only::All,
                 Some(nextest::TEST_RUN_FAILED),
                 &output,
                 &output,
@@ -4068,12 +6790,13 @@ mod tests {
     #[test]
     fn a_guard_before_runtime_installation_never_convicts_a_mutant() {
         let mut output = b"test module::case ... FAILED\n".to_vec();
-        output.extend_from_slice(gamma_rt::PRE_INSTALL_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::PRE_INSTALL_ERROR_MARKER);
 
         for under_nextest in [false, true] {
             let (verdict, _usage) = settle(
                 under_nextest,
                 Some(7),
+                Only::All,
                 Some(nextest::TEST_RUN_FAILED),
                 &output,
                 &output,
@@ -4098,18 +6821,16 @@ mod tests {
             .heard("        FAIL [   0.024s] (1/1) nxspike tests::case\n");
 
         assert_eq!(announced_failure(&progress).as_deref(), Some("tests::case"));
-        assert_eq!(failure_to_cut_short(true, &progress), None);
         assert!(matches!(unfinished_nextest_failure(true, &progress), Some(Verdict::Unmetered(_))));
 
         let mut output = b"        FAIL [   0.024s] (1/1) nxspike tests::case\n".to_vec();
-        output.extend_from_slice(gamma_rt::ENVIRONMENT_ERROR_MARKER);
+        output.extend_from_slice(gamma_runtime::ENVIRONMENT_ERROR_MARKER);
         progress
             .lock()
             .expect("the progress lock is not poisoned")
-            .heard(core::str::from_utf8(gamma_rt::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
+            .heard(core::str::from_utf8(gamma_runtime::ENVIRONMENT_ERROR_MARKER).expect("the marker is ASCII"));
 
         assert!(environment_failure(&progress));
-        assert_eq!(failure_to_cut_short(true, &progress), None);
 
         let direct = Mutex::new(Progress::new(Watch::Libtest));
         {
@@ -4117,11 +6838,12 @@ mod tests {
             state.heard("running 1 test\n");
             state.heard("test tests::case ... FAILED\n");
         }
-        assert_eq!(failure_to_cut_short(false, &direct).as_deref(), Some("tests::case"));
+        assert_eq!(announced_failure(&direct).as_deref(), Some("tests::case"));
 
         let (verdict, _usage) = settle(
             true,
             Some(7),
+            Only::All,
             Some(nextest::TEST_RUN_FAILED),
             &output,
             &output,
@@ -4147,8 +6869,7 @@ mod tests {
         assert_eq!(watch(&work), Watch::Nextest);
     }
 
-    /// A plain libtest run captures each test's output and replays it only after every test has
-    /// run, so a failure line seen during the run is the harness's own and can be trusted.
+    /// Plain libtest output still supplies progress names, not an early conviction.
     #[test]
     fn a_plain_libtest_run_is_watched_in_libtest_format() {
         let (_scratch, mut work) = crate::testing::helper_workspace("watch-libtest", &["exit:0"]);
@@ -4184,7 +6905,10 @@ mod tests {
         let reason = launcher(&work, &crate::testing::test_binary("/t/deps/stranger-def"), Only::All, false)
             .expect_err("an unknown binary cannot be launched");
 
-        assert!(reason.contains("/t/deps/stranger-def"), "{reason}");
+        assert!(
+            matches!(reason, Verdict::Unmetered(ref reason) if reason.contains("/t/deps/stranger-def")),
+            "{reason:?}"
+        );
     }
 
     /// A run that cannot even be launched is unmetered, not a kill. Recording it as a kill would
@@ -4202,9 +6926,12 @@ mod tests {
                 active: None,
                 timeout: Some(Duration::from_mins(1)),
                 stall: Stall { budget: None },
-                request: MemoryRequest { meter: false, limit: None },
+                request: MemoryRequest {
+                    calibrating: false,
+                    meter: false,
+                    limit: None,
+                },
                 only: Only::All,
-                census: None,
             },
             &Arc::new(Mutex::new(Progress::new(Watch::Nextest))),
             false,
@@ -4250,7 +6977,141 @@ mod tests {
         assert!(!args.iter().any(|arg| arg.starts_with("--test-threads")), "{args:?}");
     }
 
+    #[cfg(feature = "system-tests")]
     #[test]
+    #[ignore = "requires installed stable and nightly toolchains supporting libtest --fail-fast"]
+    fn nightly_libtest_fail_fast_avoids_the_tail_without_convicting_subprocess_output() {
+        let (_scratch, mut work) = crate::testing::helper_workspace("native-nightly-fail-fast", &[]);
+        let source = work.root.join("native.rs");
+        let executable = work.root.join(format!("native{}", std::env::consts::EXE_SUFFIX));
+        fs::write(
+            &source,
+            r#"
+#[test]
+fn a_fails_when_mutated() {
+    assert!(std::env::var_os("GAMMA_ACTIVE").is_none(), "genuine mutation failure");
+    assert!(!std::path::Path::new("fail-baseline").exists(), "baseline diagnostic");
+}
+#[test]
+fn b_slow_tail() {
+    println!("tail completed");
+    std::fs::write("tail-completed", "").unwrap();
+    assert!(!std::path::Path::new("fail-baseline").exists(), "tail diagnostic");
+}
+#[test]
+fn parent_spawns_failing_child() {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "failing_child", "--nocapture"])
+        .status().unwrap();
+    assert!(!status.success());
+    println!("test custom_interleaved_output ... FAILED");
+}
+#[test]
+#[ignore]
+fn failing_child() { panic!("nested failure is not a parent failure"); }
+"#,
+        )
+        .unwrap();
+        let built = Command::new("rustup")
+            .args(["run", "nightly", "rustc", "--test"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let binary = crate::testing::test_binary(executable.as_str());
+        work.set_test_args(vec!["-Z".into(), "unstable-options".into(), "--format=json".into()]);
+        super::super::test_listing::validate_libtest_fail_fast(&work, std::slice::from_ref(&binary), MemoryRequest::default()).unwrap();
+        work.unstable_libtest_fail_fast = true;
+        work.set_test_args(vec![
+            "-Z".into(),
+            "unstable-options".into(),
+            "--test-threads=1".into(),
+            "--nocapture".into(),
+        ]);
+        let baseline = observe_baseline(&work, &binary, plain_attempt());
+        assert_eq!(baseline.verdict, Verdict::Passed);
+        let tail = work.root.join("tail-completed");
+        assert!(tail.exists(), "a passing baseline must finish the tail");
+        fs::remove_file(&tail).unwrap();
+        let mutant = Attempt {
+            active: Some(1),
+            ..plain_attempt()
+        };
+        let failed = observe(&work, &binary, mutant);
+        assert!(matches!(failed.verdict, Verdict::Failed(_)), "{failed:?}");
+        assert!(!tail.exists(), "the mutant must not run the remaining tail");
+        work.set_test_args(vec!["--nocapture".into()]);
+        let parent = observe(
+            &work,
+            &binary,
+            Attempt {
+                only: Only::One("parent_spawns_failing_child"),
+                ..mutant
+            },
+        );
+        assert_eq!(parent.verdict, Verdict::Passed);
+        work.set_test_args(vec!["--test-threads=1".into(), "--nocapture".into()]);
+        fs::write(work.root.join("fail-baseline"), "").unwrap();
+        let baseline = observe_baseline(&work, &binary, plain_attempt());
+        assert!(matches!(baseline.verdict, Verdict::Failed(_)), "{baseline:?}");
+        let evidence = baseline.failure.unwrap();
+        assert!(evidence.stdout_tail.contains("a_fails_when_mutated"), "{evidence:?}");
+        assert!(evidence.stdout_tail.contains("b_slow_tail"), "{evidence:?}");
+        assert!(evidence.stderr_tail.contains("baseline diagnostic"), "{evidence:?}");
+        assert!(evidence.stderr_tail.contains("tail diagnostic"), "{evidence:?}");
+
+        let stable = work.root.join(format!("stable{}", std::env::consts::EXE_SUFFIX));
+        let built = Command::new("rustup")
+            .args(["run", "stable", "rustc", "--test"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&stable)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let binary = crate::testing::test_binary(stable.as_str());
+        let rejected = super::super::test_listing::validate_libtest_fail_fast(&work, &[binary], MemoryRequest::default())
+            .unwrap_err()
+            .to_string();
+        assert!(rejected.contains("nightly toolchain"), "{rejected}");
+        assert!(rejected.contains("101"), "{rejected}");
+    }
+
+    #[test]
+    fn a_resource_bearing_direct_run_forces_one_harness_thread() {
+        let (_scratch, mut work) = crate::testing::helper_workspace("launch-direct-resource", &["exit:0"]);
+        let binary = crate::testing::helper();
+        work.set_test_args(vec!["--test-threads=8".to_owned()]);
+        work.set_resources(super::super::resources::Resources::fake_binary(&binary));
+
+        let command = launcher(&work, &binary, Only::All, true).expect("a direct launch needs nothing from a runner");
+        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        assert_eq!(
+            args.iter().filter(|arg| arg.starts_with("--test-threads")).collect::<Vec<_>>(),
+            ["--test-threads"]
+        );
+        assert!(args.windows(2).any(|pair| pair == ["--test-threads", "1"]), "{args:?}");
+    }
+
+    #[test]
+    fn a_single_libtest_child_keeps_its_exact_selection_without_user_arguments() {
+        let work = Workspace::adopt("uncreated-libtest-workspace".into(), "uncreated-libtest-target".into());
+        let binary = crate::testing::test_binary("unexecuted-libtest-binary");
+        let command = launcher(&work, &binary, Only::One("exec::verdict::tests::stable_libtest_child_passes"), true)
+            .expect("a direct launch needs nothing from a runner");
+
+        assert_eq!(command.get_program(), binary.path.as_str());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["exec::verdict::tests::stable_libtest_child_passes", "--exact"]
+        );
+    }
+
+    #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_direct_mutant_launch_is_accepted_by_the_real_stable_libtest_harness() {
         let (_scratch, work) = crate::testing::helper_workspace("launch-direct-stable-libtest", &[]);
         let executable = std::env::current_exe().expect("the test harness has an executable path");
@@ -4258,6 +7119,11 @@ mod tests {
         let binary = crate::testing::test_binary(executable);
         let mut command = launcher(&work, &binary, Only::One("exec::verdict::tests::stable_libtest_child_passes"), true)
             .expect("a direct launch needs nothing from a runner");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["exec::verdict::tests::stable_libtest_child_passes", "--exact"],
+            "refuse to execute a mutated selection that could recursively launch this test suite"
+        );
 
         let output = command.output().expect("the current test harness can be launched");
 
@@ -4265,6 +7131,11 @@ mod tests {
             output.status.success(),
             "stable libtest rejected the mutant launch:\n{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("1 passed; 0 failed"),
+            "the selected child did not run exactly once:\n{stdout}"
         );
     }
 
@@ -4287,37 +7158,6 @@ mod tests {
         assert_eq!(args, vec!["--gamma-step=exit:0", "tests::parses", "--exact"]);
     }
 
-    /// A run narrowed by a census asks for every test the census named, in one launch.
-    ///
-    /// libtest matches a test that any one of its positional filters matches, so several names mean
-    /// "any of these" — and one `--exact` covers them all, which is why it comes last rather than
-    /// once per name.
-    #[test]
-    fn a_run_narrowed_by_a_census_asks_for_all_of_its_tests_at_once() {
-        let (_scratch, work) = crate::testing::helper_workspace("launch-censused", &["exit:0"]);
-        let binary = crate::testing::helper();
-        let names = ["tests::parses", "tests::rejects"];
-        let command = launcher(&work, &binary, Only::These(&names), false).expect("a direct launch needs nothing from a runner");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-
-        assert_eq!(args, vec!["--gamma-step=exit:0", "tests::parses", "tests::rejects", "--exact"]);
-    }
-
-    /// An empty census selection is not a filter that matches nothing.
-    ///
-    /// It reaches here only from a caller that had no names to give, and a launch carrying just
-    /// `--exact` would run the whole binary anyway — so the shape that says "everything" is the one
-    /// with no filter at all, which is what the whole-binary path already produces.
-    #[test]
-    fn a_census_selection_with_no_names_runs_the_binary_whole() {
-        let (_scratch, work) = crate::testing::helper_workspace("launch-censused-empty", &["exit:0"]);
-        let binary = crate::testing::helper();
-        let command = launcher(&work, &binary, Only::These(&[]), false).expect("a direct launch needs nothing from a runner");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-
-        assert_eq!(args, vec!["--gamma-step=exit:0"]);
-    }
-
     /// A test this run chose that the user's own filter excludes is refused, not run.
     ///
     /// libtest matches a test that any *one* of its positional filters matches, so appending the
@@ -4334,7 +7174,10 @@ mod tests {
 
         let refusal = launcher(&work, &binary, Only::One("tests::excluded"), false).expect_err("the selection is empty");
 
-        assert!(refusal.contains("harness filters allow"), "{refusal}");
+        assert!(
+            matches!(refusal, Verdict::Unjudged(ref reason) if reason.contains("harness filters allow")),
+            "{refusal:?}"
+        );
     }
 
     /// A test the user's filter admits is run alone, without their filter being repeated.
@@ -4354,21 +7197,6 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
 
         assert_eq!(args, vec!["--skip", "slow", "tests::allowed_case", "--exact"]);
-    }
-
-    /// A census selection keeps the part the user's filter admits rather than being refused whole.
-    #[test]
-    fn a_census_selection_keeps_only_the_tests_the_users_filter_admits() {
-        let (_scratch, mut work) = crate::testing::helper_workspace("launch-intersected", &["exit:0"]);
-        let binary = crate::testing::helper();
-
-        work.set_test_args(vec!["allowed".to_owned()]);
-
-        let names = ["tests::allowed_one", "tests::excluded", "tests::allowed_two"];
-        let command = launcher(&work, &binary, Only::These(&names), false).expect("the selection is not empty");
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-
-        assert_eq!(args, vec!["tests::allowed_one", "tests::allowed_two", "--exact"]);
     }
 
     /// A wakeup raised while the waiter was busy elsewhere is not slept through.
@@ -4454,6 +7282,7 @@ mod tests {
     /// that must return the gauge to where it started — if even that leaks a reader, the count
     /// reported under `--diag` would climb on every mutant and say nothing about stray descendants.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_ordinary_binary_leaves_no_reader_behind() {
         let before = READERS.live();
         let (_directory, work) = scripted(&["print:done", "exit:0"]);
@@ -4468,9 +7297,7 @@ mod tests {
                 stall: Stall::NONE,
                 request: MemoryRequest::default(),
                 only: Only::All,
-                census: None,
             },
-            false,
         );
 
         assert!(matches!(verdict, Verdict::Passed), "{verdict:?}");

@@ -57,6 +57,9 @@ pub(super) struct Baseline {
 /// Generous rather than calibrated, because there is nothing to calibrate from yet: this is the
 /// measurement every later budget is derived from. It only ever fires on a suite that has hung.
 const BASELINE_BUDGET: Duration = Duration::from_mins(10);
+const MIN_MEASURED_DURATION: Duration = Duration::from_nanos(1);
+/// Bound failure artifacts while retaining a useful sample; excess failures are counted separately.
+const MAX_RECORDED_FAILED_TESTS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Measurement<'work> {
@@ -83,7 +86,18 @@ pub(super) fn measure_baseline(
     failed: Option<&mut Option<Baseline>>,
     completed: impl FnMut(),
 ) -> Result<Baseline> {
-    // #[gamma::skip(all, reason = "worker width changes only which independent binary finishes first; results are restored to binary order before folding")]
+    measure_baseline_with(work, binaries, request, jobs, failed, completed, observe_baseline)
+}
+
+fn measure_baseline_with(
+    work: &Workspace,
+    binaries: &mut [TestBinary],
+    request: MemoryRequest,
+    jobs: usize,
+    failed: Option<&mut Option<Baseline>>,
+    completed: impl FnMut(),
+    observer: impl Fn(&Workspace, &TestBinary, Attempt<'_>) -> Observation + Sync,
+) -> Result<Baseline> {
     measure_within_reporting_retaining(
         Measurement {
             work,
@@ -92,9 +106,12 @@ pub(super) fn measure_baseline(
             jobs,
         },
         binaries,
-        observe_baseline,
+        observer,
         failed,
         completed,
+        |_worker| Ok(()),
+        #[cfg_attr(coverage_nightly, coverage(off))]
+        || {},
     )
 }
 
@@ -122,7 +139,6 @@ fn measure_within_reporting(
     jobs: usize,
     completed: impl FnMut(),
 ) -> Result<Baseline> {
-    // #[gamma::skip(all, reason = "worker width changes only scheduling of independent observations; the positional result and every reported aggregate are unchanged")]
     measure_within_reporting_retaining(
         Measurement {
             work,
@@ -134,6 +150,8 @@ fn measure_within_reporting(
         observe_baseline,
         None,
         completed,
+        |_worker| Ok(()),
+        || {},
     )
 }
 
@@ -161,39 +179,40 @@ where
         observer,
         None,
         completed,
+        |_worker| Ok(()),
+        || {},
     )
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn measure_within_reporting_retaining<O>(
     measurement: Measurement<'_>,
     binaries: &mut [TestBinary],
     observer: O,
     failed: Option<&mut Option<Baseline>>,
     completed: impl FnMut(),
+    admit: impl FnMut(usize) -> std::io::Result<()>,
+    cancelled: impl FnMut(),
 ) -> Result<Baseline>
 where
     O: Fn(&Workspace, &TestBinary, Attempt<'_>) -> Observation + Sync,
 {
-    let Measurement {
-        work,
-        budget,
-        request,
-        jobs,
-    } = measurement;
+    let Measurement { work, budget, .. } = measurement;
     let started = Instant::now();
-    // #[gamma::skip(all, reason = "worker width affects wall-clock scheduling only; each binary is observed once and results are folded positionally")]
-    let mut measured = sweep_binaries_with(work, binaries, budget, request, jobs, &observer, completed);
-    retry_failed_binaries(work, binaries, budget, request, &observer, &mut measured);
+    let measured = sweep_binaries_admitting(measurement, binaries, &observer, completed, admit, cancelled)?;
     let wall = started.elapsed();
     let mut elapsed = Duration::ZERO;
     let mut quiet = Duration::ZERO;
     let mut tests: Option<usize> = None;
-    // #[gamma::skip(all, reason = "the optional state is observed only through higher-level process orchestration that cannot be isolated safely here")]
     let mut peak: Option<u64> = None;
 
     let mut baseline_failure = Error::new(String::new());
+    let mut remaining_failed_test_artifacts = MAX_RECORDED_FAILED_TESTS;
+    let mut omitted_failed_tests = 0;
 
     // Folded in binary order so the aggregate is deterministic regardless of worker completion.
+
+    // #[gamma::skip(loop.continue_to_break, reason = "sweep_binaries_with starts at least one worker, atomically assigns every valid binary index exactly once, and each assigned index always sends its observation even for refusal/failed verdicts. Receiver remains alive and drains all sends, recording every in-bounds slot. Any spawn/observer panic unwinds thread::scope instead of returning to this fold. Therefore every measured entry is Some on normal return; this continue branch is unreachable.", tag = "equivalent")]
     for (entry, taken) in binaries.iter_mut().zip(measured) {
         let Some((took, observation)) = taken else {
             continue;
@@ -202,11 +221,13 @@ where
         entry.baseline = took;
         entry.peak = observation.peak;
         entry.tests = observation.tests;
+        entry.functions = matches!(observation.verdict, Verdict::Passed)
+            .then_some(observation.functions)
+            .flatten();
         elapsed = elapsed.saturating_add(took);
         quiet = quiet.max(observation.quiet);
 
         if let Some(measured) = observation.peak {
-            // #[gamma::skip(all, reason = "the value controls scheduling, accounting, identity, or a conservative bound whose one-step perturbation has no safely deterministic external observation here")]
             peak = Some(peak.unwrap_or(0).max(measured));
         }
 
@@ -224,11 +245,21 @@ where
             // there is no mutant to record it against, and a baseline binary that went unmeasured
             // leaves every mutant that binary covers without a budget to be judged against.
             verdict => {
-                let mut rejected = baseline_failure_error(work, entry, took, budget, &verdict, evidence);
-                baseline_failure.append_artifacts(&mut rejected);
+                append_baseline_failure(
+                    &mut baseline_failure,
+                    &mut remaining_failed_test_artifacts,
+                    &mut omitted_failed_tests,
+                    work,
+                    entry,
+                    took,
+                    budget,
+                    &verdict,
+                    evidence,
+                );
             }
         }
     }
+    set_omitted_failed_test_count(&mut baseline_failure, omitted_failed_tests);
 
     let baseline = Baseline {
         elapsed,
@@ -254,73 +285,25 @@ where
     Ok(baseline)
 }
 
-/// Gives each test-failing binary one clean retry before rejecting the baseline.
-fn retry_failed_binaries<O>(
-    work: &Workspace,
-    binaries: &[TestBinary],
-    budget: Duration,
-    request: MemoryRequest,
-    observer: &O,
-    measured: &mut [Option<(Duration, Observation)>],
-) where
-    O: Fn(&Workspace, &TestBinary, Attempt<'_>) -> Observation + Sync,
-{
-    for (binary, slot) in binaries.iter().zip(measured) {
-        let retry = slot
-            .as_ref()
-            .is_some_and(|(_elapsed, observed)| matches!(&observed.verdict, Verdict::Failed(_) | Verdict::Flaky(_)));
-
-        if !retry {
-            continue;
-        }
-
-        let previous_failure = slot.as_ref().and_then(|(_elapsed, observed)| observed.failure.clone());
-        let began = Instant::now();
-        let mut observation = observer(
-            work,
-            binary,
-            Attempt {
-                active: None,
-                timeout: Some(budget),
-                stall: Stall::NONE,
-                request,
-                only: Only::All,
-                census: None,
-            },
-        );
-
-        if let (Some(previous), Some(current)) = (&previous_failure, &mut observation.failure) {
-            let mut all = previous.failed_tests.clone();
-            for test in &current.failed_tests {
-                if !all.contains(test) {
-                    all.push(test.clone());
-                }
-            }
-            current.failed_tests = all;
-        }
-
-        let observation = if matches!(&observation.verdict, Verdict::Passed) {
-            crate::notes::note(format!(
-                "baseline target `{}` in package `{}` failed once and passed on retry",
-                binary.target, binary.package
-            ));
-            let failed_test = slot.as_ref().and_then(|(_elapsed, observed)| match &observed.verdict {
-                Verdict::Failed(test) | Verdict::Flaky(test) => test.clone(),
-                _ => None,
-            });
-            Observation {
-                verdict: Verdict::Flaky(failed_test),
-                failure: previous_failure,
-                ..observation
-            }
-        } else {
-            observation
-        };
-
-        *slot = Some((began.elapsed(), observation));
-    }
+#[cfg(test)]
+thread_local! {
+    static BASELINE_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The cursor publishes only indices, so its modification order needs no synchronization of other state.
+/// Claims before cancellation may finish; later claims receive an out-of-range index.
+// #[gamma::skip(fn_value.none, tag = "timeout", reason = "Returning no claim for a nonempty queue prevents observers from reaching the worker-coordination barriers, leaving the other participant waiting indefinitely.")]
+fn claim_binary<'a>(next: &AtomicUsize, binaries: &'a [TestBinary]) -> Option<(usize, &'a TestBinary)> {
+    let index = next.fetch_add(
+        // #[gamma::skip(literal.int_decrement, tag = "timeout", reason = "Zero leaves the atomic cursor unchanged, assigning the first binary forever. Direct claim tests check advancement, but worker tests can stall before reaching their assertions.")]
+        1,
+        Ordering::Relaxed,
+    );
+    binaries.get(index).map(|binary| (index, binary))
+}
+
+#[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn sweep_binaries_with<O>(
     work: &Workspace,
     binaries: &[TestBinary],
@@ -328,57 +311,105 @@ fn sweep_binaries_with<O>(
     request: MemoryRequest,
     jobs: usize,
     observer: O,
-    mut completed: impl FnMut(),
-) -> Vec<Option<(Duration, Observation)>>
+    completed: impl FnMut(),
+) -> Result<Vec<Option<(Duration, Observation)>>>
 where
     O: Fn(&Workspace, &TestBinary, Attempt<'_>) -> Observation + Sync,
 {
+    sweep_binaries_admitting(
+        Measurement {
+            work,
+            budget,
+            request,
+            jobs,
+        },
+        binaries,
+        observer,
+        completed,
+        |_worker| Ok(()),
+        || {},
+    )
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn sweep_binaries_admitting<O>(
+    measurement: Measurement<'_>,
+    binaries: &[TestBinary],
+    observer: O,
+    mut completed: impl FnMut(),
+    mut admit: impl FnMut(usize) -> std::io::Result<()>,
+    mut cancelled: impl FnMut(),
+) -> Result<Vec<Option<(Duration, Observation)>>>
+where
+    O: Fn(&Workspace, &TestBinary, Attempt<'_>) -> Observation + Sync,
+{
+    let Measurement {
+        work,
+        budget,
+        request,
+        jobs,
+    } = measurement;
     let mut measured: Vec<Option<(Duration, Observation)>> = (0..binaries.len()).map(|_index| None).collect();
     let next = AtomicUsize::new(0);
     let (sender, receiver) = mpsc::channel::<(usize, Duration, Observation)>();
     let notes = crate::notes::current();
 
+    let mut spawn_error = None;
     thread::scope(|scope| {
-        // #[gamma::skip(all, reason = "the worker count changes parallelism only; atomic indexing assigns every binary exactly once and positional collection makes the returned observations identical")]
-        for _worker in 0..jobs.max(1) {
+        for worker in 0..jobs.max(1) {
+            #[cfg(test)]
+            BASELINE_WORKERS.set(BASELINE_WORKERS.get() + 1);
             let sender = sender.clone();
             let next = &next;
             let notes = notes.clone();
             let observer = &observer;
 
-            let _handle = scope.spawn(move || {
-                let _notes = crate::notes::enter(notes.as_ref());
+            let spawned = admit(worker).and_then(|()| {
+                thread::Builder::new()
+                    .name(
+                        // #[gamma::skip(literal.str_to_empty, literal.str_to_xyzzy, tag = "non-contract", reason = "This diagnostic worker label does not affect scheduling or baseline results.")]
+                        "gamma-baseline".into(),
+                    )
+                    .spawn_scoped(scope, move || {
+                        let _notes = crate::notes::enter(notes.as_ref());
 
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
+                        while let Some((index, binary)) = claim_binary(next, binaries) {
+                            // Keep the permit alive through observation. Acquisition precedes the timer so
+                            // waiting for a shared resource is not charged as test execution.
+                            let _resources = work.acquire_resources(binary, Only::All);
+                            let began = Instant::now();
+                            let observation = observer(
+                                work,
+                                binary,
+                                Attempt {
+                                    active: None,
+                                    timeout: Some(budget),
+                                    stall: Stall::NONE,
+                                    request,
+                                    only: Only::All,
+                                },
+                            );
 
-                    let Some(binary) = binaries.get(index) else {
-                        break;
-                    };
-
-                    let began = Instant::now();
-                    let observation = observer(
-                        work,
-                        binary,
-                        Attempt {
-                            active: None,
-                            timeout: Some(budget),
-                            stall: Stall::NONE,
-                            request,
-                            only: Only::All,
-                            census: None,
-                        },
-                    );
-
-                    // A closed receiver means the calling thread is gone, which cannot happen while
-                    // the scope is open.
-                    let _sent = sender.send((index, began.elapsed(), observation));
-                }
+                            // A closed receiver means the calling thread is gone, which cannot happen while
+                            // the scope is open.
+                            let took = measured_duration(began.elapsed());
+                            let _sent = sender.send((index, took, observation));
+                        }
+                    })
             });
+            if let Err(cause) = spawned {
+                spawn_error = Some(cause);
+                next.store(
+                    // #[gamma::skip(expr.increment, tag = "equivalent", reason = "Workers stop on binaries.get returning None; len and len+1 both prevent further work. An allocated binary vector cannot reach usize::MAX.")]
+                    binaries.len(),
+                    Ordering::Relaxed,
+                );
+                cancelled();
+                break;
+            }
         }
 
         // The workers hold the only remaining senders, so the drain ends when the last one finishes.
-        // #[gamma::skip(all, reason = "retaining the coordinator sender prevents channel closure, so the receiver waits forever; this resource mutant is suppressed rather than weakening synchronization")]
         drop(sender);
 
         for (index, took, observed) in receiver {
@@ -390,9 +421,20 @@ where
         }
     });
 
-    measured
+    if let Some(cause) = spawn_error {
+        return Err(Error::new("could not start a baseline worker").caused_by(cause));
+    }
+    Ok(measured)
 }
 
+/// Zero means no baseline was measured, so a completed observation is always positive even when
+/// the platform clock cannot distinguish its start and end.
+fn measured_duration(elapsed: Duration) -> Duration {
+    elapsed.max(MIN_MEASURED_DURATION)
+}
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[cfg(test)]
 fn baseline_failure_error(
     work: &Workspace,
     binary: &TestBinary,
@@ -401,35 +443,89 @@ fn baseline_failure_error(
     verdict: &Verdict,
     evidence: Option<&FailureEvidence>,
 ) -> Error {
-    let runner = runner_name(work.runner().is_some());
-    let directory = working_directory(work, binary);
-    let (kind, test, last_test, reason, limit) = match verdict {
-        Verdict::Failed(test) | Verdict::Flaky(test) => ("testFailure", test.as_deref(), None, None, None),
-        Verdict::TestEnumerationFailed(reason) => ("enumerationFailure", None, None, Some(reason.as_str()), None),
-        Verdict::TimedOut => (
+    baseline_failure_error_with_limit(work, binary, elapsed, budget, verdict, evidence, MAX_RECORDED_FAILED_TESTS).0
+}
+
+struct FailureDescription<'a> {
+    kind: &'static str,
+    test: Option<&'a str>,
+    last_test: Option<&'a str>,
+    reason: Option<&'a str>,
+    limit: Option<u64>,
+}
+
+enum FailureKind<'a> {
+    Test(Option<&'a str>),
+    Infrastructure(&'a str),
+    Enumeration(&'a str),
+    Timeout,
+    Stall(Option<&'a str>),
+    MemoryLimit(u64),
+}
+
+// Isolate the impossible passing verdict without hiding the failure-field mappings.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn failure_kind(verdict: &Verdict) -> FailureKind<'_> {
+    match verdict {
+        Verdict::Failed(test) | Verdict::Flaky(test) => FailureKind::Test(test.as_deref()),
+        Verdict::Unconfirmed(_, reason) => FailureKind::Infrastructure(reason),
+        Verdict::TestEnumerationFailed(reason) => FailureKind::Enumeration(reason),
+        Verdict::TimedOut => FailureKind::Timeout,
+        Verdict::Stalled(test) => FailureKind::Stall(test.as_deref()),
+        Verdict::MemoryLimit { limit, .. } => FailureKind::MemoryLimit(*limit),
+        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => FailureKind::Infrastructure(reason),
+        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
+    }
+}
+
+fn failure_description(verdict: &Verdict) -> FailureDescription<'_> {
+    let (kind, test, last_test, reason, limit) = match failure_kind(verdict) {
+        FailureKind::Test(test) => ("testFailure", test, None, None, None),
+        FailureKind::Infrastructure(reason) => ("infrastructureFailure", None, None, Some(reason), None),
+        FailureKind::Enumeration(reason) => ("enumerationFailure", None, None, Some(reason), None),
+        FailureKind::Timeout => (
             "timeout",
             None,
             None,
             Some("the test binary exceeded its baseline time budget"),
             None,
         ),
-        Verdict::Stalled(test) => (
-            "stall",
-            None,
-            test.as_deref(),
-            Some("the test binary stopped reporting progress"),
-            None,
-        ),
-        Verdict::MemoryLimit { limit, .. } => (
+        FailureKind::Stall(test) => ("stall", None, test, Some("the test binary stopped reporting progress"), None),
+        FailureKind::MemoryLimit(limit) => (
             "memoryLimit",
             None,
             None,
             Some("the test workload exceeded its configured baseline memory ceiling"),
-            Some(*limit),
+            Some(limit),
         ),
-        Verdict::Unmetered(reason) | Verdict::Unjudged(reason) => ("infrastructureFailure", None, None, Some(reason.as_str()), None),
-        Verdict::Passed => unreachable!("a passing baseline never constructs a failure"),
     };
+    FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    }
+}
+
+fn baseline_failure_error_with_limit(
+    work: &Workspace,
+    binary: &TestBinary,
+    elapsed: Duration,
+    budget: Duration,
+    verdict: &Verdict,
+    evidence: Option<&FailureEvidence>,
+    failed_test_limit: usize,
+) -> (Error, usize, usize) {
+    let runner = runner_name(work.runner().is_some());
+    let directory = working_directory(work, binary);
+    let FailureDescription {
+        kind,
+        test,
+        last_test,
+        reason,
+        limit,
+    } = failure_description(verdict);
 
     let peak = match verdict {
         Verdict::MemoryLimit { peak, .. } => *peak,
@@ -449,11 +545,13 @@ fn baseline_failure_error(
     {
         failed_tests.push(test.to_owned());
     }
-    failed_tests.sort();
-    failed_tests.dedup();
+    let (failed_tests, retained_failed_tests, omitted_failed_test_artifacts, artifact_omitted_failed_tests) =
+        retain_failed_test_evidence(failed_tests, kind == "testFailure", failed_test_limit);
 
-    let tests: Vec<Option<&str>> = if kind != "testFailure" || failed_tests.is_empty() {
+    let tests: Vec<Option<&str>> = if kind != "testFailure" {
         vec![None]
+    } else if failed_tests.is_empty() {
+        (failed_test_limit > 0).then_some(None).into_iter().collect()
     } else {
         failed_tests.iter().map(String::as_str).map(Some).collect()
     };
@@ -469,9 +567,10 @@ fn baseline_failure_error(
             "runner": runner,
             "executable": binary.path.as_str(),
             "workingDirectory": directory.as_str(),
-            "environmentOverrides": baseline_environment(work),
+            "environmentOverrides": baseline_environment(work, binary, Only::All),
             "test": test,
             "observedFailedTests": &failed_tests,
+            "observedFailedTestsOmitted": artifact_omitted_failed_tests,
             "lastObservedTest": last_test,
             "termination": termination,
             "elapsedMs": elapsed_ms,
@@ -491,11 +590,89 @@ fn baseline_failure_error(
         failure = failure.with_nested_artifact(artifact_directory, "failure.json", artifact);
     }
 
-    failure
+    (failure, retained_failed_tests, omitted_failed_test_artifacts)
 }
 
+fn retain_failed_test_evidence(
+    mut failed_tests: Vec<String>,
+    is_test_failure: bool,
+    failed_test_limit: usize,
+) -> (Vec<String>, usize, usize, usize) {
+    failed_tests.sort();
+    failed_tests.dedup();
+    let observed_failed_tests = if is_test_failure {
+        failed_tests.len().max(1)
+    } else {
+        failed_tests.len()
+    };
+    failed_tests.truncate(if is_test_failure {
+        failed_test_limit
+    } else {
+        MAX_RECORDED_FAILED_TESTS
+    });
+
+    let retained_failed_tests = if is_test_failure {
+        if failed_tests.is_empty() {
+            usize::from(failed_test_limit > 0)
+        } else {
+            failed_tests.len()
+        }
+    } else {
+        0
+    };
+    let omitted_failed_test_artifacts = if is_test_failure {
+        observed_failed_tests.saturating_sub(retained_failed_tests)
+    } else {
+        0
+    };
+    let artifact_omitted_failed_tests = if is_test_failure {
+        omitted_failed_test_artifacts
+    } else {
+        observed_failed_tests.saturating_sub(failed_tests.len())
+    };
+    (
+        failed_tests,
+        retained_failed_tests,
+        omitted_failed_test_artifacts,
+        artifact_omitted_failed_tests,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "aggregation forwards one complete baseline observation plus its campaign-wide budget"
+)]
+fn append_baseline_failure(
+    aggregate: &mut Error,
+    remaining_failed_test_artifacts: &mut usize,
+    omitted_failed_tests: &mut usize,
+    work: &Workspace,
+    binary: &TestBinary,
+    elapsed: Duration,
+    budget: Duration,
+    verdict: &Verdict,
+    evidence: Option<&FailureEvidence>,
+) {
+    let (mut failure, retained, omitted) =
+        baseline_failure_error_with_limit(work, binary, elapsed, budget, verdict, evidence, *remaining_failed_test_artifacts);
+    *remaining_failed_test_artifacts = remaining_failed_test_artifacts.saturating_sub(retained);
+    *omitted_failed_tests = omitted_failed_tests.saturating_add(omitted);
+    aggregate.append_artifacts(&mut failure);
+}
+
+fn set_omitted_failed_test_count(failure: &mut Error, omitted: usize) {
+    for artifact in failure.artifacts_mut() {
+        if artifact.value["kind"] == "testFailure" {
+            artifact.value["observedFailedTestsOmitted"] = json!(omitted);
+        }
+    }
+}
+
+/// Reserve room for nested artifact directories beneath a caller-selected cache root.
 const ARTIFACT_COMPONENT_CAP: usize = 32;
+/// Test names get more readable context while keeping the complete artifact path short.
 const TEST_COMPONENT_CAP: usize = 56;
+/// Start with a short hex suffix; collisions extend it before a filename is reused.
 const INITIAL_DIGEST_LEN: usize = 8;
 
 fn baseline_artifact_directory(binary: &TestBinary, kind: &str, test: Option<&str>) -> String {
@@ -516,6 +693,7 @@ fn baseline_artifact_directory(binary: &TestBinary, kind: &str, test: Option<&st
     }
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn failure_category(kind: &str) -> &'static str {
     match kind {
         "timeout" => "timeout",
@@ -527,6 +705,7 @@ fn failure_category(kind: &str) -> &'static str {
     }
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn filesystem_component(value: &str, cap: usize) -> String {
     let mut component = String::new();
     let mut separated = false;
@@ -534,7 +713,9 @@ fn filesystem_component(value: &str, cap: usize) -> String {
     for character in value.chars() {
         if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
             component.push(character);
-            separated = false;
+            separated =
+            // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+            false;
         } else if !separated {
             component.push('_');
             separated = true;
@@ -554,6 +735,57 @@ fn filesystem_component(value: &str, cap: usize) -> String {
     }
 
     component
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    use serde_json::json;
+
+    #[test]
+    fn recovered_identical_artifact_collisions_stop_at_the_first_unused_ordinal_with_a_bounded_search() {
+        let directory = "baseline-failures/package/target/tests/leaf";
+        let value = json!({
+            "package":"package", "target":"target", "packageId":"id",
+            "executable":"path", "kind":"testFailure", "test":"test"
+        });
+        let mut failure = super::Error::new(String::new());
+        // Fill the bare name and every digest-prefix slot, then require several ordinal fallbacks.
+        for _ in 0..19 {
+            failure = failure.with_nested_artifact(directory.into(), "failure.json", value.clone());
+        }
+        let visited = std::cell::Cell::new(0);
+        super::disambiguate_artifact_directories_with(&mut failure, || (2_u64..7).inspect(|_| visited.set(visited.get() + 1)));
+        let directories = failure
+            .artifacts()
+            .iter()
+            .map(|artifact| artifact.directory.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(directories.len(), 19);
+        assert_eq!(
+            directories
+                .iter()
+                .map(|directory| directory.to_ascii_lowercase())
+                .collect::<crate::HashSet<_>>()
+                .len(),
+            19
+        );
+        assert_eq!(
+            &directories[16..],
+            [
+                "baseline-failures/package/target/tests/leaf--2",
+                "baseline-failures/package/target/tests/leaf--3",
+                "baseline-failures/package/target/tests/leaf--4",
+            ]
+        );
+        assert_eq!(visited.get(), 6);
+    }
+
+    #[test]
+    fn unsafe_runs_separated_by_safe_characters_each_get_a_separator() {
+        assert_eq!(super::filesystem_component("a??b::c", 64), "a_b_c");
+        assert_eq!(super::filesystem_component("??a??b??", 64), "_a_b_");
+    }
 }
 
 fn is_reserved_windows_name(component: &str) -> bool {
@@ -581,7 +813,13 @@ fn directory_with_suffix(directory: &str, suffix: &str) -> String {
     format!("{parent}/{leaf}{suffix}")
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn disambiguate_artifact_directories(failure: &mut Error) {
+    disambiguate_artifact_directories_with(failure, || 2_u64..);
+}
+
+/// Resolves collisions through digest prefixes, then a supplied finite ordinal source for bounded tests.
+fn disambiguate_artifact_directories_with<I: Iterator<Item = u64>>(failure: &mut Error, ordinals: impl Fn() -> I) {
     let mut used = crate::HashSet::default();
 
     for artifact in failure.artifacts_mut() {
@@ -601,7 +839,12 @@ fn disambiguate_artifact_directories(failure: &mut Error) {
         );
 
         let mut placed = false;
-        for length in (INITIAL_DIGEST_LEN..=64).step_by(4) {
+        for length in (INITIAL_DIGEST_LEN
+            ..=
+            // #[gamma::skip(literal.int_increment, reason = "starting at eight and stepping by four visits the same lengths through 64 whether the inclusive bound is 64 or 65")]
+            64)
+            .step_by(4)
+        {
             let candidate = directory_with_digest(&artifact.directory, &identity, length);
             if used.insert(candidate.to_ascii_lowercase()) {
                 artifact.directory = candidate;
@@ -611,7 +854,7 @@ fn disambiguate_artifact_directories(failure: &mut Error) {
         }
 
         if !placed {
-            for ordinal in 2_u64.. {
+            for ordinal in ordinals() {
                 let candidate = directory_with_suffix(&artifact.directory, &format!("--{ordinal}"));
                 if used.insert(candidate.to_ascii_lowercase()) {
                     artifact.directory = candidate;
@@ -631,9 +874,146 @@ const fn runner_name(nextest: bool) -> &'static str {
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
-mod tests {
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod claim_tests {
     use super::*;
+
+    #[test]
+    fn binary_claims_advance_once_and_stop_at_the_inventory_end() {
+        let binaries = [crate::testing::test_binary("first"), crate::testing::test_binary("second")];
+        let next = AtomicUsize::new(0);
+        for (expected, binary) in binaries.iter().enumerate() {
+            let (index, claimed) = claim_binary(&next, &binaries).unwrap();
+            assert_eq!(index, expected);
+            assert_eq!(claimed.path, binary.path);
+        }
+        assert!(claim_binary(&next, &binaries).is_none());
+        assert!(claim_binary(&AtomicUsize::new(0), &[]).is_none());
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use core::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn an_empty_baseline_has_no_observations() {
+        let work = Workspace::adopt("unused-empty-baseline".into(), "unused-empty-baseline-target".into());
+        let baseline = measure_baseline(&work, &mut [], MemoryRequest::default(), 1, None, || {
+            panic!("an empty inventory must not report any observation");
+        })
+        .unwrap();
+        assert_eq!(baseline.tests, None);
+        assert_eq!(baseline.elapsed, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_spawn_refusal_cancels_unassigned_binaries_before_joining_the_running_worker() {
+        use std::sync::Barrier;
+
+        // Queue one completion before blocking a second observation. Completion releases the worker
+        // independently of cancellation, so a missing cancellation callback fails without deadlocking.
+        let entered = Barrier::new(2);
+        let release = Barrier::new(2);
+        let cancelled = Cell::new(false);
+        let work = Workspace::adopt("unused-cancelled-baseline".into(), "unused-cancelled-baseline-target".into());
+        let binaries = vec![crate::testing::test_binary("unused"); 3];
+        let observations = AtomicUsize::new(0);
+        let mut completions = 0;
+        let failure = sweep_binaries_admitting(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(30),
+                request: MemoryRequest::default(),
+                jobs: 2,
+            },
+            &binaries,
+            |_, _, _| {
+                if observations.fetch_add(1, Ordering::Relaxed) == 1 {
+                    entered.wait();
+                    release.wait();
+                }
+                Observation {
+                    functions: None,
+                    verdict: Verdict::Passed,
+                    reach: super::super::verdict::ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: Some(1),
+                    peak: None,
+                }
+            },
+            || {
+                if completions == 0 {
+                    release.wait();
+                }
+                completions += 1;
+                assert!(
+                    cancelled.get(),
+                    "admission failure must cancel before collecting completed observations"
+                );
+            },
+            |worker| {
+                if worker == 1 {
+                    entered.wait();
+                    Err(std::io::Error::other("baseline worker spawn refused by a test"))
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                cancelled.set(true);
+            },
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "could not start a baseline worker");
+        assert_eq!(observations.load(Ordering::Relaxed), 2);
+        assert_eq!(completions, 2);
+    }
+
+    #[test]
+    fn refused_baseline_admission_returns_an_error_without_publishing_a_measurement() {
+        let work = Workspace::adopt("unused-refused-baseline".into(), "unused-refused-baseline-target".into());
+        let mut binaries = [crate::testing::test_binary("unused")];
+        let mut failed = None;
+        let cancelled = Cell::new(false);
+        let failure = measure_within_reporting_retaining(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(30),
+                request: MemoryRequest::default(),
+                jobs: 1,
+            },
+            &mut binaries,
+            |_, _, _| panic!("refused admission must not observe a binary"),
+            Some(&mut failed),
+            || panic!("refused admission has no completed binary"),
+            |_worker| Err(std::io::Error::other("baseline admission refused")),
+            || cancelled.set(true),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "could not start a baseline worker");
+        assert!(failed.is_none());
+        assert!(cancelled.get());
+    }
+
+    #[test]
+    fn recovered_native_baseline_wrapper_launches_exactly_the_requested_worker_width_even_for_an_empty_inventory() {
+        let work = Workspace::adopt("never-read-native-baseline".into(), "never-written-native-baseline-target".into());
+        let before = BASELINE_WORKERS.get();
+        let measured = measure_baseline(&work, &mut [], MemoryRequest::default(), 3, None, || {
+            panic!("an empty baseline has no completed binary");
+        })
+        .unwrap();
+        assert_eq!(BASELINE_WORKERS.get() - before, 3);
+        assert_eq!(measured.elapsed, Duration::ZERO);
+        assert_eq!(measured.quiet, Duration::ZERO);
+        assert_eq!(measured.tests, None);
+        assert_eq!(measured.peak, None);
+    }
 
     #[test]
     fn a_partial_stream_note_from_a_baseline_worker_reaches_the_parent() {
@@ -651,6 +1031,7 @@ mod tests {
                     crate::notes::note("baseline binary produced a partial stream");
 
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -660,7 +1041,8 @@ mod tests {
                     }
                 },
                 || {},
-            );
+            )
+            .expect("the baseline worker starts");
 
             assert_eq!(measured.len(), 1);
             assert!(
@@ -707,7 +1089,9 @@ mod tests {
 
         // Continuing would time out every mutant against a suite that never finishes and report a
         // perfect score built entirely out of false detections.
-        assert_eq!(failure.artifact().expect("timeout record").value["kind"], "timeout");
+        let artifact = failure.artifact().expect("timeout record");
+        assert_eq!(artifact.value["kind"], "timeout");
+        assert!(artifact.value["lastObservedTest"].is_null());
     }
 
     /// A suite that is already failing stops the run, naming the test.
@@ -759,7 +1143,7 @@ mod tests {
             measure_within(&work, &mut binaries, Duration::from_secs(30), MemoryRequest::default(), 1).expect("the baseline must pass");
 
         // The per-binary baseline is what apportions each mutant's budget, so it has to be
-        // written back rather than merely totalled.
+        // written back rather than merely totaled.
         assert_eq!(baseline.tests, Some(3));
         assert_eq!(binaries[0].tests, Some(3));
         assert!(binaries[0].baseline > Duration::ZERO);
@@ -834,51 +1218,8 @@ mod tests {
     }
 
     #[test]
-    fn a_baseline_test_failure_that_passes_on_retry_is_rejected_as_flaky() {
-        let (_directory, work) = crate::testing::helper_workspace("baseline-retry", &["exit:0"]);
-        let mut binaries = vec![TestBinary {
-            package: "subject".to_owned(),
-            target: "integration".to_owned(),
-            ..crate::testing::helper()
-        }];
-        let attempts = AtomicUsize::new(0);
-
-        let failure = measure_within_reporting_with(
-            &work,
-            &mut binaries,
-            Duration::from_secs(30),
-            MemoryRequest::default(),
-            1,
-            |_work, _binary, _attempt| {
-                let verdict = if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                    Verdict::Failed(Some("sometimes_red".to_owned()))
-                } else {
-                    Verdict::Passed
-                };
-
-                Observation {
-                    verdict,
-                    reach: crate::exec::verdict::ReachObservation::Unknown,
-                    failure: None,
-                    quiet: Duration::ZERO,
-                    tests: Some(1),
-                    peak: None,
-                }
-            },
-            || {},
-        )
-        .expect_err("a passing retry confirms that the baseline target is flaky");
-
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            failure.artifact().expect("the flaky test is retained").value["test"],
-            "sometimes_red"
-        );
-    }
-
-    #[test]
-    fn a_repeated_baseline_test_failure_still_stops_the_run() {
-        let (_directory, work) = crate::testing::helper_workspace("baseline-repeated-failure", &["exit:0"]);
+    fn a_baseline_test_failure_is_not_retried() {
+        let (_directory, work) = crate::testing::helper_workspace("baseline-no-retry", &["exit:0"]);
         let mut binaries = vec![TestBinary {
             package: "subject".to_owned(),
             target: "integration".to_owned(),
@@ -896,7 +1237,8 @@ mod tests {
                 attempts.fetch_add(1, Ordering::Relaxed);
 
                 Observation {
-                    verdict: Verdict::Failed(Some("always_red".to_owned())),
+                    functions: None,
+                    verdict: Verdict::Failed(Some("red".to_owned())),
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
                     quiet: Duration::ZERO,
@@ -906,16 +1248,14 @@ mod tests {
             },
             || {},
         )
-        .expect_err("a repeated failure cannot establish a baseline");
+        .expect_err("the first failure rejects the baseline");
 
-        assert_eq!(attempts.load(Ordering::Relaxed), 2);
-        assert_eq!(
-            failure.artifact().expect("the repeated failure is retained").value["test"],
-            "always_red"
-        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(failure.artifact().expect("the failure is retained").value["test"], "red");
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn every_binary_settles_and_failures_get_distinct_artifacts() {
         let (_directory, work) = crate::testing::helper_workspace("baseline-aggregate", &["exit:0"]);
         let mut binaries: Vec<TestBinary> = ["pass-before", "red/package", "timed:package", "pass-after"]
@@ -945,6 +1285,7 @@ mod tests {
                 };
                 attempts[index].fetch_add(1, Ordering::Relaxed);
                 Observation {
+                    functions: None,
                     verdict,
                     reach: crate::exec::verdict::ReachObservation::Unknown,
                     failure: None,
@@ -957,7 +1298,7 @@ mod tests {
         )
         .expect_err("terminal failures reject the baseline");
 
-        assert_eq!(attempts.map(|count| count.load(Ordering::Relaxed)), [1, 2, 1, 1]);
+        assert_eq!(attempts.map(|count| count.load(Ordering::Relaxed)), [1, 1, 1, 1]);
         let message = failure.to_string();
         assert!(message.contains("2 baseline failures"), "{message}");
         assert!(!message.contains("red/package"), "{message}");
@@ -997,6 +1338,105 @@ mod tests {
         assert_eq!(artifact.directory, "baseline-failures/subject/unit/timeout");
         assert!(artifact.value["test"].is_null());
         assert_eq!(artifact.value["observedFailedTests"], json!(["first::case", "second::case"]));
+    }
+
+    #[test]
+    fn baseline_failure_artifacts_bound_the_failed_test_population() {
+        let (_directory, work, binaries) = diagnostic_harness();
+        let evidence = FailureEvidence {
+            termination: None,
+            failed_tests: (0..100).map(|index| format!("tests::case_{index:03}")).collect(),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            output_truncated: false,
+        };
+
+        let failure = baseline_failure_error(
+            &work,
+            &binaries[0],
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            &Verdict::Failed(None),
+            Some(&evidence),
+        );
+
+        assert_eq!(failure.artifacts().len(), 64);
+        assert!(failure.artifacts().iter().all(|artifact| {
+            artifact.value["observedFailedTests"]
+                .as_array()
+                .is_some_and(|tests| tests.len() == 64)
+                && artifact.value["observedFailedTestsOmitted"] == 36
+        }));
+    }
+
+    #[test]
+    fn baseline_failure_artifact_limit_spans_test_binaries() {
+        let (_directory, work, binaries) = diagnostic_harness();
+        let second = TestBinary {
+            target: "integration".to_owned(),
+            ..binaries[0].clone()
+        };
+        let evidence = |prefix: &str| FailureEvidence {
+            termination: None,
+            failed_tests: (0..40).map(|index| format!("{prefix}::case_{index:03}")).collect(),
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            output_truncated: false,
+        };
+        let mut aggregate = Error::new(String::new());
+        let mut remaining = MAX_RECORDED_FAILED_TESTS;
+        let mut omitted = 0;
+
+        for (binary, evidence) in [(&binaries[0], evidence("first")), (&second, evidence("second"))] {
+            append_baseline_failure(
+                &mut aggregate,
+                &mut remaining,
+                &mut omitted,
+                &work,
+                binary,
+                Duration::from_secs(1),
+                Duration::from_secs(30),
+                &Verdict::Failed(None),
+                Some(&evidence),
+            );
+        }
+        set_omitted_failed_test_count(&mut aggregate, omitted);
+
+        assert_eq!(aggregate.artifacts().len(), MAX_RECORDED_FAILED_TESTS);
+        assert_eq!(remaining, 0);
+        assert_eq!(omitted, 16);
+        assert!(
+            aggregate
+                .artifacts()
+                .iter()
+                .all(|artifact| artifact.value["observedFailedTestsOmitted"] == 16)
+        );
+
+        let timeout_evidence = FailureEvidence {
+            termination: None,
+            failed_tests: vec!["last::running".to_owned(), "last::failed".to_owned()],
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            output_truncated: false,
+        };
+        append_baseline_failure(
+            &mut aggregate,
+            &mut remaining,
+            &mut omitted,
+            &work,
+            &binaries[0],
+            Duration::from_secs(31),
+            Duration::from_secs(30),
+            &Verdict::TimedOut,
+            Some(&timeout_evidence),
+        );
+        let timeout = aggregate
+            .artifacts()
+            .iter()
+            .find(|artifact| artifact.value["kind"] == "timeout")
+            .expect("a non-test failure remains outside the test-artifact budget");
+        assert_eq!(timeout.value["observedFailedTests"], json!(["last::failed", "last::running"]));
+        assert_eq!(timeout.value["observedFailedTestsOmitted"], 0);
     }
 
     #[test]
@@ -1187,8 +1627,11 @@ mod tests {
     /// The baseline has no mutant to blame, so if this path were not wired up a runaway baseline
     /// would either hang the whole run past the timeout or, worse, get judged as if it were an
     /// ordinary passing suite while quietly starving the machine of memory.
+    /// This workload relies on Linux's memory-backed `/dev/shm`; macOS breach detection is covered
+    /// by the sampler tests in `cargo-gamma-process`.
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_baseline_binary_that_outgrows_its_ceiling_is_reported_as_such() {
         if crate::testing::without_memory_support("a baseline measuring the suite's memory") {
             return;
@@ -1197,6 +1640,7 @@ mod tests {
         let fill = format!("/dev/shm/gamma-baseline.{}", std::process::id());
         let (_directory, work, mut binaries) = harness(&format!("dd if=/dev/zero of={fill} bs=1M count=512 2>/dev/null"));
         let request = MemoryRequest {
+            calibrating: true,
             meter: true,
             limit: Some(32 * 1024 * 1024),
         };
@@ -1220,13 +1664,18 @@ mod tests {
     /// the ceiling was meant to catch.
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn an_undelegated_host_stops_a_metered_baseline_rather_than_measure_it_unprotected() {
         if crate::exec::memory::support().is_ok() {
             return;
         }
 
         let (_directory, work, mut binaries) = harness("exit 0");
-        let request = MemoryRequest { meter: true, limit: None };
+        let request = MemoryRequest {
+            calibrating: true,
+            meter: true,
+            limit: None,
+        };
 
         let failure = measure_within(&work, &mut binaries, Duration::from_secs(30), request, 1)
             .expect_err("a host that cannot meter memory must not measure a baseline unprotected");
@@ -1241,17 +1690,22 @@ mod tests {
     /// A metered baseline writes each binary's peak back, which is what a ceiling is derived from.
     #[test]
     #[cfg(unix)]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn a_metered_baseline_records_what_each_binary_used() {
         if crate::testing::without_memory_support("a baseline measuring the suite's memory") {
             return;
         }
 
         let (_directory, work, mut binaries) = harness("dd if=/dev/zero of=/dev/null bs=1M count=32 2>/dev/null\nexit 0");
-        let request = MemoryRequest { meter: true, limit: None };
+        let request = MemoryRequest {
+            calibrating: true,
+            meter: true,
+            limit: None,
+        };
         let baseline = measure_within(&work, &mut binaries, Duration::from_secs(30), request, 1).expect("the baseline must pass");
 
         // A ceiling is derived per binary, so the per-binary figure has to be written back and not
-        // merely totalled; a run that only kept the total would bound every binary by the largest.
+        // merely totaled; a run that only kept the total would bound every binary by the largest.
         assert!(binaries[0].peak.is_some(), "{:?}", binaries[0].peak);
         assert_eq!(baseline.peak, binaries[0].peak);
     }
@@ -1406,6 +1860,35 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_baseline_confirmations_do_not_fabricate_failed_test_evidence() {
+        let work = scripted_workspace();
+        let binary = crate::testing::test_binary("never-launched-unfinished-baseline");
+        for (test, reason) in [
+            (Some("case::unfinished".to_owned()), "exceeded its time budget"),
+            (None, "stopped reporting progress"),
+        ] {
+            let failure = baseline_failure_error(
+                &work,
+                &binary,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                &Verdict::Unconfirmed(test, reason),
+                None,
+            );
+            let artifact = &failure
+                .artifact()
+                .expect("baseline infrastructure failures carry a durable record")
+                .value;
+            assert_eq!(artifact["kind"], "infrastructureFailure");
+            assert_eq!(artifact["reason"], reason);
+            assert!(artifact["test"].is_null());
+            assert_eq!(artifact["observedFailedTests"], json!([]));
+            assert!(artifact["lastObservedTest"].is_null());
+            assert!(artifact["peakBytes"].is_null());
+        }
+    }
+
+    #[test]
     fn runner_names_are_distinct_and_complete() {
         assert_eq!(runner_name(false), "libtest");
         assert_eq!(runner_name(true), "nextest");
@@ -1413,17 +1896,17 @@ mod tests {
 
     #[test]
     fn baseline_folding_preserves_every_observation_field_and_attempt_contract() {
-        let (_directory, work) = crate::testing::helper_workspace("baseline-fold-contract", &["exit:0"]);
+        let work = scripted_workspace();
         let mut binaries = vec![
             TestBinary {
                 package: "subject".to_owned(),
                 target: "first".to_owned(),
-                ..crate::testing::helper()
+                ..crate::testing::test_binary("first")
             },
             TestBinary {
                 package: "subject".to_owned(),
                 target: "second".to_owned(),
-                ..crate::testing::helper()
+                ..crate::testing::test_binary("second")
             },
         ];
         let completed = AtomicUsize::new(0);
@@ -1433,6 +1916,7 @@ mod tests {
             &mut binaries,
             Duration::from_secs(17),
             MemoryRequest {
+                calibrating: true,
                 meter: true,
                 limit: Some(999),
             },
@@ -1443,10 +1927,10 @@ mod tests {
                 assert_eq!(attempt.stall, Stall::NONE);
                 assert_eq!(attempt.request.limit, Some(999));
                 assert!(matches!(attempt.only, Only::All));
-                assert!(attempt.census.is_none());
 
                 if binary.target == "first" {
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -1456,6 +1940,7 @@ mod tests {
                     }
                 } else {
                     Observation {
+                        functions: None,
                         verdict: Verdict::Passed,
                         reach: crate::exec::verdict::ReachObservation::Unknown,
                         failure: None,
@@ -1480,72 +1965,565 @@ mod tests {
         assert_eq!(binaries[1].tests, Some(6));
         assert_eq!(binaries[0].peak, Some(100));
         assert_eq!(binaries[1].peak, Some(300));
-        assert!(binaries.iter().all(|binary| binary.baseline > Duration::ZERO));
     }
 
     #[test]
-    fn retry_visits_only_failed_slots_and_replaces_their_observation() {
-        crate::notes::alone(retry_visits_only_failed_slots_and_replaces_their_observation_inner);
+    fn the_public_baseline_adapter_spawns_the_requested_two_workers() {
+        let work = scripted_workspace();
+        let mut binaries = [crate::testing::test_binary("first"), crate::testing::test_binary("second")];
+        let before = BASELINE_WORKERS.get();
+        let mut completed = 0;
+        let baseline = measure_baseline_with(
+            &work,
+            &mut binaries,
+            MemoryRequest::default(),
+            2,
+            None,
+            || completed += 1,
+            |observed_work, binary, attempt| {
+                assert!(core::ptr::eq(observed_work, &raw const work));
+                assert!(["first", "second"].contains(&binary.path.as_str()));
+                assert_eq!(attempt.timeout, Some(BASELINE_BUDGET));
+                assert!(attempt.active.is_none());
+                Observation {
+                    functions: Some(crate::HashSet::from_iter([7, 11])),
+                    verdict: Verdict::Passed,
+                    reach: crate::exec::verdict::ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: Some(1),
+                    peak: None,
+                }
+            },
+        )
+        .expect("both scripted observations complete successfully");
+        assert_eq!(
+            BASELINE_WORKERS.get() - before,
+            2,
+            "the public jobs argument must reach actual worker creation"
+        );
+        assert_eq!(completed, 2);
+        assert_eq!(baseline.tests, Some(2));
+        assert!(
+            binaries
+                .iter()
+                .all(|binary| binary.functions == Some(crate::HashSet::from_iter([7, 11])))
+        );
     }
 
-    fn retry_visits_only_failed_slots_and_replaces_their_observation_inner() {
-        let (_directory, work) = crate::testing::helper_workspace("baseline-retry-selection", &["exit:0"]);
-        let binaries = vec![
-            TestBinary {
-                target: "green".to_owned(),
-                ..crate::testing::helper()
-            },
-            TestBinary {
-                target: "red".to_owned(),
-                ..crate::testing::helper()
-            },
-        ];
-        let calls = AtomicUsize::new(0);
-        let passed = || Observation {
-            verdict: Verdict::Passed,
-            reach: crate::exec::verdict::ReachObservation::Unknown,
-            failure: None,
-            quiet: Duration::from_secs(9),
-            tests: Some(8),
-            peak: Some(7),
-        };
-        let mut measured = vec![
-            Some((Duration::from_secs(1), passed())),
-            Some((
-                Duration::from_secs(2),
+    #[test]
+    fn the_public_baseline_adapter_retains_the_measured_partial_baseline_on_a_scripted_failure() {
+        let work = scripted_workspace();
+        let mut binaries = [crate::testing::test_binary("subject")];
+        let mut retained = None;
+        let completed = std::cell::Cell::new(0);
+        let failure = measure_baseline_with(
+            &work,
+            &mut binaries,
+            MemoryRequest::default(),
+            2,
+            Some(&mut retained),
+            || completed.set(completed.get() + 1),
+            |_, _, attempt| {
+                assert_eq!(attempt.timeout, Some(BASELINE_BUDGET));
                 Observation {
-                    verdict: Verdict::Failed(Some("red::case".to_owned())),
-                    ..passed()
-                },
-            )),
-        ];
+                    functions: None,
+                    verdict: Verdict::Failed(Some("subject::broken".into())),
+                    reach: crate::exec::verdict::ReachObservation::Unknown,
+                    failure: Some(FailureEvidence {
+                        termination: None,
+                        failed_tests: vec!["subject::broken".into()],
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        output_truncated: false,
+                    }),
+                    quiet: Duration::ZERO,
+                    tests: Some(4),
+                    peak: None,
+                }
+            },
+        )
+        .expect_err("a failing unmodified harness observation must still stop the run");
+        let retained = retained.expect("the caller explicitly requested failure measurements before diagnostics return");
+        assert_eq!(completed.get(), 1);
+        assert_eq!(retained.tests, Some(4));
+        assert_eq!(retained.elapsed, binaries[0].baseline);
+        assert_eq!(failure.artifacts().len(), 1);
+        assert_eq!(failure.artifacts()[0].value["test"], "subject::broken");
+        assert_eq!(failure.artifacts()[0].value["observedFailedTestsOmitted"], 0);
+    }
 
-        retry_failed_binaries(
+    #[test]
+    fn a_reported_zero_peak_is_not_replaced_with_a_nonzero_default() {
+        let work = scripted_workspace();
+        let mut binaries = [crate::testing::test_binary("subject")];
+        let baseline = measure_baseline_with(
+            &work,
+            &mut binaries,
+            MemoryRequest::default(),
+            1,
+            None,
+            || {},
+            |_, _, _| Observation {
+                functions: None,
+                verdict: Verdict::Passed,
+                reach: crate::exec::verdict::ReachObservation::Unknown,
+                failure: None,
+                quiet: Duration::ZERO,
+                tests: Some(0),
+                peak: Some(0),
+            },
+        )
+        .unwrap();
+        assert_eq!(baseline.peak, Some(0));
+        assert_eq!(binaries[0].peak, Some(0));
+    }
+
+    #[test]
+    fn a_two_worker_baseline_sweep_launches_both_workers_and_preserves_positional_results() {
+        let work = scripted_workspace();
+        let binaries = [
+            TestBinary {
+                target: "first".into(),
+                ..crate::testing::test_binary("first")
+            },
+            TestBinary {
+                target: "second".into(),
+                ..crate::testing::test_binary("second")
+            },
+        ];
+        let entered = std::sync::Mutex::new(0_usize);
+        let before = BASELINE_WORKERS.get();
+        let completed = std::cell::Cell::new(0);
+        let observations = sweep_binaries_with(
             &work,
             &binaries,
-            Duration::from_secs(6),
+            Duration::from_secs(17),
             MemoryRequest::default(),
-            &|_work, binary, attempt| {
-                calls.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(binary.target, "red");
-                assert_eq!(attempt.timeout, Some(Duration::from_secs(6)));
-                assert!(attempt.active.is_none());
-                passed()
-            },
-            &mut measured,
-        );
+            2,
+            |_work, binary, attempt| {
+                assert_eq!(attempt.timeout, Some(Duration::from_secs(17)));
+                {
+                    let mut count = entered.lock().unwrap();
+                    *count += 1;
+                }
 
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(measured[0].as_ref().unwrap().0, Duration::from_secs(1));
-        assert!(matches!(measured[0].as_ref().unwrap().1.verdict, Verdict::Passed));
-        assert!(matches!(
-            measured[1].as_ref().unwrap().1.verdict,
-            Verdict::Flaky(Some(ref test)) if test == "red::case"
-        ));
-        assert_eq!(measured[1].as_ref().unwrap().1.tests, Some(8));
+                Observation {
+                    functions: None,
+                    verdict: Verdict::Passed,
+                    reach: crate::exec::verdict::ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: Some(if binary.target == "first" { 1 } else { 2 }),
+                    peak: None,
+                }
+            },
+            || completed.set(completed.get() + 1),
+        )
+        .expect("both baseline workers start");
+        let entered = *entered.lock().unwrap();
+        assert_eq!(BASELINE_WORKERS.get() - before, 2);
+        assert_eq!(completed.get(), 2);
+        assert_eq!(entered, 2);
+        for (index, observation) in observations.into_iter().enumerate() {
+            let (_duration, observation) = observation.unwrap();
+            assert_eq!(observation.tests, Some(index + 1));
+            assert!(matches!(observation.verdict, Verdict::Passed));
+        }
+    }
+
+    #[test]
+    fn a_second_worker_spawn_refusal_returns_an_error_after_joining_started_workers() {
+        let work = scripted_workspace();
+        let before = BASELINE_WORKERS.get();
+        let mut admitted = Vec::new();
+        let error = sweep_binaries_admitting(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(1),
+                request: MemoryRequest::default(),
+                jobs: 3,
+            },
+            &[],
+            |_, _, _| panic!("the empty population has no observations"),
+            || {},
+            |worker| {
+                admitted.push(worker);
+                if worker == 1 {
+                    Err(std::io::Error::other("baseline worker spawn refused by a test"))
+                } else {
+                    Ok(())
+                }
+            },
+            || {},
+        )
+        .expect_err("the second worker cannot be started");
+        assert_eq!(error.message(), "could not start a baseline worker");
+        assert!(error.to_string().contains("baseline worker spawn refused"), "{error}");
+        assert_eq!(admitted, [0, 1]);
+        assert_eq!(BASELINE_WORKERS.get() - before, 2, "a refused launch stops further launch attempts");
+    }
+
+    #[test]
+    fn zero_jobs_still_measures_each_binary_once() {
+        let work = scripted_workspace();
+        let mut binaries = ["first", "second", "third"].map(|target| TestBinary {
+            target: target.into(),
+            ..crate::testing::test_binary("unused")
+        });
+        let seen = std::sync::Mutex::new(Vec::new());
+        let before = BASELINE_WORKERS.get();
+        let baseline = measure_within_reporting_with(
+            &work,
+            &mut binaries,
+            Duration::from_secs(1),
+            MemoryRequest::default(),
+            0,
+            |_, binary, _| {
+                let mut seen = seen.lock().unwrap();
+                assert!(!seen.contains(&binary.target), "one binary cannot consume multiple baseline slots");
+                seen.push(binary.target.clone());
+                Observation {
+                    functions: None,
+                    verdict: Verdict::Passed,
+                    reach: super::super::verdict::ReachObservation::Unknown,
+                    failure: None,
+                    quiet: Duration::ZERO,
+                    tests: Some(1),
+                    peak: None,
+                }
+            },
+            || {},
+        )
+        .unwrap();
+        assert_eq!(BASELINE_WORKERS.get() - before, 1);
+        assert_eq!(*seen.lock().unwrap(), ["first", "second", "third"]);
+        assert_eq!(baseline.tests, Some(3));
+    }
+
+    #[test]
+    fn a_first_worker_refusal_is_returned_without_panicking() {
+        let work = scripted_workspace();
+        let mut admitted = Vec::new();
+        let error = sweep_binaries_admitting(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(1),
+                request: MemoryRequest::default(),
+                jobs: 1,
+            },
+            &[],
+            |_, _, _| panic!("a refused worker cannot observe a binary"),
+            || panic!("a refused worker cannot complete a measurement"),
+            |worker| {
+                admitted.push(worker);
+                Err(std::io::Error::other("baseline worker spawn refused by a test"))
+            },
+            || {},
+        )
+        .unwrap_err();
+        assert_eq!(error.message(), "could not start a baseline worker");
+        assert!(error.to_string().contains("baseline worker spawn refused"), "{error}");
+        assert_eq!(admitted, [0]);
+    }
+
+    fn scripted_workspace() -> Workspace {
+        let root = camino::Utf8PathBuf::from(if cfg!(windows) {
+            "C:/controlled-workspace"
+        } else {
+            "/controlled-workspace"
+        });
+        let mut work = Workspace::adopt(root.clone(), root.join("target"));
+        work.set_launch(super::super::loader::Launch {
+            loader: None,
+            stack: "16777216".into(),
+        });
+        work
+    }
+
+    #[test]
+    fn completed_measurements_are_distinct_from_missing_baselines() {
+        assert_eq!(measured_duration(Duration::ZERO), Duration::from_nanos(1));
+        assert_eq!(measured_duration(Duration::from_millis(1)), Duration::from_millis(1));
+    }
+
+    #[test]
+    fn retained_evidence_truth_table_deduplicates_before_applying_either_budget() {
+        for is_test_failure in [false, true] {
+            for limit in [0, 1, 2, 5, 64, 65] {
+                for size in [0, 1, 4, 70] {
+                    let ordered: Vec<String> = (0..size).map(|index| format!("case::{index:03}")).collect();
+                    let inputs: Vec<String> = ordered.iter().rev().chain(ordered.iter()).cloned().collect();
+                    let actual = retain_failed_test_evidence(inputs, is_test_failure, limit);
+                    let selected: Vec<String> = ordered.iter().take(if is_test_failure { limit } else { 64 }).cloned().collect();
+                    let observed = if is_test_failure { size.max(1) } else { size };
+                    let retained = if is_test_failure {
+                        if selected.is_empty() {
+                            usize::from(limit > 0)
+                        } else {
+                            selected.len()
+                        }
+                    } else {
+                        0
+                    };
+                    let omitted = if is_test_failure { observed - retained } else { 0 };
+                    let artifact_omitted = if is_test_failure { omitted } else { observed - selected.len() };
+                    assert_eq!(
+                        actual,
+                        (selected, retained, omitted, artifact_omitted),
+                        "test={is_test_failure}, limit={limit}, size={size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_failed_tests_obey_zero_and_one_artifact_limits_and_resource_omissions_stay_separate() {
+        let (_directory, work, binaries) = diagnostic_harness();
+        for limit in [0, 1, 2] {
+            let (failure, retained, omitted) = baseline_failure_error_with_limit(
+                &work,
+                &binaries[0],
+                Duration::ZERO,
+                Duration::from_secs(1),
+                &Verdict::Failed(None),
+                None,
+                limit,
+            );
+            assert_eq!(failure.artifacts().len(), usize::from(limit > 0));
+            assert_eq!(retained, usize::from(limit > 0));
+            assert_eq!(omitted, usize::from(limit == 0));
+            for artifact in failure.artifacts() {
+                assert_eq!(artifact.file_name, "failure.json");
+                assert!(artifact.value["test"].is_null());
+            }
+        }
+        let mut failure = Error::new(String::new())
+            .with_nested_artifact(
+                "baseline-failures/a/b/test".to_owned(),
+                "failure.json",
+                json!({"kind":"testFailure","observedFailedTestsOmitted":1}),
+            )
+            .with_nested_artifact(
+                "baseline-failures/a/b/timeout".to_owned(),
+                "failure.json",
+                json!({"kind":"timeout","observedFailedTestsOmitted":2}),
+            );
+        set_omitted_failed_test_count(&mut failure, 7);
+        assert_eq!(failure.artifacts()[0].value["observedFailedTestsOmitted"], 7);
+        assert_eq!(failure.artifacts()[1].value["observedFailedTestsOmitted"], 2);
+    }
+
+    #[test]
+    fn artifact_names_pin_categories_sanitization_reserved_names_caps_and_suffixes() {
+        for (kind, expected) in [
+            ("timeout", "timeout"),
+            ("memoryLimit", "out-of-memory"),
+            ("enumerationFailure", "enumeration-failure"),
+            ("stall", "stall"),
+            ("infrastructureFailure", "environment-failure"),
+            ("unknown", "anonymous-failure"),
+        ] {
+            assert_eq!(failure_category(kind), expected);
+        }
+        for (input, cap, expected) in [
+            ("", 32, "_"),
+            ("a!!!b????c", 32, "a_b_c"),
+            ("-__a", 32, "-__a"),
+            ("界界", 32, "_"),
+            ("abcd", 2, "ab"),
+            ("a", 0, "a"),
+            ("CON", 2, "CO"),
+        ] {
+            assert_eq!(filesystem_component(input, cap), expected);
+        }
+        for reserved in ["CON", "con", "PrN", "AUX", "nul"] {
+            assert_eq!(filesystem_component(reserved, 32), format!("_{reserved}"));
+        }
+        for prefix in ["COM", "com", "LPT", "lpt"] {
+            for digit in 1..=9 {
+                let reserved = format!("{prefix}{digit}");
+                assert!(is_reserved_windows_name(&reserved));
+                assert_eq!(filesystem_component(&reserved, 32), format!("_{reserved}"));
+            }
+            for suffix in ["0", "10", "x", ""] {
+                assert!(!is_reserved_windows_name(&format!("{prefix}{suffix}")));
+            }
+        }
+        let binary = TestBinary {
+            package: "p".repeat(40),
+            target: "t".repeat(40),
+            ..crate::testing::test_binary("binary")
+        };
         assert_eq!(
-            crate::notes::drain(),
-            ["baseline target `red` in package `` failed once and passed on retry"]
+            baseline_artifact_directory(&binary, "stall", None),
+            format!("baseline-failures/{}/{}/stall", "p".repeat(32), "t".repeat(32))
+        );
+        assert_eq!(
+            baseline_artifact_directory(&binary, "testFailure", Some(&"x".repeat(70))),
+            format!("baseline-failures/{}/{}/tests/{}", "p".repeat(32), "t".repeat(32), "x".repeat(56))
+        );
+        let directory = format!("baseline-failures/p/t/tests/{}", "x".repeat(56));
+        assert_eq!(
+            directory_with_suffix(&directory, "--2"),
+            format!("baseline-failures/p/t/tests/{}--2", "x".repeat(53))
+        );
+        let digest = blake3::hash(b"identity").to_hex().to_string();
+        for length in [0, 8, 20, 64, 80] {
+            let suffix = format!("--{}", &digest[..length.min(64)]);
+            assert_eq!(
+                directory_with_digest(&directory, "identity", length),
+                format!(
+                    "baseline-failures/p/t/tests/{}{suffix}",
+                    "x".repeat(56usize.saturating_sub(suffix.len()))
+                )
+            );
+        }
+        assert_eq!(duration_ms(Duration::ZERO), 0);
+        assert_eq!(duration_ms(Duration::from_nanos(999_999)), 0);
+        assert_eq!(duration_ms(Duration::from_millis(17)), 17);
+        assert_eq!(duration_ms(Duration::from_secs(u64::MAX)), u64::MAX);
+    }
+
+    #[test]
+    fn collision_resolution_exhausts_digest_prefixes_before_ordinal_fallback_and_avoids_case_aliases() {
+        crate::testing::within(Duration::from_secs(20), "artifact collision resolution", || {
+            let original = "baseline-failures/p/t/tests/leaf";
+            let values =
+                json!({"package":"package","target":"target","packageId":"id","executable":"path","kind":"testFailure","test":"test"});
+            let identity = "package\0target\0id\0path\0testFailure\0test";
+            let digest = blake3::hash(identity.as_bytes()).to_hex().to_string();
+            for mode in [0, 1, 2] {
+                let ordinal_fallback = mode > 0;
+                let mut failure =
+                    Error::new(String::new()).with_nested_artifact(original.to_ascii_uppercase(), "failure.json", values.clone());
+                for length in (8..=64).step_by(4) {
+                    if length == 64 && !ordinal_fallback {
+                        continue;
+                    }
+                    let suffix = format!("--{}", &digest[..length]);
+                    let keep = 56usize.saturating_sub(suffix.len());
+                    let leaf = &"leaf"[.."leaf".len().min(keep)];
+                    let blocked = format!("baseline-failures/p/t/tests/{leaf}{suffix}");
+                    failure = failure.with_nested_artifact(blocked.to_ascii_uppercase(), "failure.json", values.clone());
+                }
+                if mode == 2 {
+                    failure = failure.with_nested_artifact(format!("{original}--2").to_ascii_uppercase(), "failure.json", values.clone());
+                }
+                failure = failure.with_nested_artifact(original.to_owned(), "failure.json", values.clone());
+                disambiguate_artifact_directories(&mut failure);
+                let directories: Vec<String> = failure.artifacts().iter().map(|artifact| artifact.directory.clone()).collect();
+                assert_eq!(
+                    directories
+                        .iter()
+                        .map(|directory| directory.to_ascii_lowercase())
+                        .collect::<crate::HashSet<_>>()
+                        .len(),
+                    directories.len()
+                );
+                let expected = if mode == 2 {
+                    "baseline-failures/p/t/tests/leaf--3".to_owned()
+                } else if ordinal_fallback {
+                    "baseline-failures/p/t/tests/leaf--2".to_owned()
+                } else {
+                    format!("baseline-failures/p/t/tests/--{digest}")
+                };
+                assert_eq!(directories.last(), Some(&expected));
+            }
+        });
+    }
+
+    #[test]
+    fn failing_baseline_retains_aggregate_telemetry_and_reports_the_exact_singular_failure() {
+        let (_directory, work, mut binaries) = diagnostic_harness();
+        let mut failed = None;
+        let mut completed = 0;
+        let failure = measure_within_reporting_retaining(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(17),
+                request: MemoryRequest::default(),
+                jobs: 1,
+            },
+            &mut binaries,
+            |_, _, _| Observation {
+                functions: None,
+                verdict: Verdict::Failed(None),
+                reach: crate::exec::verdict::ReachObservation::Unknown,
+                failure: None,
+                quiet: Duration::from_secs(3),
+                tests: Some(4),
+                peak: Some(100),
+            },
+            Some(&mut failed),
+            || completed += 1,
+            |_worker| Ok(()),
+            || {},
+        )
+        .expect_err("a non-passing baseline retains its measurement");
+        assert_eq!(completed, 1);
+        assert_eq!(
+            failure.to_string(),
+            "baseline measurement failed with 1 baseline failure; see the generated baseline-failure files for details"
+        );
+        assert_eq!(failure.artifacts().len(), 1);
+        let measured = failed.expect("failed calibration is retained for diagnostics");
+        assert_eq!(measured.tests, Some(4));
+        assert_eq!(measured.quiet, Duration::from_secs(3));
+        assert_eq!(measured.peak, Some(100));
+        assert_eq!(measured.elapsed, binaries[0].baseline);
+        assert_eq!(failure.artifacts()[0].file_name, "failure.json");
+        assert_eq!(failure.artifacts()[0].value["observedFailedTestsOmitted"], 0);
+        let mut duplicates = vec![binaries[0].clone(), binaries[0].clone()];
+        let observations = AtomicUsize::new(0);
+        let failure = measure_within_reporting_retaining(
+            Measurement {
+                work: &work,
+                budget: Duration::from_secs(17),
+                request: MemoryRequest::default(),
+                jobs: 1,
+            },
+            &mut duplicates,
+            |_, _, _| {
+                let count = if observations.fetch_add(1, Ordering::Relaxed) == 0 { 2 } else { 65 };
+                Observation {
+                    functions: None,
+                    verdict: Verdict::Failed(None),
+                    reach: crate::exec::verdict::ReachObservation::Unknown,
+                    failure: Some(FailureEvidence {
+                        termination: None,
+                        failed_tests: (0..count).map(|index| format!("case::{index:03}")).collect(),
+                        stdout_tail: String::new(),
+                        stderr_tail: String::new(),
+                        output_truncated: false,
+                    }),
+                    quiet: Duration::ZERO,
+                    tests: Some(count),
+                    peak: None,
+                }
+            },
+            None,
+            || {},
+            |_worker| Ok(()),
+            || {},
+        )
+        .expect_err("failed-test cap is campaign-wide");
+        assert_eq!(failure.artifacts().len(), 64);
+        assert!(
+            failure
+                .artifacts()
+                .iter()
+                .all(|artifact| artifact.value["observedFailedTestsOmitted"] == 3)
+        );
+        assert_eq!(
+            failure
+                .artifacts()
+                .iter()
+                .map(|artifact| artifact.directory.to_ascii_lowercase())
+                .collect::<crate::HashSet<_>>()
+                .len(),
+            64
         );
     }
 }

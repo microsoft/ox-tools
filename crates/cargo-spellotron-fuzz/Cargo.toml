@@ -1,0 +1,55 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-spellotron-fuzz"
+description = "Fuzz tests for cargo-spellotron"
+version = "0.1.0"
+publish = false
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-spellotron-fuzz"
+# Test targets are declared explicitly with crate-prefixed names so they stay unique across
+# the workspace.
+autotests = false
+
+# This package contains only fuzz-test targets and no production code, so
+# cargo-coverage-gate would classify it as NO DATA (exit 2). The documented
+# `min-lines-percent = 0.0` opt-out resolves to OK with no attributed data.
+[package.metadata.coverage-gate]
+min-lines-percent = 0.0
+
+# Every Spellotron crate forbids unsafe code, and the suite's dictionary-backed and
+# filesystem tests more than double the Miri job's duration.
+# Standard, coverage, fuzz, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
+
+[dev-dependencies]
+bolero = { workspace = true, features = ["std"] }
+cargo-spellotron-engine = { workspace = true }
+cargo-spellotron-extract = { workspace = true }
+
+[[test]]
+name = "cargo-spellotron-fuzz-extract"
+path = "tests/extract/main.rs"
+harness = false
+
+[[test]]
+name = "cargo-spellotron-fuzz-suppressions"
+path = "tests/suppressions/main.rs"
+harness = false
+
+[[test]]
+name = "cargo-spellotron-fuzz-tokenize"
+path = "tests/tokenize/main.rs"
+harness = false
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

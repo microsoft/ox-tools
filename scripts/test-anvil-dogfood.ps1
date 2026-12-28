@@ -42,7 +42,7 @@
 
 .PARAMETER Tier
     Recipe(s) to run for step 5. Defaults to `anvil-pr`, the full PR tier,
-    which includes mutants and runtime analysis and is measured in tens of
+    which includes mutants and is measured in tens of
     minutes. `anvil-pr-fast` covers the same plumbing more quickly.
 
 .PARAMETER SkipTier
@@ -55,10 +55,16 @@
     Remove this repository's anvil images and cache volumes before starting,
     forcing a cold build. Use when testing the image definition itself.
 
+.PARAMETER GitHubToken
+    Opt in to forwarding a supplied host GITHUB_TOKEN to container commands,
+    including anvil-aprz and the requested tier. Fails before starting the
+    suite if GITHUB_TOKEN is missing or blank. Never reads host gh credentials.
+
 .EXAMPLE
     ./scripts/test-anvil-dogfood.ps1
     ./scripts/test-anvil-dogfood.ps1 -Engine docker -Tier anvil-pr-fast
     ./scripts/test-anvil-dogfood.ps1 -SkipTier -Clean
+    ./scripts/test-anvil-dogfood.ps1 -GitHubToken -Tier anvil-pr-fast
 #>
 
 [CmdletBinding()]
@@ -68,7 +74,8 @@ param(
     [string[]]$Tier = @('anvil-pr'),
     [switch]$SkipTier,
     [switch]$KeepImages,
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$GitHubToken
 )
 
 $ErrorActionPreference = 'Stop'
@@ -128,6 +135,19 @@ function Write-Skipped([string]$Name, [string]$Why) {
 }
 
 # ------------------------------------------------------------------ helpers --
+
+function Get-ContainerArguments {
+    param([switch]$GitHubToken)
+
+    $arguments = @('anvil-container')
+    if ($GitHubToken) {
+        if ([string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) {
+            throw '-GitHubToken requires a supplied GITHUB_TOKEN in the host environment.'
+        }
+        $arguments += '--github-token'
+    }
+    $arguments
+}
 
 function Invoke-Native {
     param(
@@ -242,7 +262,7 @@ function Remove-AnvilImages([string]$Prefix) {
 # the same reason the image installs by running `anvil-setup` instead of
 # carrying its own list.
 function Get-PinnedTools {
-    $versions = Join-Path $RepoRoot 'justfiles/anvil/versions.just'
+    $versions = Join-Path $RepoRoot '.anvil/setup.just'
     $tools = [ordered]@{}
     foreach ($line in (Get-Content -LiteralPath $versions)) {
         if ($line -match '^\s*([a-z0-9_]+)_version\s*:=\s*"([^"]+)"') {
@@ -289,7 +309,16 @@ function Invoke-Suite([string]$EngineName) {
         -WorkingDirectory $RepoRoot -AllowFailure
     Assert-Equal 'the committed anvil tree is current (cargo anvil --dry-run)' 0 $dryRun.ExitCode
 
-    foreach ($artifact in @('.anvil/container/Dockerfile', '.anvil/container/Dockerfile.dockerignore', 'justfiles/anvil/container.just')) {
+    foreach ($artifact in @(
+        '.anvil/container/Dockerfile',
+        '.anvil/container/Dockerfile.dockerignore',
+        '.anvil/anvil.just',
+        '.anvil/checks.just',
+        '.anvil/groups.just',
+        '.anvil/helpers.just',
+        '.anvil/setup.just',
+        '.anvil/container.just'
+    )) {
         Assert-That "$artifact is present" (Test-Path -LiteralPath (Join-Path $RepoRoot $artifact))
     }
 
@@ -305,7 +334,7 @@ function Invoke-Suite([string]$EngineName) {
     Assert-That 'anvil-container-status reports an image reference' ([bool]$reference) 'no image: line in status output'
     Write-Step "reference: $reference"
 
-    $up = Invoke-Just -Arguments @('anvil-container', 'just', 'anvil-container-tag') -AllowFailure
+    $up = Invoke-Just -Arguments ($ContainerArguments + @('just', 'anvil-container-tag')) -AllowFailure
     Assert-Equal 'the first run builds the image if it is missing' 0 $up.ExitCode
     if ($up.ExitCode -ne 0) {
         Write-Tail $up.StdErr
@@ -362,13 +391,13 @@ function Invoke-Suite([string]$EngineName) {
 
     # The check whose prebuilt binary exercises both the loader and the
     # advisory API. Kept as its own step so a regression names itself.
-    $aprz = Invoke-Just -Arguments @('anvil-container', 'just', 'anvil-aprz') -AllowFailure
+    $aprz = Invoke-Just -Arguments ($ContainerArguments + @('just', 'anvil-aprz')) -AllowFailure
     Assert-Equal 'anvil-aprz runs inside the image' 0 $aprz.ExitCode
     if ($aprz.ExitCode -ne 0) { Write-Tail "$($aprz.StdOut)`n$($aprz.StdErr)" }
 
     # A check that reads the workspace rather than the network, so a failure
     # points at the mount rather than at connectivity.
-    $fmt = Invoke-Just -Arguments @('anvil-container', 'just', 'anvil-fmt') -AllowFailure
+    $fmt = Invoke-Just -Arguments ($ContainerArguments + @('just', 'anvil-fmt')) -AllowFailure
     Assert-Equal 'anvil-fmt runs inside the image' 0 $fmt.ExitCode
     if ($fmt.ExitCode -ne 0) { Write-Tail "$($fmt.StdOut)`n$($fmt.StdErr)" }
 
@@ -376,13 +405,13 @@ function Invoke-Suite([string]$EngineName) {
 
     $secondReference = Get-ImageReference
     Assert-Equal 'the tag is stable across runs' $reference $secondReference
-    $reuse = Invoke-Just -Arguments @('anvil-container', 'just', 'anvil-fmt') -AllowFailure
+    $reuse = Invoke-Just -Arguments ($ContainerArguments + @('just', 'anvil-fmt')) -AllowFailure
     Assert-Equal 'a later run succeeds' 0 $reuse.ExitCode
     Assert-That 'a later run does not rebuild the image' `
         (-not ("$($reuse.StdOut)`n$($reuse.StdErr)" -match 'building |Step 1/|FROM ')) `
         'a rebuild happened when the tag should have resolved'
 
-    Write-Section "$EngineName : every recipe file defines the image"
+    Write-Section "$EngineName : generated recipe files define the image"
 
     # `just anvil-setup` reaches the install recipes through the tier, group and
     # check recipes, so the routing decides *whether* a tool is installed as
@@ -401,11 +430,11 @@ function Invoke-Suite([string]$EngineName) {
     Assert-That 'a baseline tag is available' ([bool]$baseline)
 
     $cases = @(
-        @{ File = 'justfiles/anvil/checks/clippy.just'; Why = 'a check carries the setup dependency that installs its tool' }
-        @{ File = 'justfiles/anvil/container.just';     Why = 'the driver passes the build args, secrets and PreBuild output into the build' }
-        @{ File = 'justfiles/anvil/tiers.just';         Why = 'a tier decides which groups, and so which setups, are reached' }
-        @{ File = 'justfiles/anvil/versions.just';      Why = 'a pin decides which build is installed' }
-        @{ File = 'justfiles/anvil/tools.just';         Why = 'the install recipes decide what is installed' }
+        @{ File = '.anvil/checks.just';    Why = 'checks decide which setup recipes are reached' }
+        @{ File = '.anvil/groups.just';    Why = 'groups and tiers decide which checks are reached' }
+        @{ File = '.anvil/helpers.just';   Why = 'private orchestration and impact definitions affect execution' }
+        @{ File = '.anvil/setup.just';     Why = 'pins and install recipes decide what is installed' }
+        @{ File = '.anvil/container.just'; Why = 'the driver passes build args, secrets and hook output into the build' }
     )
 
     foreach ($case in $cases) {
@@ -433,13 +462,14 @@ function Invoke-Suite([string]$EngineName) {
     # it actually occurred in: a group drops a check's `-setup` dependency, so
     # the image installs one tool fewer, while tools.just and versions.just are
     # untouched. The tag has to move or the reduced image is reused forever.
-    $group = Join-Path $RepoRoot 'justfiles/anvil/groups/pr-fast.just'
+    $group = Join-Path $RepoRoot '.anvil/setup.just'
     if (Test-Path -LiteralPath $group -PathType Leaf) {
         $groupBackup = [System.IO.Path]::GetTempFileName()
         Copy-Item -LiteralPath $group -Destination $groupBackup -Force
         try {
-            $kept = @(Get-Content -LiteralPath $group | Where-Object { $_ -notmatch 'anvil-spellcheck-setup' })
-            Set-Content -LiteralPath $group -Value $kept
+            $content = Get-Content -LiteralPath $group -Raw
+            $content = $content -replace '(?m)^    \(anvil-spellcheck-setup installer\) \\\r?\n', ''
+            Set-Content -LiteralPath $group -Value $content -NoNewline
             Assert-That 'dropping a setup dependency renames the image' ((Get-ImageReference) -ne $baseline) `
                 'the installed tool set changed while the tag did not'
         } finally {
@@ -458,7 +488,7 @@ function Invoke-Suite([string]$EngineName) {
         foreach ($recipe in $Tier) {
             Write-Step "running $recipe (this is the long one)"
             $started = Get-Date
-            $run = Invoke-Just -Arguments @('anvil-container', 'just', $recipe) -AllowFailure
+            $run = Invoke-Just -Arguments ($ContainerArguments + @('just', $recipe)) -AllowFailure
             $took = (Get-Date) - $started
             Assert-Equal ("{0} passes inside the image (took {1:mm\:ss})" -f $recipe, $took) 0 $run.ExitCode
             if ($run.ExitCode -ne 0) { Write-Tail "$($run.StdOut)`n$($run.StdErr)" 40 }
@@ -471,6 +501,7 @@ function Invoke-Suite([string]$EngineName) {
 # -------------------------------------------------------------------- main ----
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$ContainerArguments = @(Get-ContainerArguments -GitHubToken:$GitHubToken)
 
 Write-Host ''
 Write-Host 'anvil containerized execution - dogfood against this repository' -ForegroundColor White

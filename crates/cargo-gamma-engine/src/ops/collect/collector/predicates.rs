@@ -5,30 +5,36 @@
 
 use syn::visit::Visit;
 use syn::{
-    Attribute, BinOp, Block, Expr, ExprBlock, ExprBreak, ExprForLoop, ExprGroup, ExprLit, ExprLoop, ExprParen, ExprUnsafe, ExprWhile,
-    GenericArgument, Label, Lit, Macro, Pat, Path, PathArguments, ReturnType, Stmt, Type, UnOp,
+    Attribute, BinOp, Block, Expr, ExprBlock, ExprBreak, ExprCall, ExprForLoop, ExprGroup, ExprLit, ExprLoop, ExprParen, ExprUnsafe,
+    ExprWhile, GenericArgument, Label, Lit, Macro, Pat, Path, PathArguments, ReturnType, Stmt, Type, UnOp,
 };
 
-use super::super::defaults::DefaultPaths;
+use super::super::defaults::{DefaultPaths, item_attrs};
+use super::calls::Calls;
+use super::indexes::{ScopePath, block_id};
 use super::values::{Kind, resolve_type, strip};
+use crate::HashSet;
+use crate::cfg::CfgSet;
+pub(super) use crate::cfg::expression_attributes as expr_attrs;
 
 /// Returns whether borrowing an expression relies on it being promoted to static storage.
 ///
 /// Promotion is a property of const-evaluability, which cannot be decided from syntax alone. What
 /// is decidable is the shape that makes it plausible — an aggregate built only from literals — and
 /// that is the shape whose promotion a guard would silently take away.
-pub(super) fn is_promotable(expression: &Expr) -> bool {
+pub(super) fn is_promotable(expression: &Expr, constructor: &impl Fn(&ExprCall) -> bool) -> bool {
     match expression {
         // A path is either a constant, which is promotable, or a local, which is not a temporary
         // in the first place. Neither holds a mutation site, so the answer costs nothing either way.
         Expr::Lit(_) | Expr::Path(_) => true,
 
-        Expr::Array(array) => array.elems.iter().all(is_promotable),
-        Expr::Tuple(tuple) => tuple.elems.iter().all(is_promotable),
-        Expr::Repeat(repeat) => is_promotable(&repeat.expr),
-        Expr::Reference(reference) => is_promotable(&reference.expr),
-        Expr::Unary(unary) => matches!(unary.op, UnOp::Neg(_)) && is_promotable(&unary.expr),
-        Expr::Paren(paren) => is_promotable(&paren.expr),
+        Expr::Array(array) => array.elems.iter().all(|element| is_promotable(element, constructor)),
+        Expr::Tuple(tuple) => tuple.elems.iter().all(|element| is_promotable(element, constructor)),
+        Expr::Repeat(repeat) => is_promotable(&repeat.expr, constructor),
+        Expr::Reference(reference) => is_promotable(&reference.expr, constructor),
+        Expr::Unary(unary) => matches!(unary.op, UnOp::Neg(_)) && is_promotable(&unary.expr, constructor),
+        Expr::Paren(paren) => is_promotable(&paren.expr, constructor),
+        Expr::Call(call) => constructor(call) && call.args.iter().all(|argument| is_promotable(argument, constructor)),
 
         _ => false,
     }
@@ -74,7 +80,7 @@ pub(super) fn is_integer_zero_literal(expression: &Expr) -> bool {
 
 /// Returns whether a `loop` has positive evidence that it produces a value.
 ///
-/// An unlabelled value-carrying `break` belongs to the innermost loop. A labelled one may cross
+/// An unlabeled value-carrying `break` belongs to the innermost loop. A labelled one may cross
 /// nested loops, so it is counted when it names this loop and no nested loop shadows the label.
 /// Closures and nested items are not descended into because control flow cannot cross them.
 pub(super) fn loop_produces_value(node: &ExprLoop) -> bool {
@@ -255,31 +261,15 @@ pub(super) fn is_numeric_receiver(method: &str) -> bool {
     )
 }
 
-/// Returns whether a type's name says its associated functions produce a number.
+/// Returns whether adding or subtracting an unsuffixed unit is valid for the named type.
 ///
-/// Written out rather than derived, because these are the only names for which `usize::from(..)`
-/// and its kind can be read off the call site without resolving anything.
-pub(super) fn is_numeric_type(name: &str) -> bool {
+/// `NonZero*` types represent numbers but deliberately do not implement arithmetic with integer
+/// literals. They remain numeric for constructor and return-type inference, but are not evidence
+/// for `expr.increment` or `expr.decrement`.
+pub(super) fn supports_unit_arithmetic_type(name: &str) -> bool {
     matches!(
         name,
-        "u8" | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "f32"
-            | "f64"
-            | "NonZeroU8"
-            | "NonZeroU16"
-            | "NonZeroU32"
-            | "NonZeroU64"
-            | "NonZeroUsize"
+        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
     )
 }
 
@@ -289,35 +279,102 @@ pub(super) fn is_numeric_type(name: &str) -> bool {
 /// bare number rather than an `Option` or a `Result` wrapping one -- `checked_add` is absent for
 /// that reason, and `clone` because what it yields depends entirely on its receiver.
 pub(super) fn returns_numeric(method: &str) -> bool {
-    matches!(
-        method,
-        "len"
-            | "count"
-            | "capacity"
-            | "abs"
-            | "signum"
-            | "pow"
-            | "min"
-            | "max"
-            | "clamp"
-            | "saturating_add"
-            | "saturating_sub"
-            | "saturating_mul"
-            | "wrapping_add"
-            | "wrapping_sub"
-            | "wrapping_mul"
-            | "as_millis"
-            | "as_micros"
-            | "as_nanos"
-            | "as_secs"
-            | "subsec_millis"
-            | "subsec_nanos"
-            | "elapsed_secs"
-            | "leading_zeros"
-            | "trailing_zeros"
-            | "count_ones"
-            | "count_zeros"
-    )
+    returns_float(method)
+        || matches!(
+            method,
+            "len"
+                | "count"
+                | "capacity"
+                | "abs"
+                | "signum"
+                | "pow"
+                | "min"
+                | "max"
+                | "clamp"
+                | "mul_add"
+                | "sqrt"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "trunc"
+                | "fract"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "as_millis"
+                | "as_micros"
+                | "as_nanos"
+                | "as_secs"
+                | "subsec_millis"
+                | "subsec_nanos"
+                | "leading_zeros"
+                | "trailing_zeros"
+                | "count_ones"
+                | "count_zeros"
+        )
+}
+
+/// Returns whether a numeric primitive's inherent method fixes the result as numeric.
+pub(super) fn primitive_numeric_method(method: &str, receiver: Kind) -> bool {
+    match receiver {
+        Kind::Signed => matches!(
+            method,
+            "abs"
+                | "signum"
+                | "pow"
+                | "min"
+                | "max"
+                | "clamp"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "leading_zeros"
+                | "trailing_zeros"
+                | "count_ones"
+                | "count_zeros"
+        ),
+        Kind::Unsigned => matches!(
+            method,
+            "pow"
+                | "min"
+                | "max"
+                | "clamp"
+                | "saturating_add"
+                | "saturating_sub"
+                | "saturating_mul"
+                | "wrapping_add"
+                | "wrapping_sub"
+                | "wrapping_mul"
+                | "leading_zeros"
+                | "trailing_zeros"
+                | "count_ones"
+                | "count_zeros"
+        ),
+        Kind::Float => matches!(
+            method,
+            "abs" | "signum" | "min" | "max" | "clamp" | "mul_add" | "sqrt" | "floor" | "ceil" | "round" | "trunc" | "fract"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns whether a method's name fixes its return type as floating point.
+///
+/// Floating-point results require a floating-point-compatible unit literal in the generated
+/// replacement. Every name recognized here is also numeric through [`returns_numeric`].
+pub(super) fn returns_float(method: &str) -> bool {
+    matches!(method, "as_secs_f32" | "as_secs_f64" | "elapsed_secs")
+}
+
+/// The identifier form avoids allocating when a parsed method name is already available.
+pub(super) fn ident_returns_float(method: &syn::Ident) -> bool {
+    method == "as_secs_f32" || method == "as_secs_f64" || method == "elapsed_secs"
 }
 
 /// Returns whether a callee's arguments describe how much room to set aside rather than what the
@@ -359,7 +416,7 @@ pub(super) fn is_diagnostic_message(name: &str, arity: usize) -> bool {
 ///
 /// A binding is only recognised when it is spelled the way a binding is: one identifier in value
 /// case, with no subpattern. `None`, `MAX` and every other unit variant or constant parse as the
-/// same node and match exactly one value, so taking those for catch-alls would leave the match
+/// same node and match exactly one value, so taking those for catch-all patterns would leave the match
 /// non-exhaustive and the mutant unable to compile.
 pub(super) fn is_catch_all(pat: &Pat) -> bool {
     match pat {
@@ -399,7 +456,7 @@ pub(super) fn is_default_call(expression: &Expr, defaults: &DefaultPaths, defaul
 /// Returns the path directly called by an expression, seeing through redundant parentheses.
 fn callee_path(callee: &Expr) -> Option<&Path> {
     match callee {
-        Expr::Path(path) => Some(&path.path),
+        Expr::Path(path) if path.qself.is_none() => Some(&path.path),
         Expr::Paren(paren) => callee_path(&paren.expr),
         _ => None,
     }
@@ -411,7 +468,9 @@ fn is_standard_default_callee(path: &Path, defaults: &DefaultPaths, defaulted_ty
         return false;
     };
 
-    if method.ident != "default" || path.segments.len() < 2 {
+    // Inputs rejected by this guard are also rejected by both recognition branches below, so
+    // weakening the guard cannot change the answer.
+    if method.ident != "default" {
         return false;
     }
 
@@ -458,7 +517,7 @@ pub(super) fn is_numeric_return(output: &ReturnType) -> bool {
 /// returns before the `+ 1` ever runs, so the mutant behaves exactly like the original and survives
 /// every test. Only the cases the source states outright are reported. This never tries to prove a
 /// value *is* reachable, so anything it is unsure about answers `false` and is perturbed as before.
-pub(super) fn diverges(expression: &Expr) -> bool {
+pub(super) fn diverges(cfg: &CfgSet, expression: &Expr) -> bool {
     match expression {
         // Control leaves the function, or the enclosing loop, outright.
         Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => true,
@@ -468,31 +527,36 @@ pub(super) fn diverges(expression: &Expr) -> bool {
         Expr::Macro(node) => is_diverging_macro(&node.mac),
 
         // A `loop` with no `break` runs forever; one with a `break` may yield a value.
-        Expr::Loop(node) => !has_break(&node.body),
+        Expr::Loop(node) => !has_break(cfg, &node.body),
 
         // Wrappers that add no control flow carry the divergence of what they hold.
-        Expr::Paren(ExprParen { expr, .. }) | Expr::Group(ExprGroup { expr, .. }) => diverges(expr),
-        Expr::Block(ExprBlock { block, .. }) | Expr::Unsafe(ExprUnsafe { block, .. }) => block_diverges(block),
+        Expr::Paren(ExprParen { expr, .. }) | Expr::Group(ExprGroup { expr, .. }) => diverges(cfg, expr),
+        // A labeled block can consume a break and yield its value instead of diverging.
+        Expr::Block(ExprBlock { block, label: None, .. }) | Expr::Unsafe(ExprUnsafe { block, .. }) => block_diverges(cfg, block),
+        Expr::Block(ExprBlock { block, label: Some(_), .. }) => !has_break(cfg, block) && block_diverges(cfg, block),
 
         // An `if` diverges only when it cannot fall through: it needs an `else`, and both the `then`
         // block and the `else` branch must diverge in turn.
         Expr::If(node) => node
             .else_branch
             .as_ref()
-            .is_some_and(|(_else, otherwise)| block_diverges(&node.then_branch) && diverges(otherwise)),
+            .is_some_and(|(_else, otherwise)| block_diverges(cfg, &node.then_branch) && diverges(cfg, otherwise)),
 
-        // A `match` diverges when it has arms and every one of them does. A match on an empty type
+        // A `match` diverges when it has active arms and every one of them does. A match on an empty type
         // has no arm to reach here as a numeric tail, so the emptiness check only guards the logic.
-        Expr::Match(node) => !node.arms.is_empty() && node.arms.iter().all(|arm| diverges(&arm.body)),
+        Expr::Match(node) => {
+            let mut active = node.arms.iter().filter(|arm| !cfg.skip_gate(&arm.attrs)).peekable();
+            active.peek().is_some() && active.all(|arm| diverges(cfg, &arm.body))
+        }
 
         _ => false,
     }
 }
 
 /// Returns whether a block's value is unreachable because its final statement diverges.
-fn block_diverges(block: &Block) -> bool {
-    match block.stmts.last() {
-        Some(Stmt::Expr(expr, _semi)) => diverges(expr),
+fn block_diverges(cfg: &CfgSet, block: &Block) -> bool {
+    match active_statements(block, cfg).next_back() {
+        Some(Stmt::Expr(expr, _semi)) => diverges(cfg, expr),
         Some(Stmt::Macro(node)) => is_diverging_macro(&node.mac),
         _ => false,
     }
@@ -508,24 +572,49 @@ fn is_diverging_macro(mac: &Macro) -> bool {
     })
 }
 
-/// Returns whether a loop body contains any `break`, anywhere within it.
+/// Returns whether a block contains any active `break`, anywhere within it.
 ///
-/// Deliberately conservative: a `break` that belongs to a nested loop still counts, so a loop is
-/// only called breakless when it truly has none. Erring this way keeps the divergence test from
-/// ever rejecting a loop that might produce a value.
-fn has_break(block: &Block) -> bool {
-    let mut finder = BreakFinder { found: false };
+/// Deliberately conservative: a `break` that belongs to a nested loop still counts, so a loop or
+/// labeled block is only called breakless when it truly has none. Erring this way keeps the
+/// divergence test from ever rejecting a construct that might produce a value.
+fn has_break(cfg: &CfgSet, block: &Block) -> bool {
+    let mut finder = BreakFinder { cfg, found: false };
 
     finder.visit_block(block);
     finder.found
 }
 
 /// Records whether any `break` was seen while walking a loop body.
-struct BreakFinder {
+struct BreakFinder<'a> {
+    cfg: &'a CfgSet,
     found: bool,
 }
 
-impl<'ast> Visit<'ast> for BreakFinder {
+impl<'ast> Visit<'ast> for BreakFinder<'_> {
+    fn visit_expr(&mut self, i: &'ast Expr) {
+        if !self.cfg.skip_gate(expr_attrs(i)) {
+            syn::visit::visit_expr(self, i);
+        }
+    }
+
+    fn visit_arm(&mut self, i: &'ast syn::Arm) {
+        if !self.cfg.skip_gate(&i.attrs) {
+            syn::visit::visit_arm(self, i);
+        }
+    }
+
+    fn visit_local(&mut self, i: &'ast syn::Local) {
+        if !self.cfg.skip_gate(&i.attrs) {
+            syn::visit::visit_local(self, i);
+        }
+    }
+
+    fn visit_item(&mut self, i: &'ast syn::Item) {
+        if !self.cfg.skip_gate(item_attrs(i)) {
+            syn::visit::visit_item(self, i);
+        }
+    }
+
     fn visit_expr_break(&mut self, _node: &'ast ExprBreak) {
         self.found = true;
     }
@@ -571,7 +660,7 @@ pub(super) fn is_numeric_binding(ty: &Type) -> bool {
     match ty {
         Type::Reference(reference) => is_numeric_binding(&reference.elem),
 
-        _ => matches!(resolve_type(ty), Kind::Signed | Kind::Unsigned | Kind::Float),
+        _ => primitive_type_name(ty).is_some_and(|name| supports_unit_arithmetic_type(&name)),
     }
 }
 
@@ -583,7 +672,33 @@ pub(super) fn is_unsigned_binding(ty: &Type) -> bool {
     match ty {
         Type::Reference(reference) => is_unsigned_binding(&reference.elem),
 
-        _ => matches!(resolve_type(ty), Kind::Unsigned),
+        _ => primitive_type_name(ty).is_some_and(|name| matches!(name.as_str(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize")),
+    }
+}
+
+fn primitive_type_name(ty: &Type) -> Option<String> {
+    if let Type::Paren(paren) = ty {
+        return primitive_type_name(&paren.elem);
+    }
+    if let Type::Group(group) = ty {
+        return primitive_type_name(&group.elem);
+    }
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() {
+        return None;
+    }
+    let segments = path
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>();
+    match segments.as_slice() {
+        [name] => Some(name.clone()),
+        [root, module, name] if matches!(root.as_str(), "std" | "core") && module == "primitive" => Some(name.clone()),
+        _ => None,
     }
 }
 
@@ -639,29 +754,6 @@ pub(super) fn returns_result(output: &ReturnType) -> bool {
     matches!(output, ReturnType::Type(_, ty) if resolve_type(ty) == Kind::Result)
 }
 
-/// The attributes written on one expression.
-///
-/// `syn` gives every expression variant an `attrs` field but no way to reach it without naming the
-/// variant, and the collector has to ask the question of an `Expr` it has not matched on. The
-/// fallthrough is the empty slice, which reads as "nothing configured it out" — the fail-open answer
-/// every other predicate here takes for a shape it cannot identify.
-pub(super) fn expr_attrs(expression: &Expr) -> &[Attribute] {
-    macro_rules! attrs_of {
-        ($($variant:ident),+ $(,)?) => {
-            match expression {
-                $(Expr::$variant(node) => &node.attrs,)+
-                _ => &[],
-            }
-        };
-    }
-
-    attrs_of!(
-        Array, Assign, Async, Await, Binary, Block, Break, Call, Cast, Closure, Const, Continue, Field, ForLoop, Group, If, Index, Infer,
-        Let, Lit, Loop, Macro, Match, MethodCall, Paren, Path, Range, Reference, Repeat, Return, Struct, Try, TryBlock, Tuple, Unary,
-        Unsafe, While, Yield,
-    )
-}
-
 /// The attributes written on one statement.
 ///
 /// A statement's attributes live on whatever it wraps, so `#[cfg(unix)] f();` and `#[cfg(unix)] let
@@ -672,20 +764,275 @@ pub(super) fn stmt_attrs(statement: &Stmt) -> &[Attribute] {
         Stmt::Macro(mac) => &mac.attrs,
         Stmt::Expr(expression, _semi) => expr_attrs(expression),
 
-        // An item's own visitor asks the question already, and asking it here as well would need
-        // the same match over every item kind to no additional effect.
-        Stmt::Item(_) => &[],
+        Stmt::Item(item) => item_attrs(item),
     }
 }
 
+/// Keeps the statements that participate in the current build, preserving tail barriers.
+pub(super) fn active_statements<'a>(block: &'a Block, cfg: &'a CfgSet) -> impl DoubleEndedIterator<Item = &'a Stmt> {
+    block.stmts.iter().filter(|statement| !cfg.skip_gate(stmt_attrs(statement)))
+}
+
+/// Detects tail uses that cannot safely inherit binding types from outside the block.
+pub(super) fn tail_uses_block_locals(
+    block: &Block,
+    cfg: &CfgSet,
+    tail: &Expr,
+    scope: &ScopePath,
+    calls: &Calls,
+    payload_constructor: &dyn Fn(&syn::ExprCall, &ScopePath) -> bool,
+) -> bool {
+    let patterns = active_statements(block, cfg).filter_map(|statement| match statement {
+        Stmt::Local(local) => Some(&local.pat),
+        _ => None,
+    });
+    uses_pattern_bindings(cfg, tail, patterns, scope, calls, payload_constructor)
+}
+
+/// Detects inference inputs bound by patterns whose scope has not been established.
+pub(super) fn uses_pattern_bindings<'a>(
+    cfg: &CfgSet,
+    expression: &Expr,
+    patterns: impl Iterator<Item = &'a Pat>,
+    scope: &ScopePath,
+    calls: &Calls,
+    payload_constructor: &dyn Fn(&syn::ExprCall, &ScopePath) -> bool,
+) -> bool {
+    struct PatternNames(HashSet<String>);
+    impl<'ast> Visit<'ast> for PatternNames {
+        fn visit_pat_ident(&mut self, i: &'ast syn::PatIdent) {
+            let _inserted = self.0.insert(i.ident.to_string());
+            syn::visit::visit_pat_ident(self, i);
+        }
+    }
+
+    struct LocalUses<'a> {
+        cfg: &'a CfgSet,
+        calls: &'a Calls,
+        payload_constructor: &'a dyn Fn(&syn::ExprCall, &ScopePath) -> bool,
+        binding_scope: &'a ScopePath,
+        scope: ScopePath,
+        names: HashSet<String>,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for LocalUses<'_> {
+        fn visit_expr_path(&mut self, i: &'ast syn::ExprPath) {
+            self.found |= i.path.get_ident().is_some_and(|name| {
+                let name = name.to_string();
+                self.names.contains(&name) && self.calls.value_type(&name, &self.scope, Some(self.binding_scope)).is_none()
+            });
+        }
+
+        fn visit_expr_call(&mut self, i: &'ast syn::ExprCall) {
+            self.visit_expr(&i.func);
+            if (self.payload_constructor)(i, &self.scope)
+                && let Some(argument) =
+                    // #[gamma::skip(iter.first_to_last, reason = "The semantic payload predicate recognizes only Box/Rc/Arc/Cell/RefCell/Mutex/RwLock::new. Their standard-library definitions each take one payload argument; for every supported well-typed call first and last therefore select the same argument. Argument-independent and source-defined factories never enter this branch.", tag = "equivalent")]
+                    i.args.first()
+            {
+                self.visit_expr(argument);
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, i: &'ast syn::ExprMethodCall) {
+            self.visit_expr(&i.receiver);
+        }
+
+        fn visit_expr_cast(&mut self, _: &'ast syn::ExprCast) {}
+
+        fn visit_expr_struct(&mut self, _: &'ast syn::ExprStruct) {}
+
+        fn visit_expr_block(&mut self, i: &'ast ExprBlock) {
+            if let Some(Stmt::Expr(tail, None)) = active_statements(&i.block, self.cfg).next_back() {
+                self.scope.push(block_id(&i.block));
+                self.visit_expr(tail);
+                let _scope = self.scope.pop();
+            }
+        }
+
+        fn visit_expr_match(&mut self, i: &'ast syn::ExprMatch) {
+            for arm in &i.arms {
+                if !self.cfg.skip_gate(&arm.attrs) {
+                    self.visit_expr(&arm.body);
+                }
+            }
+        }
+    }
+    let mut names = PatternNames(HashSet::default());
+    for pattern in patterns {
+        names.visit_pat(pattern);
+    }
+    let mut uses = LocalUses {
+        cfg,
+        calls,
+        payload_constructor,
+        binding_scope: scope,
+        scope: scope.clone(),
+        names: names.0,
+        found: false,
+    };
+    uses.visit_expr(expression);
+    uses.found
+}
+
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use syn::parse_quote;
+    use syn::{parse_quote, parse_str};
 
     use super::*;
 
+    #[test]
+    fn constructor_promotion_requires_every_argument_to_be_promotable() {
+        for (text, expected) in [
+            ("Variant()", true),
+            ("Variant(1, 2)", true),
+            ("Variant(Variant(1), 2)", true),
+            ("Variant(1, runtime())", false),
+            ("Variant(runtime(), 2)", false),
+            ("Variant(runtime(), other())", false),
+            ("runtime(1, 2)", false),
+        ] {
+            let expression = parse_str::<Expr>(text).unwrap();
+            assert_eq!(
+                is_promotable(
+                    &expression,
+                    &|call| matches!(&*call.func, Expr::Path(path) if path.path.is_ident("Variant"))
+                ),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn parenthesized_callees_preserve_both_the_function_and_the_penultimate_type_name() {
+        for text in ["(Vec::new)", "((std::vec::Vec::with_capacity))", "(((build)))"] {
+            let callee: Expr = parse_str(text).unwrap();
+            let expected = if text.contains("with_capacity") {
+                "with_capacity"
+            } else if text.contains("new") {
+                "new"
+            } else {
+                "build"
+            };
+            assert_eq!(callee_name(&callee).as_deref(), Some(expected), "{text}");
+            assert_eq!(callee_type(&callee).as_deref(), text.contains("Vec").then_some("Vec"), "{text}");
+        }
+    }
+
+    #[test]
+    fn qualified_self_and_nonprimitive_syntax_do_not_invent_bare_type_or_callee_names() {
+        assert_eq!(callee_path(&parse_quote!(<T>::run)), None);
+        assert_eq!(callee_path(&parse_quote!((module::run))), Some(&parse_quote!(module::run)));
+        for text in ["<T>::u8", "<T as Trait>::u8", "foreign::u8", "&u8", "(u8, bool)"] {
+            assert_eq!(primitive_type_name(&parse_str(text).unwrap()), None, "{text}");
+        }
+        assert_eq!(primitive_type_name(&parse_quote!((core::primitive::u8))), Some("u8".into()));
+    }
+
+    #[test]
+    fn generic_payload_and_callee_helpers_reject_empty_path_nodes() {
+        let path = syn::Path {
+            leading_colon: None,
+            segments: syn::punctuated::Punctuated::new(),
+        };
+        let ty = Type::Path(syn::TypePath {
+            attrs: Vec::new(),
+            qself: None,
+            path: path.clone(),
+        });
+        assert_eq!(payload(&ty, 0), None);
+        let callee = Expr::Path(syn::ExprPath {
+            attrs: Vec::new(),
+            qself: None,
+            path,
+        });
+        assert_eq!(callee_type(&callee), None);
+        assert_eq!(callee_name(&callee), None);
+        let ty: Type = syn::parse_quote!(Container<'static, u8, 3, bool>);
+        assert_eq!(payload(&ty, 0), Some(&syn::parse_quote!(u8)));
+        assert_eq!(payload(&ty, 1), Some(&syn::parse_quote!(bool)));
+        assert_eq!(payload(&ty, 2), None);
+    }
+
+    #[test]
+    fn loop_value_state_is_restored_before_unlabelled_root_breaks() {
+        for text in [
+            "loop { loop { break; } break 9; }",
+            "loop { while ready {} break 9; }",
+            "loop { for x in xs {} break 9; }",
+            "'outer: loop { 'outer: loop { break; } break 9; }",
+        ] {
+            let node: ExprLoop = parse_str(text).unwrap();
+            assert!(loop_produces_value(&node), "{text}");
+        }
+        for text in [
+            "loop { break; }",
+            "'outer: loop { break 'other 9; }",
+            "'outer: loop { break 'outer; }",
+            "loop { loop { break 9; } }",
+        ] {
+            let node: ExprLoop = parse_str(text).unwrap();
+            assert!(!loop_produces_value(&node), "{text}");
+        }
+    }
+
+    #[test]
+    fn predicate_classifiers_reject_nearby_but_different_shapes() {
+        for (text, expected) in [
+            ("-(call())", false),
+            ("-1", true),
+            ("\"text\".len()", false),
+            ("\"text\".is_empty()", false),
+            ("\"text\" - value", false),
+            ("value - \"text\"", false),
+            ("\"text\".min(value)", true),
+        ] {
+            let expression = parse_str::<Expr>(text).unwrap();
+            if text.starts_with('-') {
+                assert_eq!(is_promotable(&expression, &|_| false), expected, "{text}");
+            } else {
+                assert_eq!(is_textual(&expression), expected, "{text}");
+            }
+        }
+        for method in ["as_secs_f32", "as_secs_f64", "elapsed_secs"] {
+            let ident = syn::Ident::new(method, proc_macro2::Span::call_site());
+            assert!(ident_returns_float(&ident), "{method}");
+            assert!(returns_numeric(method), "{method}");
+        }
+        assert!(!ident_returns_float(&syn::Ident::new("as_secs", proc_macro2::Span::call_site())));
+        assert!(is_binding_case("_Upper"));
+        assert!(!is_binding_case("Upper"));
+        assert!(!is_binding_case(""));
+        for (text, numeric, unsigned) in [
+            ("&u32", true, true),
+            ("&(core::primitive::u16)", true, true),
+            ("std::primitive::i16", true, false),
+            ("other::primitive::u16", false, false),
+            ("core::other::u16", false, false),
+            ("<T as Trait>::u16", false, false),
+            ("()", false, false),
+        ] {
+            let ty = parse_str::<Type>(text).unwrap();
+            assert_eq!(is_numeric_binding(&ty), numeric, "{text}");
+            assert_eq!(is_unsigned_binding(&ty), unsigned, "{text}");
+        }
+        for text in ["panic!()", "todo!()", "unreachable!()", "unimplemented!()"] {
+            assert!(diverges(&CfgSet::unconditional(), &parse_str::<Expr>(text).unwrap()));
+        }
+        assert!(!diverges(&CfgSet::unconditional(), &syn::parse_quote!(ordinary!())));
+    }
+
     fn default_paths(source: &str) -> DefaultPaths {
         DefaultPaths::of(&syn::parse_file(source).expect("test source should parse"))
+    }
+
+    fn local_statement(statement: Stmt) -> syn::Local {
+        match statement {
+            Stmt::Local(local) => local,
+            _ => panic!("the fixture is parsed from a let statement"),
+        }
     }
 
     /// The value-break visitor must walk nested loop forms but ignore closures and nested items,
@@ -790,8 +1137,8 @@ mod tests {
             let _value = 1;
         });
 
-        assert!(block_diverges(&macro_block));
-        assert!(!block_diverges(&local_tail));
+        assert!(block_diverges(&CfgSet::unconditional(), &macro_block));
+        assert!(!block_diverges(&CfgSet::unconditional(), &local_tail));
     }
 
     #[test]
@@ -811,7 +1158,7 @@ mod tests {
             parse_quote!([1; 2]),
             parse_quote!(&(-1)),
         ] {
-            assert!(is_promotable(&expression), "{expression:?}");
+            assert!(is_promotable(&expression, &|_| false), "{expression:?}");
         }
         for expression in [
             parse_quote!([1, call()]),
@@ -819,7 +1166,7 @@ mod tests {
             parse_quote!(!true),
             parse_quote!(call()),
         ] {
-            assert!(!is_promotable(&expression), "{expression:?}");
+            assert!(!is_promotable(&expression, &|_| false), "{expression:?}");
         }
 
         assert!(binds_a_pattern(&parse_quote!(let Some(value) = option)));
@@ -901,22 +1248,84 @@ mod tests {
         assert!(!is_textual(&parse_quote!(1 + 2)));
         assert!(!is_textual(&parse_quote!(1.max(2))));
 
-        assert!(is_numeric_type("NonZeroUsize"));
-        assert!(!is_numeric_type("Duration"));
         assert!(returns_numeric("subsec_nanos"));
         assert!(!returns_numeric("checked_add"));
+        for method in [
+            "abs",
+            "signum",
+            "pow",
+            "min",
+            "max",
+            "clamp",
+            "saturating_add",
+            "saturating_sub",
+            "saturating_mul",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "leading_zeros",
+            "trailing_zeros",
+            "count_ones",
+            "count_zeros",
+        ] {
+            assert!(primitive_numeric_method(method, Kind::Signed), "{method}");
+        }
+        for method in [
+            "pow",
+            "min",
+            "max",
+            "clamp",
+            "saturating_add",
+            "saturating_sub",
+            "saturating_mul",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+        ] {
+            assert!(primitive_numeric_method(method, Kind::Unsigned), "{method}");
+        }
+        for method in [
+            "abs", "signum", "min", "max", "clamp", "mul_add", "sqrt", "floor", "ceil", "round", "trunc", "fract",
+        ] {
+            assert!(returns_numeric(method), "{method}");
+            assert!(primitive_numeric_method(method, Kind::Float), "{method}");
+        }
+        assert!(!primitive_numeric_method("abs", Kind::String));
+        for method in ["as_secs_f32", "as_secs_f64", "elapsed_secs"] {
+            assert!(returns_float(method), "{method}");
+        }
+        assert!(!returns_float("as_secs"));
         assert!(is_numeric_receiver("to_be_bytes"));
         assert!(!is_numeric_receiver("max"));
         assert!(is_capacity_call("try_reserve_exact"));
         assert!(!is_capacity_call("resize"));
         assert!(is_diagnostic_message("expect_err", 1));
         assert!(!is_diagnostic_message("expect_err", 2));
+        let grouped_unsigned = Type::Group(syn::TypeGroup {
+            attrs: Vec::new(),
+            group_token: syn::token::Group::default(),
+            elem: Box::new(parse_quote!(u8)),
+        });
+        assert!(is_unsigned_binding(&grouped_unsigned));
+        assert!(!is_unsigned_binding(&parse_quote!(<u8 as Trait>::Assoc)));
 
         assert!(is_catch_all(&parse_quote!(_)));
         assert!(is_catch_all(&parse_quote!((other))));
         assert!(!is_catch_all(&parse_quote!(Some(other))));
         assert!(!is_catch_all(&parse_quote!(name @ Some(_))));
         assert!(!is_catch_all(&parse_quote!(None)));
+    }
+
+    #[test]
+    fn divergence_requires_a_nonempty_set_of_active_match_arms() {
+        let cfg = CfgSet::parse("");
+        for (expression, expected) in [
+            ("match value { _ => return 1, #[cfg(any())] _ => 2 }", true),
+            ("match value { #[cfg(any())] _ => return 1 }", false),
+            ("match value { _ => 2, #[cfg(any())] _ => return 1 }", false),
+        ] {
+            assert_eq!(diverges(&cfg, &parse_str(expression).unwrap()), expected, "{expression}");
+        }
     }
 
     #[test]
@@ -935,7 +1344,7 @@ mod tests {
                 None => panic!(),
             }),
         ] {
-            assert!(diverges(&expression), "{expression:?}");
+            assert!(diverges(&CfgSet::unconditional(), &expression), "{expression:?}");
         }
         for expression in [
             parse_quote!(loop {
@@ -956,15 +1365,12 @@ mod tests {
             parse_quote!(if ready { return 1 } else { 0 }),
             parse_quote!(if ready { 0 } else { return 1 }),
         ] {
-            assert!(!diverges(&expression), "{expression:?}");
+            assert!(!diverges(&CfgSet::unconditional(), &expression), "{expression:?}");
         }
 
         assert_eq!(declared_name(&parse_quote!(value)), Some("value".to_owned()));
         assert_eq!(declared_name(&parse_quote!((value))), None);
-        let typed: Stmt = parse_quote!(let value: usize;);
-        let Stmt::Local(typed) = typed else {
-            panic!("the fixture is a local statement");
-        };
+        let typed = local_statement(parse_quote!(let value: usize;));
         assert_eq!(declared_name(&typed.pat), Some("value".to_owned()));
         assert_eq!(declared_name(&parse_quote!(value @ Some(_))), None);
         assert_eq!(declared_name(&parse_quote!(_)), None);

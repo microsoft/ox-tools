@@ -4,10 +4,11 @@
 [package]
 name = "cargo-unused-deps"
 description = "A Cargo subcommand that finds unused and misplaced dependencies"
-version = "0.2.0"
+version = "0.3.4"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "subcommand", "dependencies", "ci"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
+exclude = ["/tests/repository_policy.rs"]
 
 edition.workspace = true
 rust-version.workspace = true
@@ -30,11 +31,11 @@ path = "src/main.rs"
 [dependencies]
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "color", "help", "error-context", "usage"] }
-mutants = { workspace = true }
+dunce = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
-toml_edit = { workspace = true }
+toml_edit = { workspace = true, features = ["parse", "display"] }
 
 # >>> anvil-managed: anvil-lints
 [lints]

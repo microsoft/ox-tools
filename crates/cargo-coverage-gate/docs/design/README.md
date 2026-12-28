@@ -45,7 +45,13 @@ lower-coverage code.
 6. **Portable collection orchestration**: an optional mode runs the supported
    cargo-llvm-cov/nextest sequence and evaluates the result, so repositories do
    not carry platform-specific coverage scripts.
-7. **Open source**: ships from `github.com/microsoft/ox-tools` to crates.io.
+7. **Released-surface measurement**: tests still execute and cover production
+   code, but source that can only belong to test/example/bench/build-script
+   targets, plus item regions that provably require `cfg(test)`, is excluded.
+   Opaque production source macros and measured graph gaps conservatively retain counters whose indirect
+   source contexts cannot be proven; ordinary authored test-only ranges are
+   still removed.
+8. **Open source**: ships from `github.com/microsoft/ox-tools` to crates.io.
 
 ## 3. Non-Goals
 
@@ -55,9 +61,9 @@ lower-coverage code.
 - Diff coverage (per-line annotation of changed lines). Different concern,
   different consumers (review tooling like Codecov); this tool answers a
   separable question.
-- Uploading coverage to Codecov / ADO Coverage UI. Those uploads use the
-  byte-exact lcov / cobertura files cargo-llvm-cov emits and are wired by
-  the surrounding CI templates. This tool stays out of upload paths.
+- Uploading coverage to Codecov / ADO Coverage UI. The surrounding CI owns the
+  upload step. Integrations should upload the byte-exact filtered LCOV files
+  `run` publishes and evaluates.
 - Cross-crate aggregation policies (e.g. "workspace total must stay above
   N"). If a repo wants that, run the existing
   `cargo llvm-cov --fail-under-lines` flag in parallel; the two are
@@ -101,12 +107,12 @@ want to reproduce the gate locally.
 
 ```text
 cargo coverage-gate [EVALUATION OPTIONS]
-cargo coverage-gate run [SELECTION] [COLLECTION OPTIONS] [EVALUATION OPTIONS]
+cargo coverage-gate run [SELECTION] [COLLECTION OPTIONS] [--summary-file <PATH>] [--quiet]
 ```
 
-The bare command remains the backward-compatible evaluation mode. It reads one
-or more cargo-llvm-cov lcov tracefiles, resolves policy, computes per-package
-percentages, and emits a verdict.
+The bare command retains its existing invocation shape. In 0.7 it filters one
+or more cargo-llvm-cov lcov tracefiles to the released surface before resolving
+policy, computing per-package percentages, and emitting a verdict.
 
 `run` first collects coverage through cargo-llvm-cov and nextest, then calls the
 same evaluator in-process. Exit `0` if collection succeeds and every in-scope
@@ -115,10 +121,13 @@ configuration, missing tools, failed collection/export, or malformed coverage.
 
 Flags:
 
-- `--lcov <path>` — path to a cargo-llvm-cov lcov tracefile. May be
+- `--lcov <path>` — standalone evaluation only; rejected by `run`, whose
+  collected paths are selected by `--coverage-dir`.
+  Path to a cargo-llvm-cov lcov tracefile. May be
   repeated (`--lcov a.info --lcov b.info`); the tracefiles are merged at
-  the line level (line sets combined, coverage retained when any input
-  has a hit) before gating, so multiple feature-config exports (`--all-features`,
+  the line level after each is filtered to released Cargo lib/bin source
+  (line sets combined, coverage retained when any input has a hit) before
+  gating, so multiple feature-config exports (`--all-features`,
   `--no-default-features`) can be gated together without a separate,
   platform-specific merge step (`lcov -a` is Linux-only). Defaults to a
   single `target/coverage/lcov.info` when omitted (matching the
@@ -131,11 +140,13 @@ Flags:
   member. CI integrations pass the impacted-package list from their
   test-impact step so that impact-scoped runs only gate the packages
   whose tests actually ran. A selector that matches no member is a
-  configuration error (exit 2).
+  configuration error (exit 2). A malformed glob is reported separately as
+  invalid selector syntax rather than as a valid selector with no matches.
 - `--target <triple>` — collect coverage and evaluate target-specific package
   policies for the supplied Rust target. For standalone evaluation, omission
   resolves the rustc host only when target policies exist. `run` always
-  resolves the rustc host when omitted and passes it explicitly to collection.
+  resolves the rustc host when omitted. Native collection omits `--target`
+  when Cargo has no configured build target.
 - `--summary-file <path>` — write a Markdown verdict table to this file.
   When unset, the tool honors the environment variables
   `GITHUB_STEP_SUMMARY` (GitHub Actions) and
@@ -157,8 +168,17 @@ hand, so every change appears in a PR diff and is reviewed.
 - `--jobs <N>` — positive concurrency forwarded consistently to nextest's
   build and test execution.
 - `--coverage-dir <path>` — artifact directory, default
-  `target/coverage`. Each configuration gets a distinct LCOV file so CI can
-  upload completed outputs even if evaluation later fails.
+  `target/coverage`. Each configuration gets a distinct LCOV file. By default
+  these files are released-surface filtered, feed evaluation, and are the
+  intended CI upload inputs.
+- `--collect-only` — collect and publish raw LCOV without filtering, evaluating
+  coverage thresholds, or writing a verdict summary. Successful collection
+  releases its scratch builds after preserving raw reports in `--coverage-dir`;
+  collection failures retain diagnostics. Evaluate the published raw reports
+  together in a later invocation so source-ownership evidence from every
+  configuration participates in filtering. These raw files are diagnostic
+  inputs, not released-surface-filtered upload artifacts. Cannot be combined
+  with `--no-coverage-target`.
 - `--no-coverage-target <triple>` — explicitly run plain nextest without
   coverage collection or gating when the effective target matches. Repeatable;
   the default list is empty. The effective target is the explicit `--target`
@@ -176,6 +196,13 @@ package. Plain nextest is used only for an explicit
 `--no-coverage-target` match. That path covers every selected package and
 requested feature configuration, emits explicit no-coverage and no-gate
 diagnostics, and creates no LCOV output.
+
+Released-surface discovery remains workspace-wide even with package selection:
+every workspace target graph is validated before reports are filtered. A source
+layout the filter cannot represent still fails explicitly even when its package
+is not selected for the verdict, except for the conservative opaque-include
+handling described below. Package selection does not silently discard measured
+dependencies.
 
 ### 5.3 Policy metadata
 
@@ -205,11 +232,63 @@ The base schema accepts `min-lines-percent`, an integer or float percentage
 (`0.0`–`100.0` inclusive), or the package-only
 `expect-no-coverable-lines` assertion described below. Future extensions can
 add `min-functions` and `min-regions` symmetrically.
+Workspace metadata additionally accepts the source-classification
+`test-attributes` list described below.
 
 The built-in default of `100.0` means **gating is on by default**: a new
 package with no metadata anywhere will only pass if every measured line is
 covered. To opt a package out of gating, set `min-lines-percent = 0.0` explicitly
 (at the package or workspace level). There is no implicit opt-out.
+
+Released-surface LCOV reports omit records owned by packages whose effective
+numeric threshold is **exactly zero**, after resolving package, workspace and
+target-specific policy. This is configured policy, not measured coverage:
+packages with nonzero reduced thresholds retain all released-surface records,
+even with zero hits. Filtering is workspace-wide, independent of the selected
+verdict packages, and uses the same longest-prefix ownership as evaluation.
+Source, line and merged-checksum validation happens before policy omissions;
+unknown or invalid data is not silently discarded.
+
+The omission applies to `filter_lcov`, `filter_lcov_many`, released-surface
+evaluation, and the reports published by `run`. `filter_lcov_many_for_target`
+accepts an explicit policy target; other filtering APIs use host-target policy.
+`run` uses its collection target. Its published reports are the upload inputs
+for Anvil, so no additional Codecov ignore list is needed. Opted-out package
+rows still pass but have no measured counters in these filtered reports.
+`expect-no-coverable-lines = true` is never an omission policy, including when
+the workspace default is zero: unexpected released code remains visible and
+fails the assertion. Instrumentation and test execution are unchanged, as are
+raw `--collect-only` exports and the explicit `evaluate_unfiltered*` APIs.
+Policy omission also removes any zero-line source witness owned by an opted-out
+package. Published reports should be uploaded directly or evaluated with
+`evaluate_unfiltered*`, as `run` does, rather than rediscovering source ownership
+after that evidence has been removed.
+
+#### Qualified test attributes
+
+The compiler-owned `#[test]` and `#[bench]` attributes are always test-only.
+Qualified or custom attribute macros are never inferred from their final name:
+an attribute such as `#[company::test]` may generate released code.
+
+Workspaces explicitly list framework attributes that are known to expand to
+test-only functions:
+
+```toml
+[workspace.metadata.coverage-gate]
+test-attributes = ["my_runtime::test"]
+```
+
+The entries are exact Rust attribute paths, accepted if syntactically valid
+in any supported Rust edition. Matching normalizes raw identifiers, so a
+mixed-edition workspace can configure `framework::gen` once for both
+`#[framework::gen]` in Rust 2021 and `#[framework::r#gen]` in Rust 2024.
+Source files themselves are still parsed in their Cargo target's edition.
+The list is workspace-scoped so a
+source file shared by multiple packages receives one classification;
+released-surface filtering rejects package-scoped `test-attributes` as a
+configuration error. The explicit `evaluate_unfiltered*` escape hatch does not
+consume or validate this filtering-only key. There are no qualified built-in
+defaults.
 
 #### `expect-no-coverable-lines`: empty crates vs. opt-out
 
@@ -312,8 +391,9 @@ Resolution follows Cargo's precedence:
 The CLI accepts `--target <triple>`. When omitted, standalone evaluation
 obtains the rustc host target from `rustc -vV` only if a package declares
 target policies. `run` instead resolves the host once on every omitted-target
-invocation, passes that triple explicitly to collection and evaluation, and
-reuses the same `rustc -vV` output for nightly validation.
+invocation and reuses the same `rustc -vV` output for nightly validation.
+Evaluation always uses that triple. Native collection omits redundant target
+arguments as described in the collection sequence.
 
 ### 5.4 The verdict table
 
@@ -398,6 +478,21 @@ cargo coverage-gate \
   --lcov target/coverage/lcov-no-default.info
 ```
 
+For runners that cannot retain both feature builds at once, collect each
+configuration with `run --collect-only --configuration <configuration>`,
+then evaluate the two published raw files together as above. Applying filtering
+or the gate to each report separately is not equivalent to filtering and gating
+their combined coverage: source-ownership evidence from one configuration may
+keep lines measured by another.
+
+Library callers get released-surface semantics from the ordinary `evaluate*`
+and `filter_lcov*` APIs. Callers that intentionally need every attributed LCOV
+line, including tests and non-release targets, use the explicitly named
+`evaluate_unfiltered*` escape hatch. Unfiltered evaluation is useful for inspecting
+instrumentation itself, debugging target ownership, or building a report whose
+policy deliberately includes test harness source; it is not the production
+gate's default.
+
 ### 5.6 Collection sequence
 
 For each requested feature configuration, `run`:
@@ -408,28 +503,105 @@ For each requested feature configuration, `run`:
 2. allocates a fresh private coverage target for each feature configuration
    beneath a unique per-invocation scratch directory;
 3. invokes cargo-llvm-cov with nextest, `--no-report`, `--no-tests=pass`, and
-   `--locked` for the selected package set;
+   `--locked` for the selected package set. It sets
+   `LLVM_PROFILE_FILE_NAME=coverage-%8m.profraw` for this invocation:
+   LLVM merges counters online into an eight-slot pool per instrumented binary
+   signature instead of creating a profile per test process. Eight slots bound
+   raw-profile growth while allowing concurrent writers; LLVM owns profile
+   locking and counter merging. The pattern deliberately omits `%p`, which
+   would isolate each process and defeat reuse. This overrides an inherited
+   filename pattern, remains inside the configuration's private target, and
+   does not change test selection or coverage policy;
 4. invokes `cargo llvm-cov report --lcov` for the same package and target
    selection, delegating raw-profile merging, ordinary and nested trybuild
    object discovery, and the complete default filename exclusions to
    cargo-llvm-cov;
-5. ordinarily writes that report directly to its stable consumer path under
-   `--coverage-dir` and passes the same path to the evaluator.
+5. reconstructs Cargo target ownership from metadata and Rust module
+   declarations, removes non-release target sources and provably test-only
+   line records, omits function and branch records because ownership proof is
+   line-granular, and fails explicitly if a source cannot be resolved, read,
+   parsed, or safely owned;
+6. atomically publishes the filtered report to its stable consumer path under
+   `--coverage-dir` and passes that exact path to the evaluator.
 
-The selected package set is resolved to exact `name@version` specs before
-subprocess execution. With no selection options, the collector passes
-`--workspace`.
+With `--collect-only`, steps 5 and 6 instead validate and atomically publish
+the raw LCOV to the same stable paths. Source analysis and evaluation are
+deferred to a later multi-LCOV evaluation, after collection scratch is removed.
+
+Selectors are resolved against workspace members only. Before subprocess
+execution, explicit selections become the source-qualified package IDs supplied
+by Cargo metadata, not just `name@version`: a published dependency can have the
+same name and version as a local member. The shared selection emitter uses these
+IDs for both feature configurations, report export, and plain nextest execution
+on no-coverage targets. No registry package is selected in place of a member.
+For compatibility with cargo-llvm-cov's package-name matching, the optional
+`path+` prefix is omitted when the member name is a prefix of its metadata ID
+(for example, `path`); the file URL and package fragment remain source-qualified.
+With no selection options, the collector passes `--workspace`.
 
 Feature configurations and concurrent invocations never share instrumented
 build/profile state: each configuration uses
 `target/coverage-gate/run-<pid>-<nonce>/cargo-target/<configuration>` (under
 Cargo's resolved target directory). A private target starts empty, so `run`
 does not invoke `cargo llvm-cov clean`; it removes only the enclosing
-per-invocation scratch directory on success or failure. Shared cargo-llvm-cov
+per-invocation scratch directory after a passing evaluation or an evaluation
+error. If collection, publication, or a coverage gate fails, `run` retains that
+directory and prints its path. It preserves raw profiles and reports for
+diagnosis without changing the original error or exit code. Collection and
+publication errors never publish incomplete consumer reports. A gate failure
+keeps both raw evidence and the completed filtered reports so export and
+filtering can be compared. Remove the retained directory after diagnosis.
+Shared cargo-llvm-cov
 HTML/text reports, trybuild targets, UI test targets, and ordinary Cargo target
 state are never cleanup inputs. `CARGO_TARGET_DIR` is set to the same private
 configuration directory as cargo-llvm-cov's target and build overrides, so
 metadata-derived trybuild, UI, and report paths are private as well.
+
+On Windows, collection passes `--no-rustc-wrapper` to cargo-llvm-cov. Cargo can
+retry long compiler commands with response files, but cargo-llvm-cov 0.9's
+wrapper does not inspect those files before it selects coverage flags.
+The option puts instrumentation flags into Cargo's compiler arguments instead.
+
+On every platform, collection and reporting omit `--target` for a native
+target with no Cargo build-target configuration. Cargo then also instruments
+host-only proc-macro builds through `RUSTFLAGS`. This applies whether the
+caller omits `--target` or explicitly names the rustc host. Policy evaluation
+still uses the resolved host triple. Coverage thresholds remain unchanged.
+
+Cross-target collection retains `--target`. Native collection also retains it
+when `CARGO_BUILD_TARGET` or Cargo `build.target` selects a target, so caller
+configuration cannot redirect collection. An empty `build.target` array selects
+no target and needs no override. The collector reads effective configuration
+with nightly Cargo's `--color=never -Zunstable-options config get build.target --format=json`.
+The leaf query includes environment overrides without printing unrelated
+`CARGO_*` values, such as registry tokens. Cargo's exact exit-101 unset-key
+diagnostic with empty stdout is treated as an absent target, including when
+preceded by its known filename warnings for deprecated `.cargo/config` or
+coexisting `config` and `config.toml` files. Those warnings are forwarded
+unchanged. Unrecognized warnings, other query errors, and JSON errors stop
+collection with diagnostics. With an explicit target, Cargo applies `RUSTFLAGS`
+only to target compilations, so proc-macro and build-script builds receive no
+instrumentation when the wrapper is disabled. On Windows, host-only proc-macro
+coverage remains unavailable when an explicit or configured target is
+necessary.
+
+This repository's Windows diagnostic workflow also runs the collector from the
+checkout. It uses matching line-table-only dev and test debug information to
+reduce disk use while retaining coverage line mapping. Matching the profiles
+also keeps Gamma's nested `cargo build --tests` artifacts consistent with
+nextest's test-profile inventory. Both feature configurations, coverage
+instrumentation, and coverage thresholds remain unchanged. On failure, it uploads
+raw profiles, merged profiles, profile lists, and LCOV reports for seven days.
+It also uploads the APRZ and Gamma library-test executables to inspect their
+instrumentation, plus their test fingerprint JSON files to inspect compiler
+inputs. Hidden-file upload permits these fingerprints under `.fingerprint`.
+The explicit upload patterns still exclude other executables and Cargo caches. The
+workflow displays output from successful tests so profile-runtime errors remain
+visible when tests pass. After a failure, it runs each captured executable with
+`--list` and LLVM initialization logging. These probes write profiles outside
+the collector's scratch directory. Initialization logging stays disabled during
+the test suite because it changes stderr that CLI tests assert. Normal Anvil
+jobs do not enable these probes or diagnostic uploads.
 
 LCOV consumer paths under `--coverage-dir` remain stable. Instrumented-state
 isolation does not provide concurrent-writer semantics for those paths:
@@ -438,10 +610,21 @@ callers must not run simultaneous invocations against the same
 
 Scratch cleanup has explicit result precedence. An evaluation error remains the
 primary error and carries any cleanup failure as additional context. A rendered
-policy failure keeps exit `1`; cleanup failure is reported as a warning instead
-of replacing the verdict. A passing evaluation cannot claim complete success
-when cleanup fails, so that case exits `2`. Successful cleanup never changes
+policy failure keeps its exit code and retains scratch data without cleanup.
+A passing evaluation cannot claim complete success when cleanup fails, so that
+case exits `2`. Successful cleanup never changes
 the evaluation outcome.
+
+On Windows, explicit scratch cleanup retries only sharing violations (OS error
+32): at most five removal attempts, with delays of 200, 400, 800, and 1600 ms.
+Each retry reports the scratch path, original error, and delay. Missing scratch
+is already clean; other errors fail immediately. An exhausted sharing violation
+remains an operational error with the scratch path and guidance to release
+outstanding handles before retrying cleanup. No process is terminated and no
+lock owner is inferred.
+The Windows explicit attempt budget includes all removal attempts; the guard is
+disarmed before removal so `Drop` cannot add another. Non-Windows cleanup keeps
+its existing best-effort `Drop` fallback, including after an explicit error.
 
 cargo-llvm-cov normally launches LLVM with its discovered object set and full
 filename filter. If that launch exceeds the Windows command-line limit,
@@ -453,13 +636,12 @@ Windows response-file tokenizer; it never executes the diagnostic as shell
 syntax. This preserves upstream object discovery and exclusions instead of
 maintaining a second, necessarily incomplete implementation.
 
-The exceptional response-file export writes to a temporary file beside the
-stable LCOV path and captures stderr. A successful export is renamed over the
-stable path. The same complete paired no-coverage-data diagnostic used by the
-ordinary report path publishes a valid empty file. Every other fallback
-failure removes the temporary file, leaves any previously completed stable
-artifact unchanged, and exits `2`. The response file lives in per-invocation
-scratch and is removed with that scratch.
+The exceptional response-file export writes to per-invocation scratch and
+captures stderr. A successful export and the same complete paired
+no-coverage-data conversion used by the ordinary report path both pass through
+released-surface filtering before stable publication. Every other fallback
+failure removes temporary files, leaves any previously completed stable
+artifact unchanged, and exits `2`.
 
 Failure in any collection phase is operational failure, not missing coverage,
 and exits `2`. A successful, structurally valid empty LCOV export continues to
@@ -488,7 +670,93 @@ LH:82
 end_of_record
 ```
 
-For each `SF:` section the tool counts:
+Before counting, the CLI and ordinary `evaluate*` APIs filter every section to
+the released Cargo surface:
+
+- target roots classified as libraries (`lib`, `rlib`, `dylib`, `cdylib`,
+  `staticlib`, and `proc-macro`) or `bin` are released roots;
+- test, example, bench, custom-build, unknown, and every other target kind are
+  non-release roots;
+- out-of-line modules are followed through normal Rust resolution, inline
+  module directories, and `#[path = "..."]`;
+- conditional module paths expressed through `cfg_attr(..., path = "...")`
+  are rejected explicitly because selecting the released file requires the
+  complete Cargo build configuration;
+- a file reached by both classes remains released. If multiple released
+  `cfg` contexts reach the same file, a line remains released when any one of
+  those contexts can enable it with `test = false`;
+- within a released file, `#[test]`, `#[bench]`, `#[cfg(test)]`, and
+  predicates such as `#[cfg(all(test, unix))]` are removed, while
+  `cfg(any(test, feature = "test-util"))`, `cfg(feature = "test-util")`, and
+  `cfg(not(test))` remain. All applicable `cfg` and `cfg_attr` effects on an
+  item, its enclosing owners, its declaring module, and its source file are
+  conjoined with shared assignments. A Cargo target's local
+  `required-features` are also true at its root, so code that can exist only
+  when a required feature is absent is not counted as released.
+  Dependency-qualified selectors such as `dep/feature` check resolved
+  dependency-feature availability, not local-feature activation. Even when
+  metadata identifies an optional dependency (including a renamed alias)
+  and exposes a same-named local feature, another feature such as
+  `bundle = ["dep:dep"]` can activate that dependency without the local
+  feature. Qualified selectors, weak selectors (`dep?/feature`), and
+  explicit `dep:dep` activations therefore create no local cfg atoms.
+  Non-optional dependencies likewise imply no same-named local feature.
+  Correlated occurrences of up to
+  twelve distinct non-`test` cfg atoms are evaluated exactly; larger or
+  unsupported predicate shapes fall back to conservative retention rather
+  than hiding released code.
+
+Filtering removes matching line records so downstream coverage UIs see the same
+line surface as the gate. A production macro invocation can introduce
+another released context for a file otherwise reached only through a test module
+or non-release target. In that case the tool warns on stderr and uses file-local
+test-only proofs throughout the workspace: ordinary authored `#[cfg(test)]`
+blocks, locally provable `cfg(all(test, ...))` regions, and configured test
+attributes are still excluded. Whole-file/non-release-target exclusions and
+additional exclusions depending on inherited module or target guards are not
+assumed. Ambiguous hit and zero-hit counters remain measured under their existing
+source/package attribution, including all canonical aliases.
+An emitted, existing Rust file canonically beneath a workspace member is also
+retained when no supported module edge reaches it. Its local syntax is parsed
+under the member's unambiguous target edition; graph non-reachability is not
+proof that such measured code is invalid or test-only. Measured graph gaps enable
+the same conservative cross-file policy for the entire report batch before any
+section is filtered, so input order cannot erase shared production counters.
+Before policy omission, each filtered output also carries a canonical source
+witness for a measured graph gap. If filtering removes every test-only counter
+from that source, a standard zero-line `SF:` section preserves the source identity without adding
+any `DA:`, function, or branch counters. The filtering parser preserves empty
+source sections even though ordinary LCOV aggregation ignores them. Re-filtering
+one published file or the whole feature batch retains the same conservative
+classification, counters, and verdict only while that witness survives policy
+omission. A zero-threshold package's witness is omitted with its other records;
+in that case, upload the published reports directly or use
+`evaluate_unfiltered*`, as described in the threshold-policy guidance above,
+rather than re-filtering with `--lcov`. Retained evidence is embedded in the
+LCOV; it does not depend on a sidecar file or an in-memory prior run.
+
+This is an intentionally conservative line set, **not complete production-only
+classification**. No annotation is required on ordinary test modules.
+Exceptional helpers may use the existing Rust coverage opt-out:
+
+```rust,ignore
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn exceptional_helper() {}
+```
+
+This is user-controlled and should not hide ordinary production misses.
+Function and branch records are omitted entirely because the proof is
+line-granular. Unrelated source/path/parse failures remain exit `2`, not silent
+exclusions or blanket unfiltered success.
+
+Rust source CRLF line endings are normalized to LF before syntax parsing and
+line-offset mapping, so leading-comment attachment and test-only line
+classification do not depend on checkout line endings. LCOV line numbers are
+unchanged.
+
+For each remaining `SF:` section the tool counts:
 
 - `lines_total` — number of distinct `DA:` records (executable lines
   the instrumentation knows about).
@@ -496,17 +764,24 @@ For each `SF:` section the tool counts:
 - The line numbers of all `DA:` records and of the zero-count subset,
   retained for failure diagnostics.
 
-Records other than `SF:` / `DA:` / `LF:` / `LH:` (function `FN:`,
-branch `BRDA:`, etc.) are accepted by the parser but not used; the
-gate is a line-coverage tool.
+Function (`FN:`/`FNDA:`) and branch (`BRDA:`) records are removed from filtered
+LCOV. The filter's proof is line-based and cannot safely disambiguate mixed
+released/test-only syntax that shares one source line. The resulting artifact
+is deliberately line-coverage-only, matching the gate's policy surface.
+
+Comments, including inner and outer documentation comments, do not count as
+released code. A released item's documentation comment on a test-only line does
+not keep that line's counters.
 
 #### Multiple tracefiles
 
-`--lcov` may be supplied more than once. The tool parses each tracefile
-and merges them at the line level **before** computing per-package
+`--lcov` may be supplied more than once. The tool filters each tracefile
+independently, then parses and merges them at the line level **before** computing per-package
 aggregates: the `DA:` line set is the union across inputs, and a line is
 `covered` if it was hit in *any* input. Execution-count magnitudes are not
 combined because the gate consumes only the covered/uncovered predicate.
+When `run` collects multiple configurations, malformed raw LCOV diagnostics
+identify the feature configuration and scratch path that failed validation.
 This produces the same line-coverage result as the merge `cargo-llvm-cov`
 performs internally on its `.profraw` set, so passing the `--all-features` and
 `--no-default-features` exports here yields the same per-package line
@@ -524,8 +799,7 @@ XML, or Codecov's custom JSON. We pick lcov because it matches every
 other coverage UI fed by the same data:
 
 - Codecov ingests lcov uploads directly.
-- ADO ingests cobertura, which cargo-llvm-cov derives from lcov
-  internally (same line set).
+- ADO's coverage task can ingest lcov directly.
 - `cargo llvm-cov report --codecov` emits Codecov's custom JSON, also
   derived from lcov.
 
@@ -543,20 +817,87 @@ upstream to cargo-llvm-cov, doesn't desync from the displayed verdict.
 
 ### 6.2 File-to-package attribution
 
-For each `SF:` path in the tracefile, the tool determines which
-workspace member owns it by **longest-prefix match** against the
-workspace members' manifest directories as reported by `cargo metadata`
-(no further canonicalization is performed; the matcher trusts the
-metadata-reported paths). A file under
-`workspace_root/crates/alpha/src/lib.rs` belongs to the member whose
-manifest is `workspace_root/crates/alpha/Cargo.toml`.
+Released-surface filtering establishes source ownership through supported Cargo
+target/module edges, literal include leaves, or canonical workspace member
+namespaces for emitted Rust files. A source reached only from a non-release target
+is removed when no opaque production macro or measured graph gap makes that
+classification ambiguous. An
+unresolvable, unreadable, unparseable
+source, a source outside every established ownership boundary, an ambiguous Rust
+edition, or a stale source reference is a
+configuration/operational error (exit `2`) rather than a counter the tool
+silently hides. Explicit `evaluate_unfiltered*` APIs bypass this filtering.
 
-Files that match no member (typically generated code outside the workspace
-tree, sysroot files like `std`/`core` that leaked into the report, or
-proc-macro expansions with synthesized paths) are dropped with a single
-aggregated warning per run (one line, total count, not per-file), so
-constant low-volume noise stays bounded. They are not folded into any
-package's totals.
+The module graph does not evaluate `include!`, macro-generated module
+declarations, or build-script-generated source. A potentially released macro
+invocation enables the conservative retention above rather
+than aborting collection. In particular, a separate test-target edge must not
+erase the included file's production counters. Literal include paths are
+indexed as leaves without following nested modules; their counters are retained
+when released or ambiguous. Without opaque production inclusion, test-only
+include leaves retain their precise non-release exclusion.
+
+Included tokens may be context-dependent fragments rather than standalone Rust
+files. Leaves are therefore read only for line validation and acquire parsed
+file-local proofs only if an ordinary module edge also reaches the same file.
+An emitted source lacking a module edge is retained only within an established
+canonical member namespace, after successful Rust parsing and line validation.
+Other unknown external paths still fail: no general external/generated-source
+ownership rule is inferred. The collector does not alter upstream export
+exclusions or add OUT_DIR counters absent from the original raw LCOV.
+
+Rust macro expansion is not available to the source walker. Potentially released
+macro invocations are treated as opaque possible source declarations rather than
+expanded, including block-local calls and `cfg_select!`. The invocation's
+syntactic position does not prove that its expansion cannot contain modules.
+Unused macro definitions and invocations in provably test-only contexts do not
+make the source graph uncertain. A source shared between a test module
+and an opaque production macro retains its hits and genuine misses instead of
+being classified by the test edge alone. File-local authored test-only ranges
+are still removed. This policy discovers neither macro-generated test bodies
+nor which conditional macro arm compiled; it processes only the actual measured
+files and does not claim complete production-only classification.
+
+Canonical source identity is kept separate from Rust's module-resolution
+location. If a Cargo target or module source is reached through a file symlink,
+child modules resolve from the declared file name in its resolved parent
+directory, rather than from the canonical file target. The canonical file
+remains the identity used for workspace ownership. Visits are deduplicated by
+canonical identity, source role, module-resolution location, and composed
+`cfg` guard so distinct released contexts for the same file are preserved.
+
+For each retained `SF:` path, the tool canonicalizes the source. Sources under
+a workspace member use **longest-prefix match** against canonical member
+directories, so a nested member wins over an enclosing member. A released Cargo
+target or module may also live outside its package directory (for example,
+`[lib] path = "../shared.rs"`); that source remains owned by the package whose
+target graph reached it and is written relative to that package's reported
+manifest directory. The resulting `..` path still resolves to the original
+source while preserving package attribution for evaluation and uploads.
+
+One canonical released source cannot be attributed through different package
+path namespaces; that ambiguity fails explicitly. A source on a different
+filesystem root from its owning package also fails because no relative LCOV
+path can preserve both its real location and package ownership. Separately,
+upstream cargo-llvm-cov filename exclusions normally keep dependency and compiler
+sources out of the report. Compiler records can escape those filename regexes,
+for example when a custom compiler reports mixed path separators on Windows.
+The filter resolves the actual `SF:` path first and gives supported Cargo
+ownership precedence. For an otherwise unknown file outside workspace member
+directories, it queries the selected `RUSTC` (or `rustc` when unset) with
+`--print sysroot`, in the workspace working directory. It canonicalizes the
+existing `lib/rustlib/src/rust/library` directory beneath that reported sysroot.
+Only records canonically beneath this verified compiler-library tree are
+excluded. Separator, extended-prefix, and filesystem aliases therefore compare
+by source identity, not filename spelling or a broad `std` directory heuristic.
+
+This query is lazy and cached for the report batch. A missing optional compiler
+source tree proves nothing and leaves unknown records as errors. Failed
+compiler queries, invalid output, missing/unresolvable input files, and other
+unknown project/dependency paths still fail explicitly. A source explicitly
+owned by a Cargo target/module is never discarded merely because it also lies
+in the compiler tree. No exporter scope, toolchain selection, or user
+configuration is changed.
 
 ### 6.3 Aggregation
 
@@ -640,7 +981,7 @@ rule above: a package listed in `--package` but with no attributed files
 is treated as a configuration error, so the most common
 contract-violating shape (the impact tool omits A package's
 reverse-dep that owns the only test binary covering it) surfaces as a
-hard failure rather than a quietly mis-gated number.
+hard failure rather than a quietly misgated number.
 
 Repos that do not impact-scope their coverage runs are unaffected:
 running every test binary every time trivially satisfies the contract.
@@ -728,7 +1069,7 @@ package's `Cargo.toml`. A removed package's threshold disappears with its
 ### 8.1 GitHub Actions
 
 The intended call site is from a reusable workflow that already publishes
-the lcov / cobertura artifacts. After the test step:
+the filtered lcov artifacts. After the test step:
 
 ```yaml
 - name: Coverage gate
@@ -743,6 +1084,17 @@ scoping, drop the variable and gate every workspace member every run.
 
 The job picks up `$GITHUB_STEP_SUMMARY` automatically and writes the
 verdict table to the workflow-run page above the job log.
+
+Coverage services must receive the filtered LCOV files without a second
+test-path or `test-util` ignore list. Test-only source is already absent, and a
+service-side ignore would make its displayed denominator differ from the local
+gate.
+
+The generated Anvil recipe cannot provide that artifact contract until it pins
+a published cargo-coverage-gate release containing this filter. During the
+0.7.0 publication PR it still uploads raw cargo-llvm-cov output; the follow-up
+Anvil rollout must update the pin and switch the gate and uploads to the same
+published filtered files.
 
 ### 8.2 Azure DevOps
 
@@ -786,6 +1138,10 @@ Three escape valves, in increasing severity:
 
 ## 10. Cross-cutting Concerns
 
+The minimum supported Rust version is 1.97. The parser stays on `ra_ap_syntax`
+0.0.349 because later releases require Rust 1.98, beyond the supported Azure
+publishing compiler. The development toolchain remains newer.
+
 ### 10.1 Determinism
 
 per-package aggregation must produce the same percentage byte-for-byte given
@@ -799,29 +1155,41 @@ precision cannot weaken the configured threshold — see §10.5.
 
 ### 10.2 Security
 
-Evaluation reads `Cargo.toml` files and coverage lcov tracefiles and writes only
-the selected summary file. `run` additionally writes beneath
+Released-surface evaluation reads `Cargo.toml` files, coverage lcov tracefiles,
+and reachable Rust sources for canonicalization, module discovery, parsing,
+and line classification; explicit `evaluate_unfiltered*` APIs do not inspect
+Rust sources. Evaluation writes only the selected summary file. `run`
+additionally writes beneath
 `--coverage-dir`, executes cargo-llvm-cov, nextest, Cargo, rustc, and LLVM, and
 deletes only temporary response/staging files and its per-invocation coverage
 scratch. It never invokes workspace-wide cargo-llvm-cov cleanup.
 cargo-coverage-gate itself performs no network calls or privileged operations.
 Its Cargo and nextest children follow the caller's Cargo configuration and may
 fetch locked dependencies when they are not cached.
-The effective target is the deliberate exception: `run` always supplies
-`--target <triple>`, so `CARGO_BUILD_TARGET` and Cargo `build.target`
-configuration cannot select a different collection target. Callers that
+The effective target is the deliberate exception: `run` supplies
+`--target <triple>` for cross-target collection or when Cargo has a configured
+build target. Otherwise native collection omits the redundant argument.
+`CARGO_BUILD_TARGET` and Cargo `build.target` therefore cannot select a
+different collection target. Callers that
 require network isolation must configure Cargo offline mode outside this tool.
 
 Workspace discovery invokes the read-only `cargo metadata` command through
 `cargo_metadata::MetadataCommand::exec()` to enumerate workspace members and
-resolve the workspace root. When any package declares target-specific policy,
+resolve the workspace root. For native instrumented collection, `run` also
+invokes the read-only
+`cargo --color=never -Zunstable-options config get build.target --format=json`
+command to read only the effective Cargo build target, including environment
+overrides.
+
+When any package declares target-specific policy,
 evaluation also invokes the executable selected by `RUSTC` (or `rustc` when
 unset). It runs `rustc -vV` when it must discover the host target, then runs
 `rustc --print cfg --target <triple>` for both explicit and discovered targets.
 When `--target` is omitted, `run` always reads the host triple once and reuses
-that version output for instrumentation validation. It passes the resulting
-triple explicitly to instrumented nextest, `cargo llvm-cov report`, plain
-nextest on a `--no-coverage-target` match, and policy evaluation.
+that version output for instrumentation validation. Instrumented nextest and
+`cargo llvm-cov report` share the same target-argument policy described above.
+Plain nextest on a `--no-coverage-target` match always receives the effective
+target explicitly. Policy evaluation also uses that effective triple.
 
 Child processes receive arguments directly rather than through a shell.
 Package selectors are resolved against workspace metadata before execution;
@@ -842,15 +1210,23 @@ multiple workspaces invoke the tool once per workspace.
 The LCOV tracefile format has no version number. It is a line-oriented
 record format that has been stable across the LCOV project for over a
 decade, with new record types added over time (function `FN:` /
-`FNDA:`, branch `BRDA:`, etc.). The tool reads only `SF:` (source
-file) and `DA:` (line count) records; everything else is ignored, so
-new record types added by future cargo-llvm-cov releases will not
-break parsing.
+`FNDA:`, branch `BRDA:`, etc.). The line gate reads `SF:` and `DA:`.
+Released-surface publication removes function and branch records because its
+ownership proof is line-granular. Summary records are recomputed when filtered
+LCOV is serialized.
 
 If a tracefile contains no `SF:` sections, every in-scope package is evaluated
 as having no attributed data. The effective package policies determine the
 result as described in §6.3. Structural parse errors (e.g., malformed `DA:`
 records) are hard errors with exit code 2.
+
+The released-surface default is an intentional public-API break: the next
+publication containing this design must be `0.7.0`, not another `0.6.x`
+release. Existing library callers that deliberately relied on raw LCOV
+attribution migrate from `evaluate*` to the corresponding
+`evaluate_unfiltered*` function. CLI behavior and the ordinary `evaluate*`
+family then share one
+opinionated production-coverage contract.
 
 #### Tooling requirements
 
@@ -860,21 +1236,21 @@ Rust with `cargo-llvm-cov ≥ 0.9`**. Four reasons:
 - `#[coverage(off)]` is gated behind `feature(coverage_attribute)`,
   which is nightly-only. On stable, files annotated with
   `#[cfg_attr(coverage_nightly, coverage(off))]` are still measured
-  and any uncovered match arms / test code inflate the denominator.
+  and intentionally excluded non-testable paths inflate the denominator.
 - cargo-llvm-cov 0.6.x did not propagate `#[coverage(off)]` into its
   JSON / lcov output even on nightly. Versions 0.7+ fix this. Older
   versions silently report inflated line counts, which then surface
   as low percentages in the gate.
-- cargo-llvm-cov 0.8.0 added support for the exact `name@version` package
-  selectors that `run` resolves from workspace metadata and passes to both
-  test and report commands.
+- cargo-llvm-cov 0.8.0 added support for source-qualified package ID
+  selectors, which `run` takes directly from workspace metadata and passes
+  to both test and report commands.
 - cargo-llvm-cov 0.9.0 added `--workspace` support to the `report` subcommand,
   which `run` uses when no explicit package selection is supplied.
 
 `cargo coverage-gate run` enforces these prerequisites before instrumented
 collection. Invoke the command through the intended nightly Cargo/toolchain;
 the collector honors inherited `CARGO`, `RUSTC`, `RUSTUP_TOOLCHAIN`, `PATH`,
-and related configuration except that its explicit effective `--target`
+and related configuration except that its effective target selection
 overrides Cargo build-target configuration. Only an explicit
 `--no-coverage-target` match takes the plain-test no-gate path and avoids the
 cargo-llvm-cov requirement.

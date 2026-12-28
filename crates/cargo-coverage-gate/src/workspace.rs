@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use cargo_metadata::MetadataCommand;
+use cargo_metadata::{Metadata, MetadataCommand};
 use cargo_platform::{Cfg, CfgExpr, Platform};
 use serde_json::Value;
 
@@ -44,6 +44,8 @@ pub(crate) struct Workspace {
 pub(crate) struct Member {
     /// Cargo package name.
     pub(crate) name: String,
+    /// Cargo package version.
+    pub(crate) version: String,
     /// Absolute directory containing this member's `Cargo.toml`.
     pub(crate) manifest_dir: PathBuf,
     /// Effective package-level `min-lines-percent`, if set. A matching target
@@ -58,6 +60,10 @@ pub(crate) struct Member {
 }
 
 impl Member {
+    pub(crate) fn spec(&self) -> String {
+        format!("{}@{}", self.name, self.version)
+    }
+
     fn apply_policy_override(&mut self, policy: PolicyOverride) {
         self.expect_no_coverable_lines = matches!(policy, PolicyOverride::ExpectNoCoverableLines);
         match policy {
@@ -72,28 +78,23 @@ impl Member {
 }
 
 impl Workspace {
-    /// Load workspace metadata for the workspace enclosing
-    /// `manifest_path` (or `CWD` if `None`), capturing each member's
-    /// threshold-related metadata.
-    ///
-    /// Runs `cargo metadata --no-deps`, which does not fetch or build
-    /// dependencies and is therefore fast and side-effect-free.
-    #[ohno::enrich_err("failed to load cargo workspace metadata")]
-    pub(crate) fn load(manifest_path: Option<&Path>, target: Option<&str>) -> Result<Self, CoverageGateError> {
-        Self::load_with_target_resolver(manifest_path, || TargetContext::resolve(target))
-    }
-
+    #[cfg(test)]
     fn load_with_target_resolver(
         manifest_path: Option<&Path>,
         resolve_target: impl FnOnce() -> Result<TargetContext, CoverageGateError>,
     ) -> Result<Self, CoverageGateError> {
-        let mut cmd = MetadataCommand::new();
-        cmd.no_deps();
-        if let Some(path) = manifest_path {
-            cmd.manifest_path(path);
-        }
-        let metadata = cmd.exec().map_err(LoadMetadataError::caused_by)?;
+        let metadata = load_metadata(manifest_path)?;
+        Self::from_metadata_with_target_resolver(&metadata, resolve_target)
+    }
 
+    pub(crate) fn from_metadata(metadata: &Metadata, target: Option<&str>) -> Result<Self, CoverageGateError> {
+        Self::from_metadata_with_target_resolver(metadata, || TargetContext::resolve(target))
+    }
+
+    pub(crate) fn from_metadata_with_target_resolver(
+        metadata: &Metadata,
+        resolve_target: impl FnOnce() -> Result<TargetContext, CoverageGateError>,
+    ) -> Result<Self, CoverageGateError> {
         // The workspace scope may carry a `min-lines-percent` default but
         // must not assert `expect-no-coverable-lines = true` (an explicit
         // `false` there is accepted and ignored, since it is equivalent to
@@ -120,6 +121,7 @@ impl Workspace {
             }
             members.push(Member {
                 name: pkg.name.to_string(),
+                version: pkg.version.to_string(),
                 manifest_dir,
                 min_lines_percent: gate.min_lines_percent,
                 expect_no_coverable_lines: gate.expect_no_coverable_lines,
@@ -145,6 +147,20 @@ impl Workspace {
             default_min_lines_percent: workspace_default,
         })
     }
+}
+
+#[ohno::enrich_err("failed to load cargo workspace metadata")]
+pub(crate) fn load_metadata(manifest_path: Option<&Path>) -> Result<Metadata, CoverageGateError> {
+    #[cfg(test)]
+    if let Some(result) = metadata_loader_test_seam::load(manifest_path) {
+        return result;
+    }
+    let mut command = MetadataCommand::new();
+    command.no_deps();
+    if let Some(path) = manifest_path {
+        command.manifest_path(path);
+    }
+    command.exec().map_err(|error| LoadMetadataError::caused_by(error).into())
 }
 
 /// Whether a `[*.metadata.coverage-gate]` block is being read from a
@@ -284,9 +300,13 @@ fn unsupported_build_context_options(platform: &Platform) -> Vec<String> {
     // the rejected values so they remain available to the typed diagnostic.
     fn visit(expression: &CfgExpr, options: &mut Vec<String>) {
         match expression {
-            CfgExpr::Not(expression) => visit(expression, options),
+            CfgExpr::Not(expression) => {
+                // #[gamma::skip(call_result.default, reason = "This call returns unit; default_after preserves the call and its side effects, then returns the identical unit value.", tag = "equivalent")]
+                visit(expression, options);
+            }
             CfgExpr::All(expressions) | CfgExpr::Any(expressions) => {
                 for expression in expressions {
+                    // #[gamma::skip(call_result.default, reason = "This call returns unit; default_after preserves the call and its side effects, then returns the identical unit value.", tag = "equivalent")]
                     visit(expression, options);
                 }
             }
@@ -302,6 +322,7 @@ fn unsupported_build_context_options(platform: &Platform) -> Vec<String> {
 
     let mut options = Vec::new();
     if let Platform::Cfg(expression) = platform {
+        // #[gamma::skip(call_result.default, reason = "This call returns unit; default_after preserves the call and its side effects, then returns the identical unit value.", tag = "equivalent")]
         visit(expression, &mut options);
     }
     options.sort();
@@ -372,6 +393,9 @@ fn extract_expect_no_coverable_lines(gate: &Value, source: &str, scope: Scope) -
 }
 
 #[cfg(test)]
+pub(crate) mod metadata_loader_test_seam;
+
+#[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
@@ -380,6 +404,33 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn threshold_errors_preserve_both_exact_range_endpoints() {
+        for value in [-1.0, 101.0] {
+            let error = extract_min_lines_percent(&json!({"min-lines-percent": value}), "campaign")
+                .expect_err("values outside the inclusive percentage range are errors");
+            let rendered = error.to_string();
+            assert!(rendered.contains("expected a value in 0.0..=100.0"), "{rendered}");
+            assert!(rendered.contains(&value.to_string()), "{rendered}");
+        }
+        for value in [0.0, 100.0] {
+            assert_eq!(
+                extract_min_lines_percent(&json!({"min-lines-percent": value}), "campaign").expect("endpoints are valid"),
+                Some(value)
+            );
+        }
+    }
+
+    #[test]
+    fn nested_build_context_options_collect_negation_and_every_branch() {
+        let platform = Platform::from_str("cfg(all(not(test), any(debug_assertions, feature = \"x\"), proc_macro))")
+            .expect("test cfg expression is valid");
+        assert_eq!(
+            unsupported_build_context_options(&platform),
+            ["debug_assertions", "feature", "proc_macro", "test"]
+        );
+    }
 
     fn test_target() -> TargetContext {
         TargetContext::from_parts(
@@ -494,6 +545,55 @@ edition = "2021"
             .expect("workspace without target policies should load");
 
         assert_eq!(ws.members.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns cargo metadata")]
+    fn metadata_loading_errors_are_returned() {
+        let error = Workspace::load_with_target_resolver(Some(Path::new("missing-workspace/Cargo.toml")), || {
+            panic!("metadata failure must occur before target resolution")
+        })
+        .expect_err("missing manifest must fail");
+        assert!(error.to_string().contains("workspace metadata"));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem and spawns cargo metadata subprocess; miri allows neither")]
+    #[test]
+    fn target_resolution_errors_are_returned() {
+        let tmp = tempdir().expect("tempdir");
+        let root = "[workspace]\nresolver = \"2\"\nmembers = [\"alpha\"]\n";
+        let alpha = member_with_gate(
+            "alpha",
+            "min-lines-percent = 90\n\n[package.metadata.coverage-gate.target.'cfg(unix)']\nmin-lines-percent = 75",
+        );
+        write_workspace(tmp.path(), root, &[("alpha", &alpha)]);
+
+        let error = Workspace::load_with_target_resolver(Some(&tmp.path().join("Cargo.toml")), || {
+            Err(InvalidThresholdValueError::new("target resolver".to_owned(), json!("injected")).into())
+        })
+        .expect_err("target resolution error must propagate");
+        assert!(error.to_string().contains("target resolver"));
+    }
+
+    #[test]
+    fn target_policy_value_errors_are_returned_without_panicking() {
+        let invalid_threshold = json!({
+            "target": {
+                "cfg(unix)": { "min-lines-percent": "high" }
+            }
+        });
+        let threshold_error =
+            extract_target_policies(&invalid_threshold, "alpha", Scope::Package).expect_err("invalid target threshold must be returned");
+        assert!(threshold_error.to_string().contains("min-lines-percent"));
+
+        let invalid_assertion = json!({
+            "target": {
+                "cfg(unix)": { "expect-no-coverable-lines": "yes" }
+            }
+        });
+        let assertion_error =
+            extract_target_policies(&invalid_assertion, "alpha", Scope::Package).expect_err("invalid target assertion must be returned");
+        assert!(assertion_error.to_string().contains("expect-no-coverable-lines"));
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem and spawns cargo metadata subprocess; miri allows neither")]
@@ -720,6 +820,7 @@ expect-no-coverable-lines = false
     fn policy_overrides_clear_the_other_behavior() {
         let mut member = Member {
             name: "alpha".to_owned(),
+            version: "1.2.3".to_owned(),
             manifest_dir: PathBuf::from("alpha"),
             min_lines_percent: Some(75.0),
             expect_no_coverable_lines: true,

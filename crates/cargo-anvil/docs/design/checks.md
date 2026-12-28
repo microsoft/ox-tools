@@ -1,560 +1,385 @@
 # Check Catalog
 
-This document defines the opinionated default profile: which checks ship, how they're
-grouped, which tier they belong to, and how the tool-version policy works. It is the
-canonical source for "what does anvil actually run?"
-
-See also:
-
-- [README.md](./README.md) for the overall principles and CLI shape.
-- [local.md](./local.md) for how the catalog is exposed as `just` recipes.
-- [github.md](./github.md) / [ado.md](./ado.md) for how groups map to cloud-workflow building blocks.
+The catalog defines the checks exposed by `anvil-<check>` recipes and their
+groups. Local and CI runs use the same recipes.
+See [local.md](./local.md) for setup, toolchain selection, and configuration.
+Supported repositories require **Rust and Cargo 1.95+**; repository and tool
+requirements may be higher. Prerequisite validation does not currently enforce
+that floor universally.
 
 ## 1. Groups and tiers
 
-The check catalog is hardcoded in the binary. Each check belongs to one or more *groups*, and
-each group belongs to exactly one *tier*. Groups are the unit of cloud workflows parallelization (one cloud workflows
-job per group) and the unit of local invocation through `just` (one `just` recipe per group).
-A user (or cloud workflows) never has to enumerate individual checks — they operate at the group level.
+| Group | Checks |
+|-------|--------|
+| `pr-fast` | unique-target-names, fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
+| `pr-test` | llvm-cov, doc-test, examples |
+| `pr-msrv` | msrv-test |
+| `pr-fuzzing` | bolero |
+| `pr-mutants` | mutants-diff |
+| `pr-miri` | miri (best-effort heuristic when changed `.rs` files appear to contain `unsafe`) |
+| `pr-release` | release-dependencies (observation only) |
+| `scheduled-test` | check-all-targets, llvm-cov, doc-test, examples, Bolero scheduled campaign |
+| `scheduled-advisories` | deny, aprz, clippy |
+| `scheduled-runtime-analysis` | miri, miri-tree-borrows, miri-strict-provenance, miri-race-coverage, careful, loom |
+| `scheduled-exhaustive` | mutants-full, cargo-hack, bench |
 
-The **single-tier-per-group** rule is deliberate: if you see `just anvil-pr-fast` in cloud workflows logs,
-you know it is a PR-tier check; if you see `just anvil-scheduled-exhaustive`, you know it is
-scheduled-only. This makes "what gets executed" trivially answerable from the group name.
+`anvil-pr` runs all PR groups; `anvil` is its alias. `anvil-pr-slow` runs the
+test, MSRV, fuzzing, mutation, and conditional Miri groups. `anvil-scheduled`
+runs the scheduled groups, and `anvil-full` runs both tiers. Local groups run
+sequentially; CI runs independent groups in parallel. Checks within a required
+group run sequentially and a failure stops the group.
 
-A consequence is that some checks must appear in two groups -- one PR group and one scheduled
-group -- when the check should run in both tiers. The two invocations may differ (e.g.
-`mutants` runs diff-scoped in PR and full-workspace in scheduled) or be identical (e.g. `tests`
-runs the same way in both, but the scheduled run catches flakes/environmental drift on `main`).
+### Default CI platforms
 
-Group recipes follow the pattern `anvil-<tier>-<group>` (e.g. `anvil-pr-fast`,
-`anvil-scheduled-exhaustive`). The tier prefix removes the need to pick distinct names for groups
-in different tiers and makes the tier of any failing job obvious from its name alone.
+GitHub uses Linux and Windows on x86_64 and ARM64. ADO uses Linux and Windows
+x86_64. Exceptions:
 
-Visually:
+- Fuzzing runs only on Linux.
+- GitHub PR mutation campaigns run on Windows x86_64; the other three matrix
+  legs report successful no-op contexts.
+- Scheduled exhaustive checks run on Linux and Windows x86_64.
+- Windows ARM runs tests without coverage measurement or upload.
 
-```mermaid
-%%{init: {"flowchart": {"defaultRenderer": "elk", "nodeSpacing": 10, "rankSpacing": 35, "padding": 3}}}%%
-flowchart LR
-    full([anvil-full]):::tier
-    pr([anvil-pr<br/>alias: anvil]):::tier
-    sched([anvil-scheduled]):::tier
-
-    full --> pr
-    full --> sched
-
-    pr --> pr_fast[anvil-pr-fast]:::group
-    pr --> pr_slow[anvil-pr-slow]:::group
-    pr_slow --> pr_test[anvil-pr-test]:::group
-    pr_slow --> pr_msrv[anvil-pr-msrv]:::group
-    pr_slow --> pr_runtime_analysis[anvil-pr-runtime-analysis]:::group
-    pr_slow --> pr_mutants[anvil-pr-mutants]:::group
-
-    sched --> s_test[anvil-scheduled-test]:::group
-    sched --> s_adv[anvil-scheduled-advisories]:::group
-    sched --> s_runtime[anvil-scheduled-runtime-analysis]:::group
-    sched --> s_exh[anvil-scheduled-exhaustive]:::group
-
-    pr_fast --> unique_target_names[unique-target-names]:::check
-    pr_fast --> fmt[fmt]:::check
-    pr_fast --> clippy[clippy]:::check
-    pr_fast --> cargo_sort[cargo-sort]:::check
-    pr_fast --> license_headers[license-headers]:::check
-    pr_fast --> ensure_no_cyclic_deps[ensure-no-cyclic-deps]:::check
-    pr_fast --> ensure_no_default_features[ensure-no-default-features]:::check
-    pr_fast --> doc_build[doc-build]:::check
-    pr_fast --> readme_check[readme-check]:::check
-    pr_fast --> spellcheck[spellcheck]:::check
-    pr_fast --> pr_title[pr-title]:::check
-    pr_fast --> deny[deny]:::check
-    pr_fast --> audit[audit]:::check
-    pr_fast --> udeps[udeps]:::check
-    pr_fast --> semver_check[semver-check]:::check
-    pr_fast --> external_types[external-types]:::check
-    pr_fast --> aprz[aprz]:::check
-
-    pr_test --> llvm_cov[llvm-cov]:::check
-    pr_test --> doc_test[doc-test]:::check
-    pr_test --> examples[examples]:::check
-    pr_msrv --> msrv_test[msrv-test]:::check
-
-    pr_runtime_analysis --> miri[miri]:::check
-    pr_runtime_analysis --> careful[careful]:::check
-    pr_runtime_analysis --> loom[loom]:::check
-    pr_runtime_analysis --> bolero[bolero]:::check
-
-    pr_mutants --> mutants_diff[mutants-diff]:::check
-
-    s_test --> s_llvm_cov[llvm-cov]:::check
-    s_test --> s_doc_test[doc-test]:::check
-    s_test --> s_examples[examples]:::check
-
-    s_adv --> s_deny[deny]:::check
-    s_adv --> s_audit[audit]:::check
-    s_adv --> s_aprz[aprz]:::check
-    s_adv --> s_clippy[clippy]:::check
-
-    s_runtime --> s_miri[miri]:::check
-    s_runtime --> miri_tb[miri-tree-borrows]:::check
-    s_runtime --> miri_sp[miri-strict-provenance]:::check
-    s_runtime --> miri_rc[miri-race-coverage]:::check
-
-    s_exh --> mutants_full[mutants-full]:::check
-    s_exh --> cargo_hack[cargo-hack]:::check
-    s_exh --> bench[bench]:::check
-
-    classDef tier fill:#e6f0ff,stroke:#0366d6,stroke-width:2px;
-    classDef group fill:#f6f8fa,stroke:#586069,stroke-width:1px;
-    classDef check fill:#f3e8ff,stroke:#6f42c1,stroke-width:1px,font-size:10px;
-```
-
-(Tier nodes are the user-facing entry points; group nodes are the unit of cloud
-workflows parallelization; check nodes are the individual `anvil-<check>` recipes.
-The groups collected by the `pr-slow` umbrella run as parallel cloud-workflow
-jobs/stages. Locally, `just anvil-pr-slow` invokes those groups in order, and
-`just anvil` is an alias for `just anvil-pr`.)
-
-### PR tier
-
-| Group              | OS scope                              | Purpose                                                                                                              |
-|--------------------|---------------------------------------|----------------------------------------------------------------------------------------------------------------------|
-| `pr-fast`          | Linux x86_64 + Windows x86_64 + Linux aarch64 + Windows aarch64 (GH) / Linux x86_64 + Windows x86_64 (ADO) | All static analysis: clippy, `udeps`, `semver-check`, `external-types`, plus the text/metadata checks (fmt, license-headers, ...). Cross-OS because clippy, doc-build, udeps, semver-check, and external-types all compile per host target. Text/metadata checks run on every leg too; the redundancy cost is negligible compared to a separate job's setup overhead. |
-| `pr-test`         | Same default as `pr-fast`             | Tests + coverage: `llvm-cov` (instrumented `nextest`), `doc-test`, `examples`. Coverage is uploaded once from the canonical x86_64 Linux leg. |
-| `pr-msrv`         | Same default as `pr-test`             | Affected-package all-target tests under the declared MSRV, in all-features and default-features configurations. The recipe is a no-op when no root MSRV is declared. |
-| `pr-runtime-analysis`         | Same default as `pr-fast`             | Stricter-runtime correctness: `miri`, `careful`, `loom` (concurrency model checking), `bolero` (short-duration fuzzing smoke). Impact-scoped to the affected set so wall-clock is proportional to the PR's blast radius; the cheap checks (loom/bolero) self-skip when no affected crate ships their harness. |
-| `pr-mutants`         | Linux x86_64 + Windows x86_64 + Linux aarch64 (GH) / Linux x86_64 + Windows x86_64 (ADO) | Diff-scoped mutation testing (`mutants --in-diff`). The recipe self-skips on `aarch64-pc-windows-msvc` (cargo-mutants doesn't build there), so the GH windows-arm leg is a no-op rather than a job failure. |
-
-The `pr-slow` groups are independent: failures in `pr-test` don't block
-`pr-msrv`, `pr-runtime-analysis`, or `pr-mutants`, and overall PR wall-clock is
-their maximum rather than their sum. Locally, `just anvil-pr-slow` is an umbrella
-recipe that invokes those groups sequentially.
-
-### scheduled tier
-
-| Group                | OS scope                  | Purpose                                                                                                                                |
-|----------------------|---------------------------|----------------------------------------------------------------------------------------------------------------------------------------|
-| `scheduled-test`       | Same default as `pr-test` | Re-runs the test suite on `main` (with coverage instrumentation) to catch flakes/environment-dependent failures and to publish a full coverage snapshot of the current `main`. |
-| `scheduled-advisories` | Same default as `pr-fast` | Runs checks whose outcome can change without a commit to this repo: `deny`, `audit`, `aprz` (external databases), `clippy` (lint set evolves with toolchain). Cross-OS because clippy compiles per host. |
-| `scheduled-runtime-analysis` | Same default as `pr-runtime-analysis` | Whole-workspace runtime correctness under `miri`, tree-borrows, strict-provenance, and race-coverage. One job per OS leg runs the four profiles sequentially so they share setup and cache state; parallelism is across OS legs. |
-| `scheduled-exhaustive` | Linux x86_64 + Windows x86_64 | Full `cargo mutants`, cargo-hack feature powerset, and benchmark compilation. The default matrix is x86-only because cargo-mutants is unsupported on Windows ARM. |
-
-**Backend asymmetry on ARM coverage.** The GitHub backend ships a four-leg default matrix
-(Linux/Windows × x86_64/aarch64) because GH has Microsoft-hosted ARM runners
-(`ubuntu-24.04-arm`, `windows-11-arm`). The ADO backend ships a two-leg default
-(x86_64 only) because ADO has no hosted ARM agents; adopters with self-hosted ARM pools
-extend the stages template themselves. The catalog and recipes are identical across
-backends — the asymmetry is purely in the wiring layer's default OS matrix.
-
-OS-scope is an opinion anvil ships and the user overrides per-repo through the
-backend-specific knobs ([github.md §4](./github.md#4-owned-reusable-workflows) for
-the per-leg runner-label inputs and forking the workflow when the matrix shape itself
-needs to change, [ado.md §4](./ado.md#4-owned-stages-templates) for
-`linuxPool`/`windowsPool`).
-Locally there is no OS matrix; `just anvil-pr-slow` (the umbrella recipe) invokes its groups in sequence against whatever OS the
-developer is on. See [README.md §8.3](./README.md#83-cross-os-test-matrices) for the
-overall rationale.
-
-The `scheduled-exhaustive` group's checks are independent and could in principle live in
-separate parallel jobs; they're folded into one group because each individually is just
-one check, and scheduled tolerates the longer wall-clock that serial execution within one
-job implies. Repos that want to parallelize them can split the recipe into separate group
-recipes locally.
+Locally, recipes run on the host OS. See [github.md](./github.md) and
+[ado.md](./ado.md) for runner configuration.
 
 ## 2. Checks by group
 
-The cell format is `cargo invocation (short rationale)`. "Source" cites the surveyed repo
-that provided the strongest version of the check.
-
-Invocations shown without a pinned nightly or MSRV use the selected stable
-compiler. Caller-provided `RUSTUP_TOOLCHAIN` remains a native rustup input and
-is inherited unchanged by child commands. The presence of either root
-toolchain-file spelling suppresses an explicit selector so rustup can process
-the file natively at each command's working directory. Only the root MSRV
-fallback produces an explicit `+toolchain`; with no source, the command fails.
-Setup makes the selected compiler available before stable Cargo or Rust runs,
-while paired prerequisite validation remains read-only.
-
 ### `pr-fast`
 
-| Check                          | Invocation                                                | Source |
-|--------------------------------|-----------------------------------------------------------|--------|
-| `unique-target-names`          | `cargo unique-target-names`. Rejects workspace targets that uplift to the same file under `target/<profile>/` — the set Cargo reports as `output filename collision` — with the Windows debug-info file considered on every host. Runs before the other fast checks, and over the full workspace because a target in a changed package can collide with a target in an unchanged package. | [`cargo-unique-target-names`](../../../cargo-unique-target-names) |
-| `fmt`                          | `cargo each --workspace --keep-going -- cargo +<pinned-nightly> fmt --manifest-path {manifest} --check`. `cargo-each` resolves workspace membership and invokes rustfmt once per manifest, keeping child commands bounded on every platform while reporting every failing member. Unlike `cargo fmt --all`, local path dependencies outside the workspace are not included. Local `--fix` removes `--check`; cloud workflows never pass it. | all |
-| `clippy`                       | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | all |
-| `cargo-sort`                   | `cargo sort --workspace --grouped --check --check-format`. Since cargo-sort 2.1.2, formatting-only differences are warnings unless `--check-format` is set; Anvil keeps it load-bearing so dependency ordering and Cargo manifest formatting are both enforced. `--grouped` preserves intentional blank-line-separated dependency groups. | oxidizer-github |
-| `license-headers`              | `cargo heather --workspace`                               | oxidizer (`heather`), oxidizer-github |
-| `ensure-no-cyclic-deps`        | `cargo ensure-no-cyclic-deps --workspace`                 | oxidizer-github (sibling crate in `ox-tools-gh`) |
-| `ensure-no-default-features`   | `cargo ensure-no-default-features --workspace`            | oxidizer-github |
-| `doc-build`                    | `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps`. Local `--open` adds Cargo's `--open`; cloud workflows retain the non-interactive default. | oxidizer-github |
-| `readme-check`                 | `cargo doc2readme --check` for each publishable crate that does not opt out through `[package.metadata.ox-gen-readme]`; generation and checking share one crate-selection path, library or proc-macro rustdoc is preferred, and binary rustdoc is used for bin-only crates | oxidizer-github |
-| `spellcheck`                   | `cargo spellcheck check --code 1`                         | oxidizer-github |
-| `pr-title`                     | Repository policy regex applied to the title in the `PR_TITLE` env var. The accepted types (`feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `build`, `ci`, `perf`, `revert`) are a deliberate subset of Conventional Commits, not the complete grammar. The title must occupy a single line, so trailing content after the description is rejected. A rejected title reports the accepted title formats and the case-insensitive type names, so the author can correct the title from the check output alone. Skipped only outside a pull request context, where `PR_TITLE` is unset or empty (local runs and cloud builds that are not pull request builds); an invalid title or failure to retrieve a known PR's title fails loudly. GitHub supplies the event title directly. ADO resolves it through the REST API because `System.PullRequest.Title` does not exist. | oxidizer-github |
-| `deny`                         | `cargo deny check`                                        | all |
-| `audit`                        | `cargo audit`                                             | oxidizer |
-| `udeps`                        | `cargo +<pinned-nightly> udeps --workspace --all-features` run **twice** — once with default targets (lib + bins) and once with `--all-targets`. cargo-udeps only analyzes the targets it's told to, and each run catches a variant the other masks: the default-targets run surfaces a dep in `[dependencies]` referenced only by tests/benches/examples (it should be a dev-dep; `--all-targets` would see it as "used"), while the `--all-targets` run surfaces unused `[dev-dependencies]` (never compiled by the default-targets run). Together they cover unused deps, unused dev-deps, and deps that should be dev-deps. | oxidizer, oxidizer-github |
-| `semver-check`                 | `cargo semver-checks --baseline-rev <baseline>` per affected publishable library crate. Crates with `publish = false` and bin-only crates are skipped. The PR target is the baseline. Exit 100 is a completed check with deny-level findings; exit 101 or another nonzero status means the comparison was inconclusive. Both outcomes write `target/anvil/comments/semver.md` and remain advisory, matching the repository's native `semver` job (`continue-on-error: true`). Proven rename and bin→lib transitions with no comparable baseline, and dependencies proven to be yanked only in the checked-out baseline tree, are skipped without a comment. Anvil preflight failures such as invalid current-workspace metadata or an unavailable baseline ref still fail because the recipe cannot establish what to compare. | oxidizer-github |
-| `external-types`               | `cargo +<catalog-nightly-rustdoc-schema> check-external-types --manifest-path` per library crate (per-manifest because the tool has no `--workspace`/`--package`; bin-only crates have no public API surface and are skipped). Setup installs the catalog version but validation accepts newer installed tools. The selected nightly is tested with the catalog version; an incompatible newer tool fails closed with a tool/nightly compatibility diagnostic rather than silently selecting a different schema. | oxidizer-github |
+| Check | Contract |
+|-------|----------|
+| `unique-target-names` | Rejects Cargo-reported filename collisions among uplifted workspace outputs. It always checks every workspace package because a target in a changed package can collide with a target in an unchanged package. |
+| `fmt` | Runs pinned-nightly `cargo fmt` per explicitly selected workspace package through cargo-each, including root packages, regardless of impact. Non-member path dependencies are excluded. Local `--fix` applies the same scope. |
+| `clippy` | Checks selected packages with all targets and features, locked dependencies, and warnings as errors. |
+| `cargo-sort` | Checks dependency ordering and manifest formatting, preserving blank-line-separated dependency groups. |
+| `license-headers` | Checks workspace license headers with cargo-heather. |
+| `ensure-no-cyclic-deps` | Rejects workspace dependency cycles. |
+| `ensure-no-default-features` | Checks the workspace's default-feature policy. |
+| `deny-test-features` | Rejects denied feature requests on production dependencies and in the default features of publishable packages. |
+| `doc-build` | Builds all-features documentation for selected packages without dependency documentation; rustdoc warnings fail. Local `--open` opens the result. |
+| `readme-check` | Checks generated READMEs for publishable crates except `[package.metadata.ox-gen-readme]` opt-outs. Library/proc-macro rustdoc takes precedence over binary rustdoc. |
+| `spellcheck` | Checks spelling across the repository root with cargo-spellotron, ignoring per-user configuration. Anvil manages the built-in technical vocabularies in `Cargo.toml` metadata; the repository owns `spellotron.toml` and its word lists. Planning notes report a leftover cargo-spellcheck `spellcheck.toml`, and a `.spelling` word list that no `vocabulary.word-files` setting Spellotron reads names (in `spellotron.toml` or the root `Cargo.toml`'s `[workspace.metadata.spellotron]` and `[package.metadata.spellotron]` tables, at the top level or in an override), as migration work. |
+| `pr-title` | Validates `PR_TITLE`; skips when it is unset or empty. CI retrieves the current title and fails if a known PR's title cannot be read. |
+| `deny` | Enforces dependency bans, licenses, and sources without consulting advisory databases. |
+| `audit` | Explicit-only alternative for checking the lockfile against security advisories; not included in default groups. |
+| `unused-deps` | Always checks workspace dependency inheritance; compiler-backed checks for unused/misplaced package dependencies use the required impact tier and include doctest evidence. Check-only by default; local `--fix` removes uninherited workspace catalog entries only. |
+| `udeps` | Checks unused dependencies with all features, both for default targets and for all targets. This catches unused dev-dependencies and regular dependencies used only by tests, benches, or examples. |
+| `external-types` | Checks exposed dependency types in selected libraries with a schema-matched nightly. Bin-only packages are skipped; tool/nightly incompatibility fails. |
 
-`unique-target-names` delegates artifact identity and diagnostics to the published Rust
-tool, and inherits its contract exactly: it reproduces the collisions Cargo itself
-reports among uplifted outputs, and nothing wider. Ways a workspace can still lose an
-artifact without Cargo warning — dep-info files that collapse by file stem, and target
-names differing only in case on a case-insensitive filesystem — are outside that model
-and are recorded as known misses in
-[the tool's design document](../../../cargo-unique-target-names/docs/design/README.md#6-known-misses).
-A green check therefore means "no Cargo-reported output filename collision", not "no two
-outputs can overwrite one another". It does not reject duplicate test or benchmark names
-whose outputs remain metadata-hashed. Collisions, unreadable workspace metadata, and
-rejected invocations all fail the check; they are not advisory findings. Setup installs
-the catalog pin through the shared tool installer, and prerequisite validation follows
-the same installed-version policy as other Cargo tools.
+`unused-deps` runs immediately before `udeps` in `pr-fast`, using the catalog's
+`cargo-unused-deps` minimum. Uninherited paths to workspace members are
+preserved without an allow-list. The recipe passes the required impact tier directly
+with `--package-file`, or `--workspace` when impact is disabled, without a
+PowerShell wrapper. An empty package file still runs the workspace inheritance
+check; malformed or unreadable files fail before checks or fixes. The checker
+resolves workspace package selectors without ambiguity when a registry
+dependency has the same name and version.
+`udeps` remains alongside it so the two complementary evidence models continue
+to run in the mandatory PR group.
 
-### `pr-slow` umbrella
+PR titles accept these forms:
 
-The PR-tier slow checks are split into independent cloud-workflow-visible groups —
-`pr-test`, `pr-msrv`, `pr-runtime-analysis`, `pr-mutants` — that each run as their own job (GitHub) or
-stage (ADO) in parallel. An umbrella `anvil-pr-slow` recipe is also provided in
-`groups.just` for local use; it invokes those groups sequentially so
-adopters can type one command to run "everything slow" without needing the cloud workflow
-matrix overhead.
+```text
+<type>: <description>
+<type>(<scope>): <description>
+<type>!: <description>
+<type>(<scope>)!: <description>
+```
 
-#### `pr-test` (tests + coverage)
+Types are case-insensitive: `feat`, `fix`, `chore`, `docs`, `refactor`, `test`,
+`build`, `ci`, `perf`, and `revert`. Additional lines of title content are rejected.
 
-| Check        | Invocation                                                                  | Source |
-|--------------|-----------------------------------------------------------------------------|--------|
-| `llvm-cov`   | Runs tests for every affected package under both feature configurations. Packages with a positive coverage threshold run through self-contained `cargo +<catalog-nightly> llvm-cov nextest --no-report` invocations and produce per-config LCOV reports scoped to the same affected packages, so instrumented but unselected dependencies do not contaminate downstream coverage totals. Packages declaring `min-lines-percent = 0` still run through plain `cargo nextest`; the opt-out disables measurement and gating, never tests. On Windows, an `llvm-cov export` that exceeds the process command-line limit (OS error 206) is retried from cargo-llvm-cov's diagnostic through an LLVM response file. Other report failures remain failures. Per-config reports are reconciled downstream by cargo-coverage-gate, Codecov, and ADO. Codecov is display-only; the local coverage gate is authoritative. | oxidizer, oxidizer-github; gate via [`cargo-coverage-gate`](../../../cargo-coverage-gate) |
-| `doc-test`   | Two cargo-test runs over the same affected set: `cargo test --doc --workspace --all-features --locked` and `cargo test --doc --workspace --locked` (default features). Running both catches doctests that only compile under one feature configuration (oxidizer-github runs both). nextest does not run doctests, so this stays a separate cargo-test invocation. | oxidizer, oxidizer-github |
-| `examples`   | `cargo build --workspace --examples --all-features --locked` -- verifies that example targets compile. Local `--run` executes selected examples after compilation with a bounded timeout; cloud workflows never pass it. Packages exclude interactive, credentialed, or otherwise unsuitable examples from an unfiltered run with `[package.metadata.anvil.examples] no-run = ["name"]`. An explicit `--example <name>` overrides the default exclusion. | oxidizer, oxidizer-github |
+#### Test-only features
 
-#### `pr-msrv` (minimum-version tests)
+`just anvil-deny-test-features` runs the checker once for the whole workspace,
+even when impact analysis selects no packages. To override its bundled policy,
+commit `.anvil/deny-test-features.json`. See the
+[`cargo-ensure-no-test-features` documentation](https://docs.rs/cargo-ensure-no-test-features)
+for the default deny list, policy format, and exceptions.
 
-When the root manifest declares an MSRV, Anvil runs `cargo test --tests`
-for affected packages under that compiler. `--tests` selects every target that
-carries `test = true` -- library and binary unit tests, and integration tests.
-Anvil runs exactly two feature configurations: `--all-features` and
-the default features. It does not add a `--no-default-features` pass; such a
-pass can exercise feature-negative code, but it is outside the current policy.
-This is the test execution at the minimum supported compiler;
-`pr-test` runs the same affected suite through coverage instrumentation on the
-catalog nightly. Other checks that use the selected stable compiler do not execute
-this suite, so an MSRV fallback does not make `pr-msrv` a duplicate.
-A selecting toolchain file does not suppress the MSRV run, even when it selects the
-same compiler, because the MSRV group is the authoritative minimum-version test
-result.
+### `pr-test`
 
-The check deliberately does **not** use `--all-targets`. That flag expands to
-`--lib --bins --tests --benches --examples`, which makes `cargo test` build *and
-execute* every bench harness. A bench declared `harness = false` delegates its
-run to a separate driver binary -- criterion's, or a profiler runner such as
-`gungraun-runner` driving Valgrind -- and `anvil-msrv-test-setup` installs only
-the MSRV toolchain, so that driver is absent and the group fails on a
-prerequisite it never declares. That failure says nothing about the minimum
-supported version. It also matches the repository-wide policy that benches and
-examples are compiled but never run: `bench` uses `cargo bench --no-run` and
-`examples` uses `cargo build --examples`, and both keep that compile coverage on
-the selected stable compiler. `--tests` is preferred over the equivalent
-`--lib --bins --tests` because `--lib` errors with "no library targets found" on
-a bin-only affected package under impact scoping, the same reason `miri` uses it.
-No doctest coverage is lost, since `--all-targets` suppresses doctests too and
-`doc-test` owns them.
+| Check | Contract |
+|-------|----------|
+| `llvm-cov` | Runs selected tests through cargo-coverage-gate on the catalog nightly, with all features and with no default features. Measures released library/binary surfaces and enforces the collector's coverage policy. |
+| `doc-test` | Runs doctest-capable selected packages with all features and default features, using locked dependencies. An empty capable set skips successfully. |
+| `examples` | Builds and runs selected examples with all features. See [example options and exclusions](./local.md#examples). |
 
-The group uses the same OS/architecture matrix and per-OS impact sets as `pr-test`
-so cfg-gated targets and dependencies are exercised under the MSRV. It runs in
-parallel with the other PR groups. When no root MSRV exists,
-`anvil-msrv-test` reports the skip and exits successfully without running tests.
-Setup installs the declared MSRV through rustup when it is not already
-available.
+Coverage reports are `target/coverage/lcov-all-features.info` and
+`target/coverage/lcov-no-default.info`. The local gate and CI uploads use the
+same filtered reports. Zero thresholds disable their gates without skipping
+tests; an all-zero/no-coverable selection can produce valid empty reports.
+Windows ARM uses plain nextest without coverage measurement.
 
-#### `pr-runtime-analysis` (stricter-runtime correctness)
+Coverage always measures the invoking compiler's native host, overriding Cargo
+cross-target configuration. A non-host coverage target requires a native runner
+or a repository-specific check.
 
-| Check     | Invocation                                                                                                                                                           | Source |
-|-----------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------|
-| `miri`    | Compiles the impact-affected packages together once with all features enabled, then runs each compiled Miri test executable concurrently. A Miri test executable is one Cargo test target containing one or more libtest tests. Compiling the selected scope together preserves Cargo feature unification: shared dependencies receive the union of features requested by all selected packages, matching a normal workspace-scoped Cargo invocation. The default is one artifact worker per logical processor, clamped to the executable count; `ANVIL_MIRI_JOBS` accepts a positive integer override. Output is isolated per executable and labelled with its package and test target, then replayed deterministically; every executable completes before failures are aggregated. The selected target set is lib/bin unit tests and integration tests; doctests, benches, examples, build scripts, and ordinary executables do not run. Slow or unsupported individual tests opt out with `#[cfg_attr(miri, ignore)]`. A package can omit all its own Miri targets through `[package.metadata.anvil.miri] exclude = true`; it may still compile as a dependency of a selected consumer. Clean direct and PR invocations are impact-scoped; scheduled/full tiers and dirty local trees run the full workspace. Local callers may use `--package <name>` to override impact scope, `--test <filter>` to select libtest names, or `--example <name>` to run one example instead of the test suite; cloud workflows pass no options. | oxidizer, oxidizer-github |
-| `careful` | `cargo +<catalog-nightly> careful test --all-features --locked` over the impact-affected packages. cargo-careful uses a debug-instrumented std in a stable cache path. Because Cargo fingerprints the sysroot path rather than its contents, the recipe records the actual `rustc -vV` and SHA-256 of the resolved `cargo-careful` executable in `target/anvil/careful-sysroot.id`; either changing triggers `cargo clean`. The executable hash is used because cargo-careful rejects version-only invocations. This remains correct when validation accepts a newer installed cargo-careful. | oxidizer-github |
-| `loom`    | For each `[[test]]` target that declares `required-features = ["loom"]`, `cargo test -p <pkg> --release --all-features --locked --test <target> -- --test-threads=1` with `RUSTFLAGS="--cfg loom"`. [`loom`](https://crates.io/crates/loom) is a permutation-based concurrency model checker that explores thread interleavings. Anvil does not impose a global exploration bound; each model remains responsible for tractable exhaustive exploration. Targets are detected **structurally** from `cargo metadata` (a test target whose `kind` contains `test` and whose `required-features` contains `loom`) -- not via a filename/cfg/comment heuristic -- and only those targets run, so loom never touches a crate's ordinary tests. The `loom` feature selects the target (`required-features`); `--cfg loom` activates loom (source swaps std↔loom atomics on `#[cfg(loom)]`, and `[target.'cfg(loom)'.dependencies] loom` links only under the cfg) -- both are required. Scoped per-package with `-p` (never `--workspace`) so the global cfg never leaks into deps reachable only through other members. **Fail-loud**: a crate that declares loom support (a `loom` feature or a `cfg(loom)` dependency) but exposes no such test target errors out rather than silently no-opping. When no crate ships a loom target the recipe skips (exit 0). | oxidizer-github |
-| `bolero`  | Uses the catalog nightly and release profile consistently to discover targets one package at a time, then runs each affected libfuzzer target for 60 seconds on Linux. Explicitly selecting `release` avoids cargo-bolero's implicit, adopter-defined `fuzz` profile and matches target execution. Adopters that disable `bolero`'s default features must enable its `std` feature for libfuzzer support. Per-package discovery is required because `cargo-bolero list` accepts only one `--package`; local whole-workspace runs enumerate workspace members before discovery. A successful empty discovery is a no-op; metadata, discovery, or parsing failure fails the check. Non-Linux hosts skip because cargo-bolero's native dependencies are unsupported there, while harnesses still run as ordinary tests. | oxidizer-github |
+Released-surface source validation covers every workspace member, including
+packages outside the affected test set. Ambiguous or unsupported layouts fail;
+see [cargo-coverage-gate's accepted layouts](../../../cargo-coverage-gate/docs/design/README.md).
+Workspaces owning the `cargo-coverage-gate` package and binary use that checkout's
+collector, bootstrapped in release mode to avoid retaining a separate debug build
+alongside the instrumented test builds. This does not change the coverage test
+profiles or thresholds. Other workspaces use the installed tool.
 
-#### `pr-mutants` (mutation testing)
+### `pr-msrv`
 
-| Check     | Invocation                                                                  | Source |
-|-----------|-----------------------------------------------------------------------------|--------|
-| `mutants` | Resolves the base ref, writes `git diff <base>` against the working tree to a temporary unified-diff file, then runs `cargo mutants --in-diff <file> --no-shuffle --jobs 0`. Self-skips on aarch64-pc-windows-msvc where cargo-mutants doesn't build; other ARM legs run normally. | oxidizer-github |
+The declared root MSRV runs affected library/binary unit tests and integration
+tests with all features and default features. Benches, examples, and doctests
+belong to other checks. A root toolchain file does not suppress MSRV testing.
+Without a root MSRV, the check skips. Setup installs the declared compiler when
+needed; see [toolchain selection](./local.md#the-stable-rust-toolchain).
 
-The mutants check requires a base ref: locally the recipe resolves `BASE_REF` (if set), then `origin/main`, then `origin/master`, then errors out. GitHub passes `${{ github.event.pull_request.base.sha }}` as `BASE_REF`; on ADO the shared resolver reads `$(System.PullRequest.TargetBranch)` from the environment.
+### `pr-fuzzing`
 
-Both mutation recipes select `.cargo/mutants.<os>.toml` when it exists, using
-Just's native host OS name, and pass it through cargo-mutants' `--config` option.
-Otherwise they retain cargo-mutants' default configuration discovery. These are
-complete native configurations, not overlays or Cargo metadata. See
-[the rationale and configuration contract](./local.md#9-platform-specific-mutation-configuration):
-cargo-mutants can mutate source that the current platform compiles out, producing
-false `MISSED` results because no behavioral change reaches the tests.
+Bolero runs discovered libfuzzer targets on Linux with the catalog nightly and
+release profile. Non-Linux hosts skip fuzzing, including its setup and
+prerequisite validation; harnesses can still run as ordinary tests.
+Adopters disabling Bolero's default features must enable `std` for libfuzzer.
+
+```console
+just anvil-bolero
+just anvil-bolero scheduled
+```
+
+The default PR campaign uses 30,000 runs and seed 2027 per target. The scheduled
+campaign uses 90 seconds per target and lets libfuzzer generate a seed unless
+`BOLERO_RANDOM_SEED` is set. Campaign selection does not change impact scope;
+the scheduled group supplies full-workspace scope.
+
+Empty successful discovery skips. Invalid campaign names and failed target,
+metadata, or harness discovery fail.
+
+### `pr-mutants`
+
+`mutants-diff` tests changed-line mutation sites against the resolved base,
+including working-tree edits. It requires a locally available base ref.
+Both mutation recipes require a 100% assertion-killed score and zero unresolved
+flaky outcomes, then merge learned hints even after a failed campaign.
+See [Gamma configuration and outcomes](./local.md#9-mutation-testing-with-cargo-gamma).
+
+### `pr-miri`
+
+`pr-miri` is a best-effort heuristic that brings the standard `miri` check
+forward from scheduled builds into pull-request validation when a change appears
+relevant to `unsafe` Rust code. It makes no guarantee of catching every
+unsafe-adjacent change; `scheduled-runtime-analysis` remains the full-workspace
+backstop. Pull-request runs do not set `cfg(anvil_miri_exhaustive)`, so tests
+can select reduced inputs.
+
+During `anvil-impact`, Anvil inspects `git diff --find-renames=100% -U99999` against
+the merge base for `*.rs` files, strips diff headers and `//...` line comments,
+checks for `\bunsafe\b`, and records `unsafe-rs-touched` (`true` or `false`) in
+the impact directory. The scan is intentionally a lightweight text heuristic
+rather than a Rust parser: it does not parse string literals or `/* ... */`
+block comments, uses a large finite diff context window, and inspects only
+tracked diff entries. Pure `.rs`-to-`.rs` file renames without content edits
+intentionally do not trigger `unsafe-rs-touched` because renaming a file is not
+a logic change.
+When `unsafe-rs-touched` is `false`, `anvil-pr-miri` skips Miri locally and CI
+skips the `pr-miri` job/stage entirely. Direct
+`just anvil-miri` invocations and unscoped runs (`ANVIL_IMPACT=off`) always
+execute Miri.
 
 ### `scheduled-test`
 
-Same three checks as `pr-test` -- `llvm-cov`, `doc-test`, `examples` -- and the same
-recipe invocations, with the same per-config output paths
-(`target/coverage/lcov-<config>.info`).
-The recipe is shared between tiers; only the cloud workflow
-wiring around it changes (PR uploads LCOV to Codecov / ADO from each
-PR run; scheduled does the same against `main` plus flags the upload as `scheduled` in
-Codecov so the two streams stay distinguishable in the UI). Two purposes for re-running
-on scheduled: catch flakes/environmental sensitivities that didn't trip in PR, and
-publish a full-coverage snapshot for the current state of `main`.
+The group runs `check-all-targets`, the PR test checks, and finally the Bolero
+scheduled campaign, all over the full workspace.
+
+`check-all-targets` compiles each package independently with default features,
+then with no default features. This catches dependencies accidentally supplied
+by feature unification with other workspace members. All targets are checked,
+including tests, examples, and benches, but none are executed by this check.
+
+Targets requiring features must declare `required-features` or gate the relevant
+code. Cargo skips targets whose requirements are disabled; libraries must build
+with defaults disabled. Dependency defaults still apply. All failing packages
+within a configuration are reported; a failed configuration stops the check
+before the next one.
 
 ### `scheduled-advisories`
 
-| Check    | Invocation                                                          | Source |
-|----------|---------------------------------------------------------------------|--------|
-| `deny`   | `cargo deny check`                                                  | all |
-| `audit`  | `cargo audit`                                                       | oxidizer |
-| `aprz`   | `cargo aprz check`                                                  | oxidizer |
-| `clippy` | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | all |
+Cargo-deny runs all checks in this scheduled group, including advisories. In
+`pr-fast`, it checks only bans, licenses, and sources. Direct `just anvil-deny`
+runs all checks; `just anvil-deny --advisories false` selects the PR subset.
+`cargo-audit` is available only through explicit `just anvil-audit` invocation,
+not through the default groups or their prerequisite setup. Whole-catalog
+`just anvil-setup` and `just anvil-validate-prereqs` still install and validate
+its prerequisites; scoped `just anvil-audit-setup` is also callable. Cargo-deny's
+scheduled advisory check provides the default RustSec vulnerability coverage
+without duplicating scans or making newly published advisories block PRs.
 
-These checks share a property: their outcome can change without a commit to this repo.
-`deny`/`audit`/`aprz` consult external databases (RustSec advisory DB, license registries,
-Azure risk indices). `clippy` reflects whatever lint set ships with the currently-installed
-toolchain -- even when `rust-toolchain.toml` is pinned, repositories using a
-floating channel such as `stable` can pick up new lints when the channel moves.
-Re-running these on the scheduled tier turns "something landed
-upstream yesterday" into a tracked failure rather than an invisible regression discovered
-next time someone opens an unrelated PR.
-
-(`udeps` and `external-types` use pinned nightlies and are not re-run here: their outcome is
-deterministic given the source + pinned tool versions, so re-running on the same `main`
-commit can't surface anything new.)
+`deny` and `aprz` check external policy, vulnerability, and dependency
+risk data; `clippy` checks the selected compiler's lint set. Despite the group
+name, failures are enforcing. APRZ uses `GITHUB_TOKEN` or an authenticated `gh`
+CLI when available. Without either, it warns and proceeds unauthenticated,
+which can exhaust GitHub's rate limit and wait for quota renewal.
 
 ### `scheduled-runtime-analysis`
 
-| Check                    | Invocation                                                                                                                                                                                                                                                                                                                              | Source |
-|--------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------|
-| `miri`                   | Same recipe as the `pr-runtime-analysis` member, but the `scheduled-runtime-analysis` group forces `ANVIL_IMPACT=off` (emit-time `__IMPACT_MODE__`) so the run is full-workspace. PR-tier miri is impact-scoped (so a PR touching crate A never exercises crate B under miri); the scheduled re-run ensures every crate gets miri coverage on `main` at least daily, catching UB introduced by an inter-crate change whose PR happened to scope it out. | oxidizer, oxidizer-github |
-| `miri-tree-borrows`      | Uses the shared compile-once artifact runner with `MIRIFLAGS='-Zmiri-tree-borrows'` and `RUSTFLAGS='--cfg miri_tree_borrows'`. Tree-borrows tracks per-byte aliasing provenance and can exceed runner memory; tests known to OOM are quarantined per-test via `#[cfg_attr(miri_tree_borrows, ignore = "<reason>")]`. | oxidizer-github (rewritten as cfg-based) |
-| `miri-strict-provenance` | Uses the shared compile-once artifact runner with `MIRIFLAGS='-Zmiri-strict-provenance'` and `RUSTFLAGS='--cfg miri_strict_provenance'`. It surfaces integer-to-pointer casts that do not satisfy strict provenance; per-test opt-outs use `#[cfg_attr(miri_strict_provenance, ignore = "<reason>")]`. | oxidizer-github |
-| `miri-race-coverage`     | Uses the shared compile-once artifact runner with `MIRIFLAGS="-Zmiri-many-seeds=<low>..<high>"` and `RUSTFLAGS='--cfg miri_race_coverage'`. The `<low>..<high>` window rotates daily based on day-of-month (day N -> seeds `2N-1..2N+1`, exclusive upper bound -> 2 seeds/day, about 62 seeds/month). Rotation keeps each scheduled run bounded while exploring different nondeterministic schedules over successive days instead of repeating one fixed seed set. Per-test opt-outs use `#[cfg_attr(miri_race_coverage, ignore = "<reason>")]`. | oxidizer-github |
+All runtime analysis checks cover the full workspace. Checks run sequentially
+within each platform job; executables within a Miri profile run concurrently.
+The group enables `cfg(anvil_miri_exhaustive)` for adopter tests to use in its
+four Miri profiles. Cargo includes the mode in its fingerprint.
 
-These profiles each cost hours per leg, which is why they live in scheduled rather than PR. They share `miri`'s setup and run sequentially within the `scheduled-runtime-analysis` group; only independent Miri test executables inside one profile run concurrently. Each uses profile-specific `MIRIFLAGS` plus a profile-specific `--cfg miri_<profile>` in `RUSTFLAGS`, letting a test opt out of one profile without affecting the others. The OS matrix matches `pr-runtime-analysis` (4 legs on GitHub, 2 on ADO) so any OS considered worth running standard Miri also gets the stricter profiles. The group has one OS matrix for all its members; narrowing only the stricter profiles would require splitting the group, and otherwise would silently leave profile-specific UB unchecked on the omitted platforms.
+If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+selects it and retains its existing arguments. Otherwise, Anvil selects
+`RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+environment source with `build.rustflags` or `target.*.rustflags`. Adopters
+must put any required extra flags in the selected environment variable. Cargo
+Careful and Loom keep their normal compiler environments. See
+[Cargo's Rust flags precedence](https://doc.rust-lang.org/cargo/reference/config.html#buildrustflags).
 
-Per-test opt-outs live in source via `#[cfg_attr(miri_<profile>, ignore = "<reason>")]`. Each miri-profile recipe sets the matching `--cfg` in `RUSTFLAGS`; the cfg names are also declared in the workspace lints region (`unexpected_cfgs` + `check-cfg`) so non-miri builds don't warn. This keeps the suppression next to the test (and behind code review) rather than in a sidecar file the build system has to parse out-of-band.
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter that
+takes ownership of this lint assignment must keep the entry.
 
-The `miri` row above is the one place the catalog deliberately duplicates a check across tiers: PR runs it impact-scoped (fast, narrow), scheduled runs it full-workspace (slow, complete). The single-tier-per-group rule is preserved because the PR copy lives in `pr-runtime-analysis` and the scheduled copy lives in `scheduled-runtime-analysis` -- two different groups.
+| Check | Contract | Per-test exclusion cfg |
+|-------|----------|------------------------|
+| `miri` | Runs all-features unit and integration tests under the catalog nightly's interpreter. Supports targeted local runs, concurrency control, and package/test exclusions. | `miri` |
+| `miri-tree-borrows` | Tree Borrows aliasing checks. | `miri_tree_borrows` |
+| `miri-strict-provenance` | Strict-provenance checks. | `miri_strict_provenance` |
+| `miri-race-coverage` | Two seeds per day, rotated by day of month. | `miri_race_coverage` |
+| `careful` | Runs all-features tests with debug-instrumented standard libraries. Its target directory identity includes the pinned compiler details and cargo-careful executable, so either change selects a fresh cache without running `cargo clean`. | — |
+| `loom` | Runs declared Loom test targets through Nextest in release mode with all features and `cfg(loom)`. Independent tests run concurrently and report individual durations. An empty declared test target fails. | — |
+
+For example:
+
+```rust
+#[cfg_attr(miri_tree_borrows, ignore = "exceeds interpreter memory budget")]
+```
+
+Adopter tests can keep pull-request Miri inputs representative while restoring
+the full input set for every scheduled Miri profile:
+
+```rust
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
+let inputs = exhaustive_inputs();
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
+let inputs = representative_inputs();
+```
+
+See [Miri configuration](./local.md#5-miri-execution-customization) for supported
+overrides. Loom harnesses must declare `loom` in `required-features`:
+
+```toml
+[[test]]
+name = "concurrency"
+required-features = ["loom"]
+```
+
+Loom tests run per package; ordinary tests are excluded. The Loom cfg is added
+through Cargo's matching target flags so target-triple rustflags cannot hide it.
+Matching target flags suppress Cargo's fallback to `build.rustflags`. Workspaces
+using build-level flags must move flags needed by Loom tests into matching
+target configuration, such as `target.'cfg(all())'.rustflags`.
+An overriding `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` must also enable `cfg(loom)`;
+compiling every test out is an error, not a successful check. A package declaring
+Loom support without a matching test target fails. No Loom targets means a
+successful skip. Anvil supplies no global exploration bound; each model must
+bound its own search.
+
+#### Miri workload scope
+
+For Anvil itself, repeated substring scans of embedded pipeline and recipe text are
+native/`cargo careful` contracts, not execution of the generated scripts. Expensive
+instances have individual Miri ignores; artifact construction, rendering, and focused
+recipe checks remain interpreted. Parser byte boundaries, Unicode handling, region
+splicing, and in-memory update planning retain Miri coverage in every profile.
+These exclusions do not disable native tests, mutation testing, or any unsafe/concurrency
+tests in the workspace.
+
+The planner's exhaustive resolver-failure, multi-deletion adoption, neighbor-order,
+ownership-migration and cross-host policy scenarios run natively and under
+`cargo careful`, rather than repeating complete parse/plan/settle cycles in every
+Miri profile. Focused cache/error, lexical, adoption, TOML/JSON splicing and
+in-memory planning tests remain interpreted. The TOML planner lifecycle remains
+complete; the JSON lifecycle uses CRLF under Miri and all three newline forms
+natively. Dedicated lexical and byte-boundary tests still interpret LF, CRLF,
+bare CR and Unicode inputs.
+
+Dependabot's large merge-policy and formatting matrices also remain native/
+`cargo careful` contracts. Small block and flow patching round trips, including
+BOM/Unicode/CRLF preservation, malformed input, alias cycles and completed-lookup
+cache cleanup stay in Miri. Catalog-builder tests use a small nonempty catalog
+instead of repeatedly cloning and hashing every embedded workflow; native tests
+still verify the full built-in catalog. No Miri profile or workspace unsafe/
+concurrency test is removed. The scheduled job target is under two hours on each
+supported platform, measured across the complete job rather than interpreter-
+reported per-test time.
 
 ### `scheduled-exhaustive`
 
-| Check                 | Invocation                                                                                                   | Source |
-|-----------------------|--------------------------------------------------------------------------------------------------------------|--------|
-| `mutants-full`        | `cargo mutants --workspace --no-shuffle --jobs 0`                                                            | oxidizer-github, oxidizer (sharded cross-OS) |
-| `cargo-hack` powerset | `cargo hack --workspace --feature-powerset --depth 2 check`                                                  | oxidizer, oxidizer-github |
-| `bench`               | `cargo bench --workspace --all-features --no-run`; benchmark execution is intentionally outside the catalog because runtime requirements are repository-specific | oxidizer |
+- `mutants-full`: whole-workspace Gamma campaign with strict score/flakiness gates.
+- `cargo-hack`: feature powerset compilation to depth 2.
+- `bench`: all-features benchmark compilation without execution.
 
-## 3. Per-check vs grouped cloud workflows execution
+## 3. Execution and prerequisites
 
-Each *group* is one cloud-workflow job. Within a job, the checks belonging to the group run sequentially
-as the `just` recipe defines them. A failure in any check fails the group; the per-check log
-lines are visible in the job log but the cloud workflow surface (the green/red pill in the PR view) is
-per-group.
+Each check can run independently. Groups and tiers validate required tools
+up front; a missing prerequisite fails with setup guidance. Validation never
+installs tools. See [setup](./local.md#3-tool-versions-toolchains-and-installation).
 
-Each group and tier recipe lists its `*-validate-prereqs` aggregate as its **first** dependency, so all
-of the group's tool/component checks run **up front** -- a missing tool fails immediately rather than
-only when the recipe that needs it is finally reached, which matters most for a local `just anvil-pr`.
-Because `just` runs each recipe at most once per invocation, the per-check `validate-prereqs` dependency
-(e.g. `anvil-fmt: anvil-fmt-validate-prereqs`) is satisfied by the up-front aggregate and is not re-run,
-while still validating correctly when a single check is invoked on its own.
+CI reports group-level status, with individual check output in the job log.
+Check failures fail their group.
 
-This is the deliberate middle ground between "one giant cloud workflows step running `just anvil-pr`"
-(loses all per-check structure, one red X for any failure) and "twenty-five individual cloud workflows
-steps" (unmaintainable YAML, fragile, and the tool would have to re-emit the workflow file
-every time the catalog changes). Groups are stable units of meaning the user can talk about;
-checks are implementation details that can churn.
+## 4. Scheduled scope
 
-## 4. What scheduled does and does not re-run
-
-The rule is simple: **a check belongs in scheduled iff its outcome can change without a
-commit to this repo.** Re-running everything else on the scheduled tier would just burn cloud workflows time
-duplicating PR signal.
-
-What that means concretely:
-
-- **Re-run in scheduled** (in addition to PR):
-  - `llvm-cov`, `doc-test`, `examples` (in `scheduled-test`) -- non-determinism, environment
-    sensitivity, runner drift can produce flakes that the PR run missed.
-  - `deny`, `audit`, `clippy` (in `scheduled-advisories`) -- see §2.
-  - `miri` (in `scheduled-runtime-analysis`) -- the PR-tier run is impact-scoped, so
-    crates not touched by a given PR can go indefinitely without miri coverage; the
-    scheduled re-run is full-workspace and closes that gap.
-- **Run only in scheduled** -- `aprz` performs a network-heavy, full-workspace appraisal
-  against external services and belongs in `scheduled-advisories`, not on the PR critical path.
-- **Run only in PR** -- checks whose outcome is fully determined by the source tree and
-  the pinned tool versions, so re-running on the same `main` commit can't surface anything
-  new: `fmt`, `cargo-sort`, `license-headers`, `ensure-no-cyclic-deps`,
-  `ensure-no-default-features`, `doc-build`, `readme-check`, `spellcheck`, `pr-title`,
-  `udeps`, `semver-check`, `external-types`, `careful`, `loom`, `bolero`,
-  diff-scoped `mutants`.
-- **Run only in scheduled** -- the expensive whole-workspace work that doesn't fit a PR
-  budget: the non-stacked miri profiles `miri-tree-borrows`, `miri-strict-provenance`,
-  `miri-race-coverage` (in `scheduled-runtime-analysis`); full `mutants`,
-  `cargo-hack --feature-powerset`, `bench` (in `scheduled-exhaustive`).
-
-The single-tier-per-group rule still holds: when a check appears in both tiers it lives in
-two different groups (one PR group, one scheduled group). Repos that want a
-belt-and-suspenders cron run of `just anvil-pr` on `main` can wire one up in their own
-workflow/pipeline file alongside the anvil composite actions / step templates.
+Scheduled groups run full-workspace checks regardless of the current diff.
+They provide coverage and runtime results for untouched packages, fresh
+external-service checks, time-budgeted fuzzing, and exhaustive checks omitted
+from the PR tier. `anvil-full` also disables impact scoping for its PR checks.
 
 ## 5. Impact-scoping check → include mapping
 
-The tool uses [`cargo-delta`](https://crates.io/crates/cargo-delta) to skip checks for
-unaffected workspace members. cargo-delta computes three concentric impact tiers
-(`required ⊇ affected ⊇ modified`) from the committed diff against the base ref. The
-shared `anvil-impact` recipe (see [local.md §4](./local.md#4-impact-scoping-via-the-anvil-impact-recipe))
-runs cargo-delta once, writes `target/anvil/impact/`, and projects each tier — via the
-`_anvil-impact-format` helper — into a pre-built `--package X@ver --package Y@ver` string
-(or the literal sentinel `--skip` when the tier is empty). Each package is a
-version-qualified cargo spec (`name@version`) so `-p` resolves uniquely to the workspace
-member even when a like-named crate is also pulled in as a different-versioned transitive
-dependency.
+Cargo-delta selects packages from the committed diff against the base.
+`modified` contains changed packages; `affected` adds workspace dependents;
+`required` also includes their workspace dependencies.
 
-Every **impact-scoped** per-crate check depends on `anvil-impact` and resolves its
-category's scope by calling `_anvil-impact-include <category>` into a local `$include`
-variable, propagates a nonzero resolver exit before reading that variable, then consumes
-it (the unscoped checks below take no such dependency). The propagation matters because
-an unguarded failure would leave `$include` empty, silently widening the check to its
-unscoped default and leaving the run green — the same failure mode `anvil-impact` already
-refuses in consume mode. The
-**same** cache is read in cloud workflows — the impact job uploads `target/anvil/impact/`
-as an artifact and each group job downloads it — so the identical code path runs locally
-and in CI, with no scoping threaded through environment variables. Scoping is on by
-default both locally and in CI; it is disabled only by `ANVIL_IMPACT=off` (the
-scheduled/full tiers), which makes every tier resolve to its full-workspace default.
+| Bucket | Checks | Behavior |
+|--------|--------|----------|
+| modified | ensure-no-cyclic-deps, ensure-no-default-features | Skip when empty; otherwise check the tool's normal workspace/input domain. |
+| affected | clippy, check-all-targets, llvm-cov, doc-test, examples, msrv-test, mutants-diff, all Miri profiles, careful, loom, bolero, external-types, bench | Select affected packages; mutation testing further selects changed lines across the workspace. |
+| required | doc-build, unused-deps (package analysis), udeps, cargo-hack | Include affected packages and their workspace dependencies. |
+| unscoped | unique-target-names, fmt, cargo-sort, license-headers, readme-check, spellcheck, pr-title, deny, audit, unused-deps (workspace dependency inheritance analysis), aprz, mutants-full | Run regardless of impact. |
 
-Each catalog check is tagged with one of four buckets:
+Formatting uses cargo-each to keep each rustfmt invocation within Windows
+command-line size limits. It requires cargo-each during setup and prerequisite
+validation, but does not require cargo-delta or impact analysis. Manifest sorting
+and license-header checks also run over their full workspace/input domain without
+impact analysis; they retain cargo-each for workspace toolchain selection. README
+templates and spelling dictionaries can be repository-level inputs, so their
+checks are unscoped.
+`unique-target-names` is unscoped for a different reason: package impact
+selection cannot omit unchanged packages whose targets may collide with targets
+in a changed package.
+Empty categories skip package-scoped work successfully. For `unused-deps`, an
+empty required package file skips package analysis but still runs the workspace
+dependency inheritance check. Invalid reports, unknown package names, and failed
+metadata/discovery commands fail rather than silently skipping work.
 
-| Bucket    | `$include` tier               | Behavior when a tier value is present                                        | Behavior when unscoped (`ANVIL_IMPACT=off` / no cache) |
-|-----------|-------------------------------|-----------------------------------------------------------------------------|--------------------------------------|
-| modified  | `_anvil-impact-include modified`   | If `--skip`: exit 0. Otherwise run against the input domain defined by the recipe's own command; do not forward impact-selected package arguments. | Run against the command's normal input domain. |
-| affected  | `_anvil-impact-include affected`   | If `--skip`: exit 0. Otherwise splice the value into the cargo invocation.   | Default to `--workspace`.            |
-| required  | `_anvil-impact-include required`   | If `--skip`: exit 0. Otherwise splice the value into the cargo invocation.   | Default to `--workspace`.            |
-| unscoped  | *(none)*                       | Always run.                                                                  | Always run.                          |
+Coverage currently receives `name@version` package selectors. A registry
+dependency sharing both a workspace member's name and version can make that
+selection ambiguous. Other Cargo checks use workspace exclusions or
+source-qualified per-package selectors.
 
-Bucket assignments per check:
+Dirty local trees snapshot the files on disk and produce the same package
+selections as that content committed to a clean tree. `ANVIL_IMPACT=off`
+disables scoping; `consume` reads an existing CI artifact. See
+[impact controls and failures](./local.md#4-impact-scoping-via-the-anvil-impact-recipe).
 
-| Bucket    | Checks                                                                                                                |
-|-----------|-----------------------------------------------------------------------------------------------------------------------|
-| modified  | `fmt`, `cargo-sort`, `license-headers`, `ensure-no-cyclic-deps`, `ensure-no-default-features` |
-| affected  | `clippy`*, `llvm-cov`, `doc-test`, `examples`, `msrv-test`, `mutants-diff`, `miri`, `miri-tree-borrows`, `miri-strict-provenance`, `miri-race-coverage`, `careful`, `loom`, `bolero`, `semver-check`, `external-types`, `bench` |
-| required  | `doc-build`, `udeps`, `cargo-hack` (feature powerset)                                                                  |
-| unscoped  | `pr-title`, `deny`, `audit`, `aprz`, `mutants-full`, `readme-check`, `spellcheck`, `unique-target-names` |
+## 6. Release validation
 
-\* cargo-delta's README recommends `clippy` with the modified tier. anvil deliberately
-runs it on the affected set instead: a change in a crate's API can introduce clippy lints
-(trait-bound mismatches, obviously-truthy-condition warnings keying off changed types) in a
-dependent crate, so downstream reverse dependencies need to lint too. The cost is small — clippy is
-incremental — and the recall benefit avoids a class of merge surprises.
+`just anvil-release-candidates` compares full-workspace versions and emits a
+candidate report. Discovery is separate from code-impact analysis and does
+not replace the advisory SemVer check.
 
-`required` is `affected ∪ workspace-internal transitive deps`, not "the whole workspace".
-For a small PR it can still be much narrower than `--workspace`. It is used for tools
-whose correctness resolves through the dep graph: `cargo doc` (intra-doc links walk into
-deps), `cargo udeps` (unused-deps detection needs the resolved graph), `cargo hack
---feature-powerset` (feature combinations cascade through dep features).
-
-`unscoped` is for checks that cannot be restricted to changed workspace members:
-`deny`/`audit` read `Cargo.lock`, `pr-title` reads PR metadata, `aprz` consults an
-external risk DB. `readme-check` and `spellcheck` also belong here: their inputs include
-repo-level files cargo-delta does not map to any package — the workspace-level README
-template (`crates/README.j2` / `README.j2`) and the root `.spelling` dictionary — so a
-change to one of those would be silently scoped out. `unique-target-names` must compare
-every workspace target because a target in a changed package can collide with a target
-in an unchanged package.
-These checks ignore impact scoping and always run.
-
-The sentinel `--skip` is a magic string that cannot be a valid cargo argument, so there
-is no collision with real package names. Recipes test for it with
-`$include -eq '--skip'` and exit 0 to keep the cloud-workflow job green while signalling that
-nothing in that tier needed to run.
-
-Impact and target discovery use three outcomes: work found, proven no work, and
-failure. Only the first two may continue successfully. Malformed impact tiers,
-unknown package names, failed Cargo metadata, unavailable PR metadata in a PR
-build, and failed tool discovery are errors; they never collapse to `--skip`.
-When cargo-delta reports a manifest directory leaf instead of a package or library
-name, Anvil accepts it only if it uniquely identifies one workspace package;
-missing or ambiguous aliases fail rather than silently dropping affected work.
-Advisory checks may report policy findings without failing, but failure to execute
-the advisory tool is still an operational error unless the baseline itself has become
-unusable because one of its dependency versions was subsequently yanked.
-
-The recipe-side mechanics are in
-[local.md §4](./local.md#4-impact-scoping-via-the-anvil-impact-recipe). The cloud workflow-side wiring (the
-`anvil-impact` building block, how downstream jobs consume the include files) is in
-[github.md](./github.md#impact-scoping) and [ado.md](./ado.md#impact-scoping).
-
-Trade-off acknowledged: the risk cargo-delta introduces is that a misconfigured analysis
-silently skips checks that should have run, leaving "all green" on a PR that actually broke
-something. The design mitigates this with: (1) managed trip-wire patterns in
-`.delta.toml` that
-bias toward full runs whenever config changes; (2) `unscoped` checks (`deny`, `audit`,
-`aprz`, `pr-title`, `mutants-full`) always run regardless of impact analysis;
-(3) scheduled always runs full-workspace, catching anything the PR-scoping missed within 24
-hours;
-
-## 6. Advisory PR comments
-
-Some checks surface findings that are informative for the reviewer but should not block
-the PR. The canonical example is `semver-check`: breaking changes between unreleased
-commits are normal, and forcing every breaking-API PR to bump the major version (or wait
-on a release) would push enforcement to the wrong moment in the lifecycle. The change is
-verifiable at release time, not per PR.
-
-The SemVer comparison is also inconclusive when `cargo-semver-checks` cannot materialize
-or build the target-branch baseline, for example because that baseline resolves a yanked
-dependency. Such an operational failure is reported in the same advisory comment and does
-not block the PR: a broken baseline is not evidence that the PR broke the public API, and
-blocking would prevent the PR that repairs the baseline from merging. This deliberately
-matches the repository's native `semver` job, whose comparison step uses
-`continue-on-error: true`. Failures in Anvil's own preflight (before invoking
-`cargo-semver-checks`) remain enforcing because they indicate that the recipe cannot
-identify the current packages or requested baseline.
-
-To carry this signal without making the recipe non-zero, anvil uses a single shared
-convention:
-
-1. **Recipe writes a file**. Advisory recipes write a complete markdown body to a
-   well-known path, then exit 0. The convention is
-   `target/anvil/comments/<NAME>.md`, where `<NAME>` matches the recipe stem
-   (`semver` for `anvil-semver-check`). When the recipe has nothing to report it
-   removes that file. The body's first line is an invisible HTML marker
-   (`<!-- anvil-<NAME> -->`) so a backend without a native "sticky comment header"
-   concept (ADO) can find an existing thread to update.
-2. **cloud-workflow wiring upserts a sticky PR comment**. After each PR job that runs an
-   advisory-emitting recipe, anvil's cloud workflows templates inspect the convention directory
-   and:
-   - if `<NAME>.md` exists, upsert a sticky PR comment headed `anvil-<NAME>` with the
-     file's contents;
-   - if `<NAME>.md` does not exist (the recipe removed it because the tree is now
-     clean), clear any prior sticky comment with that header.
-3. **One canonical leg per matrix**. cloud-workflow runs the same recipe on multiple OS legs; the
-   upsert/clear steps run only on the x86_64 Linux leg so the matrix doesn't race on the
-   same PR thread. The recipe still writes the file on every leg (local-vs-cloud workflows parity).
-
-Backend wiring:
-
-- **GitHub Actions** — [`marocchino/sticky-pull-request-comment`](https://github.com/marocchino/sticky-pull-request-comment)
-  is invoked twice: with `path:` to upsert when the file exists, and with `delete: true`
-  to clear when it does not. The workflow's reusable job declares
-  `permissions: pull-requests: write`. Fork PRs are skipped via a
-  `github.event.pull_request.head.repo.full_name == github.repository` guard,
-  regardless of whether administrators keep GitHub's default read-only fork
-  token policy or enable write tokens for fork workflows.
-- **Azure DevOps Pipelines** — a pwsh step uses the Azure DevOps REST API
-  (`$(System.AccessToken)` + the project-collection build identity's "Contribute to
-  pull requests" permission) to scan PR threads for the HTML marker, then `PATCH`s the
-  thread's first comment when the file exists or sets the thread `status: closed` when
-  it does not.
-
-Local runs (no PR context) just write/remove the file; nothing posts it. This keeps the
-file useful as a self-service diagnostic and makes the behaviour bit-identical between
-local and cloud workflows.
-
-Currently `semver-check` is the only advisory-emitting recipe. The convention extends
-to any future check that surfaces non-blocking findings (e.g. coverage deltas, security
-advisories) by following the same `target/anvil/comments/<NAME>.md` ↔
-`anvil-<NAME>` mapping; the catalog's wiring templates list each known file
-explicitly so stale comments can be cleared deterministically.
+`just anvil-release-dependencies` consumes that report and builds and tests
+the packaged candidate archives. Both standalone recipes fail on errors.
+`anvil-pr-release` observes archive validation without affecting the PR
+verdict. Candidate discovery is a prerequisite, not a check.
+See [release observations](./local.md#release-observations).

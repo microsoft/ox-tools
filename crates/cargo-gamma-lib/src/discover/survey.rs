@@ -3,18 +3,20 @@
 
 //! Walking the workspace to decide which files to parse and which mutants to plan.
 
+use core::any::type_name;
 use core::iter::once;
-use core::mem;
-use core::num::NonZero;
+use core::num::{NonZero, NonZeroU32};
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{fmt, mem};
 use std::ffi::OsStr;
 use std::panic::{catch_unwind, resume_unwind};
-use std::sync::{Barrier, Mutex, OnceLock, PoisonError};
-use std::thread;
+use std::sync::{Barrier, Mutex, OnceLock, PoisonError, mpsc};
+use std::{fs, thread};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_metadata::{CargoOpt, Metadata, MetadataCommand, Target, TargetKind};
+use regex::RegexSet;
 use syn::visit::{self, Visit};
 use walkdir::WalkDir;
 
@@ -22,7 +24,7 @@ use super::compile_fail::{CompileFailTarget, compile_fail_targets};
 use super::glob::{Glob, normalize_separators};
 use super::killers::Killers;
 use super::shard::shard_of;
-use super::{Diff, Plan, TargetFile, modules};
+use super::{Diff, Plan, TargetFile, module_identities, modules};
 use crate::cfg::{CfgSet, Cfgs, features};
 use crate::commands::{FeatureArgs, SelectArgs};
 use crate::error::{Error, error};
@@ -31,7 +33,17 @@ use crate::model::{Channel, Interner, Mutant, MutantId, Outcome, Suppression};
 use crate::ops::collect;
 use crate::ops::registry::Selection;
 use crate::parse::SourceFile;
+use crate::report::encode_controls;
 use crate::{HashMap, HashSet, Result, suppress};
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "survey/resource_evidence_tests.rs"]
+mod resource_evidence_tests;
+
+#[cfg(any(test, feature = "internals"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod native_test_util;
 
 /// Builds the plan for a run.
 ///
@@ -95,7 +107,6 @@ fn plan_survey(survey: Survey, selection: &Selection, notify: &mut impl FnMut(&s
 /// call and a directory walk; parsing them costs far more. Splitting the two lets a run copy the
 /// workspace and then scan, instrument and build one package at a time, rather than parsing
 /// everything before anything else can start.
-#[derive(Debug)]
 pub struct Survey {
     /// Absolute path of the workspace root.
     pub root: Utf8PathBuf,
@@ -109,9 +120,10 @@ pub struct Survey {
     /// Every mutable source file walked for each selected package, including files excluded from
     /// mutation by `--file` or `--in-diff`.
     ///
-    /// Module declarations in an excluded parent can still prove that an included child exists
-    /// only under `#[cfg(test)]`, so the declaration graph must be wider than the population.
+    /// Excluded files still supply module declarations and `Default` implementations, so the
+    /// evidence graph must be wider than the mutation population.
     declaration_files: HashMap<String, Vec<Utf8PathBuf>>,
+    declaration_cache: DeclarationCache,
 
     /// For each workspace package, the workspace packages its test binaries can reach.
     pub reach: HashMap<String, HashSet<String>>,
@@ -136,6 +148,9 @@ pub struct Survey {
     /// Collected across every workspace member, since `--package` chooses what to mutate while
     /// these patterns choose what judges it.
     pub tests: Vec<String>,
+
+    /// Library unit-test harnesses Cargo may build, retaining package ownership.
+    pub(crate) library_tests: Vec<LibraryTestTarget>,
 
     /// Every test target that appears to run the compiler rather than the code under test.
     ///
@@ -188,15 +203,32 @@ pub struct Survey {
     /// They are not mutation candidates, but their bytes can change what a workspace package
     /// compiles or what its tests observe. The record snapshot captures them separately.
     external_inputs: Vec<Utf8PathBuf>,
+    resource_dependencies: Vec<super::resource_dependencies::Dependency>,
 
     /// Whether a build script may have read an external path Cargo does not report.
     untracked_build_script_inputs: bool,
 
     diff: Option<Diff>,
+    name_patterns: Option<RegexSet>,
     shard: Option<(u32, u32)>,
     only_mutants: Option<HashSet<MutantId>>,
-    settled: HashMap<MutantId, Outcome>,
+    settled: HashMap<MutantId, super::Settled>,
     exclude_trait_impls: Vec<String>,
+}
+
+impl fmt::Debug for Survey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct(type_name::<Self>())
+            .field("root", &self.root)
+            .field("target", &self.target)
+            .field("files", &self.files.len())
+            .field("declaration_packages", &self.declaration_files.len())
+            .field("selected_packages", &self.selected.len())
+            .field("tests", &self.tests.len())
+            .field("source_directories", &self.source_dirs.len())
+            .field("external_inputs", &self.external_inputs.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// What scanning some part of the workspace yielded.
@@ -246,6 +278,22 @@ pub struct Scanned {
 }
 
 impl Survey {
+    #[cfg(test)]
+    pub(crate) fn from_checked_fixture() -> Self {
+        native_test_util::checked_survey(Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_root(root: Utf8PathBuf) -> Self {
+        let mut survey = native_test_util::checked_survey(Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        survey.target = root.join("target");
+        survey.root = root;
+        survey.files.clear();
+        survey.by_package.clear();
+        survey.roots.clear();
+        survey
+    }
+
     /// Finds the workspace and the files worth mutating, without parsing any of them.
     ///
     /// The build this describes is the one the configuration file and the environment ask for.
@@ -286,7 +334,6 @@ impl Survey {
         Self::for_build_with_cache_inputs(args, shard, cargo, false)
     }
 
-    #[expect(clippy::too_many_lines, reason = "workspace selection is one ordered metadata pass")]
     // #[gamma::skip(all, reason = "survey construction integrates Cargo metadata, filesystem discovery, and process toolchain state; deterministic component tests cover normalization while isolated mutations are platform-dependent")]
     pub(crate) fn for_build_with_cache_inputs(
         args: &SelectArgs,
@@ -296,16 +343,105 @@ impl Survey {
     ) -> Result<Self> {
         cargo.validate()?;
 
+        let name_patterns = if args.name_patterns.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&args.name_patterns).map_err(|error| error!("invalid --re pattern: {error}").usage())?)
+        };
+
         let features = features::from_extra(&args.features, &cargo.extra);
-        let metadata = load_metadata(&args.dir, &features)?;
+        let metadata = load_survey_metadata_using(&args.dir, &features, cache_inputs, MetadataCommand::exec)?;
         let root = Utf8PathBuf::from(metadata.workspace_root.as_str());
-        let target = Utf8PathBuf::from(metadata.target_directory.as_str());
         let external_inputs = if cache_inputs {
-            external_path_inputs(&args.dir, &features, &root)?
+            external_path_inputs_from_metadata(&metadata, &root)?
         } else {
             ExternalPathInputs::default()
         };
-        let enabled = features::enabled(&metadata, &features);
+        Self::for_build_with_metadata(
+            args,
+            name_patterns,
+            shard,
+            cargo,
+            &features,
+            &metadata,
+            external_inputs,
+            cache_inputs,
+            CargoOptions::validate_profile,
+            configuration,
+            walk_rust_files_excluding,
+            validate_trait_exclusions,
+            Diff::read,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_build_using(
+        args: &SelectArgs,
+        shard: Option<(u32, u32)>,
+        cargo: &CargoOptions,
+        read_metadata: impl FnOnce(&MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error>,
+    ) -> Result<Self> {
+        cargo.validate()?;
+
+        let name_patterns = if args.name_patterns.is_empty() {
+            None
+        } else {
+            Some(RegexSet::new(&args.name_patterns).map_err(|error| error!("invalid --re pattern: {error}").usage())?)
+        };
+
+        let features = features::from_extra(&args.features, &cargo.extra);
+        let metadata = load_survey_metadata_using(&args.dir, &features, false, read_metadata)?;
+        Self::for_build_with_metadata(
+            args,
+            name_patterns,
+            shard,
+            cargo,
+            &features,
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            CargoOptions::validate_profile,
+            configuration,
+            walk_rust_files_excluding,
+            validate_trait_exclusions,
+            Diff::read,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "workspace selection is one ordered metadata pass with explicit test seams"
+    )]
+    fn for_build_with_metadata(
+        args: &SelectArgs,
+        name_patterns: Option<RegexSet>,
+        shard: Option<(u32, u32)>,
+        cargo: &CargoOptions,
+        features: &FeatureArgs,
+        metadata: &Metadata,
+        external_inputs: ExternalPathInputs,
+        cache_inputs: bool,
+        validate_profile: impl FnOnce(&CargoOptions, &Utf8Path) -> Result<()>,
+        configuration: impl FnOnce(&Utf8Path, &CargoOptions, &HashMap<String, Vec<String>>) -> Cfgs,
+        mut walk: impl FnMut(&Utf8Path, &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>>,
+        validate_exclusions: impl FnOnce(&[String], &[TargetFile], &Cfgs) -> Result<()>,
+        read_diff: impl FnOnce(&Utf8Path) -> Result<Diff>,
+    ) -> Result<Self> {
+        let root = Utf8PathBuf::from(metadata.workspace_root.as_str());
+        validate_profile(cargo, &root)?;
+        let target = Utf8PathBuf::from(metadata.target_directory.as_str());
+        let ExternalPathInputs {
+            roots: external_roots,
+            has_build_scripts,
+            resource_dependencies: cached_resource_dependencies,
+        } = external_inputs;
+        let resource_dependencies = if cache_inputs {
+            cached_resource_dependencies
+        } else {
+            super::resource_dependencies::of(metadata)
+        };
+        let enabled = features::enabled(metadata, features);
         let mut files: Vec<TargetFile> = Vec::new();
         let mut seen: HashSet<Utf8PathBuf> = HashSet::default();
         let mut exclusion_files: Vec<TargetFile> = Vec::new();
@@ -315,8 +451,9 @@ impl Survey {
         let mut roots: HashMap<String, Vec<Utf8PathBuf>> = HashMap::default();
         let mut specs: HashMap<String, (Utf8PathBuf, String)> = HashMap::default();
         let mut source_dirs: HashSet<Utf8PathBuf> = HashSet::default();
+        let mut directory_files: HashMap<Utf8PathBuf, Vec<Utf8PathBuf>> = HashMap::default();
 
-        let mut diff = args.in_diff.as_ref().map(|path| Diff::read(path)).transpose()?;
+        let mut diff = args.in_diff.as_ref().map(|path| read_diff(path)).transpose()?;
         let patterns = FilePatterns::new(args);
 
         // Only collected when there is something to check, since it is one string per Rust file in
@@ -326,41 +463,89 @@ impl Survey {
         let checking_exclusions = !args.exclude_trait_impls.is_empty();
         let collecting_walked = checking_patterns || diff.is_some();
         let mut walked: Vec<Utf8PathBuf> = Vec::new();
+        let mut diff_only_directories = HashSet::default();
+        let mut diff_only_exclusions = Vec::new();
+        // #[gamma::skip(cond.always_true, reason = "Without a diff this exclusion vector is never passed to walk: its sole consumer is guarded by diff.is_some(). Populating it eagerly only allocates unused paths.", tag = "equivalent")]
+        if diff.is_some() {
+            // #[gamma::skip(collection.reverse_array, reason = "These paths are used only by an any-equality directory exclusion predicate; reversing them changes no excluded directory.", tag = "equivalent")]
+            diff_only_exclusions.extend([target.clone(), root.join("target"), root.join(".git")]);
+            for package in metadata.workspace_packages() {
+                let directory = package
+                    .manifest_path
+                    .parent()
+                    .expect("Cargo metadata manifest paths name a Cargo.toml file");
+                // #[gamma::skip(collection.reverse_array, reason = "These paths are used only by an any-equality directory exclusion predicate; reversing them changes no excluded directory.", tag = "equivalent")]
+                diff_only_exclusions.extend([directory.join("target"), directory.join(".git")]);
+            }
+            // #[gamma::skip(iter.remove_sort, reason = "The directory walker tests exclusion membership with any equality, independent of order. Adjacent duplicates left by dedup without sorting repeat a pure predicate only.", tag = "equivalent")]
+            diff_only_exclusions.sort();
+            // #[gamma::skip(iter.remove_dedup, reason = "The directory walker tests exclusion membership with any equality; repeating an identical excluded path changes neither traversal nor errors.", tag = "equivalent")]
+            diff_only_exclusions.dedup();
+        }
 
-        if let Some(named) = unknown_packages(&metadata, args) {
+        if let Some(named) = unknown_packages(metadata, args) {
             return Err(error!("no package named `{named}` in this workspace").usage());
         }
 
-        let selected = selected_packages(&metadata, args);
+        let selected = selected_packages(metadata, args);
+        let mut resource_roots = metadata
+            .workspace_packages()
+            .into_iter()
+            .filter(|package| selected.contains(package.name.as_str()))
+            .flat_map(|package| package.targets.iter().map(|target| target.src_path.to_string()))
+            .collect::<HashSet<_>>();
+        super::resource_dependencies::extend_roots(&mut resource_roots, &resource_dependencies);
 
         for package in metadata.workspace_packages() {
             let mutating = selected.contains(package.name.as_str());
+            let resource_only = package
+                .targets
+                .iter()
+                .any(|target| resource_roots.contains(target.src_path.as_str()));
 
-            if let Some(directory) = Utf8Path::new(package.manifest_path.as_str()).parent() {
-                let relative = directory
-                    .strip_prefix(&root)
-                    .unwrap_or_else(|_outside| Utf8Path::new(""))
-                    .to_owned();
-                let _replaced = specs.insert(package.name.to_string(), (relative, package.version.to_string()));
-            }
+            let directory = package
+                .manifest_path
+                .parent()
+                .expect("Cargo metadata manifest paths name a Cargo.toml file");
+            let relative = directory
+                .strip_prefix(&root)
+                .unwrap_or_else(|_outside| Utf8Path::new(""))
+                .to_owned();
+            let _replaced = specs.insert(package.name.to_string(), (relative, package.version.to_string()));
 
             // A package this run does not mutate is still walked when patterns need checking. The
             // patterns usually live in `gamma.toml` and are written once for the whole workspace,
             // whereas `--package` narrows a single run; validating them against the narrowed set
             // would reject a correct config on every run that happened to select another package.
             // #[gamma::skip(cond.always_false, reason = "removing this fast path only walks unselected targets whose files are still rejected by the mutating guard below")]
-            if !mutating && !checking_patterns && !checking_exclusions {
+            if !checking_patterns && !checking_exclusions && !resource_only {
                 continue;
             }
 
             for target in &package.targets {
                 // Before the mutability filter, so that the tests which judge this workspace are
                 // indexed whether or not their own target is one this run would mutate.
-                if let Some(directory) = Utf8Path::new(target.src_path.as_str()).parent() {
+                if (mutating || checking_patterns || checking_exclusions)
+                    && let Some(directory) = Utf8Path::new(target.src_path.as_str()).parent()
+                {
                     let _added = source_dirs.insert(directory.to_owned());
                 }
 
                 if !is_mutable_target(target, enabled.get(package.name.as_str())) {
+                    if diff.is_some() && (mutating || checking_patterns || checking_exclusions) {
+                        let source = Utf8Path::new(target.src_path.as_str());
+                        walked.push(placed_under(&root, source, &package.name)?);
+                        // Build scripts live at the package root; do not recursively inventory
+                        // that directory and its build artifacts just to recognize build.rs.
+                        if !target.kind.contains(&TargetKind::CustomBuild)
+                            && let Some(directory) = source.parent()
+                            && diff_only_directories.insert(directory)
+                        {
+                            for absolute in walk(directory, &diff_only_exclusions)? {
+                                walked.push(placed_under(&root, &absolute, &package.name)?);
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -369,16 +554,20 @@ impl Survey {
                 // The module tree is walked from here to find the files that exist only for tests,
                 // so a root is recorded whether or not it survives the filters below: a crate root
                 // excluded from mutation still says what the rest of the crate is.
-                if mutating {
+                if
+                // #[gamma::skip(logical.or_remove_left, reason = "resource_roots is seeded with every target of every selected package before iteration. A selected package with targets therefore has resource_only=true; a targetless selected package has an empty target loop. Dropping mutating from these target guards preserves all reachable effects.", tag = "equivalent")]
+                mutating || resource_only {
                     roots.entry(package.name.to_string()).or_default().push(source_root.to_owned());
                 }
 
-                let Some(directory) = source_root.parent() else {
-                    continue;
-                };
+                let directory = source_root.parent().expect("Cargo target source paths are absolute file paths");
 
-                for absolute in walk_rust_files(directory)? {
-                    let relative = placed_under(&root, &absolute, &package.name)?;
+                if !directory_files.contains_key(directory) {
+                    let found = walk(directory, &[])?;
+                    let _previous = directory_files.insert(directory.to_owned(), found);
+                }
+                for absolute in &directory_files[directory] {
+                    let relative = placed_under(&root, absolute, &package.name)?;
 
                     // #[gamma::skip(all, reason = "widening this internal validation list only adds unused entries or duplicate syntax trees to an idempotent name set")]
                     if checking_exclusions && exclusion_seen.insert((absolute.clone(), package.name.to_string())) {
@@ -391,20 +580,26 @@ impl Survey {
                     }
 
                     // #[gamma::skip(cond.always_true, reason = "collecting paths when neither patterns nor a diff consume them changes only discovery allocation")]
-                    if collecting_walked {
+                    if
+                    // #[gamma::skip(logical.and_remove_left, reason = "If collecting_walked is false there are neither file patterns nor a diff; the additional walked paths have no consumer. If true, removing the conjunct changes nothing.", tag = "equivalent")]
+                    collecting_walked && (mutating || checking_patterns || checking_exclusions) {
                         walked.push(relative.clone());
                     }
 
-                    if !mutating {
-                        continue;
-                    }
-
                     // #[gamma::skip(cond.always_true, reason = "duplicate declaration parses contribute the same idempotent module edges and only add discovery work")]
-                    if declaration_seen.insert(absolute.clone()) {
+                    if (
+                        // #[gamma::skip(logical.or_remove_left, reason = "resource_roots is seeded with every target of every selected package before iteration. A selected package with targets therefore has resource_only=true; a targetless selected package has an empty target loop. Dropping mutating from these target guards preserves all reachable effects.", tag = "equivalent")]
+                        mutating || resource_only
+                    ) && declaration_seen.insert(absolute.clone())
+                    {
                         declaration_files
                             .entry(package.name.to_string())
                             .or_default()
                             .push(absolute.clone());
+                    }
+
+                    if !mutating {
+                        continue;
                     }
 
                     if !patterns.includes(&relative) {
@@ -420,7 +615,7 @@ impl Survey {
 
                     files.push(TargetFile {
                         path: relative,
-                        absolute,
+                        absolute: absolute.clone(),
                         package: package.name.to_string(),
                         source: None,
                     });
@@ -429,16 +624,26 @@ impl Survey {
         }
 
         files.sort_by(|left, right| left.path.cmp(&right.path));
+
         normalize_file_lists(&mut declaration_files, &mut exclusion_files);
 
-        let cfgs = configuration(&root, cargo, &enabled);
-        validate_trait_exclusions(&args.exclude_trait_impls, &exclusion_files, &cfgs)?;
+        let cfgs = configuration(&root, cargo, &enabled).feature_uncertainty(&features::uncertain_packages(
+            metadata,
+            &selected,
+            features.all_features,
+        ));
+        validate_exclusions(&args.exclude_trait_impls, &exclusion_files, &cfgs)?;
 
         // The diff names files; only the workspace can say which files those are. Resolving it
         // needs the walk to have happened, and it fails rather than selects nothing when not one
         // of the paths it names turns out to be a file here.
         if let Some(diff) = diff.as_mut() {
-            diff.resolve(&root, &walked)?;
+            walked.sort();
+            walked.dedup();
+            let package_directories: Vec<Utf8PathBuf> = specs.values().map(|(directory, _version)| directory.clone()).collect();
+            diff.resolve_for_workspace(&root, &walked, &package_directories, || {
+                declared_module_targets(&declaration_files, &roots, &cfgs)
+            })?;
 
             // A file the diff does not mention cannot contain a changed line, so it is dropped
             // before it is parsed rather than after, which is most of what makes `--in-diff` fast
@@ -464,22 +669,26 @@ impl Survey {
             target,
             files,
             declaration_files,
+            declaration_cache: Mutex::default(),
             by_package,
-            reach: reachable(&metadata),
+            reach: reachable(metadata),
             selected: sorted(selected),
-            tests: test_targets(&metadata),
-            compile_fail: compile_fail_targets(&metadata),
+            tests: test_targets(metadata),
+            library_tests: library_tests(metadata),
+            compile_fail: compile_fail_targets(metadata),
             roots,
             specs,
             cfgs,
             diff,
+            name_patterns,
             shard,
             only_mutants: None,
             settled: HashMap::default(),
             exclude_trait_impls: args.exclude_trait_impls.clone(),
             source_dirs: sorted(source_dirs),
-            external_inputs: external_inputs.roots,
-            untracked_build_script_inputs: external_inputs.has_build_scripts,
+            external_inputs: external_roots,
+            resource_dependencies,
+            untracked_build_script_inputs: has_build_scripts,
         })
     }
 
@@ -496,18 +705,27 @@ impl Survey {
     /// see is wrong.
     #[must_use]
     pub fn killers(&self) -> Killers {
+        self.killers_with_reader(|path| fs::read(path))
+    }
+
+    fn killers_with_reader(&self, read: impl FnMut(&Utf8Path) -> std::io::Result<Vec<u8>>) -> Killers {
         let mut files = Vec::new();
         let mut complete = true;
 
         for directory in &self.source_dirs {
             match walk_rust_files(directory) {
                 Ok(found) => files.extend(found),
-                // #[gamma::skip(assign_value.default, reason = "bool::default() is exactly false")]
-                Err(_failure) => complete = false,
+                Err(_failure) => {
+                    complete =
+                // #[gamma::skip(assign_value.default, reason = "The assigned false is exactly the inferred primitive type's Default value.", tag = "equivalent")]
+                false;
+                }
             }
         }
 
-        Killers::scan_complete(&files, complete)
+        files.sort();
+        files.dedup();
+        Killers::scan_complete_with(&files, complete, read)
     }
 
     /// Local path dependency roots a cache snapshot must include.
@@ -531,6 +749,23 @@ impl Survey {
     /// report written out could not be fed to the next iteration because it no longer describes the
     /// whole population.
     pub fn settle(&mut self, settled: HashMap<MutantId, Outcome>) {
+        self.settled = settled
+            .into_iter()
+            .map(|(id, outcome)| {
+                (
+                    id,
+                    super::Settled {
+                        outcome,
+                        compiler_reason: None,
+                        killed_by: None,
+                        killer: None,
+                    },
+                )
+            })
+            .collect();
+    }
+
+    pub(crate) fn settle_recorded(&mut self, settled: HashMap<MutantId, super::Settled>) {
         self.settled = settled;
     }
 
@@ -583,6 +818,20 @@ impl Survey {
     ///
     /// Returns an error if a file cannot be read or parsed.
     pub fn scan(&self, package: Option<&str>, selection: &Selection, ordinals: &mut u32) -> Result<Scanned> {
+        self.scan_excluding(package, selection, ordinals, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "package selection, evidence provenance, and stable mutation numbering form one scan"
+    )]
+    pub(crate) fn scan_excluding(
+        &self,
+        package: Option<&str>,
+        selection: &Selection,
+        ordinals: &mut u32,
+        exclusions: Option<&super::CompilerExclusions>,
+    ) -> Result<Scanned> {
         let files: Vec<&TargetFile> = package.map_or_else(
             || self.files.iter().collect(),
             |wanted| {
@@ -593,38 +842,59 @@ impl Survey {
             },
         );
 
-        let roots: Vec<Utf8PathBuf> = package.map_or_else(
-            || self.roots.values().flatten().cloned().collect(),
-            |wanted| self.roots.get(wanted).cloned().unwrap_or_default(),
-        );
-        let declaration_files: Vec<(&Utf8Path, &CfgSet)> = package.map_or_else(
-            || {
-                self.declaration_files
-                    .iter()
-                    .flat_map(|(package, paths)| {
-                        let cfg = self.cfgs.for_package(package);
-
-                        paths.iter().map(move |path| (path.as_path(), cfg))
-                    })
-                    .collect()
-            },
-            |wanted| {
-                let cfg = self.cfgs.for_package(wanted);
-
-                self.declaration_files
-                    .get(wanted)
-                    .map(|paths| paths.iter().map(|path| (path.as_path(), cfg)).collect())
-                    .unwrap_or_default()
-            },
-        );
+        let mut resource_roots: HashSet<String> = self
+            .roots
+            .iter()
+            .filter(|(name, _)| package.is_none_or(|wanted| name.as_str() == wanted))
+            .flat_map(|(_, roots)| roots.iter().map(ToString::to_string))
+            .collect();
+        super::resource_dependencies::extend_roots(&mut resource_roots, &self.resource_dependencies);
+        let participating = |name: &str| {
+            // #[gamma::skip(logical.or_remove_left, reason = "participating is called only on roots/declaration_files keys constructed together from mutable target roots. Every such package has at least one root. If package matches wanted (or None), all its roots were inserted into resource_roots immediately above, so the RHS any(root in resource_roots) is already true. Thus A implies B for each actual call, and removing A from A||B preserves participation.", tag = "equivalent")]
+            package.is_none_or(|wanted| name == wanted)
+                || self
+                    .roots
+                    .get(name)
+                    .is_some_and(|roots| roots.iter().any(|root| resource_roots.contains(root.as_str())))
+        };
+        let roots: Vec<Utf8PathBuf> = self
+            .roots
+            .iter()
+            .filter(|(name, _)| participating(name))
+            .flat_map(|(_, roots)| roots.iter().cloned())
+            .collect();
+        let declaration_files: Vec<(&Utf8Path, &CfgSet, &str)> = self
+            .declaration_files
+            .iter()
+            .filter(|(name, _)| participating(name))
+            .flat_map(|(name, paths)| {
+                let cfg = self.cfgs.for_package(name);
+                paths.iter().map(move |path| (path.as_path(), cfg, name.as_str()))
+            })
+            .collect();
         let Scan {
             mut mutants,
-            suppressed,
             idle,
             skipped,
-            digests,
+            mut digests,
             sources,
-        } = scan(&files, &declaration_files, &roots, selection, &self.cfgs, &self.exclude_trait_impls)?;
+            evidence_digests,
+        } = scan_with_declarations(
+            &files,
+            &declaration_files,
+            &roots,
+            selection,
+            &self.cfgs,
+            &self.exclude_trait_impls,
+            &self.resource_dependencies,
+            |files| cached_declarations(&self.declaration_cache, files),
+            Some(&self.declaration_cache),
+            |_worker| Ok(()),
+        )?;
+        for (absolute, digest) in evidence_digests {
+            let relative = placed_under(&self.root, &absolute, "resource evidence")?;
+            let _previous = digests.insert(relative, digest);
+        }
 
         // Within a file the diff still has the last word: a changed line usually sits among many
         // that were not touched, and mutating those would report on code the change never went
@@ -632,16 +902,23 @@ impl Survey {
         // one it ends on, so editing an interior line of a multi-line site still selects it.
         if let Some(diff) = self.diff.as_ref() {
             mutants.retain(|mutant| {
-                let start = u32::try_from(mutant.line).unwrap_or(u32::MAX);
-                let end = u32::try_from(mutant.end_line).unwrap_or(u32::MAX);
+                let (start, end) = diff_extent(mutant.line, mutant.end_line);
 
                 diff.touches(&mutant.file, start, end)
             });
         }
 
+        if let Some(patterns) = self.name_patterns.as_ref() {
+            retain_name_matches(&mut mutants, patterns);
+        }
+
         if let Some(only) = self.only_mutants.as_ref() {
             mutants.retain(|mutant| only.contains(&mutant.id));
         }
+
+        // Suppression is applied during scanning. Count only the suppressed mutants that remain
+        // after the diff, name, and ID filters narrow this run's population.
+        let suppressed = suppressed_count(&mutants);
 
         // A mutant an earlier run already settled takes the verdict that run gave it and stops
         // being work: no ordinal, no shard slot, nothing built for it. It stays in the population,
@@ -652,11 +929,26 @@ impl Survey {
         // #[gamma::skip(cond.always_true, reason = "iterating an empty settled map leaves every mutant unchanged, exactly like taking this fast path")]
         if !self.settled.is_empty() {
             for mutant in &mut mutants {
-                if let Some(outcome) = self.settled.get(&mutant.id).copied() {
-                    mutant.outcome = outcome;
+                if let Some(settled) = self.settled.get(&mutant.id) {
+                    mutant.outcome = settled.outcome;
+                    mutant.note.clone_from(&settled.compiler_reason);
+                    mutant.killed_by = settled
+                        .killer
+                        .as_ref()
+                        .map(|killer| killer.test.clone())
+                        .or_else(|| settled.killed_by.clone());
+                    mutant.killer = settled.killer.as_ref().map(|killer| crate::model::KillerIdentity {
+                        package: killer.package.clone(),
+                        target: killer.target.clone(),
+                        test: killer.test.clone(),
+                    });
                     settled_out = settled_out.saturating_add(1);
                 }
             }
+        }
+
+        if let Some(exclusions) = exclusions {
+            settled_out += exclusions.exclude(&mut mutants);
         }
 
         // Suppressed and already-settled mutants are kept but never run, so they take no part in
@@ -667,6 +959,7 @@ impl Survey {
         let before = mutants.iter().filter(|mutant| is_live(mutant)).count();
 
         if let Some((count, index)) = self.shard {
+            let count = NonZeroU32::new(count).expect("SelectArgs::shard rejects a zero shard count");
             mutants.retain(|mutant| !is_live(mutant) || shard_of(&mutant.id, count) == index);
         }
 
@@ -721,6 +1014,24 @@ impl Survey {
     }
 }
 
+/// Matches the name as it appears in the plain mutant listing.
+fn matches_displayed_name(patterns: &RegexSet, name: &str) -> bool {
+    patterns.is_match(&crate::report::encode_controls(name))
+}
+
+fn retain_name_matches(mutants: &mut Vec<Mutant>, patterns: &RegexSet) {
+    let mut name = String::new();
+    mutants.retain(|mutant| {
+        name.clear();
+        mutant.write_selection_name(&mut name);
+        matches_displayed_name(patterns, &name)
+    });
+}
+
+fn suppressed_count(mutants: &[Mutant]) -> usize {
+    mutants.iter().filter(|mutant| mutant.outcome == Outcome::Ignored).count()
+}
+
 fn unmatched_exclusion(index: usize, exclusion: &str) -> Error {
     error!(
         "exclude-trait-impls entry {} (`{}`) matched no trait implementations; check the unqualified Rust identifier forming the final written trait-path segment",
@@ -757,7 +1068,13 @@ fn report_by_package(files: &[TargetFile], mutants: &[Mutant], notify: &mut impl
     }
 
     for package in order {
-        let (files, mutants) = counts.get(package).copied().unwrap_or((0, 0));
+        let (files, mutants) =
+        // #[gamma::skip(fallback.unwrap_or_to_default, reason = "The copied tuple type is(usize,usize); unwrap_or((0,0)) and unwrap_or_default() return identical missing values.", tag = "equivalent")]
+        counts.get(package).copied().unwrap_or((
+        // #[gamma::skip(literal.int_increment, reason = "report_by_package iterates order only after inserting each package into counts, and counts is never removed from. Every counts.get(package) is Some. Each mutated zero is solely inside unused unwrap_or((0,0)), so it changes no count or output.", tag = "equivalent")]
+        0,
+        // #[gamma::skip(literal.int_increment, reason = "report_by_package iterates order only after inserting each package into counts, and counts is never removed from. Every counts.get(package) is Some. Each mutated zero is solely inside unused unwrap_or((0,0)), so it changes no count or output.", tag = "equivalent")]
+        0));
 
         notify(&format!(
             "{package}, {} in {}",
@@ -794,7 +1111,7 @@ fn mutate(
         .into_iter()
         .unzip();
     let directives = suppress::directives_for(source, cfg)?;
-    let mut suppressed = suppress::suppress(&mut found, &directives);
+    suppress::suppress(&mut found, &directives);
 
     for (mutant, trait_impl) in found.iter_mut().zip(trait_impls) {
         let Some(trait_name) = trait_impl
@@ -806,7 +1123,7 @@ fn mutate(
 
         // Source suppression already made an overlapping mutant visible and accounted for it.
         // Configuration changes only otherwise-live matches so the population keeps one ignored
-        // entry and one suppression count per mutant.
+        // entry per mutant.
         if mutant.outcome == Outcome::Pending {
             mutant.outcome = Outcome::Ignored;
             mutant.suppression = Some(Suppression {
@@ -815,7 +1132,6 @@ fn mutate(
                 tag: None,
                 line: None,
             });
-            suppressed = suppressed.saturating_add(1);
         }
     }
 
@@ -827,7 +1143,6 @@ fn mutate(
 
     Ok(Parsed {
         mutants: found,
-        suppressed,
         idle,
         declared,
         digest: crate::discover::digest(source.text().as_bytes()),
@@ -863,7 +1178,6 @@ impl TraitImplementations<'_> {
 
 /// Validates workspace-scoped trait exclusions before run-scoped filters narrow the population.
 fn validate_trait_exclusions(exclusions: &[String], files: &[TargetFile], cfgs: &Cfgs) -> Result<()> {
-    // #[gamma::skip(cond.always_false, reason = "with no exclusions the full scan still finds no unmatched entry and returns the same success, but wastes parsing work")]
     if exclusions.is_empty() {
         return Ok(());
     }
@@ -882,15 +1196,12 @@ fn validate_trait_exclusions(exclusions: &[String], files: &[TargetFile], cfgs: 
         }
     }
 
-    if let Some((index, exclusion)) = exclusions
+    let (index, exclusion) = exclusions
         .iter()
         .enumerate()
         .find(|(_index, exclusion)| !implementations.contains(exclusion.as_str()))
-    {
-        return Err(unmatched_exclusion(index, exclusion));
-    }
-
-    Ok(())
+        .expect("nonempty exclusions return early once every exclusion has an implementation");
+    Err(unmatched_exclusion(index, exclusion))
 }
 
 impl<'ast> Visit<'ast> for TraitImplementations<'_> {
@@ -935,7 +1246,7 @@ fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
     }
 }
 
-/// Reads, parses and mutates every file, returning the population and how much of it was suppressed.
+/// Reads, parses and mutates every file, returning the population before run-specific filters.
 ///
 /// Parsing is what discovery actually spends its time on, so the files are divided across the
 /// available cores. Work is claimed one file at a time rather than in fixed blocks, since files
@@ -957,61 +1268,116 @@ fn item_attributes(item: &syn::Item) -> &[syn::Attribute] {
 /// The barrier's party count is fixed at spawn, so *every* worker must reach both waits on every
 /// path, including the ones this code did not plan for. Failures are recorded and fall through;
 /// panics are caught, held, and resumed once both waits are behind them.
-fn scan(
+#[cfg(any(test, feature = "internals"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn scan(
     files: &[&TargetFile],
-    declaration_files: &[(&Utf8Path, &CfgSet)],
+    declaration_files: &[(&Utf8Path, &CfgSet, &str)],
     roots: &[Utf8PathBuf],
     selection: &Selection,
     cfgs: &Cfgs,
     exclude_trait_impls: &[String],
 ) -> Result<Scan> {
+    scan_with_dependencies(files, declaration_files, roots, selection, cfgs, exclude_trait_impls, &[])
+}
+
+fn scan_with_dependencies(
+    files: &[&TargetFile],
+    declaration_files: &[(&Utf8Path, &CfgSet, &str)],
+    roots: &[Utf8PathBuf],
+    selection: &Selection,
+    cfgs: &Cfgs,
+    exclude_trait_impls: &[String],
+    resource_dependencies: &[super::resource_dependencies::Dependency],
+) -> Result<Scan> {
+    scan_with_declarations(
+        files,
+        declaration_files,
+        roots,
+        selection,
+        cfgs,
+        exclude_trait_impls,
+        resource_dependencies,
+        parse_declarations_parallel,
+        None,
+        |_worker| Ok(()),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the declaration barrier shares complete mutation and resource evidence context"
+)]
+fn scan_with_declarations(
+    files: &[&TargetFile],
+    declaration_files: &[(&Utf8Path, &CfgSet, &str)],
+    roots: &[Utf8PathBuf],
+    selection: &Selection,
+    cfgs: &Cfgs,
+    exclude_trait_impls: &[String],
+    resource_dependencies: &[super::resource_dependencies::Dependency],
+    declarations: impl FnOnce(&[(&Utf8Path, &CfgSet, &str)]) -> Result<Declarations>,
+    cache: Option<&DeclarationCache>,
+    admit: impl FnMut(usize) -> std::io::Result<()>,
+) -> Result<Scan> {
+    let selected: HashSet<&Utf8Path> = files.iter().map(|file| file.absolute.as_path()).collect();
+    let mut extra_decl_files: Vec<(&Utf8Path, &CfgSet, &str)> = declaration_files
+        .iter()
+        .copied()
+        .filter(|(path, _cfg, _package)| !selected.contains(path))
+        .collect();
+    extra_decl_files.sort_by(|left, right| left.0.cmp(right.0));
+    let Declarations {
+        declared: extra_declared,
+        skipped: declaration_skips,
+        defaults: extra_defaults,
+        incomplete_packages,
+        named: extra_named,
+        digests: evidence_digests,
+    } = declarations(&extra_decl_files)?;
+
     // #[gamma::skip(all, reason = "the worker count is a positive resource bound; changing it either preserves results while changing scheduling or violates that bound")]
-    let workers = thread::available_parallelism().map_or(1, NonZero::get).min(files.len().max(1));
+    let workers = thread::available_parallelism()
+        .unwrap_or(NonZero::<usize>::MIN)
+        .min(NonZero::new(files.len()).unwrap_or(NonZero::<usize>::MIN));
     let shared = Shared {
         next: AtomicUsize::new(0),
-        partials: Mutex::new(Vec::new()),
+        partials: Mutex::new(vec![extra_defaults]),
         skipped: Mutex::new(Vec::new()),
-        // #[gamma::skip(all, reason = "the barrier party count must exactly equal the number of spawned workers or discovery deadlocks")]
-        barrier: Barrier::new(workers),
+        barrier: Barrier::new(workers.get()),
         defaults: OnceLock::new(),
+        incomplete_packages: &incomplete_packages,
+        named: Mutex::new(extra_named),
+        roots,
+        resource_dependencies,
+        cache,
     };
 
-    let mut collected: Vec<(usize, Parsed)> = thread::scope(|scope| {
-        // #[gamma::skip(all, reason = "spawning a different number of workers than the fixed barrier party count deadlocks discovery")]
-        let handles: Vec<_> = (0..workers)
-            .map(|_worker| {
-                let shared = &shared;
-
-                scope.spawn(move || work(files, shared, selection, cfgs, exclude_trait_impls))
-            })
-            .collect();
-
+    let mut collected: Vec<(usize, Parsed)> = {
         let mut collected = Vec::new();
         let mut failure: Option<(usize, Error)> = None;
 
-        for handle in handles {
+        for result in run_workers(workers, |_worker| work(files, &shared, selection, cfgs, exclude_trait_impls), admit)? {
             // A panic in a worker is a bug in this crate, not something a user can act on, so it
             // is propagated rather than turned into a diagnostic that blames their code. It can
             // only get here because the worker held it until both barriers were behind it.
-            match handle.join().unwrap_or_else(|payload| resume_unwind(payload)) {
+            match result {
                 Ok(mine) => collected.extend(mine),
 
                 // Several files can be unreadable or unparseable at once, and which worker noticed
                 // first is a race. The earliest in file order is reported so the message does not
                 // change between runs.
                 Err((at, error)) => {
-                    if failure.as_ref().is_none_or(|(seen, _)| at < *seen) {
-                        failure = Some((at, error));
-                    }
+                    retain_first_failure(&mut failure, at, error);
                 }
             }
         }
 
-        match failure {
-            Some((_at, error)) => Err(error),
-            None => Ok(collected),
+        if let Some((_at, error)) = failure {
+            return Err(error);
         }
-    })?;
+        collected
+    };
 
     collected.sort_by_key(|(index, _parsed)| *index);
 
@@ -1019,54 +1385,39 @@ fn scan(
     // production population, whatever it looks like from the inside, and its mutants are dropped
     // rather than reported. A mutated assertion is a broken test, not a gap in one, and inactive
     // code is not built for any test to catch.
-    let mut declared: Vec<(Utf8PathBuf, Vec<modules::Declaration>)> = collected
+    let declared: Vec<(Utf8PathBuf, Vec<modules::Declaration>)> = collected
         .iter()
         .map(|(index, parsed)| {
             let path = files.get(*index).map_or_else(Utf8PathBuf::new, |file| file.absolute.clone());
 
             (path, parsed.declared.clone())
         })
-        .collect();
-    let selected: HashSet<&Utf8Path> = files.iter().map(|file| file.absolute.as_path()).collect();
-
-    let extra_decl_files: Vec<(&Utf8Path, &CfgSet)> = declaration_files
-        .iter()
-        .filter(|&&(path, _cfg)| !selected.contains(path))
-        .map(|&(path, cfg)| (path, cfg))
+        .chain(extra_declared)
         .collect();
 
-    // #[gamma::skip(cond.always_false, reason = "parsing an empty declaration slice returns the same two empty vectors and only adds call overhead")]
-    let declaration_skips: Vec<(Utf8PathBuf, String)> = if extra_decl_files.is_empty() {
-        Vec::new()
-    } else {
-        let Declarations {
-            declared: extra_declared,
-            skipped: extra_skipped,
-        } = parse_declarations_parallel(&extra_decl_files)?;
-
-        declared.extend(extra_declared);
-        extra_skipped
-    };
-
-    let excluded = modules::excluded_files(roots, &declared);
+    // Dependency roots supply proof evidence, not population membership. Only mutation
+    // packages may make reachable source live during module-exclusion analysis.
+    let mut identities = HashMap::default();
+    let mut identity = |path: &Utf8Path| identities.entry(path.to_owned()).or_insert_with(|| modules::identity(path)).clone();
+    let population_roots = population_roots(files, declaration_files, roots, &mut identity);
+    let excluded = modules::excluded_files_with(&population_roots, &declared, &mut identity);
     let total = collected.iter().map(|(_index, parsed)| parsed.mutants.len()).sum();
     let mut mutants = Vec::with_capacity(total);
     let mut digests: HashMap<Utf8PathBuf, String> = HashMap::default();
     let mut sources: HashMap<Utf8PathBuf, String> = HashMap::default();
-    let mut suppressed = 0;
     let mut idle = Vec::new();
 
     for (index, parsed) in collected {
-        if files.get(index).is_some_and(|file| excluded.contains(&file.absolute)) {
+        if files.get(index).is_some_and(|file| excluded.contains(&identity(&file.absolute))) {
             continue;
         }
 
-        if let Some(file) = files.get(index) {
-            let _replaced = digests.insert(file.path.clone(), parsed.digest);
-            let _replaced = sources.insert(file.path.clone(), parsed.source);
-        }
+        let file = files
+            .get(index)
+            .expect("workers return indices claimed from this immutable file list");
+        let _replaced = digests.insert(file.path.clone(), parsed.digest);
+        let _replaced = sources.insert(file.path.clone(), parsed.source);
         mutants.extend(parsed.mutants);
-        suppressed += parsed.suppressed;
         idle.extend(parsed.idle);
     }
 
@@ -1091,34 +1442,164 @@ fn scan(
 
     Ok(Scan {
         mutants,
-        suppressed,
         idle,
         skipped: unanalyzable.into_iter().map(|(_path, message)| message).collect(),
         digests,
         sources,
+        evidence_digests,
     })
+}
+
+fn population_roots(
+    files: &[&TargetFile],
+    declaration_files: &[(&Utf8Path, &CfgSet, &str)],
+    roots: &[Utf8PathBuf],
+    mut identity: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+) -> Vec<Utf8PathBuf> {
+    let mutation_packages: HashSet<&str> = files.iter().map(|file| file.package.as_str()).collect();
+    let mut identities: HashSet<Utf8PathBuf> = files.iter().map(|file| identity(&file.absolute)).collect();
+    identities.extend(
+        declaration_files
+            .iter()
+            .filter(|(_path, _cfg, package)| mutation_packages.contains(package))
+            .map(|(path, _cfg, _package)| identity(path)),
+    );
+    roots.iter().filter(|root| identities.contains(&identity(root))).cloned().collect()
+}
+
+fn retain_first_failure(failure: &mut Option<(usize, Error)>, at: usize, error: Error) {
+    if failure.as_ref().is_none_or(|(seen, _)|
+    // #[gamma::skip(relational.lt_to_le, reason = "retain_first_failure is called only with work failure indexes claimed by one shared AtomicUsize fetch_add(1). Each index is assigned to at most one worker and each worker returns at most one failure; no distinct returned errors can tie at the same index. Changing strict< to<= therefore never changes which failure is retained.", tag = "equivalent")]
+    at < *seen)
+    {
+        *failure = Some((at, error));
+    }
+}
+
+/// Admits the whole pool before any worker runs, protecting scan barriers sized for that pool.
+///
+/// Failed or interrupted admission releases every spawned worker without running its task.
+fn run_workers<T: Send>(
+    workers: NonZero<usize>,
+    run: impl Fn(usize) -> T + Sync,
+    mut admit: impl FnMut(usize) -> std::io::Result<()>,
+) -> Result<Vec<T>> {
+    let workers = workers.get();
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        let mut starters = Vec::with_capacity(workers);
+        let mut failure = None;
+        for worker in 0..workers {
+            let run = &run;
+            let (start, ready) = mpsc::channel::<bool>();
+            let spawned = admit(worker)
+                .and_then(|()| thread::Builder::new().spawn_scoped(scope, move || ready.recv().unwrap_or(false).then(|| run(worker))));
+            match spawned {
+                Ok(handle) => {
+                    handles.push(handle);
+                    starters.push(start);
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        for start in starters {
+            let _delivered = start.send(failure.is_none());
+        }
+        let results = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().unwrap_or_else(|payload| resume_unwind(payload)))
+            .collect();
+        match failure {
+            Some(cause) => Err(error!("could not start a discovery worker").caused_by(cause)),
+            None => Ok(results),
+        }
+    })
+}
+
+fn diff_extent(line: usize, end_line: usize) -> (u32, u32) {
+    let start = u32::try_from(line).unwrap_or(u32::MAX);
+    let end = u32::try_from(end_line).unwrap_or(u32::MAX);
+    (start, end)
+}
+
+const fn next_discovery_index(index: u32) -> u32 {
+    index + 1
 }
 
 type DeclarationParse = (usize, Result<DeclarationOutcome>);
 
 /// What parsing one declaration-only file yielded: its declarations, or the reason it was skipped.
-enum DeclarationOutcome {
+#[derive(Clone, Debug)]
+pub enum DeclarationOutcome {
     /// The file parsed, and declares these modules.
-    Declared(Utf8PathBuf, Vec<modules::Declaration>),
+    Declared(
+        Utf8PathBuf,
+        Vec<modules::Declaration>,
+        Box<collect::Defaults>,
+        Vec<module_identities::Edge>,
+        String,
+    ),
 
     /// The file could not be analyzed, and this diagnostic names it and says why.
     Skipped(Utf8PathBuf, String),
 }
 
+// Parsing and digest validation stay outside the lock. Only complete outcomes are published,
+// so poison recovery cannot expose a partially updated declaration entry.
+type DeclarationCache = Mutex<HashMap<(Utf8PathBuf, String), DeclarationOutcome>>;
+
+#[ohno::error]
+#[display("source `{path}` no longer matches cached declaration evidence")]
+struct SourceChanged {
+    path: Utf8PathBuf,
+}
+
+fn cached_declarations(cache: &DeclarationCache, files: &[(&Utf8Path, &CfgSet, &str)]) -> Result<Declarations> {
+    cached_declarations_with(cache, files, parse_declarations_of)
+}
+
+fn cached_declarations_with(
+    cache: &DeclarationCache,
+    files: &[(&Utf8Path, &CfgSet, &str)],
+    parse: impl Fn(&Utf8Path, &CfgSet) -> Result<DeclarationOutcome> + Sync,
+) -> Result<Declarations> {
+    parse_declarations_with_workers(
+        files,
+        thread::available_parallelism,
+        |path, cfg, package| {
+            let key = (path.to_owned(), package.to_owned());
+            let cached = cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned();
+            if let Some(outcome) = cached {
+                return Ok(outcome);
+            }
+            let outcome = parse(path, cfg)?;
+            if matches!(outcome, DeclarationOutcome::Declared(..)) {
+                let stored = outcome.clone();
+                let _previous = cache.lock().unwrap_or_else(PoisonError::into_inner).insert(key, stored);
+            }
+            Ok(outcome)
+        },
+        |_| Ok(()),
+    )
+}
+
 /// Declarations gathered from files outside the selection, with the ones that could not be read.
-struct Declarations {
+#[derive(Debug)]
+pub struct Declarations {
+    pub digests: HashMap<Utf8PathBuf, String>,
+    named: Vec<(Utf8PathBuf, Vec<module_identities::Edge>)>,
     declared: Vec<(Utf8PathBuf, Vec<modules::Declaration>)>,
     skipped: Vec<(Utf8PathBuf, String)>,
+    defaults: HashMap<String, collect::Defaults>,
+    incomplete_packages: HashSet<String>,
 }
 
 /// Parses declaration-only files with bounded parallelism.
 ///
-/// Each file is read and parsed solely to extract module declarations — no mutation is performed.
+/// Each file supplies module declarations and package `Default` evidence, but no mutants.
 /// The parallelism is bounded by `available_parallelism` to avoid exceeding system thread limits.
 /// Results are returned in filesystem-path order.
 ///
@@ -1133,71 +1614,113 @@ struct Declarations {
 /// # Errors
 ///
 /// Returns the first non-skippable file-read or parse error encountered, in path order.
-fn parse_declarations_parallel(files: &[(&Utf8Path, &CfgSet)]) -> Result<Declarations> {
+fn parse_declarations_parallel(files: &[(&Utf8Path, &CfgSet, &str)]) -> Result<Declarations> {
+    parse_declarations_with_parallelism(files, thread::available_parallelism)
+}
+
+fn parse_declarations_with_parallelism(
+    files: &[(&Utf8Path, &CfgSet, &str)],
+    parallelism: impl FnOnce() -> std::io::Result<NonZero<usize>>,
+) -> Result<Declarations> {
+    parse_declarations_with_parser(files, parallelism, parse_declarations_of)
+}
+
+pub fn parse_declarations_with_parser(
+    files: &[(&Utf8Path, &CfgSet, &str)],
+    parallelism: impl FnOnce() -> std::io::Result<NonZero<usize>>,
+    parse: impl Fn(&Utf8Path, &CfgSet) -> Result<DeclarationOutcome> + Sync,
+) -> Result<Declarations> {
+    parse_declarations_with_workers(files, parallelism, |path, cfg, _package| parse(path, cfg), |_| Ok(()))
+}
+
+/// Reports admission before each spawn, without requiring parser callbacks to rendezvous.
+fn parse_declarations_with_workers(
+    files: &[(&Utf8Path, &CfgSet, &str)],
+    parallelism: impl FnOnce() -> std::io::Result<NonZero<usize>>,
+    parse: impl Fn(&Utf8Path, &CfgSet, &str) -> Result<DeclarationOutcome> + Sync,
+    admit: impl FnMut(usize) -> std::io::Result<()>,
+) -> Result<Declarations> {
     if files.is_empty() {
         return Ok(Declarations {
+            digests: HashMap::default(),
+            named: Vec::new(),
             declared: Vec::new(),
             skipped: Vec::new(),
+            defaults: HashMap::default(),
+            incomplete_packages: HashSet::default(),
         });
     }
 
-    let workers = thread::available_parallelism().map_or(1, NonZero::get).min(files.len());
+    let workers =
+    // #[gamma::skip(fallback.map_or_to_default, reason = "CPU-query failure fallback1->0 changes workers from1 to0 for nonempty files. Both satisfy workers<=1 and use identical sequential enumerate/parse branch; workers is never read again in that branch. Empty files return before the query. No spawn, parse, result or error changes.", tag = "equivalent")]
+    parallelism().map_or(
+    // #[gamma::skip(literal.int_decrement, reason = "CPU-query failure fallback1->0 changes workers from1 to0 for nonempty files. Both satisfy workers<=1 and use identical sequential enumerate/parse branch; workers is never read again in that branch. Empty files return before the query. No spawn, parse, result or error changes.", tag = "equivalent")]
+    1, NonZero::get).min(files.len());
 
-    let mut results: Vec<DeclarationParse> = if workers <= 1 {
+    let results: Vec<DeclarationParse> = if workers <= 1 {
         let mut results = Vec::with_capacity(files.len());
 
-        for (index, &(path, cfg)) in files.iter().enumerate() {
-            results.push((index, parse_declarations_of(path, cfg)));
+        for (index, &(path, cfg, package)) in files.iter().enumerate() {
+            results.push((index, parse(path, cfg, package)));
         }
 
         results
     } else {
         let next = AtomicUsize::new(0);
 
-        thread::scope(|scope| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_worker| {
-                    let next = &next;
+        run_workers(
+            NonZero::new(workers).expect("the parallel declaration branch requires more than one worker"),
+            |_worker| {
+                let mut mine = Vec::new();
 
-                    scope.spawn(move || {
-                        let mut mine = Vec::new();
+                loop {
+                    // #[gamma::skip(literal.int_decrement, tag = "outofmemory", reason = "a zero atomic increment repeatedly parses and accumulates the same file")]
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(path, cfg, package)) = files.get(index) else {
+                        // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "workers must exit after exhausting the finite file list")]
+                        break;
+                    };
 
-                        loop {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&(path, cfg)) = files.get(index) else {
-                                break;
-                            };
+                    mine.push((index, parse(path, cfg, package)));
+                }
 
-                            mine.push((index, parse_declarations_of(path, cfg)));
-                        }
-
-                        mine
-                    })
-                })
-                .collect();
-
-            let mut all = Vec::new();
-
-            for handle in handles {
-                all.extend(handle.join().unwrap_or_else(|payload| resume_unwind(payload)));
-            }
-
-            all
-        })
+                mine
+            },
+            admit,
+        )?
+        .into_iter()
+        .flatten()
+        .collect()
     };
 
-    results.sort_by_key(|(index, _result)| *index);
+    gather_declarations(files, results)
+}
 
+fn gather_declarations(files: &[(&Utf8Path, &CfgSet, &str)], mut results: Vec<DeclarationParse>) -> Result<Declarations> {
+    results.sort_by_key(|(index, _result)| *index);
     // Check for errors after restoring input order, so scheduling cannot choose the diagnostic.
     let mut gathered = Declarations {
+        digests: HashMap::default(),
+        named: Vec::new(),
         declared: Vec::with_capacity(results.len()),
         skipped: Vec::new(),
+        defaults: HashMap::default(),
+        incomplete_packages: HashSet::default(),
     };
 
-    for (_index, result) in results {
+    for (index, result) in results {
+        let (_, _, package) = files[index];
         match result? {
-            DeclarationOutcome::Declared(path, declarations) => gathered.declared.push((path, declarations)),
-            DeclarationOutcome::Skipped(path, message) => gathered.skipped.push((path, message)),
+            DeclarationOutcome::Declared(path, declarations, defaults, named, digest) => {
+                let _previous = gathered.digests.insert(path.clone(), digest);
+                gathered.named.push((path.clone(), named));
+                gathered.declared.push((path, declarations));
+                gathered.defaults.entry(package.to_owned()).or_default().absorb(*defaults);
+            }
+            DeclarationOutcome::Skipped(path, message) => {
+                gathered.skipped.push((path, message));
+                let _inserted = gathered.incomplete_packages.insert(package.to_owned());
+            }
         }
     }
 
@@ -1209,12 +1732,17 @@ fn parse_declarations_parallel(files: &[(&Utf8Path, &CfgSet)]) -> Result<Declara
 }
 
 /// Reads one declaration-only file, turning a skippable failure into a named skip.
-fn parse_declarations_of(path: &Utf8Path, cfg: &CfgSet) -> Result<DeclarationOutcome> {
+pub fn parse_declarations_of(path: &Utf8Path, cfg: &CfgSet) -> Result<DeclarationOutcome> {
+    parse_declarations_with(path, cfg, module_identities::declarations)
+}
+
+fn parse_declarations_with(
+    path: &Utf8Path,
+    cfg: &CfgSet,
+    declarations: impl FnOnce(&Utf8Path, &syn::File, &CfgSet) -> Result<Vec<module_identities::Edge>>,
+) -> Result<DeclarationOutcome> {
     match SourceFile::read(path) {
-        Ok(source) => Ok(DeclarationOutcome::Declared(
-            path.to_owned(),
-            modules::declarations(path, source.ast(), cfg),
-        )),
+        Ok(source) => declaration_of_source(path, &source, cfg, declarations),
 
         Err(error) if error.is_skippable() => Ok(DeclarationOutcome::Skipped(path.to_owned(), error.to_string())),
 
@@ -1222,24 +1750,44 @@ fn parse_declarations_of(path: &Utf8Path, cfg: &CfgSet) -> Result<DeclarationOut
     }
 }
 
-/// What parsing and mutating a set of files produced.
-struct Scan {
-    mutants: Vec<Mutant>,
-    suppressed: usize,
+fn declaration_of_source(
+    path: &Utf8Path,
+    source: &SourceFile,
+    cfg: &CfgSet,
+    declarations: impl FnOnce(&Utf8Path, &syn::File, &CfgSet) -> Result<Vec<module_identities::Edge>>,
+) -> Result<DeclarationOutcome> {
+    Ok(DeclarationOutcome::Declared(
+        path.to_owned(),
+        modules::declarations(path, source.ast(), cfg),
+        Box::new(collect::Defaults::of_source_in(source.ast(), cfg, path.as_str())),
+        declarations(path, source.ast(), cfg)?,
+        crate::discover::digest(source.text().as_bytes()),
+    ))
+}
+
+/// What parsing and mutating a set of files produced before population filters.
+#[derive(Debug)]
+pub struct Scan {
+    pub evidence_digests: HashMap<Utf8PathBuf, String>,
+    pub mutants: Vec<Mutant>,
     idle: Vec<suppress::Idle>,
-    skipped: Vec<String>,
-    digests: HashMap<Utf8PathBuf, String>,
-    sources: HashMap<Utf8PathBuf, String>,
+    pub skipped: Vec<String>,
+    pub digests: HashMap<Utf8PathBuf, String>,
+    pub sources: HashMap<Utf8PathBuf, String>,
 }
 
 /// Everything the workers of one scan share, so that adding a channel does not widen every
 /// signature between here and the loop that uses it.
-struct Shared {
+struct Shared<'a> {
+    cache: Option<&'a DeclarationCache>,
+    resource_dependencies: &'a [super::resource_dependencies::Dependency],
+    named: Mutex<Vec<(Utf8PathBuf, Vec<module_identities::Edge>)>>,
+    roots: &'a [Utf8PathBuf],
     /// The next file index to claim, so work is taken one file at a time rather than in blocks.
     next: AtomicUsize,
 
-    /// Each worker's index of what the files it parsed declare, merged by the leader.
-    partials: Mutex<Vec<collect::Defaults>>,
+    /// Each worker's package indexes of what the files it parsed declare, merged by the leader.
+    partials: Mutex<Vec<HashMap<String, collect::Defaults>>>,
 
     /// Files stepped over, each with the index that orders it and the diagnostic that names it.
     skipped: Mutex<Vec<(usize, String)>>,
@@ -1248,11 +1796,74 @@ struct Shared {
     /// others declare.
     barrier: Barrier,
 
-    /// The merged index, set once by the leader and read by all of them.
-    defaults: OnceLock<collect::Defaults>,
+    /// The merged package indexes, set once by the leader and read by all of them.
+    defaults: OnceLock<HashMap<String, collect::Defaults>>,
+
+    /// Packages with an unanalyzable declaration-only file cannot supply negative evidence.
+    incomplete_packages: &'a HashSet<String>,
 }
 
-/// What one file yielded when it was parsed.
+impl Shared<'_> {
+    fn merged_defaults(&self, files: &[&TargetFile]) -> HashMap<String, collect::Defaults> {
+        let mut merged: HashMap<String, collect::Defaults> = HashMap::default();
+        for partial in self.partials.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+            for (package, index) in partial {
+                merged.entry(package).or_default().absorb(index);
+            }
+        }
+        for (at, _message) in self.skipped.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if let Some(index) = files.get(*at).and_then(|file| merged.get_mut(&file.package)) {
+                index.mark_incomplete();
+            }
+        }
+        for package in self.incomplete_packages {
+            if let Some(index) = merged.get_mut(package) {
+                index.mark_incomplete();
+            }
+        }
+        let layouts = module_identities::layouts(self.roots, &self.named.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut resources = collect::Defaults::default();
+        for index in merged.values() {
+            resources.extend_resource_evidence(index);
+        }
+        for index in merged.values_mut() {
+            index.extend_resource_evidence(&resources);
+            index.bind_sources(&layouts);
+            index.bind_resource_dependencies(self.resource_dependencies);
+        }
+        for file in files {
+            if let Some(index) = merged.get_mut(&file.package) {
+                index.alias_source(file.absolute.as_str(), file.path.as_str());
+            }
+        }
+        merged
+    }
+}
+
+fn selected_declarations(
+    file: &TargetFile,
+    source: &SourceFile,
+    cfg: &CfgSet,
+    cache: Option<&DeclarationCache>,
+) -> Result<DeclarationOutcome> {
+    let key = (file.absolute.clone(), file.package.clone());
+    let cached = cache.and_then(|cache| cache.lock().unwrap_or_else(PoisonError::into_inner).get(&key).cloned());
+    if let Some(DeclarationOutcome::Declared(_, _, _, _, digest)) = &cached {
+        return if *digest == crate::discover::digest(source.text().as_bytes()) {
+            Ok(cached.expect("the enclosing pattern matched a cached declared outcome"))
+        } else {
+            Err(error!("source `{}` changed during discovery; retry the campaign", file.path)
+                .caused_by(SourceChanged::new(file.path.clone())))
+        };
+    }
+    let outcome = declaration_of_source(&file.absolute, source, cfg, module_identities::declarations)?;
+    if let Some(cache) = cache {
+        let stored = outcome.clone();
+        let _previous = cache.lock().unwrap_or_else(PoisonError::into_inner).insert(key, stored);
+    }
+    Ok(outcome)
+}
+
 /// One survey worker: parses whatever files it can claim, then mutates the ones it parsed.
 ///
 /// Split out of `scan` because it is the whole of a worker's life and reads better whole, and
@@ -1264,7 +1875,7 @@ struct Shared {
 // #[gamma::skip(all, reason = "parallel discovery aggregation is covered by deterministic single- and multi-worker plan equality; deleting an individual merge changes only resource scheduling under the mutation harness")]
 fn work(
     files: &[&TargetFile],
-    shared: &Shared,
+    shared: &Shared<'_>,
     selection: &Selection,
     cfgs: &Cfgs,
     exclude_trait_impls: &[String],
@@ -1275,10 +1886,12 @@ fn work(
         skipped,
         barrier,
         defaults,
+        named,
+        ..
     } = shared;
 
     let mut mine: Vec<(usize, SourceFile)> = Vec::new();
-    let mut index = collect::Defaults::default();
+    let mut indexes: HashMap<String, collect::Defaults> = HashMap::default();
     let mut failure: Option<(usize, Error)> = None;
 
     // Phase one is guarded because the two waits below are not optional. `Barrier` has a fixed party
@@ -1303,7 +1916,24 @@ fn work(
                     // Report paths relative to the workspace root; that is what a user can act on
                     // and what a suppression or an expectation is keyed by.
                     source.set_path(file.path.clone());
-                    index.absorb(collect::Defaults::of_in(source.ast(), cfgs.for_package(&file.package)));
+                    let cfg = cfgs.for_package(&file.package);
+                    let (defaults, declarations) = match selected_declarations(file, &source, cfg, shared.cache) {
+                        Ok(outcome) => {
+                            let DeclarationOutcome::Declared(_, _, defaults, declarations, _) = outcome else {
+                                unreachable!("declaration_of_source receives a successfully parsed source");
+                            };
+                            (*defaults, declarations)
+                        }
+                        Err(error) => {
+                            failure = Some((at, error));
+                            break;
+                        }
+                    };
+                    named
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((file.absolute.clone(), declarations));
+                    indexes.entry(file.package.clone()).or_default().absorb(defaults);
                     mine.push((at, source));
                 }
 
@@ -1324,20 +1954,17 @@ fn work(
     }))
     .err();
 
-    partials.lock().unwrap_or_else(PoisonError::into_inner).push(mem::take(&mut index));
+    partials
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(mem::take(&mut indexes));
 
     // Guarded for the same reason, and more urgently: the leader has one more wait to reach, and it
     // is the only thread that can release the others.
     // #[gamma::skip(cond.always_true, reason = "if every released worker enters, the mutex drain still lets exactly one consume all partials and OnceLock still accepts exactly one merged value")]
     let merged = if barrier.wait().is_leader() {
         catch_unwind(AssertUnwindSafe(|| {
-            let mut merged = collect::Defaults::default();
-
-            for partial in partials.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
-                merged.absorb(partial);
-            }
-
-            let _first = defaults.set(merged);
+            let _first = defaults.set(shared.merged_defaults(files));
         }))
         .err()
     } else {
@@ -1356,30 +1983,40 @@ fn work(
         return Err(failed);
     }
 
-    // Unset only if the leader unwound out of the merge, in which case the leader is resuming that
-    // panic right now and it will reach `join`. There is nothing for this worker to mutate against,
-    // and nothing useful for it to say.
-    let Some(defaults) = defaults.get() else {
-        return Ok(Vec::new());
-    };
+    with_merged_defaults(defaults, |defaults| {
+        let mut parsed = Vec::with_capacity(mine.len());
 
-    let mut parsed = Vec::with_capacity(mine.len());
+        for (at, source) in &mine {
+            let Some(file) = files.get(*at) else { continue };
 
-    for (at, source) in &mine {
-        let Some(file) = files.get(*at) else { continue };
+            let defaults = defaults
+                .get(&file.package)
+                .expect("phase one indexes the package of every source retained in this worker");
 
-        match mutate(file, source, selection, cfgs, defaults, exclude_trait_impls) {
-            Ok(one) => parsed.push((*at, one)),
-            Err(error) => return Err((*at, error)),
+            match mutate(file, source, selection, cfgs, defaults, exclude_trait_impls) {
+                Ok(one) => parsed.push((*at, one)),
+                Err(error) => return Err((*at, error)),
+            }
         }
-    }
 
-    Ok(parsed)
+        Ok(parsed)
+    })
+}
+
+// Unset only while the leader resumes a merge panic that will reach `join`.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn with_merged_defaults(
+    defaults: &OnceLock<HashMap<String, collect::Defaults>>,
+    mutate: impl FnOnce(&HashMap<String, collect::Defaults>) -> Result<Vec<(usize, Parsed)>, (usize, Error)>,
+) -> Result<Vec<(usize, Parsed)>, (usize, Error)> {
+    match defaults.get() {
+        Some(defaults) => mutate(defaults),
+        None => Ok(Vec::new()),
+    }
 }
 
 struct Parsed {
     mutants: Vec<Mutant>,
-    suppressed: usize,
     idle: Vec<suppress::Idle>,
     declared: Vec<modules::Declaration>,
 
@@ -1400,6 +2037,7 @@ fn normalize_file_lists(declaration_files: &mut HashMap<String, Vec<Utf8PathBuf>
     for paths in declaration_files.values_mut() {
         sort_paths(paths);
     }
+
     sort_target_files(exclusion_files);
 }
 
@@ -1425,8 +2063,8 @@ fn sorted<T: Ord + core::hash::Hash>(values: HashSet<T>) -> Vec<T> {
 /// cost time, never correctness — the reverse would silently skip a test that really does reach the
 /// mutated code and turn a survivor into a false clean bill of health.
 ///
-/// The metadata is loaded with `--no-deps`, so a dependency that is not itself a workspace member
-/// has no entry to walk into. A registry dependency cannot lead back into the workspace and can be
+/// This graph remains workspace-only, including when metadata contains external packages.
+/// A registry dependency cannot lead back into the workspace and can be
 /// ignored, but a *path* dependency outside the workspace can: `app -> facade -> core` is a real
 /// chain that this graph cannot see. Rather than skip a test binary that does reach the mutated
 /// code, a package with such a dependency reaches everything — and so does every package that can
@@ -1454,9 +2092,9 @@ fn reachable(metadata: &Metadata) -> HashMap<String, HashSet<String>> {
     let mut opaque: Vec<bool> = vec![false; member_count];
 
     for package in metadata.workspace_packages() {
-        let Some(&src_id) = name_to_id.get(package.name.as_str()) else {
-            continue;
-        };
+        let &src_id = name_to_id
+            .get(package.name.as_str())
+            .expect("name_to_id was built from these immutable workspace packages");
 
         for dependency in &package.dependencies {
             if let Some(&dst_id) = name_to_id.get(dependency.name.as_str()) {
@@ -1571,7 +2209,19 @@ fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<usize> {
         stack.push(start);
         on_stack[start] = true;
 
+        let mut previous_frame = None;
         while let Some(frame) = call_stack.last_mut() {
+            let position = (frame.node, frame.edge_at);
+            assert_ne!(
+                previous_frame,
+                Some(position),
+                "each Tarjan iteration must consume an edge or change the active node"
+            );
+
+            // #[gamma::skip(stmt.delete_assign, reason = "This assignment only records the progress assertion's previous frame. On every valid traversal the edge cursor or active frame advances; clearing this guard cannot change the SCC algorithm without a second fault.", tag = "equivalent")]
+            previous_frame =
+            // #[gamma::skip(option.some_to_none, reason = "This assignment only records the progress assertion's previous frame. On every valid traversal the edge cursor or active frame advances; clearing this guard cannot change the SCC algorithm without a second fault.", tag = "equivalent")]
+            Some(position);
             let node = frame.node;
 
             if frame.edge_at < edges[node].len() {
@@ -1585,7 +2235,10 @@ fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<usize> {
                 } else {
                     index_of[neighbor] = Some(next_index);
                     low_link[neighbor] = next_index;
-                    next_index += 1;
+                    next_index = next_discovery_index(
+                        // #[gamma::skip(expr.increment, reason = "Discovery labels are used only for relative order/equality, so spacing them by two preserves SCCs until u32 overflow. A distinguishing graph requires over two billion discoveries; allocating that unsafe workload is not a legitimate unit test.", tag = "resource-boundary")]
+                        next_index,
+                    );
                     stack.push(neighbor);
                     on_stack[neighbor] = true;
                     call_stack.push(Frame {
@@ -1605,7 +2258,6 @@ fn strongly_connected_components(edges: &[Vec<usize>]) -> Vec<usize> {
                 if low_link[node] == index_of[node].expect("just indexed above, on the way in") {
                     loop {
                         let member = stack.pop().expect("root of this component pushed before this loop started");
-                        // #[gamma::skip(assign_value.default, reason = "bool's Default::default() is exactly false")]
                         on_stack[member] = false;
                         comp_of[member] = next_component;
 
@@ -1713,10 +2365,18 @@ fn reachable_ids(edges: &[Vec<usize>], opaque: &[bool]) -> Vec<HashSet<usize>> {
 /// unconditional, which is exactly how the tool behaved before it evaluated predicates at all:
 /// nothing is stripped, and a user on an unusual toolchain gets a noisier report rather than a
 /// failed run.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn configuration(root: &Utf8Path, cargo: &CargoOptions, enabled: &HashMap<String, Vec<String>>) -> Cfgs {
     let build = cargo.cfg_build(root);
+    configuration_with(&build, enabled, crate::cfg::for_build)
+}
 
-    let Ok(target) = crate::cfg::for_build(&build) else {
+fn configuration_with(
+    build: &crate::cfg::Build,
+    enabled: &HashMap<String, Vec<String>>,
+    probe: impl FnOnce(&crate::cfg::Build) -> Result<crate::cfg::CfgSet>,
+) -> Cfgs {
+    let Ok(target) = probe(build) else {
         return Cfgs::unconditional();
     };
 
@@ -1745,21 +2405,194 @@ fn placed_under(root: &Utf8Path, absolute: &Utf8Path, package: &str) -> Result<U
     Ok(Utf8PathBuf::from(normalize_separators(inside.as_str())))
 }
 
+/// Module targets from the declaration inventory, if the inventory provides complete evidence.
+fn declared_module_targets(
+    declaration_files: &HashMap<String, Vec<Utf8PathBuf>>,
+    roots: &HashMap<String, Vec<Utf8PathBuf>>,
+    cfgs: &Cfgs,
+) -> Result<HashSet<Utf8PathBuf>> {
+    let files: Vec<(&Utf8Path, &CfgSet, &str)> = declaration_files
+        .iter()
+        .flat_map(|(package, paths)| {
+            let cfg = cfgs.for_package(package);
+            paths.iter().map(move |path| (path.as_path(), cfg, package.as_str()))
+        })
+        .collect();
+
+    let roots: Vec<_> = roots.values().flatten().cloned().collect();
+    module_targets_from(
+        &roots,
+        &parse_declarations_with_parser(&files, thread::available_parallelism, parse_declarations_for_ownership)?,
+    )
+}
+
+fn parse_declarations_for_ownership(path: &Utf8Path, cfg: &CfgSet) -> Result<DeclarationOutcome> {
+    parse_declarations_with(path, cfg, ownership_edges)
+}
+
+fn ownership_edges(path: &Utf8Path, ast: &syn::File, cfg: &CfgSet) -> Result<Vec<module_identities::Edge>> {
+    if modules::has_conditional_path(&ast.items) {
+        return Err(error!(
+            "cannot prove that a standalone Rust diff path is unowned: `{}` has a module with a conditional `#[path]` that gamma cannot resolve",
+            encode_controls(path.as_str())
+        )
+        .usage());
+    }
+
+    if let Some(module) = modules::block_local_module(ast) {
+        return Err(error!(
+            "cannot prove that a standalone Rust diff path is unowned: `{}` declares `mod {module};` inside a block; \
+             gamma cannot resolve its source path there",
+            encode_controls(path.as_str())
+        )
+        .usage());
+    }
+
+    if modules::has_include(ast) {
+        return Err(error!(
+            "cannot prove that a standalone Rust diff path is unowned: `{}` uses `include!`, whose source path gamma does not resolve",
+            encode_controls(path.as_str())
+        )
+        .usage());
+    }
+
+    module_identities::declarations(path, ast, cfg)
+}
+
+fn module_targets_from(roots: &[Utf8PathBuf], declarations: &Declarations) -> Result<HashSet<Utf8PathBuf>> {
+    if !declarations.skipped.is_empty() {
+        let skipped = declarations
+            .skipped
+            .iter()
+            .map(|(path, reason)| format!("{}: {reason}", encode_controls(path.as_str())))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        return Err(error!(
+            "cannot prove that a standalone Rust diff path is unowned because declaration analysis was incomplete ({skipped})"
+        )
+        .usage());
+    }
+
+    let declared = modules::resolved_declarations_with(&declarations.declared, modules::identity);
+    let inventory: HashSet<_> = declared.keys().cloned().collect();
+    let roots = roots.iter().map(|root| modules::identity(root)).collect::<Vec<_>>();
+    let excluded = modules::excluded_resolved_files(&roots, &declared);
+    let mut targets = HashSet::default();
+    for (source, edges) in declared {
+        for edge in edges {
+            let Some(target) = edge.target else {
+                if edge.excluded
+                    && matches!(
+                        edge.kind,
+                        modules::DeclarationKind::Module | modules::DeclarationKind::ShadowedModule
+                    )
+                {
+                    continue;
+                }
+                return Err(error!(
+                    "cannot prove that a standalone Rust diff path is unowned: `{}` contains an unresolved source inclusion",
+                    encode_controls(source.as_str())
+                )
+                .usage());
+            };
+            if !inventory.contains(&target) && !excluded.contains(&target) {
+                return Err(error!(
+                    "cannot prove that a standalone Rust diff path is unowned: `{}` declares module file `{}`, \
+                     which is outside the declaration inventory",
+                    encode_controls(source.as_str()),
+                    encode_controls(target.as_str())
+                )
+                .usage());
+            }
+            let _inserted = targets.insert(target);
+        }
+    }
+    Ok(targets)
+}
+
 /// Loads cargo metadata for the tree at `dir`.
 ///
 /// The feature selection has to match the one the build will use. Metadata decides which targets
 /// exist and which files are walked, so discovering under one feature set and compiling under
 /// another would place guards in files the compiler never sees.
-// #[gamma::skip(stmt.delete_call, reason = "Cargo metadata feature forwarding is exercised by integration fixtures; the command depends on an external Cargo process")]
+///
+/// Metadata and cfg/host queries are trusted, unbounded discovery setup. They do not use campaign
+/// process-tree ownership, build deadlines, or cooperative cancellation.
 pub fn load_metadata(dir: &Utf8Path, features: &FeatureArgs) -> Result<Metadata> {
+    load_metadata_using(dir, features, execute_metadata)
+}
+
+/// Replaces Cargo metadata execution while retaining command construction and result handling.
+#[cfg(test)]
+type MetadataReader = Box<dyn FnMut(&MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error>>;
+
+#[cfg(test)]
+thread_local! {
+    static METADATA_READER: std::cell::RefCell<Option<MetadataReader>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Installs a non-nestable current-thread reader and clears it even when the operation unwinds.
+#[cfg(test)]
+pub(crate) fn with_metadata_reader<T>(reader: MetadataReader, operation: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            METADATA_READER.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+    METADATA_READER.with_borrow_mut(|slot| {
+        assert!(slot.is_none(), "a thread cannot install two Cargo metadata readers");
+        *slot = Some(reader);
+    });
+    let _reset = Reset;
+    operation()
+}
+
+fn execute_metadata(command: &MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error> {
+    #[cfg(test)]
+    if let Some(result) = METADATA_READER.with_borrow_mut(|slot| slot.as_mut().map(|read| read(command))) {
+        return result;
+    }
+    command.exec()
+}
+
+fn load_metadata_using(
+    dir: &Utf8Path,
+    features: &FeatureArgs,
+    read: impl FnOnce(&MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error>,
+) -> Result<Metadata> {
     let mut command = MetadataCommand::new();
 
     let _builder = command.current_dir(dir).no_deps();
+
     apply_metadata_features(&mut command, features);
 
-    command
-        .exec()
-        .map_err(|cause| error!("could not read cargo metadata for `{dir}`").caused_by(cause))
+    read(&command).map_err(|cause| error!("could not read cargo metadata for `{dir}`").caused_by(cause))
+}
+
+fn load_survey_metadata_using(
+    dir: &Utf8Path,
+    features: &FeatureArgs,
+    cache_inputs: bool,
+    read: impl FnOnce(&MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error>,
+) -> Result<Metadata> {
+    let mut command = MetadataCommand::new();
+    let _builder = command.current_dir(dir);
+    if !cache_inputs {
+        let _builder = command.other_options(vec!["--offline".to_owned()]);
+    }
+
+    apply_metadata_features(&mut command, features);
+
+    read(&command).map_err(|cause| {
+        error!(
+            "could not resolve resource dependencies for `{dir}` using {}Cargo metadata; \
+             run `cargo metadata` and `cargo fetch` in that workspace, then retry",
+            if cache_inputs { "" } else { "offline " }
+        )
+        .caused_by(cause)
+    })
 }
 
 /// The local filesystem inputs Cargo's dependency graph exposes.
@@ -1767,6 +2600,7 @@ pub fn load_metadata(dir: &Utf8Path, features: &FeatureArgs) -> Result<Metadata>
 struct ExternalPathInputs {
     roots: Vec<Utf8PathBuf>,
     has_build_scripts: bool,
+    resource_dependencies: Vec<super::resource_dependencies::Dependency>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1793,7 +2627,12 @@ fn metadata_feature_options(features: &FeatureArgs) -> Vec<MetadataFeatureOption
         let named = features
             .features
             .iter()
-            .flat_map(|entry| entry.split([',', ' ']))
+            .flat_map(|entry| {
+                entry.split(
+                    // #[gamma::skip(collection.reverse_array, reason = "The character array is a pattern membership set; reversing its order leaves every match unchanged.", tag = "equivalent")]
+                    [',', ' '],
+                )
+            })
             .filter(|entry| !entry.is_empty())
             .map(ToOwned::to_owned)
             .collect();
@@ -1818,14 +2657,13 @@ fn apply_metadata_features(command: &mut MetadataCommand, features: &FeatureArgs
 
 /// Finds local packages Cargo resolves outside the workspace root.
 ///
-/// The ordinary metadata pass intentionally uses `--no-deps`, because discovery only needs
-/// workspace targets. Cache provenance needs the opposite answer as well: a path dependency's
+/// Discovery reuses its complete dependency graph: a path dependency's
 /// source is a filesystem input even though it is not a workspace target and can change without a
 /// workspace file moving. Registry and git packages are identified by their locked source and are
 /// covered by the lockfile; only local packages have no source identifier to carry that change.
 /// Build scripts are different: any package's script can read arbitrary paths that metadata does
 /// not enumerate, so their presence makes a snapshot incomplete.
-// #[gamma::skip(all, reason = "external path-root filtering, normalization, and deduplication depend on Cargo metadata and physical filesystem identity; integration fixtures cover the resulting root set")]
+#[cfg(test)]
 fn external_path_inputs(dir: &Utf8Path, features: &FeatureArgs, root: &Utf8Path) -> Result<ExternalPathInputs> {
     let mut command = MetadataCommand::new();
     let _builder = command.current_dir(dir);
@@ -1834,23 +2672,26 @@ fn external_path_inputs(dir: &Utf8Path, features: &FeatureArgs, root: &Utf8Path)
     let metadata = command
         .exec()
         .map_err(|cause| error!("could not read the external Cargo inputs for `{dir}`").caused_by(cause))?;
+    external_path_inputs_from_metadata(&metadata, root)
+}
+
+fn external_path_inputs_from_metadata(metadata: &Metadata, root: &Utf8Path) -> Result<ExternalPathInputs> {
+    let resource_dependencies = super::resource_dependencies::of(metadata);
     let workspace = crate::paths::physical(root)?;
     let mut roots = Vec::new();
     let mut has_build_scripts = false;
 
-    for package in metadata.packages {
+    for package in &metadata.packages {
         has_build_scripts |= package.targets.iter().any(|target| target.kind.contains(&TargetKind::CustomBuild));
 
         if package.source.is_some() {
             continue;
         }
 
-        let Some(directory) = Utf8Path::new(package.manifest_path.as_str()).parent() else {
-            return Err(error!(
-                "Cargo reported a package manifest without a parent at `{}`",
-                package.manifest_path
-            ));
-        };
+        let directory = package
+            .manifest_path
+            .parent()
+            .expect("Cargo manifest paths are absolute file paths");
         let directory = crate::paths::physical(directory)?;
 
         if !directory.starts_with(&workspace) {
@@ -1861,7 +2702,11 @@ fn external_path_inputs(dir: &Utf8Path, features: &FeatureArgs, root: &Utf8Path)
     roots.sort();
     roots.dedup();
 
-    Ok(ExternalPathInputs { roots, has_build_scripts })
+    Ok(ExternalPathInputs {
+        roots,
+        has_build_scripts,
+        resource_dependencies,
+    })
 }
 
 /// Names the packages a run mutates, following cargo's own selection rules.
@@ -1875,7 +2720,14 @@ fn external_path_inputs(dir: &Utf8Path, features: &FeatureArgs, root: &Utf8Path)
 /// do for a bare `cargo test`. `workspace_default_members` needs cargo 1.71, and dereferencing it on
 /// anything older panics, so an unavailable list falls back to the owning package, or to every
 /// member — which is what cargo itself does for a virtual manifest that declares no `default-members`.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn selected_packages(metadata: &Metadata, args: &SelectArgs) -> HashSet<String> {
+    selected_packages_with(metadata, args, |path| {
+        path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned())
+    })
+}
+
+fn selected_packages_with(metadata: &Metadata, args: &SelectArgs, resolve: impl Fn(&Utf8Path) -> Utf8PathBuf) -> HashSet<String> {
     let members = || {
         metadata
             .workspace_packages()
@@ -1906,24 +2758,17 @@ fn selected_packages(metadata: &Metadata, args: &SelectArgs) -> HashSet<String> 
     // `default-members` resolves to the root package alone, so gamma mutates one crate while a bare
     // `cargo test` in the same directory runs another. The oracle is capped by this same selection,
     // so the divergence changes verdicts rather than only cost.
-    if at_workspace_root(metadata, &args.dir)
+    if resolve(&args.dir) == resolve(&metadata.workspace_root)
         && let Some(selected) = defaults()
     {
         return selected;
     }
 
-    if let Some(owner) = owning_package(metadata, &args.dir) {
+    if let Some(owner) = owning_package_with(metadata, &args.dir, &resolve) {
         return once(owner).collect();
     }
 
     defaults().unwrap_or_else(members)
-}
-
-/// Returns whether `dir` is the workspace root itself rather than somewhere beneath it.
-fn at_workspace_root(metadata: &Metadata, dir: &Utf8Path) -> bool {
-    let resolve = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned());
-
-    resolve(dir) == resolve(Utf8Path::new(metadata.workspace_root.as_str()))
 }
 
 /// Returns the workspace member whose directory contains `dir`, if any.
@@ -1931,16 +2776,25 @@ fn at_workspace_root(metadata: &Metadata, dir: &Utf8Path) -> bool {
 /// The deepest match wins, since a package may be nested inside another package's directory and the
 /// inner one is the one cargo would act on. A directory that resolves to no member — the root of a
 /// virtual manifest, or a directory outside the workspace entirely — has no owner.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn owning_package(metadata: &Metadata, dir: &Utf8Path) -> Option<String> {
-    let absolute = dir.canonicalize_utf8().unwrap_or_else(|_unresolved| dir.to_owned());
+    owning_package_with(metadata, dir, |path| {
+        path.canonicalize_utf8().unwrap_or_else(|_unresolved| path.to_owned())
+    })
+}
+
+fn owning_package_with(metadata: &Metadata, dir: &Utf8Path, resolve: impl Fn(&Utf8Path) -> Utf8PathBuf) -> Option<String> {
+    let absolute = resolve(dir);
     let mut best: Option<(usize, String)> = None;
 
     for package in metadata.workspace_packages() {
-        let Some(home) = Utf8Path::new(package.manifest_path.as_str()).parent() else {
-            continue;
-        };
+        let home = package
+            .manifest_path
+            .parent()
+            .expect("Cargo manifest paths are absolute file paths");
 
-        let home = home.canonicalize_utf8().unwrap_or_else(|_unresolved| home.to_owned());
+        let home = resolve(home);
 
         if !absolute.starts_with(&home) {
             continue;
@@ -1948,7 +2802,10 @@ fn owning_package(metadata: &Metadata, dir: &Utf8Path) -> Option<String> {
 
         let depth = home.components().count();
 
-        if best.as_ref().is_none_or(|(deepest, _name)| depth > *deepest) {
+        if best.as_ref().is_none_or(|(deepest, _name)|
+        // #[gamma::skip(relational.gt_to_ge, reason = "Cargo workspace packages have unique canonical manifest directories (one Cargo.toml per directory). For a fixed invocation directory, distinct ancestor directories form a strict component-depth chain, so two candidate packages cannot tie deepest depth. The change > to>= affects only the impossible tied-directory case.", tag = "equivalent")]
+        depth > *deepest)
+        {
             best = Some((depth, package.name.to_string()));
         }
     }
@@ -2047,6 +2904,42 @@ fn test_targets(metadata: &Metadata) -> Vec<String> {
     names
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryTestTarget {
+    pub(crate) package: String,
+    pub(crate) target: String,
+}
+
+fn library_tests(metadata: &Metadata) -> Vec<LibraryTestTarget> {
+    let mut tests: Vec<LibraryTestTarget> = metadata
+        .workspace_packages()
+        .iter()
+        .flat_map(|package| {
+            package
+                .targets
+                .iter()
+                .filter(|target| target.test && target_is_library(target))
+                .map(|target| LibraryTestTarget {
+                    package: package.name.to_string(),
+                    target: target.name.clone(),
+                })
+        })
+        .collect();
+
+    tests.sort_by(|left, right| (&left.package, &left.target).cmp(&(&right.package, &right.target)));
+    tests.dedup();
+    tests
+}
+
+fn target_is_library(target: &Target) -> bool {
+    target.kind.iter().any(|kind| {
+        matches!(
+            kind,
+            TargetKind::Lib | TargetKind::RLib | TargetKind::DyLib | TargetKind::CDyLib | TargetKind::StaticLib | TargetKind::ProcMacro
+        )
+    })
+}
+
 /// Returns the first `--file` or `--exclude-file` pattern that matches no source file.
 ///
 /// A pattern that matches nothing is nearly always a mistake — a typo, a stale path after a move,
@@ -2109,11 +3002,18 @@ fn is_included(path: &Utf8Path, args: &SelectArgs) -> bool {
 /// A path that is not UTF-8 is refused only when it names a Rust source file. Such a file would
 /// have been mutated and now cannot even be named, while a file of any other kind was never part
 /// of the population and its spelling is nobody's business here.
-// #[gamma::skip(iter.remove_sort, reason = "filesystem traversal order is platform-dependent; callers consume this as a set and deterministic ordering is retained solely for stable diagnostics")]
 fn walk_rust_files(directory: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+    walk_rust_files_excluding(directory, &[])
+}
+
+// #[gamma::skip(iter.remove_sort, reason = "filesystem traversal order is platform-dependent; callers consume this as a set and deterministic ordering is retained solely for stable diagnostics")]
+fn walk_rust_files_excluding(directory: &Utf8Path, excluded: &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>> {
     let mut found: Vec<Utf8PathBuf> = Vec::new();
 
-    for entry in WalkDir::new(directory) {
+    let entries = WalkDir::new(directory)
+        .into_iter()
+        .filter_entry(|entry| !entry.file_type().is_dir() || !excluded.iter().any(|path| entry.path() == path.as_std_path()));
+    for entry in entries {
         let entry = entry.map_err(|cause| error!("could not list the source files under `{directory}`").caused_by(cause))?;
 
         // #[gamma::skip(all, reason = "a directory has no rs extension and the following match discards it as a non-source path anyway")]
@@ -2143,19 +3043,2110 @@ fn walk_rust_files(directory: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::fs;
+    #[test]
+    fn opaque_macro_items_do_not_invent_item_attributes() {
+        let item: syn::Item = syn::parse_str("macro opaque() {}").unwrap();
+        assert_eq!(super::item_attributes(&item), &[]);
+    }
 
+    use core::error::Error as _;
+    use std::ffi::OsString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStringExt as _;
+    #[cfg(windows)]
+    use std::os::windows::ffi::OsStringExt as _;
+
+    use serde_json::{from_str, from_value, json};
+    use syn::{Item, parse_file, parse_str};
     use tempfile::TempDir;
 
     use super::*;
     use crate::testing::discover_fixture::counting_mutant;
+
+    fn selection_metadata() -> Metadata {
+        let mut metadata: Metadata = from_str(include_str!("../../tests/fixtures/correctness/resource-dependencies.json")).unwrap();
+        let mut unrelated = metadata.packages[1].clone();
+        unrelated.name = from_str("\"gamma\"").unwrap();
+        unrelated.id.repr = "path+file:///fixture/gamma#1.2.3".into();
+        unrelated.manifest_path = "C:/outside/gamma/Cargo.toml".into();
+        unrelated.targets[0].src_path = "C:/fixture/gamma/src/lib.rs".into();
+        metadata.workspace_members.push(unrelated.id.clone());
+        metadata.packages.push(unrelated);
+        metadata
+    }
+
+    fn inventory_survey(
+        metadata: &Metadata,
+        args: &SelectArgs,
+        walk: impl FnMut(&Utf8Path, &[Utf8PathBuf]) -> Result<Vec<Utf8PathBuf>>,
+        read_diff: impl FnOnce(&Utf8Path) -> Result<Diff>,
+    ) -> Result<Survey> {
+        Survey::for_build_with_metadata(
+            args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            walk,
+            |_, _, _| Ok(()),
+            read_diff,
+        )
+    }
+
+    #[test]
+    fn discovery_returns_profile_collisions_before_selecting_sources() {
+        let metadata = selection_metadata();
+        let failure = Survey::for_build_with_metadata(
+            &SelectArgs::default(),
+            None,
+            None,
+            &CargoOptions::default().with_default_profile(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |cargo, root| {
+                assert_eq!(cargo.effective_profile(), Some("gamma-default"));
+                assert_eq!(root, metadata.workspace_root);
+                Err(error!("scripted profile collision").usage())
+            },
+            |_, _, _| panic!("profile collisions must precede configuration discovery"),
+            |_, _| panic!("profile collisions must precede source walking"),
+            |_, _, _| panic!("profile collisions must precede exclusion validation"),
+            |_| panic!("profile collisions must precede diff reading"),
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted profile collision");
+    }
+
+    #[test]
+    fn a_survey_skips_an_external_script_only_when_it_is_unowned() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/standalone-diff");
+        let mut metadata = selection_metadata();
+        metadata.workspace_root = root.clone();
+        metadata.workspace_members.truncate(1);
+        metadata.packages.truncate(1);
+        let args = SelectArgs {
+            dir: root.clone(),
+            workspace: true,
+            in_diff: Some("script.patch".into()),
+            ..SelectArgs::default()
+        };
+        let mut survey = |package: &str| {
+            metadata.packages[0].manifest_path = root.join(package).join("Cargo.toml");
+            metadata.packages[0].targets.truncate(1);
+            metadata.packages[0].targets[0].src_path = root.join(package).join("lib.rs");
+            inventory_survey(&metadata, &args, walk_rust_files_excluding, |_| {
+                Ok(Diff::parse("--- script.rs\n+++ script.rs\n@@ -0,0 +1 @@\n+pub fn work() {}\n"))
+            })
+        };
+
+        assert!(survey("unowned").unwrap().files.is_empty());
+        let failure = survey("owned").unwrap_err();
+        assert!(failure.is_usage(), "{failure}");
+        let owner = root.join("owned").join("lib.rs").canonicalize_utf8().unwrap();
+        let script = root.join("script.rs").canonicalize_utf8().unwrap();
+        assert_eq!(
+            failure.message(),
+            format!(
+                "cannot prove that a standalone Rust diff path is unowned: `{owner}` declares module file `{script}`, \
+                 which is outside the declaration inventory"
+            )
+        );
+    }
+
+    #[test]
+    fn oct29_nonmutable_inventory_requires_a_diff_and_a_validation_scope() {
+        // Patterns or trait exclusions request workspace-wide validation. Beta remains unselected,
+        // so recognizing its test diff must not add that source to the mutation population.
+        for (in_diff, patterns, exclusions, recognize_test) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (true, true, false, true),
+            (true, false, true, true),
+        ] {
+            let mut metadata = selection_metadata();
+            for package in &mut metadata.packages[..2] {
+                let mut target = package.targets[0].clone();
+                target.kind = vec![TargetKind::Test];
+                target.src_path = package.manifest_path.parent().unwrap().join("tests/regression.rs");
+                package.targets.push(target);
+            }
+            let args = SelectArgs {
+                dir: metadata.workspace_root.clone(),
+                packages: vec!["alpha".into()],
+                in_diff: in_diff.then(|| "inventory-diff".into()),
+                files: if patterns { vec!["alpha/**/*.rs".into()] } else { Vec::new() },
+                exclude_trait_impls: if exclusions { vec!["Debug".into()] } else { Vec::new() },
+                ..SelectArgs::default()
+            };
+            let mut beta_walks = 0;
+            let surveyed = inventory_survey(
+                &metadata,
+                &args,
+                |directory, _| {
+                    if directory.file_name() == Some("tests") {
+                        assert!(in_diff, "without a diff, test inventory must not introduce walk failures");
+                        if directory == Utf8Path::new("C:/fixture/beta/tests") {
+                            assert!(recognize_test, "resource evidence alone must not inventory unselected tests");
+                            beta_walks += 1;
+                        }
+                        Ok(vec![directory.join("regression.rs")])
+                    } else {
+                        Ok(vec![directory.join("lib.rs")])
+                    }
+                },
+                |_| {
+                    Ok(Diff::parse(if recognize_test {
+                        "--- a/beta/tests/regression.rs\n+++ b/beta/tests/regression.rs\n@@ -0,0 +1 @@\n+changed\n"
+                    } else {
+                        "--- a/alpha/src/lib.rs\n+++ b/alpha/src/lib.rs\n@@ -0,0 +1 @@\n+changed\n"
+                    }))
+                },
+            )
+            .unwrap();
+            assert_eq!(beta_walks, usize::from(recognize_test));
+            if recognize_test {
+                assert!(surveyed.diff.unwrap().touches_file(Utf8Path::new("beta/tests/regression.rs")));
+                assert!(surveyed.files.is_empty(), "recognizing tests must not select them for mutation");
+            } else {
+                assert_eq!(
+                    surveyed.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+                    ["alpha/src/lib.rs"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oct29_nonmutable_inventory_reports_source_walk_and_helper_failures() {
+        for stage in ["source", "walk", "helper"] {
+            let mut metadata = selection_metadata();
+            let mut target = metadata.packages[0].targets[0].clone();
+            target.kind = vec![TargetKind::Test];
+            target.src_path = if stage == "source" {
+                "C:/outside/regression.rs".into()
+            } else {
+                "C:/fixture/alpha/tests/regression.rs".into()
+            };
+            metadata.packages[0].targets.push(target);
+            let args = SelectArgs {
+                dir: metadata.workspace_root.clone(),
+                packages: vec!["alpha".into()],
+                in_diff: Some("inventory-diff".into()),
+                ..SelectArgs::default()
+            };
+            let failure = inventory_survey(
+                &metadata,
+                &args,
+                |directory, _| {
+                    if directory.file_name() == Some("tests") {
+                        if stage == "walk" {
+                            Err(error!("inventory walk denied"))
+                        } else {
+                            Ok(vec!["C:/outside/helper.rs".into()])
+                        }
+                    } else {
+                        Ok(vec![directory.join("lib.rs")])
+                    }
+                },
+                |_| Ok(Diff::parse("")),
+            )
+            .unwrap_err();
+            if stage == "walk" {
+                assert_eq!(failure.message(), "inventory walk denied");
+            } else {
+                let path = if stage == "source" { "regression.rs" } else { "helper.rs" };
+                assert_eq!(
+                    failure.message(),
+                    format!(
+                        "package `alpha` has the source file `C:/outside/{path}`, which lies outside the workspace root `C:/fixture`; \
+                         gamma cannot mutate a file it cannot place inside its scratch copy"
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oct29_metadata_name_patterns_filter_the_scanned_population() {
+        // Metadata and walking are scripted; scanning intentionally reads this immutable Rust fixture.
+        let root = Utf8PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let source = root.join("tests/fixtures/completed-recovery/lib.rs");
+        let mut metadata = selection_metadata();
+        metadata.workspace_root = root.clone();
+        metadata.packages[0].manifest_path = root.join("Cargo.toml");
+        metadata.packages[0].targets.truncate(1);
+        metadata.packages[0].targets[0].src_path = source.clone();
+        let args = SelectArgs {
+            dir: root,
+            packages: vec!["alpha".into()],
+            ..SelectArgs::default()
+        };
+        let mut survey = Survey::for_build_with_metadata(
+            &args,
+            Some(RegexSet::new([r"\[relational\.lt_to_le\]"]).unwrap()),
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            true,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            |_, _| Ok(vec![source.clone()]),
+            |_, _, _| Ok(()),
+            |_| unreachable!("no diff was requested"),
+        )
+        .unwrap();
+        let selection = Selection::parse("all").unwrap();
+        let filtered = survey.scan(None, &selection, &mut 0).unwrap();
+        assert!(!filtered.mutants.is_empty());
+        assert!(
+            filtered
+                .mutants
+                .iter()
+                .all(|mutant| mutant.mutator.as_ref() == "relational.lt_to_le"),
+            "{:?}",
+            filtered.mutants
+        );
+        survey.name_patterns = None;
+        let unfiltered = survey.scan(None, &selection, &mut 0).unwrap();
+        assert!(unfiltered.mutants.len() > filtered.mutants.len());
+        assert!(
+            unfiltered
+                .mutants
+                .iter()
+                .any(|mutant| mutant.mutator.as_ref() != "relational.lt_to_le")
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One fixture checks mutation, test, example, and build-script inventories against the same diff."
+    )]
+    fn diff_recognizes_nonmutated_targets_and_their_helpers_without_mutating_them() {
+        let mut metadata = selection_metadata();
+        let package = &mut metadata.packages[0];
+        for (kind, path) in [
+            (TargetKind::Test, "tests/regression.rs"),
+            (TargetKind::Test, "tests/second.rs"),
+            (TargetKind::Example, "examples/demo.rs"),
+            (TargetKind::Test, "regression.rs"),
+            (TargetKind::Example, "demo.rs"),
+            (TargetKind::CustomBuild, "build.rs"),
+        ] {
+            let mut target = package.targets[0].clone();
+            target.kind = vec![kind];
+            target.name = path.to_owned();
+            target.src_path = Utf8Path::new("C:/fixture/alpha").join(path);
+            package.targets.push(target);
+        }
+        metadata.target_directory = "C:/fixture/alpha/build-output".into();
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            packages: vec!["alpha".into()],
+            in_diff: Some("scripted-diff".into()),
+            ..SelectArgs::default()
+        };
+        let mut directories = Vec::new();
+        let survey = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            true,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            |directory, excluded| {
+                directories.push(directory.to_owned());
+                if directory.file_name() == Some("src") {
+                    assert!(excluded.is_empty(), "ordinary mutation discovery must remain unpruned");
+                } else {
+                    for path in [
+                        "C:/fixture/alpha/build-output",
+                        "C:/fixture/target",
+                        "C:/fixture/.git",
+                        "C:/fixture/alpha/target",
+                        "C:/fixture/alpha/.git",
+                    ] {
+                        assert!(excluded.contains(&Utf8PathBuf::from(path)), "{path}");
+                    }
+                }
+                match directory.file_name() {
+                    Some("src") => Ok(["lib.rs", "extra.rs", "lib.rs"].map(|path| directory.join(path)).to_vec()),
+                    Some("tests") => Ok(vec![directory.join("regression.rs"), directory.join("common/mod.rs")]),
+                    Some("examples") => Ok(vec![directory.join("demo.rs")]),
+                    Some("alpha") => Ok(["regression.rs", "demo.rs", "support/helper.rs"].map(|path| directory.join(path)).to_vec()),
+                    other => panic!("unexpected source inventory: {other:?}"),
+                }
+            },
+            |_, _, _| Ok(()),
+            |path| {
+                assert_eq!(path, Utf8Path::new("scripted-diff"));
+                Ok(Diff::parse(concat!(
+                    "--- /other/checkout/alpha/src/lib.rs\n+++ /other/checkout/alpha/src/lib.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- /other/checkout/alpha/tests/regression.rs\n+++ /other/checkout/alpha/tests/regression.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- a/alpha/tests/common/mod.rs\n+++ b/alpha/tests/common/mod.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- /other/checkout/alpha/examples/demo.rs\n+++ /other/checkout/alpha/examples/demo.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- a/alpha/regression.rs\n+++ b/alpha/regression.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- a/alpha/demo.rs\n+++ b/alpha/demo.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- a/alpha/support/helper.rs\n+++ b/alpha/support/helper.rs\n@@ -0,0 +1 @@\n+changed\n",
+                    "--- a/alpha/build.rs\n+++ b/alpha/build.rs\n@@ -0,0 +1 @@\n+changed\n",
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            directories
+                .iter()
+                .map(|directory| directory.strip_prefix("C:/fixture/alpha").unwrap())
+                .collect::<Vec<_>>(),
+            ["src", "tests", "examples", ""].map(Utf8Path::new)
+        );
+        assert_eq!(
+            survey.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["alpha/src/lib.rs"]
+        );
+        assert_eq!(survey.by_package["alpha"], [0]);
+        assert_eq!(
+            survey.declaration_files["alpha"],
+            ["extra.rs", "lib.rs"].map(|path| Utf8Path::new("C:/fixture/alpha/src").join(path))
+        );
+        let diff = survey.diff.unwrap();
+        for path in [
+            "alpha/src/lib.rs",
+            "alpha/tests/regression.rs",
+            "alpha/tests/common/mod.rs",
+            "alpha/examples/demo.rs",
+            "alpha/regression.rs",
+            "alpha/demo.rs",
+            "alpha/support/helper.rs",
+            "alpha/build.rs",
+        ] {
+            assert!(diff.touches_file(Utf8Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn validation_walk_prunes_excluded_subtrees_without_losing_helper_sources() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/isolation-graph");
+        let listed = walk_rust_files_excluding(&root, &[root.join("ordinary"), root.join("application/src/lib.rs")]).unwrap();
+        assert_eq!(
+            listed,
+            [
+                "application/src/lib.rs",
+                "application/tests/integration.rs",
+                "dependency/src/lib.rs"
+            ]
+            .map(|path| root.join(path))
+        );
+        assert_eq!(
+            walk_rust_files(&root).unwrap(),
+            [
+                "application/src/lib.rs",
+                "application/tests/integration.rs",
+                "dependency/src/lib.rs",
+                "ordinary/src/lib.rs",
+                "ordinary/src/main.rs",
+            ]
+            .map(|path| root.join(path))
+        );
+    }
+
+    #[test]
+    fn oct25_metadata_selection_keeps_resource_roots_and_exact_sorted_populations() {
+        let metadata = selection_metadata();
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            packages: vec!["alpha".into()],
+            ..SelectArgs::default()
+        };
+        let mut directories = Vec::new();
+        let survey = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            |directory, excluded| {
+                assert_eq!(excluded.len(), 0);
+                if directory == Utf8Path::new("C:/fixture/gamma/src") {
+                    return Err(error!("the unselected package must not introduce a walk failure"));
+                }
+                directories.push(directory.to_owned());
+                Ok(["z.rs", "a.rs", "z.rs", "last.rs"].map(|name| directory.join(name)).to_vec())
+            },
+            validate_trait_exclusions,
+            Diff::read,
+        )
+        .unwrap();
+        assert_eq!(directories, ["C:/fixture/alpha/src", "C:/fixture/beta/src"].map(Utf8PathBuf::from));
+        assert_eq!(
+            survey.files.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            ["alpha/src/a.rs", "alpha/src/last.rs", "alpha/src/z.rs"]
+        );
+        assert_eq!(survey.by_package["alpha"], [0, 1, 2]);
+        assert_eq!(survey.selected, ["alpha"]);
+        assert_eq!(survey.specs["gamma"].0, Utf8Path::new(""));
+        assert_eq!(
+            survey.declaration_files["alpha"],
+            ["a.rs", "last.rs", "z.rs"].map(|name| Utf8Path::new("C:/fixture/alpha/src").join(name))
+        );
+        assert_eq!(
+            survey.declaration_files["beta"],
+            ["a.rs", "last.rs", "z.rs"].map(|name| Utf8Path::new("C:/fixture/beta/src").join(name))
+        );
+        assert_eq!(survey.declaration_files.len(), 2);
+        assert_eq!(survey.source_dirs, [Utf8PathBuf::from("C:/fixture/alpha/src")]);
+        assert_eq!(
+            survey.roots["alpha"],
+            ["C:/fixture/alpha/src/lib.rs", "C:/fixture/alpha/src/main.rs"].map(Utf8PathBuf::from)
+        );
+        assert_eq!(survey.roots["beta"], [Utf8PathBuf::from("C:/fixture/beta/src/lib.rs")]);
+        assert_eq!(survey.roots.len(), 2);
+        assert_eq!(survey.resource_dependencies, super::super::resource_dependencies::of(&metadata));
+    }
+
+    #[test]
+    fn oct25_cached_resource_inventory_is_selected_without_recomputing_metadata() {
+        let metadata = selection_metadata();
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            packages: vec!["alpha".into()],
+            ..SelectArgs::default()
+        };
+        let expected = super::super::resource_dependencies::of(&metadata);
+        for cache_inputs in [false, true] {
+            let mut directories = Vec::new();
+            let survey = Survey::for_build_with_metadata(
+                &args,
+                None,
+                None,
+                &CargoOptions::default(),
+                &FeatureArgs::default(),
+                &metadata,
+                ExternalPathInputs::default(),
+                cache_inputs,
+                |_, _| Ok(()),
+                |_, _, _| Cfgs::unconditional(),
+                |directory, excluded| {
+                    assert_eq!(excluded.len(), 0);
+                    directories.push(directory.to_owned());
+                    Ok(vec![directory.join("lib.rs")])
+                },
+                validate_trait_exclusions,
+                Diff::read,
+            )
+            .unwrap();
+            assert_eq!(
+                survey.resource_dependencies,
+                if cache_inputs { Vec::new() } else { expected.clone() }
+            );
+            assert_eq!(directories.len(), if cache_inputs { 1 } else { 2 });
+            assert_eq!(survey.declaration_files.len(), if cache_inputs { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn oct25_pattern_validation_walks_unselected_packages_without_mutating_them() {
+        let mut metadata = selection_metadata();
+        let mut extra_target = metadata.packages[0].targets[1].clone();
+        extra_target.src_path = "C:/fixture/beta/tools/main.rs".into();
+        metadata.packages[1].targets.push(extra_target);
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            packages: vec!["alpha".into()],
+            files: vec!["alpha/**/*.rs".into(), "gamma/**/*.rs".into()],
+            ..SelectArgs::default()
+        };
+        let mut directories = Vec::new();
+        let survey = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            |directory, excluded| {
+                assert_eq!(excluded.len(), 0);
+                directories.push(directory.to_owned());
+                Ok(vec![directory.join("lib.rs")])
+            },
+            validate_trait_exclusions,
+            Diff::read,
+        )
+        .unwrap();
+        assert_eq!(
+            directories,
+            [
+                "C:/fixture/alpha/src",
+                "C:/fixture/beta/src",
+                "C:/fixture/beta/tools",
+                "C:/fixture/gamma/src",
+            ]
+            .map(Utf8PathBuf::from)
+        );
+        assert_eq!(survey.files.len(), 1);
+        assert_eq!(survey.files[0].path, Utf8Path::new("alpha/src/lib.rs"));
+        assert_eq!(survey.declaration_files.len(), 2);
+        assert_eq!(survey.roots.len(), 2);
+        assert_eq!(
+            survey.source_dirs,
+            [
+                "C:/fixture/alpha/src",
+                "C:/fixture/beta/src",
+                "C:/fixture/beta/tools",
+                "C:/fixture/gamma/src",
+            ]
+            .map(Utf8PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn oct25_trait_exclusion_validation_walks_unselected_packages_without_mutating_them() {
+        let metadata = selection_metadata();
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            packages: vec!["alpha".into()],
+            exclude_trait_impls: vec!["Debug".into()],
+            ..SelectArgs::default()
+        };
+        let mut directories = Vec::new();
+        let checked = std::cell::Cell::new(false);
+        let survey = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_, _, _| Cfgs::unconditional(),
+            |directory, excluded| {
+                assert_eq!(excluded.len(), 0);
+                directories.push(directory.to_owned());
+                Ok(vec![directory.join("lib.rs")])
+            },
+            |excluded, files, _| {
+                assert_eq!(excluded, ["Debug"]);
+                assert_eq!(
+                    files
+                        .iter()
+                        .map(|file| (file.package.as_str(), file.path.as_str()))
+                        .collect::<Vec<_>>(),
+                    [
+                        ("alpha", "alpha/src/lib.rs"),
+                        ("beta", "beta/src/lib.rs"),
+                        ("gamma", "gamma/src/lib.rs"),
+                    ]
+                );
+                checked.set(true);
+                Ok(())
+            },
+            Diff::read,
+        )
+        .unwrap();
+        assert!(checked.get());
+        assert_eq!(
+            directories,
+            ["C:/fixture/alpha/src", "C:/fixture/beta/src", "C:/fixture/gamma/src"].map(Utf8PathBuf::from)
+        );
+        assert_eq!(survey.files.len(), 1);
+        assert_eq!(survey.files[0].path, Utf8Path::new("alpha/src/lib.rs"));
+        assert_eq!(
+            survey.source_dirs,
+            ["C:/fixture/alpha/src", "C:/fixture/beta/src", "C:/fixture/gamma/src"].map(Utf8PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn oct25_diff_resolution_indexes_resource_only_packages_only_when_exclusions_require_them() {
+        let metadata = selection_metadata();
+        for checking_exclusions in [false, true] {
+            let args = SelectArgs {
+                dir: metadata.workspace_root.clone(),
+                packages: vec!["alpha".into()],
+                in_diff: Some("owned-diff".into()),
+                exclude_trait_impls: if checking_exclusions { vec!["Debug".into()] } else { Vec::new() },
+                ..SelectArgs::default()
+            };
+            let result = Survey::for_build_with_metadata(
+                &args,
+                None,
+                None,
+                &CargoOptions::default(),
+                &FeatureArgs::default(),
+                &metadata,
+                ExternalPathInputs::default(),
+                false,
+                |_, _| Ok(()),
+                |_, _, _| Cfgs::unconditional(),
+                |directory, excluded| {
+                    assert_eq!(excluded.len(), 0);
+                    Ok(vec![directory.join("lib.rs")])
+                },
+                |_, _, _| Ok(()),
+                |path| {
+                    assert_eq!(path, Utf8Path::new("owned-diff"));
+                    Ok(Diff::parse(
+                        "--- a/beta/src/lib.rs\n+++ b/beta/src/lib.rs\n@@ -0,0 +1,1 @@\n+changed\n",
+                    ))
+                },
+            );
+            if checking_exclusions {
+                let survey = result.unwrap();
+                assert!(survey.files.is_empty());
+                assert!(survey.by_package.is_empty());
+                assert!(survey.diff.unwrap().touches_file(Utf8Path::new("beta/src/lib.rs")));
+            } else {
+                let failure = result.unwrap_err();
+                assert_eq!(
+                    failure.message(),
+                    "the diff names 1 path of Rust source that this workspace does not contain (b/beta/src/lib.rs); \
+                     continuing would silently generate no mutants for them and report a score for a \
+                     population that never included them"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oct25_metadata_selection_preserves_walk_failure_as_an_error() {
+        let metadata = selection_metadata();
+        let args = SelectArgs {
+            dir: metadata.workspace_root.clone(),
+            ..SelectArgs::default()
+        };
+        let failure = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_, _, _| panic!("configuration must not run after a failed walk"),
+            |directory, excluded| {
+                assert_eq!(excluded.len(), 0);
+                assert_eq!(directory, Utf8Path::new("C:/fixture/alpha/src"));
+                Err(error!("scripted source inventory failure"))
+            },
+            |_, _, _| panic!("exclusion validation must not run after a failed walk"),
+            Diff::read,
+        )
+        .unwrap_err();
+        assert_eq!(failure.message(), "scripted source inventory failure");
+    }
+
+    #[test]
+    fn discovery_spawn_failure_cancels_admitted_workers_before_the_fixed_barrier() {
+        // These counters count completed events after scoped workers join, never publish results.
+        let ran = AtomicUsize::new(0);
+        let error = run_workers(
+            NonZero::new(3).unwrap(),
+            |_worker| {
+                let _previous = ran.fetch_add(1, Ordering::Relaxed);
+                panic!("an incomplete pool must not enter discovery's fixed barriers");
+            },
+            |worker| {
+                if worker == 1 {
+                    Err(std::io::Error::other("second spawn failed"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("second spawn failed"));
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            run_workers(NonZero::new(3).unwrap(), |worker| worker * 2, |_worker| Ok(())).unwrap(),
+            [0, 2, 4]
+        );
+    }
+
+    #[test]
+    fn discovery_admission_stops_at_the_first_refusal_without_trying_another_worker() {
+        let mut attempts = Vec::new();
+        let failure = run_workers(
+            NonZero::new(4).unwrap(),
+            |worker| worker,
+            |worker| {
+                attempts.push(worker);
+                if worker == 1 {
+                    Err(std::io::Error::other("first refusal"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(attempts, [0, 1]);
+        assert!(failure.to_string().contains("first refusal"));
+    }
+
+    #[test]
+    fn an_admission_panic_releases_waiting_workers_without_running_an_incomplete_pool() {
+        // Scoped workers finish even on unwind; this event count does not publish worker state.
+        let ran = AtomicUsize::new(0);
+        let failure = catch_unwind(AssertUnwindSafe(|| {
+            run_workers(
+                NonZero::new(2).unwrap(),
+                |_| {
+                    ran.fetch_add(1, Ordering::Relaxed);
+                },
+                |worker| {
+                    assert_ne!(worker, 1, "injected admission panic");
+                    Ok(())
+                },
+            )
+        }));
+        let _panic = failure.expect_err("the injected admission panic must propagate");
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn selected_scans_and_declaration_batches_return_explicit_worker_refusals() {
+        let root = Utf8Path::new("discovery-worker-refusal");
+        let path = root.join("src/lib.rs");
+        let target = TargetFile {
+            path: "src/lib.rs".into(),
+            absolute: path.clone(),
+            package: "subject".into(),
+            source: None,
+        };
+        let selection = Selection::parse("literal.int_to_zero").unwrap();
+        let cfg = CfgSet::unconditional();
+        let failure = scan_with_declarations(
+            &[&target],
+            &[],
+            std::slice::from_ref(&path),
+            &selection,
+            &Cfgs::unconditional(),
+            &[],
+            &[],
+            parse_declarations_parallel,
+            None,
+            |_worker| Err(std::io::Error::other("injected discovery thread refusal")),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("injected discovery thread refusal"));
+        let files = [(path.as_path(), &cfg, "subject"), (root, &cfg, "subject")];
+        let failure = parse_declarations_with_workers(
+            &files,
+            || Ok(NonZero::new(2).unwrap()),
+            |_, _, _| panic!("parsers must not run after native worker refusal"),
+            |_| Err(std::io::Error::other("injected discovery thread refusal")),
+        )
+        .unwrap_err();
+        assert!(failure.to_string().contains("injected discovery thread refusal"));
+    }
+
+    #[test]
+    fn declaration_cache_returns_parse_failures_without_retaining_a_partial_entry() {
+        let cache = Mutex::default();
+        let cfg = CfgSet::unconditional();
+        let failure = cached_declarations_with(&cache, &[(Utf8Path::new("lib.rs"), &cfg, "subject")], |_, _| {
+            Err(error!("injected declaration parse failure"))
+        })
+        .unwrap_err();
+        assert_eq!(failure.message(), "injected declaration parse failure");
+        assert!(cache.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn skipped_declarations_are_retried_before_caching_recovered_evidence() {
+        use crate::discover::digest;
+
+        let cache = Mutex::default();
+        let cfg = CfgSet::unconditional();
+        let path = Utf8Path::new("lib.rs");
+        let files = [(path, &cfg, "subject")];
+        let parses = AtomicUsize::new(0);
+        for attempt in 0..3 {
+            let evidence = cached_declarations_with(&cache, &files, |path, _| {
+                if parses.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Ok(DeclarationOutcome::Skipped(path.to_owned(), "temporarily unreadable".into()))
+                } else {
+                    Ok(DeclarationOutcome::Declared(
+                        path.to_owned(),
+                        Vec::new(),
+                        Box::default(),
+                        Vec::new(),
+                        digest(b"mod child;"),
+                    ))
+                }
+            })
+            .unwrap();
+            if attempt == 0 {
+                assert_eq!(evidence.skipped, [(path.to_owned(), "temporarily unreadable".into())]);
+                assert!(evidence.digests.is_empty());
+                assert!(cache.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(evidence.skipped, [] as [(Utf8PathBuf, String); 0]);
+                assert_eq!(evidence.digests, HashMap::from_iter([(path.to_owned(), digest(b"mod child;"))]));
+            }
+        }
+        assert_eq!(parses.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn non_unicode_name() -> OsString {
+        #[cfg(unix)]
+        {
+            OsString::from_vec(b"native-\xff".to_vec())
+        }
+        #[cfg(windows)]
+        {
+            OsString::from_wide(&[110, 97, 116, 105, 118, 101, 45, 0xd800])
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    fn link_directory(target: &std::path::Path, link: &Utf8Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "system-tests", any(unix, windows)))]
+    fn selected_declarations_return_unrepresentable_native_module_paths_without_panicking() {
+        let text = "#[path = \"linked/child.rs\"] mod child;\n";
+        let (directory, root) = crate::fixtures::private_crate_dir("declaration-native-path-", text);
+        let native = directory.path().join(non_unicode_name());
+        fs::create_dir(&native).unwrap();
+        fs::write(native.join("child.rs"), "pub fn child() {}\n").unwrap();
+        link_directory(&native, &root.join("src/linked"));
+        let target = TargetFile {
+            path: "src/lib.rs".into(),
+            absolute: root.join("src/lib.rs"),
+            package: "subject".into(),
+            source: Some(text.into()),
+        };
+        let parsed = SourceFile::parse(target.absolute.as_str(), text.into()).unwrap();
+        let failure = selected_declarations(&target, &parsed, &CfgSet::unconditional(), None)
+            .expect_err("physical module resolution rejects a non-UTF-8 link target");
+        assert!(failure.to_string().contains("UTF-8"), "{failure}");
+    }
+
+    #[test]
+    #[cfg(all(feature = "system-tests", any(unix, windows)))]
+    fn external_input_discovery_returns_both_workspace_and_package_path_resolution_errors() {
+        let directory = crate::testing::private_system_tempdir("external-native-path-");
+        let container = Utf8Path::from_path(directory.path()).unwrap();
+        let root = container.join("project");
+        let foreign = container.join("foreign");
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname='project'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nforeign={path='../foreign'}\n[workspace]\n",
+        );
+        write(&root, "src/lib.rs", "pub fn value() {}\n");
+        write(
+            &foreign,
+            "Cargo.toml",
+            "[package]\nname='foreign'\nversion='0.1.0'\nedition='2024'\n[workspace]\n",
+        );
+        write(&foreign, "src/lib.rs", "pub fn foreign() {}\n");
+        let metadata = MetadataCommand::new()
+            .manifest_path(root.join("Cargo.toml"))
+            .other_options(vec!["--offline".into()])
+            .exec()
+            .unwrap();
+        let native = directory.path().join(non_unicode_name());
+        for changed in [&root, &foreign] {
+            fs::rename(changed, &native).unwrap();
+            link_directory(&native, changed);
+            let failure = external_path_inputs_from_metadata(&metadata, &root)
+                .err()
+                .expect("physical input resolution rejects a non-UTF-8 link target");
+            assert!(failure.to_string().contains("UTF-8"), "{failure}");
+            #[cfg(unix)]
+            fs::remove_file(changed).unwrap();
+            #[cfg(windows)]
+            fs::remove_dir(changed).unwrap();
+            fs::rename(&native, changed).unwrap();
+        }
+    }
+
+    #[test]
+    fn external_inputs_exclude_registry_and_nested_workspace_packages_and_sort_unique_local_roots() {
+        let directory = crate::testing::workdir("external-input-matrix-");
+        let container = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let root = container.join("workspace");
+        let mut metadata = selection_metadata();
+        let mut registry = metadata.packages[0].clone();
+        registry.source = serde_json::from_str("\"registry+https://github.com/rust-lang/crates.io-index\"").unwrap();
+        registry.manifest_path = container.join("registry/Cargo.toml");
+        let mut zeta = metadata.packages[0].clone();
+        zeta.source = None;
+        zeta.manifest_path = container.join("zeta/Cargo.toml");
+        let mut alpha = zeta.clone();
+        alpha.manifest_path = container.join("alpha/Cargo.toml");
+        let mut nested = zeta.clone();
+        nested.manifest_path = root.join("nested/Cargo.toml");
+        metadata.packages = vec![registry, zeta, nested, alpha.clone(), alpha];
+        let inputs = external_path_inputs_from_metadata(&metadata, &root).unwrap();
+        assert_eq!(inputs.roots, [container.join("alpha"), container.join("zeta")]);
+        assert!(!inputs.has_build_scripts);
+    }
+
+    #[test]
+    fn killer_discovery_reads_overlapping_native_source_roots_once_in_canonical_order() {
+        let (_directory, root) = survivor_nested_workspace();
+        let outer = root.join("outer");
+        let manifest = fs::read_to_string(outer.join("Cargo.toml")).unwrap();
+        fs::write(outer.join("Cargo.toml"), format!("{manifest}\n[lib]\npath='lib.rs'\n")).unwrap();
+        fs::rename(outer.join("src/lib.rs"), outer.join("lib.rs")).unwrap();
+        for file in ["outer/lib.rs", "outer/inner/src/lib.rs"] {
+            let path = root.join(file);
+            let source = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{source}\n#[test] fn same_case() {{}}\n")).unwrap();
+        }
+        let survey = survey(&root, SelectArgs::default());
+        let mut read = Vec::new();
+        let killers = survey.killers_with_reader(|path| {
+            read.push(path.to_owned());
+            fs::read(path)
+        });
+        let canonical_outer = crate::paths::physical(&root.join("outer/lib.rs")).unwrap();
+        let mut expected =
+            ["outer/lib.rs", "outer/inner/src/lib.rs", "sibling/src/lib.rs"].map(|file| crate::paths::physical(&root.join(file)).unwrap());
+        expected.sort();
+        assert_eq!(read, expected);
+        assert_eq!(killers.file_for("same_case"), Some(canonical_outer.as_path()));
+        assert!(killers.is_complete());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "reads native Cargo metadata for a real fixture package")]
+    fn survey_selection_reuses_declarations_and_refuses_a_midcampaign_source_change() {
+        let (_directory, root) = crate::fixtures::crate_dir("survey-declaration-cache-", "pub fn value() -> i32 { 3 }\n");
+        let survey = survey(&root, SelectArgs::default());
+        let selection = Selection::parse("literal.int_to_zero").unwrap();
+        let mut ordinal = 0;
+        assert!(
+            !survey
+                .scan_excluding(None, &selection, &mut ordinal, None)
+                .unwrap()
+                .mutants
+                .is_empty()
+        );
+        fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 4 }\n").unwrap();
+        let _formatted = format!("{survey:?}");
+        let failure = survey.scan_excluding(None, &selection, &mut ordinal, None).unwrap_err();
+        let changed = failure.source().unwrap().downcast_ref::<SourceChanged>().unwrap();
+        assert_eq!(changed.path, Utf8Path::new("src/lib.rs"));
+    }
+
+    #[test]
+    fn declaration_evidence_reuses_package_inputs_without_hiding_supplied_source_edits() {
+        let path = Utf8Path::new("lib.rs");
+        let original = "pub fn value() -> i32 { 7 }";
+        let edited = "pub fn value() -> i32 { 8 }";
+        let cfg = CfgSet::unconditional();
+        let declarations = [(path, &cfg, "shared")];
+        let cache = Mutex::default();
+        // Reads follow the scoped worker join; this count is not an in-flight result signal.
+        let parses = AtomicUsize::new(0);
+        for _consumer in 0..3 {
+            let evidence = cached_declarations_with(&cache, &declarations, |path, cfg| {
+                let _previous = parses.fetch_add(1, Ordering::Relaxed);
+                let source = SourceFile::parse(path.as_str(), original.to_owned()).unwrap();
+                declaration_of_source(path, &source, cfg, |_, _, _| Ok(Vec::new()))
+            })
+            .unwrap();
+            assert_eq!(evidence.digests[path], crate::discover::digest(original.as_bytes()));
+        }
+        assert_eq!(parses.load(Ordering::Relaxed), 1);
+        let target = TargetFile {
+            path: "lib.rs".into(),
+            absolute: path.to_owned(),
+            package: "shared".into(),
+            source: Some(original.into()),
+        };
+        let unchanged = SourceFile::parse(path.as_str(), original.into()).unwrap();
+        let DeclarationOutcome::Declared(_, _, _, _, digest) = selected_declarations(&target, &unchanged, &cfg, Some(&cache)).unwrap()
+        else {
+            panic!("the supplied source is valid Rust");
+        };
+        assert_eq!(digest, crate::discover::digest(original.as_bytes()));
+        let changed_source = SourceFile::parse(path.as_str(), edited.into()).unwrap();
+        let failure = selected_declarations(&target, &changed_source, &cfg, Some(&cache)).unwrap_err();
+        let changed = failure.source().unwrap().downcast_ref::<SourceChanged>().unwrap();
+        assert_eq!(changed.path, Utf8Path::new("lib.rs"));
+        let other_package = [(path, &cfg, "other")];
+        let evidence = cached_declarations_with(&cache, &other_package, |path, cfg| {
+            let _previous = parses.fetch_add(1, Ordering::Relaxed);
+            let source = SourceFile::parse(path.as_str(), edited.to_owned()).unwrap();
+            declaration_of_source(path, &source, cfg, |_, _, _| Ok(Vec::new()))
+        })
+        .unwrap();
+        assert_eq!(parses.load(Ordering::Relaxed), 2);
+        assert_eq!(evidence.digests[path], crate::discover::digest(edited.as_bytes()));
+        let retained = cached_declarations_with(&cache, &declarations, |_, _| {
+            panic!("another package's edit must not replace the retained package evidence")
+        })
+        .unwrap();
+        assert_eq!(retained.digests[path], crate::discover::digest(original.as_bytes()));
+    }
 
     /// The name a test gives a file it wants a phase-1 survey worker to panic on.
     ///
     /// Injected by name rather than by an armed flag so that nothing has to be disarmed and no
     /// other test running at the same time can trip it.
     const PANIC_PROBE: &str = "gamma_panic_probe.rs";
+
+    #[test]
+    fn recovered_trait_walk_descends_through_active_nested_modules() {
+        let syntax = parse_file(
+            "mod nested { struct S; trait Active {} impl Active for S {} }
+             #[cfg(any())] mod inactive { struct S; impl Hidden for S {} }",
+        )
+        .unwrap();
+        assert_eq!(
+            TraitImplementations::collect(&syntax, &CfgSet::parse("")),
+            once("Active".into()).collect()
+        );
+    }
+
+    #[test]
+    fn recovered_component_indices_distinguish_cycles_from_forward_only_edges() {
+        assert_eq!(strongly_connected_components(&[vec![1], vec![0], vec![3], vec![]]), [0, 0, 2, 1]);
+    }
+
+    #[test]
+    fn recovered_population_roots_require_selected_files_or_declarations_of_mutated_packages() {
+        let cfg = CfgSet::default();
+        let files = ["selected.rs", "other.rs"].map(|path| TargetFile {
+            path: path.into(),
+            absolute: path.into(),
+            package: "alpha".into(),
+            source: None,
+        });
+        let declarations = [
+            (Utf8Path::new("lib.rs"), &cfg, "alpha"),
+            (Utf8Path::new("foreign.rs"), &cfg, "beta"),
+            (Utf8Path::new("unrooted.rs"), &cfg, "alpha"),
+        ];
+        let roots = ["lib.rs", "selected.rs", "foreign.rs", "absent.rs"].map(Utf8PathBuf::from);
+        assert_eq!(
+            population_roots(&files.iter().collect::<Vec<_>>(), &declarations, &roots, modules::identity),
+            [Utf8PathBuf::from("lib.rs"), Utf8PathBuf::from("selected.rs")]
+        );
+        assert_eq!(population_roots(&[], &declarations, &roots, modules::identity).len(), 0);
+    }
+
+    #[test]
+    fn recovered_declaration_gather_restores_input_error_precedence() {
+        let cfg = CfgSet::default();
+        let files = [(Utf8Path::new("z.rs"), &cfg, "z"), (Utf8Path::new("a.rs"), &cfg, "a")];
+        let error = gather_declarations(&files, vec![(1, Err(error!("later input"))), (0, Err(error!("first input")))]).unwrap_err();
+        assert_eq!(error.message(), "first input");
+    }
+
+    #[test]
+    fn recovered_declaration_empty_input_does_not_query_native_parallelism() {
+        let parsed = parse_declarations_with_parser(
+            &[],
+            || panic!("an empty scan must not query CPUs"),
+            |_, _| panic!("an empty scan must not parse"),
+        )
+        .unwrap();
+        assert!(parsed.declared.is_empty());
+        assert_eq!(parsed.skipped.len(), 0);
+        assert!(parsed.defaults.is_empty());
+    }
+
+    #[test]
+    fn recovered_declaration_cpu_fallback_is_serial_but_two_cpus_admit_two_workers() {
+        let cfg = CfgSet::default();
+        let files = [(Utf8Path::new("a.rs"), &cfg, "a"), (Utf8Path::new("z.rs"), &cfg, "z")];
+        let caller = thread::current().id();
+        let fallback = Mutex::new(Vec::new());
+        parse_declarations_with_parser(
+            &files,
+            || Err(std::io::Error::other("unavailable")),
+            |path, _| {
+                fallback.lock().unwrap().push(thread::current().id());
+                Ok(DeclarationOutcome::Skipped(path.to_owned(), path.to_string()))
+            },
+        )
+        .unwrap();
+        assert_eq!(fallback.into_inner().unwrap(), [caller, caller]);
+
+        let mut admitted = Vec::new();
+        let parsed = parse_declarations_with_workers(
+            &files,
+            || Ok(NonZero::new(2).unwrap()),
+            |path, _, _| {
+                assert_ne!(thread::current().id(), caller);
+                Ok(DeclarationOutcome::Skipped(path.to_owned(), path.to_string()))
+            },
+            |worker| {
+                admitted.push(worker);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(admitted, [0, 1]);
+        assert_eq!(
+            parsed.skipped.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
+            ["a.rs", "z.rs"]
+        );
+        assert_eq!(parsed.incomplete_packages, ["a".into(), "z".into()].into_iter().collect());
+    }
+
+    #[test]
+    fn recovered_declaration_skips_follow_path_order_not_input_order() {
+        let cfg = CfgSet::default();
+        let files = [(Utf8Path::new("z.rs"), &cfg, "z"), (Utf8Path::new("a.rs"), &cfg, "a")];
+        let parsed = parse_declarations_with_parser(
+            &files,
+            || Ok(NonZero::new(1).unwrap()),
+            |path, _| Ok(DeclarationOutcome::Skipped(path.to_owned(), format!("skip {path}"))),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.skipped,
+            [
+                (Utf8PathBuf::from("a.rs"), "skip a.rs".into()),
+                (Utf8PathBuf::from("z.rs"), "skip z.rs".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn recovered_merged_defaults_withhold_negative_evidence_for_both_skip_sources() {
+        for declaration_skip in [false, true] {
+            let source = parse_file("pub struct Error;").unwrap();
+            let defaults = collect::Defaults::of(&source);
+            assert!(defaults.lacks_error_default("Error"));
+            let incomplete: HashSet<String> = if declaration_skip {
+                ["alpha".into(), "unindexed".into()].into_iter().collect()
+            } else {
+                HashSet::default()
+            };
+            let shared = Shared {
+                cache: None,
+                next: AtomicUsize::new(0),
+                partials: Mutex::new(vec![once(("alpha".into(), defaults)).collect()]),
+                skipped: Mutex::new(if declaration_skip { Vec::new() } else { vec![(0, "skip".into())] }),
+                barrier: Barrier::new(1),
+                defaults: OnceLock::new(),
+                incomplete_packages: &incomplete,
+                named: Mutex::new(Vec::new()),
+                roots: &[],
+                resource_dependencies: &[],
+            };
+            let target = TargetFile {
+                path: "lib.rs".into(),
+                absolute: "lib.rs".into(),
+                package: "alpha".into(),
+                source: None,
+            };
+            let merged = shared.merged_defaults(&[&target]);
+            assert!(
+                !merged.contains_key("unindexed"),
+                "an unindexed skipped package must not acquire declaration evidence"
+            );
+            assert!(
+                !merged["alpha"].lacks_error_default("Error"),
+                "declaration skip: {declaration_skip}"
+            );
+            let partials_empty = shared
+                .partials
+                .lock()
+                .expect("only plain partial-result updates occur under this lock")
+                .is_empty();
+            assert!(partials_empty);
+        }
+    }
+
+    #[test]
+    fn recovered_merged_defaults_share_dependency_helpers_without_merging_nominal_type_indexes() {
+        let app_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("memory/app/lib.rs");
+        let dependency_root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("memory/dependency/lib.rs");
+        let cfg = CfgSet::unconditional();
+        let app = "use helpers::width;
+        fn visible_width(text: &str) -> usize { width(text) }
+        pub fn equalize(left: &mut Vec<String>, right: &mut Vec<String>) {
+            let target = left.len().max(right.len());
+            while left.len() < target {
+                let width = visible_width(&left[0]);
+                left.insert(left.len() - 1, format!(\"│{}│\", \" \".repeat(width.saturating_sub(2))));
+            }
+        }";
+        let dependency = "pub struct Foreign; pub fn width(_text: &str) -> usize { 3 }";
+        let source = SourceFile::parse("app.rs", app.to_owned()).unwrap();
+        let roots = [app_root.clone(), dependency_root.clone()];
+        let dependencies = [collect::ResourceDependency {
+            crate_root: app_root.to_string(),
+            import_name: "helpers".into(),
+            package_id: "dependency 1.0.0".into(),
+            package_name: "dependency".into(),
+            version: "1.0.0".into(),
+            source: String::new(),
+            features: Vec::new(),
+            registry_closure: false,
+            library_root: Some(dependency_root.to_string()),
+        }];
+        let target = TargetFile {
+            path: "app.rs".into(),
+            absolute: app_root.clone(),
+            package: "app".into(),
+            source: None,
+        };
+        for include_dependency in [false, true] {
+            let mut partial: HashMap<String, collect::Defaults> = once((
+                "app".into(),
+                collect::Defaults::of_source_in(&parse_file(app).unwrap(), &cfg, app_root.as_str()),
+            ))
+            .collect();
+            if include_dependency {
+                partial.insert(
+                    "dependency".into(),
+                    collect::Defaults::of_source_in(&parse_file(dependency).unwrap(), &cfg, dependency_root.as_str()),
+                );
+            }
+            let shared = Shared {
+                cache: None,
+                resource_dependencies: &dependencies,
+                named: Mutex::new(vec![(app_root.clone(), Vec::new()), (dependency_root.clone(), Vec::new())]),
+                roots: &roots,
+                next: AtomicUsize::new(0),
+                partials: Mutex::new(vec![partial]),
+                skipped: Mutex::new(Vec::new()),
+                barrier: Barrier::new(1),
+                defaults: OnceLock::new(),
+                incomplete_packages: &HashSet::default(),
+            };
+            let merged = shared.merged_defaults(&[&target]);
+            assert!(!merged["app"].defines("Foreign"));
+            let candidates = collect::collect_with(&source, &Selection::parse("stmt.delete_call").unwrap(), &cfg, &merged["app"]);
+            let deletions = candidates
+                .iter()
+                .filter(|candidate| source.slice(&candidate.span).starts_with("left.insert"))
+                .count();
+            assert_eq!(
+                deletions,
+                usize::from(!include_dependency),
+                "dependency evidence: {include_dependency}"
+            );
+        }
+    }
+
+    #[test]
+    fn recovered_library_inventory_deduplicates_targets_and_recognizes_mixed_kinds() {
+        let mut metadata: Metadata = from_str(include_str!("../../tests/fixtures/correctness/resource-dependencies.json")).unwrap();
+        let package = metadata
+            .packages
+            .iter_mut()
+            .find(|package| package.name.as_str() == "alpha")
+            .unwrap();
+        let mut library = package.targets.iter().find(|target| target_is_library(target)).unwrap().clone();
+        library.kind = vec![TargetKind::Bin, TargetKind::Lib];
+        assert!(target_is_library(&library));
+        package.targets.push(library.clone());
+        let tests = library_tests(&metadata);
+        assert_eq!(
+            tests
+                .iter()
+                .filter(|test| test.package == "alpha" && test.target == library.name)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn survivor_every_item_kind_retains_the_attributes_that_disable_its_configuration() {
+        let cfg = CfgSet::parse("");
+        assert!(cfg.holds_for(&[]));
+        for declaration in [
+            "const C: i32 = 1;",
+            "enum E { A }",
+            "extern crate core;",
+            "fn f() {}",
+            "unsafe extern \"C\" { fn f(); }",
+            "impl S {}",
+            "make!();",
+            "mod m {}",
+            "static S: i32 = 1;",
+            "struct S;",
+            "trait T {}",
+            "trait T = Send;",
+            "type T = i32;",
+            "union U { x: i32 }",
+            "use core::fmt;",
+        ] {
+            let item: Item = parse_str(&format!("#[cfg(any())] {declaration}")).unwrap();
+            let attributes = item_attributes(&item);
+            assert_eq!(attributes.len(), 1, "{declaration}");
+            assert!(!cfg.holds_for(attributes), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn survivor_diff_extents_preserve_the_last_line_and_saturate_both_endpoints_without_allocating_source() {
+        let maximum = usize::try_from(u32::MAX).expect("supported targets have at least 32-bit usize");
+        let file = Utf8Path::new("src/lib.rs");
+        let changed = |line: u32| Diff::parse(&format!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +{line},1 @@\n+changed\n"));
+        let last = changed(u32::MAX);
+        let previous = changed(u32::MAX - 1);
+        for (line, end_line, touches_previous, touches_last) in [
+            (maximum - 1, maximum - 1, true, false),
+            (maximum, maximum, false, true),
+            (maximum - 1, maximum, true, true),
+        ] {
+            let (start, end) = diff_extent(line, end_line);
+            assert_eq!(previous.touches(file, start, end), touches_previous);
+            assert_eq!(last.touches(file, start, end), touches_last);
+        }
+        if let Some(beyond) = maximum.checked_add(1) {
+            let (start, end) = diff_extent(beyond, beyond);
+            assert!(
+                !previous.touches(file, start, end),
+                "a saturated start must not admit the previous changed line"
+            );
+            assert!(
+                last.touches(file, start, end),
+                "a saturated end must still admit the final representable changed line"
+            );
+            let (start, end) = diff_extent(maximum - 1, beyond);
+            assert!(previous.touches(file, start, end));
+            assert!(
+                last.touches(file, start, end),
+                "an overflowing end must not shrink an otherwise valid extent"
+            );
+        }
+    }
+
+    #[test]
+    fn survivor_child_discovery_index_can_reach_the_u32_boundary_without_premature_overflow() {
+        let edges = [vec![1], vec![2], vec![1, 3], vec![]];
+        assert_eq!(strongly_connected_components(&edges), [2, 1, 1, 0]);
+        for (current, expected) in [(u32::MAX - 1, u32::MAX), (u32::MAX - 2, u32::MAX - 1)] {
+            assert_eq!(next_discovery_index(current), expected);
+        }
+    }
+
+    #[test]
+    fn survivor_declaration_batches_retain_every_path_sort_results_and_propagate_read_errors() {
+        let directory = crate::testing::workdir("declaration-survivors-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let a = root.join("a.rs");
+        let z = root.join("z.rs");
+        fs::write(&a, "mod first;").unwrap();
+        fs::write(&z, "mod last;").unwrap();
+        let cfg = CfgSet::default();
+        let empty = parse_declarations_parallel(&[]).unwrap();
+        assert!(empty.declared.is_empty());
+        assert!(empty.defaults.is_empty());
+        for files in [
+            vec![(a.as_path(), &cfg, "a")],
+            vec![(z.as_path(), &cfg, "z"), (a.as_path(), &cfg, "a")],
+        ] {
+            let result = parse_declarations_parallel(&files).unwrap();
+            let expected = if files.len() == 1 {
+                vec![a.as_path()]
+            } else {
+                vec![a.as_path(), z.as_path()]
+            };
+            assert_eq!(result.declared.iter().map(|(path, _)| path.as_path()).collect::<Vec<_>>(), expected);
+            assert_eq!(result.defaults.len(), files.len());
+            assert_eq!(result.skipped.len(), 0);
+        }
+        let missing = root.join("missing.rs");
+        let result = parse_declarations_parallel(&[(a.as_path(), &cfg, "a"), (missing.as_path(), &cfg, "a")]);
+        let Err(failure) = result else {
+            panic!("missing declaration source must fail");
+        };
+        assert!(failure.to_string().contains("missing.rs"));
+        let result = parse_declarations_of(&missing, &cfg);
+        assert_eq!(result.unwrap_err().to_string(), failure.to_string());
+    }
+
+    #[test]
+    fn standalone_ownership_uses_resolved_macro_evidence() {
+        let root = Utf8PathBuf::from("synthetic/src/lib.rs");
+        let cfg = CfgSet::parse("");
+        let inventory = |declared| Declarations {
+            digests: HashMap::default(),
+            named: Vec::new(),
+            declared,
+            skipped: Vec::new(),
+            defaults: HashMap::default(),
+            incomplete_packages: HashSet::default(),
+        };
+        for source in [
+            "use std::fmt;",
+            "fn f() { println!(\"hello\"); }",
+            "use std::fmt; fn f() { println!(\"hello\"); }",
+            "#[cfg(any())] mod not_present;",
+            "#[cfg(test)] mod not_present;",
+            "use external::*; #[cfg(any())] mod not_present;",
+        ] {
+            let ast = syn::parse_file(source).unwrap();
+            let declarations = modules::declarations(&root, &ast, &cfg);
+            assert!(
+                module_targets_from(core::slice::from_ref(&root), &inventory(vec![(root.clone(), declarations)]))
+                    .unwrap()
+                    .is_empty(),
+                "{source}"
+            );
+        }
+
+        let included = Utf8PathBuf::from("synthetic/src/imports.rs");
+        let declarations = vec![
+            (
+                root.clone(),
+                vec![
+                    modules::Declaration {
+                        target: Some(included.clone()),
+                        kind: modules::DeclarationKind::Inclusion,
+                        excluded: false,
+                    },
+                    modules::Declaration {
+                        target: None,
+                        kind: modules::DeclarationKind::MacroInvocation,
+                        excluded: false,
+                    },
+                ],
+            ),
+            (
+                included,
+                vec![modules::Declaration {
+                    target: None,
+                    kind: modules::DeclarationKind::MacroScope,
+                    excluded: false,
+                }],
+            ),
+        ];
+        let error = module_targets_from(core::slice::from_ref(&root), &inventory(declarations))
+            .expect_err("included macro imports prevent an ownership proof");
+        assert!(error.is_usage());
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned: `synthetic/src/lib.rs` contains an unresolved source inclusion"
+        );
+    }
+
+    #[test]
+    fn unresolved_inclusions_cannot_prove_a_standalone_rust_path_is_unowned() {
+        let root = Utf8PathBuf::from("synthetic/src/lib.rs");
+        for (kind, excluded) in [
+            (modules::DeclarationKind::Inclusion, false),
+            (modules::DeclarationKind::Inclusion, true),
+            (modules::DeclarationKind::Module, false),
+            (modules::DeclarationKind::ShadowedModule, false),
+        ] {
+            let error = module_targets_from(
+                core::slice::from_ref(&root),
+                &Declarations {
+                    digests: HashMap::default(),
+                    named: Vec::new(),
+                    declared: vec![(
+                        root.clone(),
+                        vec![
+                            modules::Declaration {
+                                target: None,
+                                kind: modules::DeclarationKind::Module,
+                                excluded: true,
+                            },
+                            modules::Declaration {
+                                target: None,
+                                kind,
+                                excluded,
+                            },
+                        ],
+                    )],
+                    skipped: Vec::new(),
+                    defaults: HashMap::default(),
+                    incomplete_packages: HashSet::default(),
+                },
+            )
+            .expect_err("an unresolved inclusion or live module can own a source outside the inventory");
+            assert!(error.is_usage());
+            assert_eq!(
+                error.to_string(),
+                "cannot prove that a standalone Rust diff path is unowned: `synthetic/src/lib.rs` contains an unresolved source inclusion",
+                "{kind:?}, excluded={excluded}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_declaration_evidence_cannot_prove_a_standalone_rust_path_is_unowned() {
+        let result = module_targets_from(
+            &[],
+            &Declarations {
+                digests: HashMap::default(),
+                named: Vec::new(),
+                declared: Vec::new(),
+                skipped: vec![
+                    (Utf8PathBuf::from("src/lib\n.rs"), "too deeply nested".into()),
+                    (Utf8PathBuf::from("src/main.rs"), "could not parse source".into()),
+                ],
+                defaults: HashMap::default(),
+                incomplete_packages: HashSet::default(),
+            },
+        );
+
+        let error = result.expect_err("incomplete declaration evidence cannot justify ignoring a Rust path");
+        assert!(error.is_usage(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned because declaration analysis was incomplete \
+             (src/lib\\n.rs: too deeply nested, src/main.rs: could not parse source)"
+        );
+    }
+
+    #[test]
+    fn ownership_inventory_reports_a_missing_source() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cfgs = Cfgs::default();
+        let missing = root.join("src/discover/missing-ownership-source.rs");
+        assert!(!missing.exists());
+        let error = declared_module_targets(
+            &HashMap::from_iter([("cargo-gamma-lib".to_owned(), vec![missing.clone()])]),
+            &HashMap::default(),
+            &cfgs,
+        )
+        .expect_err("missing declaration source cannot prove ownership");
+        assert_eq!(error.message(), format!("could not read `{missing}`"));
+        assert!(!error.is_usage() && !error.is_skippable(), "{error}");
+        let cause = std::error::Error::source(&error).and_then(|cause| cause.downcast_ref::<std::io::Error>());
+        assert_eq!(cause.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
+    }
+
+    #[test]
+    fn an_unscanned_module_may_declare_more_source_files() {
+        let root = Utf8PathBuf::from("synthetic/src/lib.rs");
+        let source = Utf8PathBuf::from("synthetic/src/outer.rs");
+        let target = Utf8PathBuf::from("synthetic/scripts/shared.rs");
+        let inventory = |scan_shared, exclude_outer| {
+            let mut declared = vec![
+                (
+                    root.clone(),
+                    vec![modules::Declaration {
+                        target: Some(source.clone()),
+                        kind: modules::DeclarationKind::Module,
+                        excluded: exclude_outer,
+                    }],
+                ),
+                (
+                    source.clone(),
+                    vec![modules::Declaration {
+                        target: Some(target.clone()),
+                        kind: modules::DeclarationKind::Module,
+                        excluded: false,
+                    }],
+                ),
+            ];
+            if scan_shared {
+                declared.push((target.clone(), Vec::new()));
+            }
+            Declarations {
+                digests: HashMap::default(),
+                named: Vec::new(),
+                declared,
+                skipped: Vec::new(),
+                defaults: HashMap::default(),
+                incomplete_packages: HashSet::default(),
+            }
+        };
+        let roots = core::slice::from_ref(&root);
+        for (scan_shared, exclude_outer) in [(true, false), (false, true)] {
+            assert_eq!(
+                module_targets_from(roots, &inventory(scan_shared, exclude_outer)).unwrap(),
+                HashSet::from_iter([source.clone(), target.clone()])
+            );
+        }
+        let error =
+            module_targets_from(roots, &inventory(false, false)).expect_err("an unscanned module can declare more external source files");
+        assert!(error.is_usage(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned: `synthetic/src/outer.rs` declares module file \
+             `synthetic/scripts/shared.rs`, which is outside the declaration inventory"
+        );
+    }
+
+    #[test]
+    fn source_inclusion_prevents_proving_standalone_ownership() {
+        let path = Utf8Path::new("src/lib.rs");
+        let cfg = CfgSet::default();
+        for code in [
+            r#"include!("../scripts/shared.rs");"#,
+            r#"fn run() { std::include!(concat!("../scripts/", "shared.rs")); }"#,
+        ] {
+            let ast = syn::parse_file(code).unwrap();
+            let error = ownership_edges(path, &ast, &cfg).expect_err("included Rust can belong to the crate");
+            assert!(error.is_usage(), "{error}");
+            assert_eq!(
+                error.to_string(),
+                "cannot prove that a standalone Rust diff path is unowned: `src/lib.rs` uses `include!`, whose source path gamma does not resolve"
+            );
+        }
+        let ast = syn::parse_file(r#"const TEXT: &str = include_str!("README.md");"#).unwrap();
+        assert!(ownership_edges(path, &ast, &cfg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn conditional_module_paths_are_reported_as_incomplete_ownership_evidence() {
+        let ast = syn::parse_file(r#"#[cfg_attr(windows, path = "../../../scripts/shared.rs")] mod shared;"#).unwrap();
+        let error = ownership_edges(Utf8Path::new("src/lib\n.rs"), &ast, &CfgSet::default())
+            .expect_err("an unevaluated path attribute can redirect ownership");
+        assert!(error.is_usage(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned: `src/lib\\n.rs` has a module with a conditional \
+             `#[path]` that gamma cannot resolve"
+        );
+    }
+
+    #[test]
+    fn block_local_module_prevents_proving_standalone_ownership() {
+        let ast = syn::parse_file(r#"fn run() { #[path = "../../../scripts/shared.rs"] mod shared; }"#).unwrap();
+        let error = ownership_edges(Utf8Path::new("src/lib\x1b.rs"), &ast, &CfgSet::default())
+            .expect_err("a block-local module can own a file outside the package");
+        assert!(error.is_usage(), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "cannot prove that a standalone Rust diff path is unowned: `src/lib\\e.rs` declares `mod shared;` inside a block; \
+             gamma cannot resolve its source path there"
+        );
+    }
+
+    #[test]
+    fn survivor_multiple_include_patterns_are_alternatives_not_requirements() {
+        let args = SelectArgs {
+            files: vec!["src/one.rs".to_owned(), "src/two.rs".to_owned()],
+            ..SelectArgs::default()
+        };
+        assert!(is_included(Utf8Path::new("src/one.rs"), &args));
+        assert!(is_included(Utf8Path::new("src/two.rs"), &args));
+        assert!(!is_included(Utf8Path::new("src/three.rs"), &args));
+    }
+
+    #[test]
+    fn survivor_declaration_parser_keeps_single_file_or_single_cpu_work_on_the_calling_thread() {
+        let root = Utf8Path::new("synthetic/declarations");
+        let first = root.join("first.rs");
+        let second = root.join("second.rs");
+        let cfg = CfgSet::default();
+        let files = [(first.as_path(), &cfg, "first"), (second.as_path(), &cfg, "second")];
+        let caller = thread::current().id();
+        for (count, available) in [(1, 4), (2, 1)] {
+            let observed = std::sync::Mutex::new(Vec::new());
+            let parsed = parse_declarations_with_parser(
+                &files[..count],
+                || Ok(NonZero::new(available).expect("the fixture supplies a positive CPU count")),
+                |path, _configuration| {
+                    observed
+                        .lock()
+                        .expect("no observer can panic while holding this lock")
+                        .push((path.to_owned(), thread::current().id()));
+                    Ok(DeclarationOutcome::Declared(
+                        path.to_owned(),
+                        Vec::new(),
+                        Box::default(),
+                        Vec::new(),
+                        String::new(),
+                    ))
+                },
+            )
+            .expect("the controlled parser returns declarations under the selected worker budget");
+            assert_eq!(parsed.declared.len(), count);
+            assert_eq!(
+                parsed.declared.iter().map(|(path, _)| path.as_path()).collect::<Vec<_>>(),
+                files[..count].iter().map(|(path, _, _)| *path).collect::<Vec<_>>()
+            );
+            assert_eq!(parsed.skipped.len(), 0);
+            let observed = observed.into_inner().expect("the observer never panics under its lock");
+            assert_eq!(observed.len(), count);
+            assert!(
+                observed.iter().all(|(_, worker)| *worker == caller),
+                "one file or one available CPU must not create unnecessary native worker threads: {observed:?}"
+            );
+            assert_eq!(
+                observed.iter().map(|(path, _)| path.as_path()).collect::<Vec<_>>(),
+                files[..count].iter().map(|(path, _, _)| *path).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn survivor_parallel_declarations_claim_the_first_file_and_retain_real_read_failures() {
+        let directory = crate::testing::workdir("parallel-declarations-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture paths are UTF-8");
+        let first = root.join("first.rs");
+        let second = root.join("second.rs");
+        fs::write(&first, "mod first_child;").expect("fixture is writable");
+        fs::write(&second, "mod second_child;").expect("fixture is writable");
+        let cfg = CfgSet::default();
+        let files = [(first.as_path(), &cfg, "first"), (second.as_path(), &cfg, "second")];
+        for available in [None, Some(1), Some(2), Some(4)] {
+            let parsed = parse_declarations_with_parallelism(&files, || {
+                available
+                    .and_then(NonZero::new)
+                    .ok_or_else(|| std::io::Error::other("parallelism unavailable"))
+            })
+            .expect("both actual source files parse");
+            assert_eq!(parsed.declared.iter().map(|(path, _)| path).collect::<Vec<_>>(), [&first, &second]);
+            assert!(parsed.defaults.contains_key("first"));
+            assert!(parsed.defaults.contains_key("second"));
+        }
+        fs::remove_file(&first).expect("the first source exists");
+        let result = parse_declarations_with_parallelism(&files, || Ok(NonZero::new(2).expect("two is nonzero")));
+        let Err(failure) = result else {
+            panic!("a missing first file must not silently disappear from the parallel scan");
+        };
+        assert!(failure.to_string().contains("first.rs"), "{failure}");
+    }
+
+    #[test]
+    fn survivor_scan_supplies_only_sorted_unselected_declarations_and_propagates_their_read_error() {
+        let directory = crate::testing::workdir("scan-extra-declarations-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture paths are UTF-8");
+        let selected = root.join("selected.rs");
+        let a = root.join("a.rs");
+        let z = root.join("z.rs");
+        fs::write(&selected, "pub fn value() -> i32 { 1 }").expect("fixture is writable");
+        fs::write(&a, "mod a_child;").expect("fixture is writable");
+        fs::write(&z, "mod z_child;").expect("fixture is writable");
+        let cfg = CfgSet::default();
+        let declarations = [(z.as_path(), &cfg, "p"), (selected.as_path(), &cfg, "p"), (a.as_path(), &cfg, "p")];
+        let target = TargetFile {
+            path: "selected.rs".into(),
+            absolute: selected.clone(),
+            package: "p".to_owned(),
+            source: None,
+        };
+        let selection = Selection::parse("literal.int_decrement").expect("a registered mutator");
+        let scanned = scan_with_declarations(
+            &[&target],
+            &declarations,
+            &[],
+            &selection,
+            &Cfgs::unconditional(),
+            &[],
+            &[],
+            |extras| {
+                assert_eq!(
+                    extras.iter().map(|(path, _, _)| *path).collect::<Vec<_>>(),
+                    [a.as_path(), z.as_path()]
+                );
+                parse_declarations_parallel(extras)
+            },
+            None,
+            |_worker| Ok(()),
+        )
+        .expect("selected and unselected source files parse");
+        assert!(!scanned.mutants.is_empty());
+        fs::remove_file(&a).expect("the first extra source exists");
+        let result = scan(&[&target], &declarations, &[], &selection, &Cfgs::unconditional(), &[]);
+        let Err(failure) = result else {
+            panic!("an unreadable declaration file must fail the selected-file scan");
+        };
+        assert!(failure.to_string().contains("a.rs"), "{failure}");
+    }
+
+    #[test]
+    fn survivor_worker_error_selection_uses_input_order_even_when_completion_order_is_reversed() {
+        for order in [[2, 0, 1], [0, 2, 1], [1, 2, 0]] {
+            let mut failure = None;
+            for at in order {
+                retain_first_failure(&mut failure, at, error!("scripted parser failure {at}"));
+            }
+            let (at, failure) = failure.expect("three controlled errors were provided");
+            assert_eq!(at, 0);
+            assert_eq!(failure.message(), "scripted parser failure 0");
+        }
+    }
+
+    #[test]
+    fn empty_trait_exclusions_accept_an_empty_workspace() {
+        validate_trait_exclusions(&[], &[], &Cfgs::unconditional()).expect("no exclusions require no implementation evidence");
+    }
+
+    #[test]
+    fn survivor_trait_exclusions_skip_only_supported_parse_limits_and_ignore_inactive_implementations() {
+        let directory = crate::testing::workdir("trait-exclusion-errors-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture paths are UTF-8");
+        let source = root.join("source.rs");
+        let missing = root.join("missing.rs");
+        let target = |absolute: Utf8PathBuf| TargetFile {
+            path: absolute.file_name().expect("a fixture filename").into(),
+            absolute,
+            package: "p".to_owned(),
+            source: None,
+        };
+        let packages = std::iter::once(("p".to_owned(), Vec::<String>::new())).collect();
+        let cfgs = Cfgs::new(&CfgSet::parse(""), &packages);
+        let excluded = ["Visible".to_owned()];
+        fs::write(&source, "struct S; impl Visible for S {}").expect("fixture is writable");
+        validate_trait_exclusions(&excluded, &[target(source.clone())], &cfgs).expect("a real implementation is recognized");
+        let failure = validate_trait_exclusions(&excluded, &[target(missing.clone())], &cfgs)
+            .expect_err("ordinary read failures must not be treated as a parser limitation");
+        assert!(failure.to_string().contains("missing.rs"), "{failure}");
+        let deep = format!("fn deep() -> i32 {{ {}1{} }}", "(".repeat(512), ")".repeat(512));
+        fs::write(&source, &deep).expect("fixture is writable");
+        let failure = validate_trait_exclusions(&excluded, &[target(source.clone())], &cfgs)
+            .expect_err("a skipped file supplies no trait implementation evidence");
+        assert!(failure.to_string().contains("exclude-trait-impl"), "{failure}");
+        assert!(!failure.to_string().contains("nests deeper"), "{failure}");
+        fs::write(&source, "#[cfg(any())] impl Visible for S {}").expect("fixture is writable");
+        validate_trait_exclusions(&excluded, &[target(source.clone())], &cfgs)
+            .expect_err("an inactive implementation does not validate a requested exclusion");
+        fs::write(&source, "impl Visible for S {}").expect("fixture is writable");
+        validate_trait_exclusions(&excluded, &[target(source), target(missing)], &cfgs)
+            .expect("once all exclusions are proven, unrelated unreadable files are not scanned");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn survivor_native_non_utf8_source_names_are_errors_but_non_source_names_are_ignored() {
+        let directory = crate::testing::workdir("native-source-name-");
+        let root = Utf8Path::from_path(directory.path()).expect("fixture roots are UTF-8");
+        fs::write(root.join("valid.rs"), "fn valid() {}").expect("fixture is writable");
+        #[cfg(windows)]
+        let odd = std::ffi::OsString::from_wide(&[0xd800, 46, 114, 115]);
+        #[cfg(unix)]
+        let odd = std::ffi::OsString::from_vec(vec![0xff, b'.', b'r', b's']);
+        let path = directory.path().join(odd);
+        fs::write(&path, "fn unnamed() {}").expect("the native filesystem accepts this filename");
+        let failure = walk_rust_files(root).expect_err("an unnameable Rust source is not silently discarded");
+        assert!(failure.to_string().contains("not UTF-8"), "{failure}");
+        fs::rename(&path, path.with_extension("txt")).expect("the native file can be renamed");
+        assert_eq!(
+            walk_rust_files(root).expect("non-source names do not enter the population"),
+            [root.join("valid.rs")]
+        );
+    }
+
+    fn survivor_nested_workspace() -> (TempDir, Utf8PathBuf) {
+        let directory = crate::testing::workdir("survey-nested-members-");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_owned()).expect("fixture paths are UTF-8");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"outer\", \"outer/inner\", \"sibling\"]\nresolver = \"2\"\n",
+            )],
+        );
+        for (path, name) in [("outer", "outer"), ("outer/inner", "inner"), ("sibling", "sibling")] {
+            crate::testing::write_project(
+                root.join(path).as_std_path(),
+                &[(
+                    "Cargo.toml",
+                    &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
+                )],
+            );
+            crate::testing::write_fixture(
+                root.join(path).as_std_path(),
+                &[(
+                    "src/lib.rs",
+                    &format!("pub fn value() -> i32 {{ 1 }}\n#[test] fn {name}_case() {{}}\n"),
+                )],
+            );
+        }
+        (directory, root)
+    }
+
+    #[test]
+    fn survivor_owning_package_uses_the_deepest_real_manifest_and_ignores_unrelated_members_in_every_order() {
+        let (_directory, root) = survivor_nested_workspace();
+        let mut metadata = load_metadata(&root, &FeatureArgs::default()).expect("the offline workspace is valid");
+        metadata.packages.sort_by_key(|package| package.manifest_path.components().count());
+        for reversed in [false, true] {
+            if reversed {
+                metadata.packages.reverse();
+            }
+            for (path, expected) in [
+                ("", None),
+                ("outside", None),
+                ("outer", Some("outer")),
+                ("outer/src", Some("outer")),
+                ("outer/inner", Some("inner")),
+                ("outer/inner/src", Some("inner")),
+                ("sibling/src", Some("sibling")),
+            ] {
+                assert_eq!(owning_package(&metadata, &root.join(path)).as_deref(), expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_metadata_loading_really_applies_requested_features_to_cargo() {
+        let (_directory, root) = survivor_nested_workspace();
+        load_metadata(&root, &FeatureArgs::default()).expect("ordinary metadata succeeds");
+        let manifest = root.join("outer/Cargo.toml");
+        let original = fs::read_to_string(&manifest).expect("fixture manifest exists");
+        fs::write(&manifest, format!("{original}\n[features]\nobserved = []\n")).expect("a real feature can be declared");
+        load_metadata_using(
+            &root,
+            &FeatureArgs {
+                features: vec!["outer/observed".to_owned()],
+                all_features: true,
+                no_default_features: true,
+            },
+            |metadata| {
+                let command = metadata.cargo_command();
+                let arguments: Vec<_> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
+                assert!(arguments.iter().any(|argument| argument == "--all-features"), "{arguments:?}");
+                assert!(
+                    arguments.iter().any(|argument| argument == "--no-default-features"),
+                    "{arguments:?}"
+                );
+                assert!(arguments.iter().any(|argument| argument == "outer/observed"), "{arguments:?}");
+                metadata.exec()
+            },
+        )
+        .expect("the observed command executes actual offline metadata for a declared feature");
+    }
+
+    #[test]
+    fn survivor_killer_discovery_retains_real_test_locations_and_marks_walk_failures_incomplete() {
+        let (_directory, root) = survivor_nested_workspace();
+        let mut survey = Survey::new(
+            &SelectArgs {
+                dir: root.clone(),
+                ..SelectArgs::default()
+            },
+            None,
+        )
+        .expect("the fixture can be surveyed");
+        let expected = crate::paths::physical(&root)
+            .expect("actual fixture roots can be normalized")
+            .join("outer/src/lib.rs");
+        let killers = survey.killers();
+        assert!(killers.is_complete());
+        assert_eq!(killers.file_for("outer_case"), Some(expected.as_path()));
+        survey.source_dirs.push(root.join("missing-source-directory"));
+        let killers = survey.killers();
+        assert!(!killers.is_complete());
+        assert_eq!(killers.file_for("outer_case"), Some(expected.as_path()));
+    }
+
+    #[test]
+    fn survivor_sharding_keeps_source_suppressed_and_settled_mutants_without_charging_them_as_live_work() {
+        let (_directory, root) = survivor_nested_workspace();
+        fs::write(
+            root.join("outer/src/lib.rs"),
+            "#[gamma::skip(literal.int_increment, reason = \"source policy\")]\npub fn value() -> i32 { 1 }\n",
+        )
+        .expect("fixture is writable");
+        let mut survey = Survey::new(
+            &SelectArgs {
+                dir: root,
+                ..SelectArgs::default()
+            },
+            None,
+        )
+        .expect("the fixture can be surveyed");
+        let selection = Selection::parse("all").expect("a valid selection");
+        let original = survey.scan(None, &selection, &mut 0).expect("the population scans");
+        assert!(original.suppressed > 0);
+        let settled = original
+            .mutants
+            .iter()
+            .find(|mutant| mutant.outcome == Outcome::Pending)
+            .expect("the fixture has live mutants")
+            .id
+            .clone();
+        survey.settle(std::iter::once((settled.clone(), Outcome::Killed)).collect());
+        let whole = survey.scan(None, &selection, &mut 0).expect("the settled population scans");
+        let count = NonZeroU32::new(2).expect("two is nonzero");
+        let index = 1 - shard_of(&settled, count);
+        survey.shard = Some((count.get(), index));
+        let sharded = survey.scan(None, &selection, &mut 0).expect("the sharded population scans");
+        assert!(
+            sharded
+                .mutants
+                .iter()
+                .any(|mutant| mutant.id == settled && mutant.outcome == Outcome::Killed)
+        );
+        for ignored in whole.mutants.iter().filter(|mutant| mutant.outcome == Outcome::Ignored) {
+            assert!(sharded.mutants.iter().any(|mutant| mutant.id == ignored.id));
+        }
+        let live = |mutants: &[Mutant]| mutants.iter().filter(|mutant| mutant.outcome == Outcome::Pending).count();
+        assert_eq!(sharded.sharded_out, live(&whole.mutants) - live(&sharded.mutants));
+        assert_eq!(sharded.settled_out, 1);
+        assert_eq!(sharded.suppressed, whole.suppressed);
+    }
+
+    #[test]
+    fn survivor_trait_configuration_continues_after_free_functions_and_does_not_replace_source_suppression() {
+        let text = "pub fn free() -> i32 { 7 }\ntrait Excluded { fn chosen() -> i32; }\nstruct S;\n\
+            impl Excluded for S {\n\
+            #[gamma::skip(literal.int_increment, reason = \"source policy\")]\n\
+            fn chosen() -> i32 { 2 }\n}\n";
+        let source = SourceFile::parse("source.rs", text.to_owned()).expect("the fixture is valid Rust syntax");
+        let cfgs = Cfgs::unconditional();
+        let target = TargetFile {
+            path: "source.rs".into(),
+            absolute: "source.rs".into(),
+            package: "p".to_owned(),
+            source: None,
+        };
+        let defaults = collect::Defaults::of_in(source.ast(), cfgs.for_package("p"));
+        let selection = Selection::parse("literal.int_increment,literal.int_decrement").expect("registered mutators");
+        let parsed = mutate(&target, &source, &selection, &cfgs, &defaults, &["Excluded".to_owned()])
+            .expect("configuration and source directives are valid");
+        let in_impl = |mutator: &str| {
+            parsed
+                .mutants
+                .iter()
+                .find(|mutant| mutant.line == 6 && mutant.mutator.as_ref() == mutator)
+                .expect("the implementation has both integer mutants")
+        };
+        let configured = in_impl("literal.int_decrement");
+        assert_eq!(configured.outcome, Outcome::Ignored);
+        assert_eq!(
+            configured.suppression.as_ref().expect("config suppression exists").channel,
+            Channel::Config
+        );
+        let original = in_impl("literal.int_increment");
+        assert_eq!(original.outcome, Outcome::Ignored);
+        let suppression = original.suppression.as_ref().expect("source suppression exists");
+        assert_eq!(suppression.channel, Channel::Attribute);
+        assert_eq!(suppression.reason.as_deref(), Some("source policy"));
+        assert_eq!(suppressed_count(&parsed.mutants), 2);
+        assert!(
+            parsed
+                .mutants
+                .iter()
+                .any(|mutant| mutant.line == 1 && mutant.outcome == Outcome::Pending)
+        );
+    }
 
     #[test]
     fn retained_source_restores_only_a_leading_byte_order_mark() {
@@ -2194,7 +5185,8 @@ mod tests {
     #[test]
     fn a_package_reaches_itself() {
         // Otherwise every mutant in a leaf crate would be reported as unreachable by its own tests.
-        let metadata = load_metadata(Utf8Path::new(env!("CARGO_MANIFEST_DIR")), &FeatureArgs::default()).expect("metadata");
+        let (_directory, root) = registry_workspace(false);
+        let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
         let reach = reachable(&metadata);
 
         for (package, reachable_from) in &reach {
@@ -2204,7 +5196,8 @@ mod tests {
 
     #[test]
     fn a_dependent_reaches_what_it_depends_on() {
-        let metadata = load_metadata(Utf8Path::new(env!("CARGO_MANIFEST_DIR")), &FeatureArgs::default()).expect("metadata");
+        let (_directory, root) = registry_workspace(false);
+        let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
         let reach = reachable(&metadata);
 
         // The binary crate is deliberately thin and defers everything to the library, so it must
@@ -2216,6 +5209,46 @@ mod tests {
         let from_library = reach.get("cargo-gamma-lib").expect("the library is a workspace member");
 
         assert!(!from_library.contains("cargo-gamma"), "{from_library:?}");
+    }
+
+    /// A tiny local graph whose registry package is supplied entirely by embedded directory assets.
+    fn registry_workspace(build_script: bool) -> (TempDir, Utf8PathBuf) {
+        let directory = TempDir::new().expect("a temporary directory");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 fixture path");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = [\"library\", \"binary\"]\nresolver = \"2\"\n"),
+                (
+                    "library/Cargo.toml",
+                    "[package]\nname = \"cargo-gamma-lib\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
+                     [dependencies]\nblake3 = \"=0.1.0\"\n",
+                ),
+                ("library/src/lib.rs", "pub fn accepts(value: u32) -> bool { value >= 1 }\n"),
+                (
+                    "binary/Cargo.toml",
+                    "[package]\nname = \"cargo-gamma\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\
+                     [dependencies]\ncargo-gamma-lib = { path = \"../library\" }\n",
+                ),
+                ("binary/src/main.rs", "fn main() { assert!(cargo_gamma_lib::accepts(1)); }\n"),
+                (
+                    "vendor/blake3/Cargo.toml",
+                    "[package]\nname = \"blake3\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("vendor/blake3/src/lib.rs", "pub fn marker() {}\n"),
+                ("vendor/blake3/.cargo-checksum.json", "{\"files\":{},\"package\":null}\n"),
+                (
+                    ".cargo/config.toml",
+                    "[source.crates-io]\nreplace-with = \"embedded\"\n\
+                     [source.embedded]\ndirectory = \"vendor\"\n",
+                ),
+            ],
+        );
+        if build_script {
+            crate::testing::write_fixture(root.as_std_path(), &[("vendor/blake3/build.rs", "fn main() {}\n")]);
+        }
+
+        (directory, root)
     }
 
     /// Exhaustively checks [`reachable_ids`] against the same breadth-first search the previous
@@ -2349,7 +5382,7 @@ mod tests {
 
     #[test]
     fn a_dense_graph_matches_the_brute_force_oracle() {
-        // A handful of criss-crossing edges and no cycle, curated rather than random so a failure
+        // A handful of crisscrossing edges and no cycle, curated rather than random so a failure
         // here is easy to reason about by hand.
         let edges = vec![
             vec![1, 2],
@@ -2426,21 +5459,27 @@ mod tests {
         let root = container.join("workspace");
         let dependency = container.join("dependency");
 
-        fs::create_dir_all(root.join("src")).expect("workspace source");
-        fs::create_dir_all(dependency.join("src")).expect("dependency source");
-        fs::write(
-            root.join("Cargo.toml"),
-            "[workspace]\n\n[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndependency = { path = \"../dependency\" }\n",
-        )
-        .expect("workspace manifest");
-        fs::write(root.join("src/lib.rs"), "pub fn workspace() {}\n").expect("workspace source");
-        fs::write(
-            dependency.join("Cargo.toml"),
-            "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-        )
-        .expect("dependency manifest");
-        fs::write(dependency.join("src/lib.rs"), "pub fn dependency() {}\n").expect("dependency source");
-        fs::write(dependency.join("build.rs"), "fn main() {}\n").expect("dependency build script");
+        crate::testing::write_project(
+            root.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[workspace]\n\n[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndependency = { path = \"../dependency\" }\n",
+                ),
+                ("src/lib.rs", "pub fn workspace() {}\n"),
+            ],
+        );
+        crate::testing::write_fixture(
+            dependency.as_std_path(),
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"dependency\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                ("src/lib.rs", "pub fn dependency() {}\n"),
+                ("build.rs", "fn main() {}\n"),
+            ],
+        );
 
         let inputs = external_path_inputs(&root, &FeatureArgs::default(), &root).expect("metadata");
 
@@ -2460,7 +5499,7 @@ mod tests {
         )
         .expect("an ordinary survey does not collect cache provenance");
 
-        assert!(survey.external_inputs().is_empty());
+        assert_eq!(survey.external_inputs().len(), 0);
         assert!(!survey.has_untracked_build_script_inputs());
     }
 
@@ -2495,12 +5534,13 @@ mod tests {
         let roots = |features: FeatureArgs| external_path_inputs(&root, &features, &root).expect("metadata").roots;
 
         assert_eq!(roots(FeatureArgs::default()), [physical(&default_dep)]);
-        assert!(
+        assert_eq!(
             roots(FeatureArgs {
                 no_default_features: true,
                 ..FeatureArgs::default()
             })
-            .is_empty()
+            .len(),
+            0
         );
         assert_eq!(
             roots(FeatureArgs {
@@ -2521,9 +5561,9 @@ mod tests {
 
     #[test]
     fn a_registry_build_script_makes_the_snapshot_uncacheable() {
-        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (_directory, root) = registry_workspace(true);
         let mut command = MetadataCommand::new();
-        let _builder = command.current_dir(root);
+        let _builder = command.current_dir(&root);
         let metadata = command.exec().expect("workspace metadata");
         let blake3 = metadata
             .packages
@@ -2879,7 +5919,7 @@ mod tests {
 
     /// The sibling of the test above, with a root that is itself a package. Cargo's own
     /// `default_members` answers `["alpha"]` here too, but an `owning_package` lookup consulted
-    /// first finds the root package and pre-empts it — so a bare `cargo gamma` mutates only the
+    /// first finds the root package and preempts it — so a bare `cargo gamma` mutates only the
     /// root while a bare `cargo test` runs `alpha`.
     #[test]
     fn a_root_package_workspace_honours_the_default_members() {
@@ -2943,7 +5983,8 @@ mod tests {
         // Regression, issue-006. Only a *path* dependency can lead back into the workspace. Marking
         // a package opaque for an ordinary crates.io dependency would make almost every real
         // workspace reach everything, undoing the scoping this whole graph exists for.
-        let metadata = load_metadata(Utf8Path::new(env!("CARGO_MANIFEST_DIR")), &FeatureArgs::default()).expect("metadata");
+        let (_directory, root) = registry_workspace(false);
+        let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
         let reach = reachable(&metadata);
         let from_library = reach.get("cargo-gamma-lib").expect("the library is a workspace member");
 
@@ -3133,8 +6174,9 @@ mod tests {
         let (count, index, kept) = (2..=16)
             .flat_map(|count| (0..count).map(move |index| (count, index)))
             .find_map(|(count, index)| {
+                let count = NonZeroU32::new(count).expect("the candidate range starts at two");
                 let kept = live.iter().filter(|mutant| shard_of(&mutant.id, count) == index).count();
-                (kept > 0 && kept < live.len()).then_some((count, index, kept))
+                (kept > 0 && kept < live.len()).then_some((count.get(), index, kept))
             })
             .expect("the fixture must split across some small shard count");
 
@@ -3481,11 +6523,19 @@ mod tests {
     }
 
     fn write(root: &Utf8Path, relative: &str, text: &str) {
-        let path = root.join(relative);
+        if matches!(relative, "Cargo.toml" | ".cargo/config" | ".cargo/config.toml") {
+            crate::testing::write_project(root.as_std_path(), &[(relative, text)]);
+        } else {
+            crate::testing::write_fixture(root.as_std_path(), &[(relative, text)]);
+        }
+    }
 
-        fs::create_dir_all(path.parent().expect("every fixture path has a parent").as_std_path())
-            .expect("could not create the fixture directory");
-        fs::write(path.as_std_path(), text).expect("could not write the fixture file");
+    fn assert_offline_configuration(root: &Utf8Path) {
+        let document: toml_edit::DocumentMut = fs::read_to_string(root.join(".cargo/config.toml"))
+            .expect("the project fixture has a Cargo configuration")
+            .parse()
+            .expect("project fixtures contain valid Cargo configuration");
+        assert_eq!(document["net"]["offline"].as_bool(), Some(true));
     }
 
     /// The walk is the sole producer of the candidate file list, and a walk error is per entry: a
@@ -3552,18 +6602,92 @@ mod tests {
     }
 
     #[test]
-    fn survey_retains_cargos_resolved_target_directory() {
-        let (_directory, root) = workspace();
-        let target = root.join("configured-target");
+    fn package_selection_uses_owned_resolution_and_handles_legacy_metadata() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/correctness/resource-dependencies.json")).unwrap();
+        for legacy in [false, true] {
+            let mut value = fixture.clone();
+            if legacy {
+                let _removed = value.as_object_mut().unwrap().remove("workspace_default_members");
+            }
+            let metadata: Metadata = from_value(value).unwrap();
+            for (dir, expected) in [
+                (metadata.packages[1].manifest_path.parent().unwrap().join("src"), vec!["beta"]),
+                (
+                    Utf8PathBuf::from("unowned"),
+                    if legacy { vec!["alpha", "beta"] } else { vec!["alpha"] },
+                ),
+                (
+                    metadata.workspace_root.clone(),
+                    if legacy { vec!["alpha", "beta"] } else { vec!["alpha"] },
+                ),
+            ] {
+                let args = SelectArgs {
+                    dir,
+                    ..SelectArgs::default()
+                };
+                assert_eq!(
+                    selected_packages_with(&metadata, &args, Utf8Path::to_owned),
+                    expected.into_iter().map(str::to_owned).collect()
+                );
+            }
+        }
+    }
 
-        fs::create_dir_all(root.join(".cargo")).expect("cargo configuration directory");
-        fs::write(
-            root.join(".cargo/config.toml"),
-            format!("[build]\ntarget-dir = '{}'\n", target.as_str()),
+    #[test]
+    fn a_failed_configuration_probe_retains_both_sides_of_target_and_feature_predicates() {
+        let build = crate::cfg::Build {
+            target: Some("synthetic-target".into()),
+            ..crate::cfg::Build::default()
+        };
+        let enabled = HashMap::from_iter([("alpha".to_owned(), vec!["enabled".to_owned()])]);
+        let cfgs = configuration_with(&build, &enabled, |requested| {
+            assert_eq!(requested, &build);
+            Err(error!("configuration probe refused"))
+        });
+        let cfg = cfgs.for_package("alpha");
+        for predicate in ["unix", "not(unix)", "feature = \"enabled\"", "not(feature = \"enabled\")"] {
+            assert!(cfg.holds_str(predicate), "{predicate}");
+        }
+    }
+
+    #[test]
+    fn survey_retains_the_injected_cargo_target_directory() {
+        let root = Utf8PathBuf::from("synthetic/workspace");
+        let target = Utf8PathBuf::from("synthetic/distinct-metadata-target");
+        let metadata: Metadata = from_value(json!({
+            "packages": [],
+            "workspace_members": [],
+            "workspace_default_members": [],
+            "resolve": null,
+            "workspace_root": root,
+            "target_directory": target,
+            "build_directory": target,
+            "metadata": {},
+            "version": 1
+        }))
+        .expect("fixture metadata parses");
+        let args = SelectArgs {
+            dir: root,
+            ..SelectArgs::default()
+        };
+
+        let survey = Survey::for_build_with_metadata(
+            &args,
+            None,
+            None,
+            &CargoOptions::default(),
+            &FeatureArgs::default(),
+            &metadata,
+            ExternalPathInputs::default(),
+            false,
+            |_, _| Ok(()),
+            |_root, _cargo, _enabled| Cfgs::default(),
+            |_, _| panic!("empty metadata has no source directories"),
+            validate_trait_exclusions,
+            Diff::read,
         )
-        .expect("cargo configuration");
-
-        let survey = survey(&root, SelectArgs::default());
+        .expect("the injected metadata must survey");
 
         assert_eq!(survey.target, target);
     }
@@ -3636,6 +6760,29 @@ mod tests {
             "{:?}",
             scanned.mutants.iter().map(|mutant| mutant.file.as_str()).collect::<Vec<_>>()
         );
+        let skipped_path = Utf8Path::new("core/src/deep.rs");
+        assert!(!scanned.digests.contains_key(skipped_path));
+        assert!(!scanned.sources.contains_key(skipped_path));
+        let plan = survey.into_plan(scanned);
+        let skipped_file = plan
+            .files
+            .iter()
+            .find(|file| file.path.as_path() == skipped_path)
+            .expect("the source was selected");
+        assert!(skipped_file.source.is_none());
+        assert!(!plan.digests.contains_key(skipped_path));
+        let info = crate::fixtures::report_with(None, 200, Vec::new()).config;
+        let newer = crate::elements::build(&plan, crate::elements::Thresholds::default(), info).unwrap();
+        assert!(newer.config.as_ref().unwrap().population_complete);
+        assert!(!newer.files.contains_key(skipped_path.as_str()));
+        assert!(newer.files.contains_key("core/src/lib.rs"));
+        let mut old = crate::fixtures::report_with(None, 100, vec![crate::fixtures::mutant_result_at("last", 1, "Survived")]);
+        let previous_file = old.files.remove("src/lib.rs").unwrap();
+        let _previous = old.files.insert(skipped_path.to_string(), previous_file);
+        let merged = crate::merge::merge(&[("old".into(), old), ("new".into(), newer)], 300, None);
+        assert_eq!(merged.withdrawn, 0);
+        let report = merged.report.unwrap();
+        assert_eq!(report.files[skipped_path.as_str()].mutants[0].status, "Survived");
     }
 
     /// Source deliberately deeper than the parser accepts, without reading the implementation
@@ -3760,7 +6907,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_declared_in_another_file_reach_function_value_collection() {
+    fn a_qualified_cross_file_default_remains_eligible_without_path_resolved_evidence() {
         let (_directory, root) = workspace();
 
         write(
@@ -3782,14 +6929,120 @@ mod tests {
             .scan(None, &Selection::parse("fn_value.default").expect("selection"), &mut ordinals)
             .expect("scan");
 
-        assert!(
-            scanned
-                .mutants
-                .iter()
-                .any(|mutant| &*mutant.item_path == "widget" && mutant.replacement == "Default::default()"),
-            "{:?}",
-            scanned.mutants
+        assert_eq!(scanned.mutants.len(), 1, "{:?}", scanned.mutants);
+        assert_eq!(scanned.mutants[0].replacement, "Default::default()");
+    }
+
+    #[test]
+    fn a_qualified_cross_file_alias_does_not_borrow_root_type_evidence() {
+        let (_directory, root) = workspace();
+
+        write(
+            &root,
+            "core/src/lib.rs",
+            "pub struct Value;\nmod model;\npub fn value() -> model::Value { false }\n",
         );
+        write(&root, "core/src/model.rs", "pub type Value = bool;\n");
+
+        let survey = survey(
+            &root,
+            SelectArgs {
+                packages: vec!["core".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let mut ordinals = 0;
+        let scanned = survey
+            .scan(None, &Selection::parse("fn_value.default").expect("selection"), &mut ordinals)
+            .expect("scan");
+
+        assert!(scanned.mutants.is_empty(), "{:?}", scanned.mutants);
+    }
+
+    #[test]
+    fn a_file_filter_preserves_local_generic_collection_eligibility() {
+        let (_directory, root) = workspace();
+
+        write(
+            &root,
+            "core/src/lib.rs",
+            "#[derive(Default)] struct Vec<T>(T);\npub fn values() -> Vec<u8> { Vec(7) }\n",
+        );
+
+        let survey = survey(
+            &root,
+            SelectArgs {
+                files: vec!["core/src/lib.rs".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let mut ordinals = 0;
+        let scanned = survey
+            .scan(
+                None,
+                &Selection::parse("fn_value.empty_collection").expect("selection"),
+                &mut ordinals,
+            )
+            .expect("scan");
+
+        assert_eq!(scanned.mutants.len(), 1, "{:?}", scanned.mutants);
+        assert_eq!(scanned.mutants[0].replacement, "Default::default()");
+    }
+
+    #[test]
+    fn a_skipped_file_cannot_supply_a_positive_default_proof() {
+        let (_directory, root) = workspace();
+        let deep = format!(
+            "impl Default for crate::Config {{ fn default() -> Self {{ crate::Config }} }}\n{}",
+            too_deep_source()
+        );
+
+        write(&root, "core/src/deep.rs", &deep);
+        write(
+            &root,
+            "core/src/lib.rs",
+            "mod deep;\npub struct Config;\npub fn config() -> Config { Config }\n",
+        );
+
+        let survey = survey(&root, SelectArgs::default());
+        let mut ordinals = 0;
+        let scanned = survey
+            .scan(None, &Selection::parse("fn_value.default").expect("selection"), &mut ordinals)
+            .expect("scan");
+
+        assert_eq!(scanned.skipped.len(), 1, "{:?}", scanned.skipped);
+        assert!(scanned.mutants.is_empty(), "{:?}", scanned.mutants);
+    }
+
+    #[test]
+    fn same_named_types_in_different_packages_keep_separate_default_evidence() {
+        let (_directory, root) = workspace();
+
+        write(
+            &root,
+            "core/src/lib.rs",
+            "pub struct Config;\npub fn config() -> Config { Config }\n",
+        );
+        write(
+            &root,
+            "app/src/main.rs",
+            "#[derive(Default)] struct Config;\nfn config() -> Config { Config }\nfn main() {}\n",
+        );
+
+        let survey = survey(&root, SelectArgs::default());
+        let mut ordinals = 0;
+        let scanned = survey
+            .scan(None, &Selection::parse("fn_value.default").expect("selection"), &mut ordinals)
+            .expect("scan");
+
+        let defaults: Vec<&Mutant> = scanned
+            .mutants
+            .iter()
+            .filter(|mutant| mutant.mutator.as_ref() == "fn_value.default")
+            .collect();
+
+        assert_eq!(defaults.len(), 1, "{:?}", scanned.mutants);
+        assert_eq!(&*defaults[0].package, "app");
     }
 
     /// A file walked once per target still appears once, and test-only modules never appear.
@@ -3849,6 +7102,14 @@ mod tests {
         assert!(survey.tests.contains(&"core".to_owned()), "{:?}", survey.tests);
         assert!(survey.tests.contains(&"app".to_owned()), "{:?}", survey.tests);
         assert!(!survey.tests.contains(&"demo".to_owned()), "{:?}", survey.tests);
+
+        assert_eq!(
+            survey.library_tests,
+            [LibraryTestTarget {
+                package: "core".to_owned(),
+                target: "core".to_owned(),
+            }]
+        );
     }
 
     #[test]
@@ -3874,6 +7135,64 @@ mod tests {
         let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
 
         assert_eq!(test_targets(&metadata), ["alpha", "shared", "zeta"]);
+        assert_eq!(
+            library_tests(&metadata),
+            [
+                LibraryTestTarget {
+                    package: "alpha".to_owned(),
+                    target: "alpha".to_owned(),
+                },
+                LibraryTestTarget {
+                    package: "zeta".to_owned(),
+                    target: "zeta".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_library_with_tests_disabled_is_not_a_library_oracle() {
+        let directory = TempDir::new().expect("a temporary directory");
+        let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 path");
+
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"disabled\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+             [lib]\ntest = false\n",
+        );
+        write(&root, "src/lib.rs", "pub fn value() {}\n");
+
+        let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
+
+        assert_eq!(library_tests(&metadata).len(), 0);
+    }
+
+    #[test]
+    fn explicit_library_crate_types_remain_library_oracles() {
+        for crate_types in ["[\"rlib\"]", "[\"dylib\"]", "[\"cdylib\", \"rlib\"]", "[\"staticlib\"]"] {
+            let directory = TempDir::new().expect("a temporary directory");
+            let root = Utf8PathBuf::from_path_buf(directory.path().to_path_buf()).expect("UTF-8 path");
+            write(
+                &root,
+                "Cargo.toml",
+                &format!(
+                    "[package]\nname = \"explicit\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\
+                     [lib]\ncrate-type = {crate_types}\n"
+                ),
+            );
+            write(&root, "src/lib.rs", "pub fn value() {}\n");
+            let metadata = load_metadata(&root, &FeatureArgs::default()).expect("metadata");
+
+            assert_eq!(
+                library_tests(&metadata),
+                [LibraryTestTarget {
+                    package: "explicit".to_owned(),
+                    target: "explicit".to_owned(),
+                }],
+                "{crate_types}"
+            );
+        }
     }
 
     /// A proc macro's code runs inside `rustc` while another crate is compiled, but a run builds
@@ -3898,6 +7217,12 @@ mod tests {
         write(&root, "macros/src/lib.rs", "pub fn widen(x: i32) -> i32 {\n    x + 1\n}\n");
 
         let survey = survey(&root, SelectArgs::default());
+        assert!(
+            survey
+                .library_tests
+                .iter()
+                .any(|target| target.package == "macros" && target.target == "macros")
+        );
         let mut ordinals = 0;
         let scanned = survey
             .scan(None, &Selection::parse("all").expect("every mutator resolves"), &mut ordinals)
@@ -4113,6 +7438,175 @@ mod tests {
         );
     }
 
+    #[test]
+    fn evidence_only_aliases_and_reexports_do_not_invent_imported_default_proofs() {
+        for export in [
+            "pub type Artifact = std::time::Duration;",
+            "pub use std::time::Duration as Artifact;",
+        ] {
+            let (_directory, root) = workspace();
+            write(
+                &root,
+                "core/src/lib.rs",
+                "mod other; mod exports; use crate::exports::Artifact; \
+                 pub fn make() -> Artifact { Artifact::from_secs(5) }",
+            );
+            write(&root, "core/src/other.rs", "pub struct Artifact;");
+            write(&root, "core/src/exports.rs", export);
+            for args in [
+                SelectArgs {
+                    files: vec!["core/src/lib.rs".to_owned()],
+                    ..SelectArgs::default()
+                },
+                SelectArgs {
+                    exclude_files: vec!["core/src/exports.rs".to_owned(), "core/src/other.rs".to_owned()],
+                    ..SelectArgs::default()
+                },
+            ] {
+                let survey = survey(&root, args);
+                for selector in ["all", "fn_value.default"] {
+                    let scanned = survey.scan(Some("core"), &Selection::parse(selector).unwrap(), &mut 0).unwrap();
+                    assert!(
+                        scanned.mutants.iter().all(|mutant| mutant.mutator.as_ref() != "fn_value.default"),
+                        "{export}: {selector}"
+                    );
+                    assert!(
+                        scanned
+                            .mutants
+                            .iter()
+                            .all(|mutant| !matches!(mutant.file.as_str(), "core/src/other.rs" | "core/src/exports.rs"))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn file_filters_preserve_default_evidence_without_mutating_evidence_only_files() {
+        let (_directory, root) = workspace();
+        write(
+            &root,
+            "core/src/lib.rs",
+            "mod model;\nmod generated;\nuse crate::model::{Missing, Ready};\n\
+             pub fn missing() -> Missing { Missing }\n\
+             pub fn ready() -> Ready { Ready }\n\
+             pub fn external() -> std::net::TcpListener { unimplemented!() }\n",
+        );
+        write(&root, "core/src/model.rs", "pub struct Missing;\npub struct Ready;\n");
+        write(
+            &root,
+            "core/src/generated.rs",
+            "impl Default for crate::model::Ready { fn default() -> Self { Self } }\n\
+             pub fn helper() -> crate::model::Ready { crate::model::Ready }\n",
+        );
+        write(
+            &root,
+            "change.patch",
+            "--- a/core/src/lib.rs\n+++ b/core/src/lib.rs\n@@ -4,3 +4,3 @@\n\
+             +pub fn missing() -> Missing { Missing }\n\
+             +pub fn ready() -> Ready { Ready }\n\
+             +pub fn external() -> std::net::TcpListener { unimplemented!() }\n",
+        );
+
+        for args in [
+            SelectArgs {
+                exclude_files: vec!["core/src/generated.rs".to_owned()],
+                ..SelectArgs::default()
+            },
+            SelectArgs {
+                files: vec!["core/src/lib.rs".to_owned()],
+                ..SelectArgs::default()
+            },
+            SelectArgs {
+                in_diff: Some(root.join("change.patch")),
+                ..SelectArgs::default()
+            },
+        ] {
+            let survey = survey(&root, args);
+            let selection = Selection::parse("fn_value.default").expect("the registered mutator resolves");
+            let scanned = survey.scan(None, &selection, &mut 0).expect("the fixture sources are readable");
+            let found: Vec<_> = scanned
+                .mutants
+                .iter()
+                .map(|mutant| (mutant.item_path.as_ref(), mutant.replacement.as_str()))
+                .collect();
+
+            assert_eq!(
+                found,
+                [("ready", "Default::default()")],
+                "filters must preserve proven cross-file implementations without guessing defaults for Missing or external types"
+            );
+            assert!(
+                scanned.mutants.iter().all(|mutant| mutant.file.as_str() == "core/src/lib.rs"),
+                "evidence-only files must not contribute mutants: {:?}",
+                scanned.mutants
+            );
+        }
+    }
+
+    #[test]
+    fn an_exclusion_does_not_disable_negative_default_evidence_in_either_package() {
+        let (_directory, root) = workspace();
+        write(
+            &root,
+            "core/src/lib.rs",
+            "mod generated;\npub struct Shape;\npub fn build() -> Shape { Shape }\n",
+        );
+        write(
+            &root,
+            "app/src/main.rs",
+            "struct Shape;\nfn build() -> Shape { Shape }\nfn main() {}\n",
+        );
+        let survey = survey(
+            &root,
+            SelectArgs {
+                exclude_files: vec!["core/src/generated.rs".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let selection = Selection::parse("fn_value.default").expect("the registered mutator resolves");
+        for package in [None, Some("core"), Some("app")] {
+            let scanned = survey.scan(package, &selection, &mut 0).expect("the fixture sources are readable");
+            assert!(scanned.mutants.is_empty(), "{:?}", scanned.mutants);
+        }
+    }
+
+    #[test]
+    fn an_unanalyzable_excluded_file_disables_evidence_only_for_its_own_package() {
+        let (_directory, root) = workspace();
+        write(
+            &root,
+            "core/src/lib.rs",
+            "mod generated;\npub struct Shape;\npub fn build() -> Shape { Shape }\n",
+        );
+        write(
+            &root,
+            "core/src/generated.rs",
+            &format!(
+                "impl Default for crate::Shape {{ fn default() -> Self {{ Self }} }}\n{}",
+                too_deep_source()
+            ),
+        );
+        write(
+            &root,
+            "app/src/main.rs",
+            "struct Shape;\nfn build() -> Shape { Shape }\nfn main() {}\n",
+        );
+        let survey = survey(
+            &root,
+            SelectArgs {
+                exclude_files: vec!["core/src/generated.rs".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let selection = Selection::parse("fn_value.default").expect("the registered mutator resolves");
+        let scanned = survey
+            .scan(None, &selection, &mut 0)
+            .expect("a skippable source does not abort discovery");
+        assert_eq!(scanned.skipped.len(), 1, "{:?}", scanned.skipped);
+        assert!(scanned.mutants.is_empty(), "{:?}", scanned.mutants);
+    }
+
     /// A diff path that cannot be read at all has to fail the survey up front, naming the diff,
     /// rather than falling through to a scan that silently behaves as though `--in-diff` had never
     /// been given: a run over the wrong set of lines because a diff path was mistyped is far harder
@@ -4136,8 +7630,7 @@ mod tests {
 
     #[test]
     fn a_file_the_diff_never_mentions_is_dropped_before_it_is_parsed() {
-        // This is most of what makes `--in-diff` affordable on a pull request: the files the change
-        // did not touch are skipped without ever being read, let alone parsed.
+        // Unchanged files supply declaration evidence but do not enter the mutation selection.
         let (_directory, root) = workspace();
 
         write(
@@ -4288,6 +7781,89 @@ mod tests {
     }
 
     #[test]
+    fn name_patterns_match_the_control_encoded_listing() {
+        let name = "src/line\n\t\u{1b}.rs:1:1: add: replace + with - [arith.add_to_sub]";
+        let encoded = crate::report::encode_controls(name);
+        assert!(encoded.contains(r"\n\t\e"), "{encoded}");
+
+        let visible_escapes = RegexSet::new([r"\\n\\t\\e"]).expect("visible control escapes form a valid regex");
+        assert!(matches_displayed_name(&visible_escapes, name));
+
+        let raw_controls = RegexSet::new(["\n\t\u{1b}"]).expect("raw control characters form a valid regex");
+        assert!(!matches_displayed_name(&raw_controls, name));
+    }
+
+    #[test]
+    fn a_name_pattern_selects_only_mutants_in_the_matching_function() {
+        let add = Mutant {
+            item_path: "add".to_owned().into(),
+            outcome: Outcome::Pending,
+            ..crate::fixtures::mutant()
+        };
+        let quiet = Mutant {
+            item_path: "quiet".to_owned().into(),
+            outcome: Outcome::Ignored,
+            suppression: Some(Suppression {
+                channel: Channel::Attribute,
+                reason: None,
+                tag: None,
+                line: None,
+            }),
+            ..crate::fixtures::mutant()
+        };
+        let mut suppressed = vec![quiet.clone()];
+        let marker = RegexSet::new([r"\[suppressed: attribute\]$"]).expect("the listing marker is a valid regex");
+        retain_name_matches(&mut suppressed, &marker);
+        assert_eq!(suppressed.len(), 1);
+        assert!(suppressed[0].selection_name().ends_with(" [suppressed: attribute]"));
+
+        let mut mutants = vec![add, quiet];
+        let patterns = RegexSet::new([": add: "]).expect("function name is a valid regex");
+
+        retain_name_matches(&mut mutants, &patterns);
+
+        assert_eq!(mutants.len(), 1);
+        assert_eq!(mutants[0].item_path.as_ref(), "add");
+        assert_eq!(suppressed_count(&mutants), 0);
+    }
+
+    #[test]
+    fn repeated_name_patterns_match_either_pattern() {
+        let mut mutants = vec![
+            Mutant {
+                item_path: "add".to_owned().into(),
+                ..crate::fixtures::mutant()
+            },
+            Mutant {
+                item_path: "main".to_owned().into(),
+                ..crate::fixtures::mutant()
+            },
+        ];
+        let patterns = RegexSet::new(["does_not_match", ": main: "]).expect("both patterns are valid");
+
+        retain_name_matches(&mut mutants, &patterns);
+
+        assert_eq!(mutants.len(), 1);
+        assert_eq!(mutants[0].item_path.as_ref(), "main");
+    }
+
+    #[test]
+    fn invalid_name_pattern_is_a_usage_error() {
+        let error = Survey::new(
+            &SelectArgs {
+                dir: Utf8PathBuf::from("unused-with-invalid-regex"),
+                name_patterns: vec!["[".to_owned()],
+                ..SelectArgs::default()
+            },
+            None,
+        )
+        .expect_err("an invalid regex must fail before scanning");
+
+        assert!(error.is_usage(), "{error}");
+        assert!(error.to_string().contains("invalid --re pattern"), "{error}");
+    }
+
+    #[test]
     fn a_mutant_is_selected_by_its_whole_extent_not_just_its_first_line() {
         // A mutation site can span several lines -- a call, match, or binary expression broken
         // across them. A change that edits an interior line of such a site has changed that site,
@@ -4403,6 +7979,126 @@ mod tests {
             second.mutants
         );
         assert_eq!(crate::model::Summary::of(&second.mutants).scored(), Some(100.0));
+    }
+
+    #[test]
+    fn a_reused_compile_error_keeps_its_reason() {
+        let (_directory, root) = workspace();
+        let mut plan = survey(
+            &root,
+            SelectArgs {
+                packages: vec!["core".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let selection = Selection::parse("all").expect("every mutator resolves");
+        let mut ordinals = 0;
+        let first = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let id = first.mutants.first().expect("the fixture yields a mutant").id.clone();
+        plan.settle_recorded(HashMap::from_iter([(
+            id.clone(),
+            crate::discover::Settled {
+                outcome: Outcome::CompileError,
+                compiler_reason: Some("rustc E0308: mismatched types".to_owned()),
+                killed_by: None,
+                killer: None,
+            },
+        )]));
+
+        let mut ordinals = 0;
+        let second = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let reused = second
+            .mutants
+            .iter()
+            .find(|mutant| mutant.id == id)
+            .expect("settled mutant remains");
+
+        assert_eq!(reused.outcome, Outcome::CompileError);
+        assert_eq!(reused.note.as_deref(), Some("rustc E0308: mismatched types"));
+    }
+
+    #[test]
+    fn a_reused_kill_keeps_its_full_killer_identity() {
+        let (_directory, root) = workspace();
+        let mut plan = survey(
+            &root,
+            SelectArgs {
+                packages: vec!["core".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let selection = Selection::parse("all").expect("every mutator resolves");
+        let mut ordinals = 0;
+        let first = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let id = first.mutants.first().expect("the fixture yields a mutant").id.clone();
+        let killer = crate::discover::Killer {
+            package: "core".to_owned(),
+            target: "integration".to_owned(),
+            test: "tests::caught".to_owned(),
+        };
+        plan.settle_recorded(HashMap::from_iter([(
+            id.clone(),
+            crate::discover::Settled {
+                outcome: Outcome::Killed,
+                compiler_reason: None,
+                killed_by: Some(killer.test.clone()),
+                killer: Some(killer.clone()),
+            },
+        )]));
+
+        let mut ordinals = 0;
+        let second = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let reused = second
+            .mutants
+            .iter()
+            .find(|mutant| mutant.id == id)
+            .expect("settled mutant remains");
+
+        assert_eq!(reused.killed_by.as_deref(), Some(killer.test.as_str()));
+        assert_eq!(
+            reused.killer,
+            Some(crate::model::KillerIdentity {
+                package: killer.package,
+                target: killer.target,
+                test: killer.test,
+            })
+        );
+    }
+
+    #[test]
+    fn a_reused_legacy_kill_keeps_its_test_name() {
+        let (_directory, root) = workspace();
+        let mut plan = survey(
+            &root,
+            SelectArgs {
+                packages: vec!["core".to_owned()],
+                ..SelectArgs::default()
+            },
+        );
+        let selection = Selection::parse("all").expect("every mutator resolves");
+        let mut ordinals = 0;
+        let first = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let id = first.mutants.first().expect("the fixture yields a mutant").id.clone();
+        plan.settle_recorded(HashMap::from_iter([(
+            id.clone(),
+            crate::discover::Settled {
+                outcome: Outcome::Killed,
+                compiler_reason: None,
+                killed_by: Some("tests::legacy".to_owned()),
+                killer: None,
+            },
+        )]));
+
+        let mut ordinals = 0;
+        let second = plan.scan(None, &selection, &mut ordinals).expect("the fixture must scan");
+        let reused = second
+            .mutants
+            .iter()
+            .find(|mutant| mutant.id == id)
+            .expect("settled mutant remains");
+
+        assert_eq!(reused.killed_by.as_deref(), Some("tests::legacy"));
+        assert_eq!(reused.killer, None);
     }
 
     /// Only the mutants the report actually settled are carried; the rest are work again, and the
@@ -4757,6 +8453,7 @@ mod tests {
         assert!(!plain.iter().any(|item| item.contains("custom_only")), "{plain:?}");
 
         write(&root, ".cargo/config.toml", "[build]\nrustflags = [\"--cfg\", \"gamma_probe\"]\n");
+        assert_offline_configuration(&root);
 
         let flagged = mutated_items(&root, &CargoOptions::default());
 

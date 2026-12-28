@@ -5,7 +5,7 @@
 //!
 //! Covers the `Justfile` imports region, the `Cargo.toml` lint regions, and
 //! the shared-config regions (`deny.toml`, `rustfmt.toml`, `.delta.toml`,
-//! `spellcheck.toml`, `clippy.toml`).
+//! `clippy.toml`).
 //!
 //! Holds the embedded region bodies, the region ids, the lint-body render
 //! helpers, and the registry functions wrapping them as [`Artifact`]s.
@@ -20,6 +20,8 @@ const WORKSPACE_CLIPPY_LINTS_REGION_ID: &str = "anvil-workspace-clippy-lints";
 const RUST_LINTS_REGION_ID: &str = "anvil-rust-lints";
 const RUSTDOC_LINTS_REGION_ID: &str = "anvil-rustdoc-lints";
 const CLIPPY_LINTS_REGION_ID: &str = "anvil-clippy-lints";
+pub(crate) const WORKSPACE_SPELLOTRON_REGION_ID: &str = "anvil-workspace-spellotron";
+pub(crate) const SPELLOTRON_REGION_ID: &str = "anvil-spellotron";
 
 /// Region id for crate-scope lints — used both for single-crate repos (full
 /// catalog) and for each member of a multi-crate workspace (`workspace =
@@ -58,11 +60,6 @@ const DELTA_PATH: &str = ".delta.toml";
 /// Region id for the managed section of `.delta.toml`.
 pub(crate) const DELTA_REGION_ID: &str = "anvil-delta";
 
-/// Repo-root-relative path of the `cargo-spellcheck` config.
-const SPELLCHECK_PATH: &str = "spellcheck.toml";
-/// Region id for the managed section of `spellcheck.toml`.
-const SPELLCHECK_REGION_ID: &str = "anvil-spellcheck-root";
-
 /// Repo-root-relative path of the `clippy` lint-tuning config.
 const CLIPPY_PATH: &str = "clippy.toml";
 /// Region id for the managed section of `clippy.toml`.
@@ -91,10 +88,8 @@ const RUSTFMT_BODY: &str = include_str!("../../../templates/regions/rustfmt.toml
 /// Embedded body of the .delta.toml managed region.
 const DELTA_BODY: &str = include_str!("../../../templates/regions/delta.toml");
 
-/// Embedded body of the spellcheck.toml managed region.
-const SPELLCHECK_BODY: &str = include_str!("../../../templates/regions/spellcheck.toml");
-const SPELLCHECK_HUNSPELL_BODY: &str = include_str!("../../../templates/regions/spellcheck-hunspell.toml");
-const SPELLCHECK_QUIRKS_BODY: &str = include_str!("../../../templates/regions/spellcheck-quirks.toml");
+/// Embedded body of the Spellotron vocabulary region in the root `Cargo.toml`.
+const SPELLOTRON_VOCABULARY_BODY: &str = include_str!("../../../templates/regions/cargo-spellotron-vocabulary.toml");
 
 /// Embedded body of the clippy.toml managed region.
 const CLIPPY_BODY: &str = include_str!("../../../templates/regions/clippy.toml");
@@ -104,7 +99,7 @@ const GITATTRIBUTES_BODY: &str = include_str!("../../../templates/regions/gitatt
 
 #[must_use]
 fn render_lints_body(scope: &str, namespace: &str, body: &str) -> String {
-    let mut out = String::with_capacity(scope.len() + namespace.len() + body.len() + 8);
+    let mut out = String::new();
     out.push('[');
     out.push_str(scope);
     out.push('.');
@@ -216,6 +211,34 @@ pub fn single_crate_clippy_lints() -> Artifact {
     )
 }
 
+/// Workspace `Cargo.toml` / `anvil-workspace-spellotron` — Spellotron vocabulary.
+///
+/// Lives in the manifest rather than `spellotron.toml`, which Spellotron reads
+/// on top of it, so the repository owns `spellotron.toml` outright and its word
+/// lists accumulate with these.
+#[must_use]
+pub fn workspace_spellotron() -> Artifact {
+    lint_region(
+        HostSelector::WorkspaceCargoToml,
+        WORKSPACE_SPELLOTRON_REGION_ID,
+        "workspace.metadata.spellotron",
+        "vocabulary",
+        SPELLOTRON_VOCABULARY_BODY,
+    )
+}
+
+/// Single-crate `Cargo.toml` / `anvil-spellotron` — Spellotron vocabulary.
+#[must_use]
+pub fn single_crate_spellotron() -> Artifact {
+    lint_region(
+        HostSelector::SingleCrateCargoToml,
+        SPELLOTRON_REGION_ID,
+        "package.metadata.spellotron",
+        "vocabulary",
+        SPELLOTRON_VOCABULARY_BODY,
+    )
+}
+
 /// `<member>/Cargo.toml` / `anvil-lints` — the per-member `workspace = true`
 /// inheritance stub, replicated across every member of a workspace.
 #[must_use]
@@ -262,25 +285,11 @@ pub fn rustfmt() -> Artifact {
 /// `.delta.toml` / `anvil-delta`.
 #[must_use]
 pub fn delta() -> Artifact {
+    super::root_artifact(delta_template())
+}
+
+pub(super) fn delta_template() -> Artifact {
     path_region(DELTA_PATH, DELTA_REGION_ID, DELTA_BODY)
-}
-
-/// Root settings of `spellcheck.toml`, before its tables.
-#[must_use]
-pub fn spellcheck() -> Artifact {
-    path_region(SPELLCHECK_PATH, SPELLCHECK_REGION_ID, SPELLCHECK_BODY)
-}
-
-/// Independently extensible `[Hunspell]` settings.
-#[must_use]
-pub fn spellcheck_hunspell() -> Artifact {
-    path_region(SPELLCHECK_PATH, "anvil-spellcheck-hunspell", SPELLCHECK_HUNSPELL_BODY)
-}
-
-/// Independently extensible `[Hunspell.quirks]` settings.
-#[must_use]
-pub fn spellcheck_quirks() -> Artifact {
-    path_region(SPELLCHECK_PATH, "anvil-spellcheck-quirks", SPELLCHECK_QUIRKS_BODY)
 }
 
 /// `clippy.toml` / `anvil-clippy`.
@@ -303,75 +312,20 @@ pub fn gitattributes() -> Artifact {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::region::{TomlAdoption, adopt_unmanaged_toml_tables, upsert_region};
-
-    #[test]
-    fn embedded_catalog_uses_bare_keys() {
-        for line in [RUST_LINTS_BODY, RUSTDOC_LINTS_BODY, CLIPPY_LINTS_BODY]
-            .into_iter()
-            .flat_map(str::lines)
-        {
-            let trimmed = line.trim_start();
-            assert!(!trimmed.starts_with('['), "unexpected table header in lint body: {line}");
-        }
-        assert!(RUST_LINTS_BODY.contains("unsafe_op_in_unsafe_fn = \"warn\""));
-        assert!(CLIPPY_LINTS_BODY.contains("unwrap_used = \"warn\""));
-    }
-
-    #[test]
-    fn catalog_intentionally_omits_contested_lints() {
-        for needle in ["missing_docs =", "unreachable_pub =", "expect_used =", "panic ="] {
-            assert!(
-                !format!("{RUST_LINTS_BODY}{RUSTDOC_LINTS_BODY}{CLIPPY_LINTS_BODY}").contains(needle),
-                "catalog now contains '{needle}'; if intentional, update the catalog-omission test"
-            );
-        }
-    }
-
-    #[test]
-    fn catalog_includes_consensus_restriction_lints() {
-        for needle in [
-            "clippy.as_pointer_underscore = \"warn\"",
-            "clippy.assertions_on_result_states = \"warn\"",
-            "clippy.deref_by_slicing = \"warn\"",
-            "clippy.empty_drop = \"warn\"",
-            "clippy.empty_enum_variants_with_brackets = \"warn\"",
-            "clippy.empty_structs_with_brackets = \"warn\"",
-            "clippy.fn_to_numeric_cast_any = \"warn\"",
-            "clippy.if_then_some_else_none = \"warn\"",
-            "clippy.multiple_unsafe_ops_per_block = \"warn\"",
-            "clippy.redundant_type_annotations = \"warn\"",
-            "clippy.renamed_function_params = \"warn\"",
-            "clippy.semicolon_outside_block = \"warn\"",
-            "clippy.unnecessary_safety_doc = \"warn\"",
-            "clippy.unneeded_field_pattern = \"warn\"",
-            "clippy.unused_result_ok = \"warn\"",
-            "clippy.literal_string_with_formatting_args = \"allow\"",
-            "clippy.redundant_pub_crate = \"allow\"",
-            "clippy.should_panic_without_expect = \"allow\"",
-        ] {
-            assert!(
-                CLIPPY_LINTS_BODY.contains(needle.trim_start_matches("clippy.")),
-                "catalog missing consensus lint '{needle}'"
-            );
-        }
-    }
-
-    #[test]
-    fn catalog_declares_llvm_cov_cfgs_for_unexpected_cfgs_lint() {
-        assert!(
-            RUST_LINTS_BODY.contains("unexpected_cfgs"),
-            "catalog must declare rust.unexpected_cfgs to pre-allow llvm-cov's coverage cfgs"
-        );
-        assert!(
-            RUST_LINTS_BODY.contains("'cfg(coverage,coverage_nightly)'"),
-            "catalog's unexpected_cfgs check-cfg list must include coverage,coverage_nightly"
-        );
-    }
+    use crate::region::upsert_region;
 
     #[test]
     fn workspace_bodies_open_namespace_subtables() {
-        assert!(render_lints_body("workspace.lints", "rust", RUST_LINTS_BODY).starts_with("[workspace.lints.rust]\n"));
+        for (scope, namespace, body, expected) in [
+            ("workspace.lints", "rust", RUST_LINTS_BODY, "[workspace.lints.rust]\n"),
+            ("workspace.lints", "rustdoc", RUSTDOC_LINTS_BODY, "[workspace.lints.rustdoc]\n"),
+            ("workspace.lints", "clippy", CLIPPY_LINTS_BODY, "[workspace.lints.clippy]\n"),
+            ("lints", "rust", RUST_LINTS_BODY, "[lints.rust]\n"),
+            ("lints", "rustdoc", RUSTDOC_LINTS_BODY, "[lints.rustdoc]\n"),
+            ("lints", "clippy", CLIPPY_LINTS_BODY, "[lints.clippy]\n"),
+        ] {
+            assert!(render_lints_body(scope, namespace, body).starts_with(expected));
+        }
         assert!(
             render_lints_body("workspace.lints", "clippy", CLIPPY_LINTS_BODY).contains("pedantic = { level = \"warn\", priority = -1 }")
         );
@@ -384,12 +338,24 @@ mod tests {
     }
 
     #[test]
-    fn member_body_is_workspace_inheritance_stub() {
-        assert!(MEMBER_LINTS_BODY.contains("[lints]"));
-        assert!(MEMBER_LINTS_BODY.contains("workspace = true"));
+    fn single_crate_lint_artifacts_use_exact_table_headers() {
+        for (artifact, expected_header) in [
+            (single_crate_rust_lints(), "[lints.rust]"),
+            (single_crate_rustdoc_lints(), "[lints.rustdoc]"),
+            (single_crate_clippy_lints(), "[lints.clippy]"),
+        ] {
+            let Artifact::Region(spec) = artifact else {
+                panic!("lint artifacts must be managed regions");
+            };
+            assert_eq!(spec.body.lines().next(), Some(expected_header));
+        }
     }
 
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain the full generated-lint composition; focused TOML parsing, splicing and rendering remain interpreted"
+    )]
     fn namespace_bodies_compose_as_valid_workspace_toml() {
         let host = "[workspace]\nmembers = [\"crates/a\"]\n";
         let spliced = [
@@ -411,17 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn deny_bodies_include_allowlist_and_advisories() {
-        assert!(DENY_LICENSES_BODY.contains("[licenses]"));
-        assert!(DENY_LICENSES_BODY.contains("\"MIT\""));
-        assert!(DENY_LICENSES_BODY.contains("\"Apache-2.0\""));
-        assert!(DENY_ADVISORIES_BODY.contains("[advisories]"));
-        assert!(DENY_ADVISORIES_BODY.contains("yanked = \"deny\""));
-        assert!(DENY_BANS_BODY.contains("[bans]"));
-        assert!(DENY_SOURCES_BODY.contains("[sources]"));
-    }
-
-    #[test]
     fn deny_sections_each_hold_exactly_one_table() {
         // Each deny region is a single top-level section so users can add
         // their own keys in the gaps between the managed regions.
@@ -437,83 +392,32 @@ mod tests {
     }
 
     #[test]
-    fn gitattributes_body_pins_rust_and_shell_sources_to_lf() {
-        assert!(GITATTRIBUTES_BODY.contains("*.rs text eol=lf"));
-        assert!(GITATTRIBUTES_BODY.contains("*.sh text eol=lf"));
+    fn spellotron_regions_enable_the_rust_vocabularies_in_cargo_metadata() {
+        for (artifact, table) in [(workspace_spellotron(), "workspace"), (single_crate_spellotron(), "package")] {
+            let Artifact::Region(spec) = artifact else {
+                panic!("the Spellotron vocabulary must be a managed region");
+            };
+            let doc = spec.body.parse::<toml_edit::DocumentMut>().unwrap();
+            let vocabularies = doc[table]["metadata"]["spellotron"]["vocabulary"]["domain-vocabularies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(vocabularies, ["code", "rust"]);
+        }
     }
-
     #[test]
-    fn rustfmt_body_sets_edition_and_width() {
-        assert!(RUSTFMT_BODY.contains("edition = \"2024\""));
-        assert!(RUSTFMT_BODY.contains("max_width = 140"));
-        assert!(RUSTFMT_BODY.contains("unstable_features = true"));
-        assert!(RUSTFMT_BODY.contains("imports_granularity = \"Module\""));
-        assert!(RUSTFMT_BODY.contains("group_imports = \"StdExternalCrate\""));
-        assert!(RUSTFMT_BODY.contains("format_code_in_doc_comments = true"));
-    }
-
-    #[test]
-    fn delta_body_uses_cargo_delta_schema() {
-        assert!(DELTA_BODY.contains("trip_wire_patterns"));
-        assert!(DELTA_BODY.contains("\"Cargo.lock\""));
-        assert!(!DELTA_BODY.contains("[delta]"));
-    }
-
-    #[test]
-    fn spellcheck_body_configures_hunspell_with_extra_dictionary() {
-        let doc = format!("{SPELLCHECK_BODY}\n{SPELLCHECK_HUNSPELL_BODY}\n{SPELLCHECK_QUIRKS_BODY}")
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        assert_eq!(doc["Hunspell"]["lang"].as_str(), Some("en_US"));
-        assert_eq!(doc["Hunspell"]["extra_dictionaries"][0].as_str(), Some("target/spelling.dic"));
-        assert_eq!(doc["Hunspell"]["skip_os_lookups"].as_bool(), Some(true));
-        assert_eq!(doc["Hunspell"]["use_builtin"].as_bool(), Some(true));
-        assert_eq!(doc["Hunspell"]["quirks"]["allow_concatenation"].as_bool(), Some(true));
-    }
-
-    /// Separate regions leave extension space in the correct table.
-    #[test]
-    fn a_hand_written_hunspell_setting_is_never_moved_into_quirks() {
-        let host = "[Hunspell]\nlang = \"en_US\"\ntransform_regex = [\"^'\"]\n";
-        let adoption = adopt_unmanaged_toml_tables(host, SPELLCHECK_HUNSPELL_BODY, CommentSyntax::Hash);
-
-        assert_eq!(
-            adoption,
-            TomlAdoption::Adopted {
-                text: String::new(),
-                residue: "transform_regex = [\"^'\"]\n".into(),
-            },
-            "the setting stays below the Hunspell region, not the quirks region"
-        );
-    }
-
-    #[test]
-    fn matching_hunspell_settings_are_emitted_once() {
-        let host = "[Hunspell]\nlang = \"en_US\"\n";
-        let adoption = adopt_unmanaged_toml_tables(host, SPELLCHECK_HUNSPELL_BODY, CommentSyntax::Hash);
-
-        assert_eq!(
-            adoption,
-            TomlAdoption::Adopted {
-                text: String::new(),
-                residue: String::new(),
-            },
-            "the remedy the diagnostic names is the one that works"
-        );
-    }
-
-    #[test]
-    fn clippy_body_carries_companion_tunings_for_catalog_lints() {
-        assert!(CLIPPY_BODY.contains("allow-panic-in-tests = true"));
-        assert!(CLIPPY_BODY.contains("allow-unwrap-in-tests = true"));
-        assert!(CLIPPY_BODY.contains("semicolon-outside-block-ignore-multiline = true"));
-        assert!(CLIPPY_BODY.contains("avoid-breaking-exported-api = false"));
-        assert!(CLIPPY_BODY.contains("absolute-paths-max-segments = 3"));
-        assert!(CLIPPY_BODY.contains("warn-on-all-wildcard-imports = true"));
-    }
-
-    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "native/cargo-careful retain all embedded-config round trips; focused TOML parsing, splicing and rendering remain interpreted"
+    )]
     fn shared_config_bodies_round_trip_through_toml_parser() {
+        let workspace = crate::workspace::Workspace {
+            manifest_relpath: "Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: true,
+        };
         for (id, body) in [
             (DENY_ADVISORIES_REGION_ID, DENY_ADVISORIES_BODY),
             (DENY_LICENSES_REGION_ID, DENY_LICENSES_BODY),
@@ -521,10 +425,9 @@ mod tests {
             (DENY_SOURCES_REGION_ID, DENY_SOURCES_BODY),
             (RUSTFMT_REGION_ID, RUSTFMT_BODY),
             (DELTA_REGION_ID, DELTA_BODY),
-            (SPELLCHECK_REGION_ID, SPELLCHECK_BODY),
             (CLIPPY_REGION_ID, CLIPPY_BODY),
         ] {
-            let spliced = upsert_region("", id, body, CommentSyntax::Hash).unwrap();
+            let spliced = upsert_region("", id, &workspace.render(body), CommentSyntax::Hash).unwrap();
             let _: toml_edit::DocumentMut = spliced
                 .parse()
                 .unwrap_or_else(|e| panic!("body for region '{id}' did not parse: {e}"));

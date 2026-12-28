@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
 //! End-to-end coverage for GitHub CLI credential discovery.
 //!
 //! This binary deliberately contains one test because it temporarily changes
@@ -10,14 +13,17 @@
 
 mod support;
 
+#[gamma::resource("cargo-aprz-cargo-subprocess")]
+mod cargo_subprocess_resource {}
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::json;
 use support::dump::Dump;
-use support::{TestHost, dump_server, dump_url, failing_server, seed_advisory_db};
+use support::{TestHost, dump_server, dump_url, failing_server, seed_advisory_db_at};
 use url::Url;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -119,12 +125,12 @@ fn helper_run_discovers_an_enterprise_token_through_the_production_process_path(
 }
 
 async fn run_credential_scenario() {
-    let dump = dump_server(Dump::sample(Utc::now()).to_tar_gz(), Some(1)).await;
+    let dump = dump_server(Dump::sample(Timestamp::now()).to_tar_gz(), Some(1)).await;
     let github = MockServer::start().await;
     let services = failing_server(404).await;
     let temp = tempfile::tempdir().expect("creating test directory");
     let cache = temp.path().join("cache");
-    seed_advisory_db(&cache);
+    seed_advisory_db_at(&cache, &services.uri());
 
     for request_path in [
         "/repos/fake-org/schemeless-repo-crate",
@@ -173,7 +179,7 @@ async fn run_credential_scenario() {
         "--github-token-from-gh",
         "--codeberg-url",
         &service_url,
-        "--advisory-url",
+        "--advisory-archive-url",
         &service_url,
     ];
     let mut host = TestHost::new();

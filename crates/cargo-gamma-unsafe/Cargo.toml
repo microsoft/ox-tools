@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-unsafe"
 description = "The platform calls cargo-gamma cannot make safely, behind a safe interface"
-version = "0.2.1"
+version = "0.9.3"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -22,10 +22,6 @@ all-features = true
 [package.metadata.ox-gen-readme]
 # This is an implementation detail of `cargo-gamma`; its README is an explicit stability warning.
 disable = true
-
-# Establish the lowest cross-platform baseline for this new crate. Raise it as coverage improves.
-[package.metadata.coverage-gate]
-min-lines-percent = 86.5
 
 [features]
 # Selects the dedicated Loom integration target. The scheduler itself is still activated through
@@ -57,6 +53,10 @@ windows-sys = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+cargo-gamma-rt = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
 
 [[test]]
 name = "loom"

@@ -31,10 +31,13 @@ These are the crates built out of this repo:
 - [`cargo-each`](./crates/cargo-each/README.md) - A cargo subcommand that runs a command over a cargo-style selection of workspace members
 - [`cargo-ensure-no-cyclic-deps`](./crates/cargo_ensure_no_cyclic_deps/README.md) - A cargo subcommand to detect cyclic dependencies in workspace crates
 - [`cargo-ensure-no-default-features`](./crates/cargo-ensure-no-default-features/README.md) - A cargo subcommand that ensures dependencies are declared with default-features = false
+- [`cargo-ensure-no-test-features`](./crates/cargo-ensure-no-test-features/README.md) - A Cargo subcommand that rejects test-only feature requests in publishable workspace packages
 - [`cargo-gamma`](./crates/cargo-gamma/README.md) - Fast mutation testing for Rust
 - [`cargo-heather`](./crates/cargo-heather/README.md) - A cargo subcommand to validate license headers in Rust, TOML, PowerShell, Just, and env source files
+- [`cargo-spellotron`](./crates/cargo-spellotron/README.md) - A fast spell checker for source code, with automatic fixes and a language server
 - [`cargo-unique-target-names`](./crates/cargo-unique-target-names/README.md) - A cargo subcommand that detects workspace targets which uplift to the same build artifact
 - [`cargo-unused-deps`](./crates/cargo-unused-deps/README.md) - A Cargo subcommand that finds unused and misplaced dependencies
+- [`hunspell-dictgen`](./crates/hunspell-dictgen/README.md) - Generate deterministic Hunspell dictionaries from human-maintained word lists
 
 ## About this Repo
 
@@ -77,18 +80,147 @@ this simple process:
 
 2. Create a branch off of main.
 
-3. Run `./scripts/release-crate.ps1 <crate_name> [new_version]` to bump a crate's version and update the crate's
+3. Run `.\scripts\release-crate.ps1 <crate_name> -Version <new_version>` to set a crate's version and update the crate's
    `CHANGELOG.md` file.
+   Omit `-Version` for a minor bump, or use `-Bump` with `major`, `minor`, or `patch`.
+   To refresh notes for the current, untagged version, pass that same version to `-Version`.
    Run the script many times if you want to release several crates in the same PR.
+   Generated notes prefer a PR-linked release entry over a duplicate unlinked
+   preparation entry for the same crate and version.
 
    To reconstruct a missing changelog section for an existing tagged release without changing
-   the crate version, run `./scripts/release-crate.ps1 <crate_name> -BackfillVersion <version>`.
-   The script derives the commit range from that release tag and its preceding version tag.
+   the crate version, run `.\scripts\release-crate.ps1 <crate_name> -BackfillVersion <version>`.
+   The script derives the commit range from that release tag and its preceding semantic-version tag.
+   For the first semantic-version tag, it includes the crate's complete history through that tag;
+   no preceding tag is required. Run these commands from the repository root.
+   Validate the backfill workflow with `pwsh -NoProfile -File .\scripts\test-release-crate.ps1`.
 
 4. Create a PR like normal to push changes out.
 
 Once your PR is merged, automation will kick in. It will tag the
 commit and push the crate to crates.io.
+
+### GitHub Release Notes
+
+The `Publish GitHub Release` workflow runs once per pushed crate-version tag.
+Immediately before creating the GitHub release, the workspace's `cargo-ark`
+generates its notes from Git commit messages. It does not read or update `CHANGELOG.md`.
+The PowerShell release-preparation script still generates changelogs independently.
+
+#### Previewing Locally
+
+Run from the repository root with an existing crate-version tag:
+
+```powershell
+cargo run --locked --package cargo-ark -- publish-github-release sample-v1.3.0 --dry-run
+```
+
+Replace `sample-v1.3.0` with the tag to preview. Ark prints the release title
+and generated Markdown, followed by a notice that release creation was skipped,
+without invoking `gh`. `--repo` is not required for a dry run; publishing still
+requires `--repo <owner/name>`.
+The same history selection, filtering, and errors apply in both modes.
+
+#### Commit Selection
+
+For example, publishing `sample-v1.3.0`:
+
+1. Find the greatest version tag below `1.3.0` for `sample`. Versions are compared
+   numerically, not by tag date or alphabetical order. If both `sample-v1.2.0` and
+   `sample-v1.10.0` exist, only `sample-v1.2.0` can precede this release.
+2. Read commits in `sample-v1.2.0..sample-v1.3.0`, limited to changes under
+   `crates\sample`. The previous tag's history is excluded; the target tag is included.
+3. If there is no preceding version tag, read all history affecting that directory
+   through `sample-v1.3.0`. There is no special "Initial release" replacement.
+
+The upper bound is always the requested release tag, not `HEAD`. Later commits do not
+enter an older release's notes. Only `<crate>-v<major>.<minor>.<patch>` tags are supported;
+prerelease tags, build-metadata tags, and tags for other crates are not predecessor candidates.
+Full history and tags are required; the workflow checks out with `fetch-depth: 0`.
+
+Selection is based on changed paths, not the conventional-commit scope. A commit scoped
+to another crate can appear if it also changes files under `crates\sample`.
+
+#### Formatting Example
+
+Suppose the selected history contains these two commit messages:
+
+```text
+feat(sample): add configuration files (#123)
+```
+
+```text
+fix(sample): reject invalid configuration
+
+BREAKING CHANGE: invalid configurations now return an error instead of using defaults.
+```
+
+The generated Markdown is:
+
+```markdown
+- ⚠️ Breaking
+
+  - reject invalid configuration
+
+    > invalid configurations now return an error instead of using defaults.
+
+- ✨ Features
+
+  - add configuration files (#123)
+```
+
+These are illustrative commit messages and a PR number, not an actual release.
+`git-conventional` parses full messages. Both a header `!`, such as
+`fix(sample)!: reject invalid configuration`, and a `BREAKING CHANGE` footer select
+the Breaking category. The description becomes the bullet text, and explicit
+`BREAKING CHANGE:` and `BREAKING-CHANGE:` footers are quoted beneath it as
+separate paragraphs. Scopes and other commit-body text are not copied into the notes.
+
+#### Categories and Filtering
+
+The standard category order is Breaking, Features, Bug Fixes, Performance, Documentation,
+Tasks, Code Refactoring, Build System, Continuous Integration, Styling, and Miscellaneous. Empty
+categories are omitted. `chore` maps to Tasks, `doc` to Documentation, and `misc` to
+Miscellaneous. Other conventional types get their own capitalized heading after the
+standard categories, sorted alphabetically. Messages that cannot be parsed as conventional
+commits retain their subject under Miscellaneous. Conventional commit types are matched
+case-insensitively and custom category names are normalized to lowercase.
+
+PR references such as `(#123)` are
+retained verbatim for GitHub to link. Entries within each category retain Git's log order.
+
+Conventional `test` commits are excluded, including ones marked breaking.
+Notes-maintenance and release-preparation commits receive no special filtering or
+deduplication.
+
+Git failures stop publication. If the selected history is empty or filtering removes
+every entry, publication also fails rather than creating a release with placeholder notes.
+
+#### Limitations
+
+**Package moves are not followed.** The publisher assumes `crates\<crate-name>` exists
+in the checkout and uses only that path throughout the selected history. For example:
+
+```text
+sample-v1.2.0
+  fix(sample): correct parsing     [old\sample]
+  chore: move sample              [old\sample -> crates\sample]
+  feat(sample): add validation    [crates\sample]
+sample-v1.3.0
+```
+
+The parsing fix under `old\sample` is omitted even though it belongs to this release.
+Moving the package away from `crates\sample` instead fails the directory check.
+Package renames and historical directory discovery are not supported.
+
+**Changes outside the package directory are not selected on their own.** For example,
+a root `Cargo.toml`, `Cargo.lock`, or shared build-configuration update appears only if
+the same commit also affects the package directory. The generator does not infer a
+package's changes from its workspace dependency graph.
+
+**Changelog-only information is not carried over.** Manually curated text, `Unreleased`
+sections, and dependency-upgrade bullets stored in `CHANGELOG.md` do not become GitHub
+release notes. Only the selected commit messages supply note content.
 
 ### Documenting Crates
 
@@ -144,14 +276,14 @@ just anvil-pr-fast
 
 The fast tier includes formatting, generated README, spelling, metadata,
 dependency-policy, and static-analysis checks. It deliberately omits tests and
-coverage, runtime analysis, and mutation testing. Generic developer operations
+coverage, MSRV testing, fuzzing, and mutation testing. Generic developer operations
 are also provided by Anvil:
 
 ```shell
 just anvil-build
 just anvil-build --package cargo-anvil
 just anvil-doc-build --open
-just anvil-examples --run
+just anvil-examples
 just anvil-fmt --fix
 just anvil-miri --package cargo-anvil --example basic
 just anvil-readme --fix
@@ -177,8 +309,16 @@ These focused operations are not substitutes for either verification tier.
   and the local cargo-coverage-gate verdict enforces each package's configured
   threshold.
 
-- **Mutation Testing**. We use [`cargo-mutants`](https://crates.io/crates/cargo-mutants) to help maintain
-  high test quality.
+- **Mutation Testing**. Anvil uses [`cargo-gamma`](./crates/cargo-gamma/README.md)
+  0.7.0 or newer for diff-scoped PR checks and full scheduled campaigns.
+  Repository policy lives in `gamma.toml`, retaining all-feature testing and the
+  existing `mutants` build profile. Campaigns must meet a 100% assertion-killed
+  score with no unresolved flaky outcomes. Published Gamma 0.7.0 accepts empty
+  diff selections but fails the score gate for empty full campaigns. The Gamma
+  changes in this source tree also accept empty full campaigns; fresh Anvil setup
+  still pins 0.7.0 until a release containing that behavior is selected.
+  Nonempty populations with no gradeable mutations fail the applicable gates.
+  The former `.cargo/mutants.toml` is not used by Anvil.
 
 - **Source Linting**. We run Clippy with most warnings enabled and all treated as errors.
 
@@ -217,10 +357,9 @@ These focused operations are not substitutes for either verification tier.
   dependencies.
 
 - **Dependency Validation**. We use [`cargo-deny`](https://crates.io/crates/cargo-deny) to ensure our dependencies
-  have acceptable licenses and don't contain known vulnerabilities.
-
-- **Semantic Version Compatibility**. We use [`cargo-semver-checks`](https://crates.io/crates/cargo-semver-checks) to report
-  advisory findings about API compatibility against the pull request target.
+  satisfy bans, license, and source policies in `pr-fast`. In `scheduled-advisories`, cargo-deny also
+  checks advisories for known vulnerabilities. [`cargo-audit`](https://crates.io/crates/cargo-audit)
+  remains available through explicit `just anvil-audit` invocation, not the default groups.
 
 - **PR Title**. Every PR submitted to this repo must follow
   the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/)
@@ -230,7 +369,8 @@ These focused operations are not substitutes for either verification tier.
   the [`.cargo-heather.toml`](./.cargo-heather.toml) file at the repo root and validated by the in-repo
   [`cargo-heather`](./crates/cargo-heather) tool.
 
-- **Spell Checking**. We use [cargo-spellcheck](https://crates.io/crates/cargo-spellcheck) to help our docs have fewer typos.
+- **Spell Checking**. We use [`cargo-spellotron`](./crates/cargo-spellotron/README.md) to catch typos in our code,
+  comments, and docs. Project-specific terms live in [`words.txt`](./words.txt).
 
 - **README Content**. We use [`cargo-doc2readme`](https://crates.io/crates/cargo-doc2readme) to ensure each crate's `README.md`
   file matches the crate's current crate-level documentation.
@@ -238,9 +378,9 @@ These focused operations are not substitutes for either verification tier.
 ### Tool Versions
 
 Anvil's Rust nightly and cargo-tool pins live exclusively in
-[`justfiles/anvil/versions.just`](./justfiles/anvil/versions.just). Because this
+[`.anvil/setup.just`](./.anvil/setup.just). Because this
 repository develops cargo-anvil itself, catalog updates start in
-`crates/cargo-anvil/templates/justfiles/anvil/versions.just` and are applied by
+`crates/cargo-anvil/templates/justfiles/anvil/setup/versions.just` and are applied by
 running `cargo anvil`. The default stable toolchain remains in
 [`rust-toolchain.toml`](./rust-toolchain.toml), while the workspace MSRV remains
 the `rust-version` in [`Cargo.toml`](./Cargo.toml).

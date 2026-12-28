@@ -57,6 +57,7 @@ impl Backend {
 #[must_use]
 pub fn detect_from_url(url: &str) -> Vec<Backend> {
     if let Some(host) = extract_host(url) {
+        let host = host.to_ascii_lowercase();
         if host == "github.com" || host.ends_with(".github.com") {
             return vec![Backend::GitHub];
         }
@@ -75,6 +76,7 @@ pub fn detect_from_url(url: &str) -> Vec<Backend> {
 /// - `user@host:owner/repo[.git]` (the scp-style shorthand)
 fn extract_host(url: &str) -> Option<&str> {
     let url = url.trim();
+    // #[gamma::skip(cond.always_false, reason = "an empty string has neither :// nor the scp-style host separator, so falling through returns None too")]
     if url.is_empty() {
         return None;
     }
@@ -111,7 +113,6 @@ fn extract_host(url: &str) -> Option<&str> {
 /// Returns an error if `git` is not on PATH, the command exits non-zero, or
 /// no `origin` remote is configured.
 #[cfg_attr(coverage_nightly, coverage(off))]
-#[mutants::skip] // Shells out to `git config`; behavior tested via backend autodetect integration paths, not unit-mutatable.
 pub fn read_origin_url(repo_root: &Path) -> Result<String, AppError> {
     let output = Command::new("git")
         .args(["config", "--get", "remote.origin.url"])
@@ -127,7 +128,11 @@ pub fn read_origin_url(repo_root: &Path) -> Result<String, AppError> {
         ));
     }
 
-    let url = String::from_utf8(output.stdout)
+    origin_url_from_stdout(repo_root, output.stdout)
+}
+
+fn origin_url_from_stdout(repo_root: &Path, stdout: Vec<u8>) -> Result<String, AppError> {
+    let url = String::from_utf8(stdout)
         .into_app_err("git config output was not valid UTF-8")?
         .trim()
         .to_owned();
@@ -180,7 +185,35 @@ pub fn resolve(flag_backends: &[String], no_backends: bool, repo_root: &Path) ->
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::fs::{read, write};
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    #[test]
+    fn origin_stdout_validation_distinguishes_blank_invalid_and_trimmed_urls_in_memory() {
+        let root = Path::new("scripted-repository");
+        for bytes in [b"".as_slice(), b" \t\r\n".as_slice()] {
+            let error = origin_url_from_stdout(root, bytes.to_vec()).unwrap_err();
+            assert_eq!(error.to_string(), "no `origin` remote configured in scripted-repository");
+        }
+        assert_eq!(
+            origin_url_from_stdout(root, b" \thttps://github.com/example/repo.git\r\n".to_vec()).unwrap(),
+            "https://github.com/example/repo.git"
+        );
+        let error = origin_url_from_stdout(root, vec![0xff]).unwrap_err();
+        let cause = error
+            .downcast_ref::<std::string::FromUtf8Error>()
+            .expect("invalid stdout retains its typed UTF-8 conversion cause");
+        assert_eq!(cause.as_bytes(), [0xff]);
+        assert_eq!(cause.utf8_error().valid_up_to(), 0);
+    }
+
+    #[test]
+    fn a_single_character_scheme_still_has_a_host() {
+        assert_eq!(extract_host("x://github.com/owner/repo"), Some("github.com"));
+    }
 
     #[test]
     fn parse_backend_names() {
@@ -207,6 +240,11 @@ mod tests {
     }
 
     #[test]
+    fn scheme_url_without_user_info_starts_the_host_at_zero() {
+        assert_eq!(extract_host("https://github.com/repo"), Some("github.com"));
+    }
+
+    #[test]
     fn extract_host_ssh_url() {
         assert_eq!(extract_host("ssh://git@github.com:22/foo/bar.git"), Some("github.com"));
         assert_eq!(
@@ -227,12 +265,20 @@ mod tests {
         assert_eq!(extract_host("   "), None);
         assert_eq!(extract_host("not-a-url"), None);
         assert_eq!(extract_host("://nohost"), None);
+        assert_eq!(extract_host("https:///missing-host"), None);
+        assert_eq!(extract_host("https://user@/missing-host"), None);
+        assert_eq!(extract_host("https://github.com"), Some("github.com"));
     }
 
     #[test]
     fn detect_github() {
         assert_eq!(detect_from_url("https://github.com/foo/bar.git"), vec![Backend::GitHub]);
         assert_eq!(detect_from_url("git@github.com:foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://enterprise.github.com/foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://GitHub.com/foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("git@GitHub.com:foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://enterprise.GitHub.com/foo/bar.git"), vec![Backend::GitHub]);
+        assert_eq!(detect_from_url("https://github.com.example/foo/bar.git").len(), 0);
     }
 
     #[test]
@@ -240,23 +286,26 @@ mod tests {
         assert_eq!(detect_from_url("https://dev.azure.com/org/proj/_git/repo"), vec![Backend::Ado]);
         assert_eq!(detect_from_url("https://acme.visualstudio.com/proj/_git/repo"), vec![Backend::Ado]);
         assert_eq!(detect_from_url("ssh://git@ssh.dev.azure.com/v3/org/proj/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("https://Dev.Azure.com/org/proj/_git/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("https://acme.VisualStudio.com/proj/_git/repo"), vec![Backend::Ado]);
+        assert_eq!(detect_from_url("ssh://git@SSH.Dev.Azure.com/v3/org/proj/repo"), vec![Backend::Ado]);
     }
 
     #[test]
     fn detect_unknown_host() {
-        assert!(detect_from_url("https://gitlab.com/foo/bar.git").is_empty());
-        assert!(detect_from_url("").is_empty());
+        assert_eq!(detect_from_url("https://gitlab.com/foo/bar.git").len(), 0);
+        assert_eq!(detect_from_url("").len(), 0);
     }
 
     #[test]
     fn resolve_no_backends_wins() {
         let result = resolve(&[], true, Path::new(".")).unwrap();
-        assert!(result.is_empty());
+        assert_eq!(result.len(), 0);
     }
 
     #[test]
     fn resolve_explicit_backends_skip_autodetect() {
-        let result = resolve(&["github".to_owned(), "ado".to_owned()], false, Path::new("/nonexistent")).unwrap();
+        let result = resolve(&["ado".to_owned(), "github".to_owned()], false, Path::new("/nonexistent")).unwrap();
         assert_eq!(result, vec![Backend::GitHub, Backend::Ado]);
     }
 
@@ -271,5 +320,52 @@ mod tests {
         let result = resolve(&["gitlab".to_owned()], false, Path::new("/nonexistent"));
         let err = result.unwrap_err().to_string();
         assert!(err.contains("unknown backend 'gitlab'"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "spawns git to inspect the configured origin")]
+    fn resolve_without_flags_propagates_origin_lookup_failure() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-repository");
+        let err = resolve(&[], false, &missing).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("failed to invoke `git config`"), "{message}");
+    }
+
+    #[cfg_attr(miri, ignore = "spawns git; miri cannot run child processes")]
+    #[test]
+    fn origin_lookup_reports_command_and_utf8_failures() {
+        let tmp = TempDir::new().unwrap();
+        let err = read_origin_url(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("`git config --get remote.origin.url` exited"), "{err}");
+
+        let status = Command::new("git").arg("init").current_dir(tmp.path()).status().unwrap();
+        assert!(status.success());
+        let mut config = read(tmp.path().join(".git/config")).unwrap();
+        config.extend_from_slice(b"\n[remote \"origin\"]\n\turl = \xff\n");
+        write(tmp.path().join(".git/config"), config).unwrap();
+
+        let err = read_origin_url(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("git config output was not valid UTF-8"), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "spawns git; miri cannot run child processes")]
+    #[test]
+    fn origin_lookup_rejects_an_empty_configured_url() {
+        let tmp = TempDir::new().unwrap();
+        let status = Command::new("git").arg("init").current_dir(tmp.path()).status().unwrap();
+        assert!(status.success());
+        let status = Command::new("git")
+            .args(["config", "remote.origin.url", "   "])
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let err = read_origin_url(tmp.path()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("no `origin` remote configured in {}", tmp.path().display())
+        );
     }
 }

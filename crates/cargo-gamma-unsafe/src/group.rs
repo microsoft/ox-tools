@@ -22,26 +22,32 @@ use std::io;
 /// `ECHILD` means another waiter has already consumed the child, so callers must not assume its
 /// numeric process-group id is still theirs.
 pub fn exited(pid: u32) -> io::Result<bool> {
+    exited_with_waitid(pid, |pid| {
+        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+
+        // SAFETY: `info` points to writable storage for exactly one `siginfo_t`; `P_PID` and
+        // `pid` ask only about the caller's child; and these flags observe an exit without
+        // consuming it.
+        let waited = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+
+        if waited == -1 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: a successful `waitid` initializes the supplied `siginfo_t`. POSIX specifies a
+        // zero `si_pid` when `WNOHANG` found no state change, which is the only field read here.
+        let info = unsafe { info.assume_init() };
+        // SAFETY: `info` was initialized by the successful `waitid` above, so its returned pid
+        // can be read through libc's accessor.
+        Ok(unsafe { info.si_pid() })
+    })
+}
+
+fn exited_with_waitid(pid: u32, waitid: impl FnOnce(libc::id_t) -> io::Result<libc::pid_t>) -> io::Result<bool> {
     let pid =
+        // #[gamma::skip(try.propagate_to_unwrap, literal.str_to_empty, literal.str_to_xyzzy, reason = "libc id_t is u32 on the supported Linux mutation target, so converting a u32 cannot reach this error.", tag = "equivalent")]
         libc::id_t::try_from(pid).map_err(|_out_of_range| io::Error::new(io::ErrorKind::InvalidInput, "child pid does not fit waitid"))?;
-    let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-
-    // SAFETY: `info` points to writable storage for exactly one `siginfo_t`; `P_PID` and `pid`
-    // ask only about the caller's child; and these flags observe an exit without consuming it.
-    let waited = unsafe { libc::waitid(libc::P_PID, pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
-
-    if waited == -1 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: a successful `waitid` initializes the supplied `siginfo_t`. POSIX specifies a zero
-    // `si_pid` when `WNOHANG` found no state change, which is the only field read here.
-    let info = unsafe { info.assume_init() };
-    // SAFETY: `info` was initialized by the successful `waitid` above, so its returned pid can be
-    // read through libc's accessor.
-    let reported = unsafe { info.si_pid() };
-
-    Ok(reported != 0)
+    Ok(waitid(pid)? != 0)
 }
 
 /// Whether an observation failed because the caller has no matching child it can wait for.
@@ -64,6 +70,91 @@ pub fn is_no_child_to_wait_for(cause: &io::Error) -> bool {
 /// broadcast operation. Other errors are the operating system's reason the group could not be
 /// signalled.
 pub fn kill(group: i32) -> io::Result<()> {
+    signal(group, libc::SIGKILL)
+}
+
+/// Stops every process in a group without ending it.
+///
+/// A stopped process can neither start a child nor reap one that has exited, so the ids of its
+/// children stay reserved while the caller signals them. `SIGKILL` still ends a stopped process.
+/// A group that has already exited is treated as successfully gone.
+///
+/// # Errors
+///
+/// As for [`kill`].
+#[cfg(target_os = "macos")]
+pub fn stop(group: i32) -> io::Result<()> {
+    signal(group, libc::SIGSTOP)
+}
+
+/// Resumes every process in a group that [`stop`] stopped.
+///
+/// # Errors
+///
+/// As for [`kill`].
+#[cfg(target_os = "macos")]
+pub fn resume(group: i32) -> io::Result<()> {
+    signal(group, libc::SIGCONT)
+}
+
+/// Stops one process without ending it.
+///
+/// While stopped, the process cannot reap its children, so their ids stay reserved. A process
+/// that has already exited is treated as successfully gone.
+///
+/// # Errors
+///
+/// Rejects identifiers less than or equal to one without making a system call. Other errors are
+/// the operating system's reason the process could not be signalled.
+#[cfg(target_os = "macos")]
+pub fn stop_process(pid: i32) -> io::Result<()> {
+    signal_process(pid, libc::SIGSTOP)
+}
+
+/// Kills one process.
+///
+/// # Errors
+///
+/// As for [`stop_process`].
+#[cfg(target_os = "macos")]
+pub fn kill_process(pid: i32) -> io::Result<()> {
+    signal_process(pid, libc::SIGKILL)
+}
+
+#[cfg(target_os = "macos")]
+fn signal_process(pid: i32, number: libc::c_int) -> io::Result<()> {
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "process identifiers must be greater than one",
+        ));
+    }
+
+    // SAFETY: `kill` is handed two integers and dereferences no caller pointer, so no value of
+    // `pid` or of the signal can make it read or write memory it should not. Rejecting values up
+    // to one above keeps the call away from the broadcast and group forms. Whose process `pid`
+    // names is a correctness obligation on the caller, not a soundness one.
+    if unsafe { libc::kill(pid, number) } == 0 {
+        return Ok(());
+    }
+
+    map_killpg_error(io::Error::last_os_error())
+}
+
+fn signal(group: i32, number: libc::c_int) -> io::Result<()> {
+    signal_with(group, |group| {
+        // SAFETY: `killpg` receives two integers and dereferences no caller pointer. The
+        // group guard below avoids POSIX's undefined small-group values; signalling the
+        // caller's intended group remains a correctness obligation on the caller.
+        if unsafe { libc::killpg(group, number) } == 0 {
+            return Ok(());
+        }
+
+        map_killpg_error(io::Error::last_os_error())
+    })
+}
+
+fn signal_with(group: i32, signal: impl FnOnce(i32) -> io::Result<()>) -> io::Result<()> {
     if group <= 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -71,20 +162,78 @@ pub fn kill(group: i32) -> io::Result<()> {
         ));
     }
 
-    // SAFETY: there is no memory-safety precondition to discharge, and that is why this is sound:
-    // `killpg` is handed two integers and dereferences no caller pointer, so no value of `group` or
-    // of the signal can make it read or write memory it should not. The description follows from
-    // that — it names a group by id and delivers a signal — and its failure modes stay in-band: a
-    // group that no longer exists yields `ESRCH` through the return value, never through anything
-    // unsound. Whose group `group` names, and why the ordering around a reap matters, is a
-    // correctness obligation on the caller — see `ProcessTree::observe` in
-    // `cargo-gamma-process` — not a
-    // soundness one, because a wrong id can only signal the wrong group, not corrupt this process.
-    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
-        return Ok(());
+    signal(group)
+}
+
+/// Kills a group after its leader has been observed exiting without being reaped.
+///
+/// macOS can return `EPERM` when the group contains only a zombie leader. The same error can
+/// mean an inaccessible live member. Only a group listing containing exactly the observed,
+/// unreaped leader proves the former case; every other result preserves the permission error.
+/// The unreaped leader keeps the numeric group id tied to this subtree while it is inspected.
+///
+/// # Errors
+///
+/// Returns errors from [`kill`], including macOS `EPERM` unless the leader is the group's only
+/// remaining member.
+// #[gamma::skip(all, reason = "This adapter signals an actual unreaped process group; rejection and macOS permission policy remain mutation-tested through supplied signalling callbacks.", tag = "native-boundary")]
+pub fn kill_after_exit(group: i32) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        kill_after_exit_with(group, kill, only_group_leader_is_listed)
     }
 
-    map_killpg_error(io::Error::last_os_error())
+    #[cfg(not(target_os = "macos"))]
+    {
+        kill(group)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn kill_after_exit_with(
+    group: i32,
+    kill_group: impl FnOnce(i32) -> io::Result<()>,
+    only_exited_leader: impl FnOnce(i32) -> bool,
+) -> io::Result<()> {
+    let killed = kill_group(group);
+
+    if killed.as_ref().is_err_and(|cause| cause.raw_os_error() == Some(libc::EPERM)) && only_exited_leader(group) {
+        Ok(())
+    } else {
+        killed
+    }
+}
+
+/// Whether a macOS process group lists exactly its own leader as its sole member.
+///
+/// The snapshot only needs room to detect an additional member: a second member, or a sole member
+/// with another pid, is rejected.
+/// A failed or incomplete query also returns `false`. This says nothing about whether the leader
+/// has exited; callers accepting `EPERM` must first observe that exit without reaping the leader.
+#[cfg(target_os = "macos")]
+#[must_use]
+fn only_group_leader_is_listed(group: i32) -> bool {
+    only_group_leader_is_listed_with(group, |group, members| {
+        let bytes = libc::c_int::try_from(core::mem::size_of_val(members))
+            .expect("the fixed member buffer is far smaller than the proc_listpgrppids byte-count limit");
+
+        // SAFETY: `members` is writable pid_t storage, and `bytes` is derived from its exact
+        // byte length. The kernel writes no more than this length and returns the number of pids
+        // written.
+        let listed = unsafe { libc::proc_listpgrppids(group, members.as_mut_ptr().cast(), bytes) };
+
+        if listed < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(usize::try_from(listed).expect("the preceding branch rejected negative counts and macOS usize holds every c_int"))
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn only_group_leader_is_listed_with(group: i32, list_members: impl FnOnce(i32, &mut [libc::pid_t; 2]) -> io::Result<usize>) -> bool {
+    let mut members = [0; 2];
+    matches!(list_members(group, &mut members), Ok(1)) && members[0] == group
 }
 
 /// Treats an already-absent group as gone while preserving every other operating-system error.
@@ -112,8 +261,8 @@ pub fn exists(pid: i32) -> bool {
 
 /// The process group a process belongs to, or `None` if it could not be read.
 ///
-/// Test support for the process-tree tests in `cargo-gamma-process`, which assert that a contained
-/// child leads a group of its own rather than sharing this run's.
+/// The process-tree tests in `cargo-gamma-process` use it to assert that a contained child leads a
+/// group of its own; on macOS, cleanup uses it to find descendants that lead groups of their own.
 #[must_use]
 pub fn group_of(pid: i32) -> Option<i32> {
     // SAFETY: there is no memory-safety precondition to discharge — `getpgid` receives one integer
@@ -147,6 +296,11 @@ pub fn raise_interrupt() {
 /// raised at the process running the test and that is not a thing to make general: `SIGQUIT` is
 /// the terminal's *other* stop keystroke, and what the test asks is whether a run handles it or
 /// dies of it and leaves its subtree behind.
+///
+/// Coverage excludes this helper because the uncaught signal terminates the subprocess before
+/// instrumentation can flush its counters.
+#[cfg_attr(coverage_nightly, coverage(off))]
+// #[gamma::skip(fn_value.unit, reason = "This test-support helper raises a real terminating signal; observing its absence requires a subprocess, not an in-process test.", tag = "native-boundary")]
 pub fn raise_quit() {
     // SAFETY: as for `raise_interrupt` — `raise` receives one integer signal number, dereferences
     // no caller pointer, and is sound whatever disposition is installed. That it may not return is
@@ -155,6 +309,7 @@ pub fn raise_quit() {
 }
 
 #[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::time::Duration;
     use std::process::Command;
@@ -181,15 +336,6 @@ mod tests {
 
         child.kill().expect("cleanup");
         let _status = child.wait().expect("reap");
-    }
-
-    #[test]
-    fn killing_a_non_group_identifier_is_rejected_without_signalling() {
-        for group in [1, 0, -1, i32::MIN] {
-            let error = kill(group).expect_err("an identifier that is unsafe for killpg must be refused");
-
-            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        }
     }
 
     /// A real group with a live member is killed outright, and a group that has already gone is
@@ -237,5 +383,139 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
         assert!(is_no_child_to_wait_for(&error));
         assert!(!is_no_child_to_wait_for(&io::Error::from_raw_os_error(libc::EPERM)));
+    }
+}
+
+/// Decision tests whose operating-system results are scripted, so they also run under Miri.
+///
+/// The process identifiers are arbitrary positive values: only whether a listed member equals the
+/// leader matters.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod scripted_tests {
+    use super::*;
+
+    #[test]
+    fn killing_a_non_group_identifier_is_rejected_without_signalling() {
+        for group in [1, 0, -1, i32::MIN] {
+            let error = signal_with(group, |group| panic!("the rejected group {group} must not reach signalling"))
+                .expect_err("an identifier that is unsafe for killpg must be refused");
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "process-group identifiers must be greater than one");
+        }
+    }
+
+    #[test]
+    fn killing_a_valid_group_passes_its_identifier_to_signalling_and_preserves_errors() {
+        let error = signal_with(2, |group| {
+            assert_eq!(group, 2);
+            Err(io::Error::from_raw_os_error(libc::EPERM))
+        })
+        .expect_err("the scripted signal reports a permission failure");
+
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn a_pending_waitid_result_is_not_an_exit() {
+        let exited = exited_with_waitid(42, |pid| {
+            assert_eq!(pid, 42);
+            Ok(0)
+        })
+        .expect("the scripted waitid succeeds");
+
+        assert!(!exited);
+    }
+
+    #[test]
+    fn a_reported_waitid_pid_is_an_exit() {
+        let exited = exited_with_waitid(42, |pid| {
+            assert_eq!(pid, 42);
+            Ok(42)
+        })
+        .expect("the scripted waitid succeeds");
+
+        assert!(exited);
+    }
+
+    #[test]
+    fn a_waitid_error_is_preserved() {
+        let error = exited_with_waitid(42, |_pid| Err(io::Error::from_raw_os_error(libc::ECHILD)))
+            .expect_err("the scripted waitid reports an externally reaped child");
+
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_single_matching_member_proves_a_zombie_only_group() {
+        let only_leader = only_group_leader_is_listed_with(42, |group, members| {
+            assert_eq!(group, 42);
+            *members = [42, 0];
+            Ok(1)
+        });
+        let another_member = only_group_leader_is_listed_with(42, |_group, members| {
+            *members = [42, 43];
+            Ok(2)
+        });
+        let different_member = only_group_leader_is_listed_with(42, |_group, members| {
+            *members = [43, 0];
+            Ok(1)
+        });
+
+        assert!(only_leader);
+        assert!(!another_member);
+        assert!(!different_member);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_group_listing_does_not_hide_permission_denial() {
+        let error = kill_after_exit_with(
+            42,
+            |_group| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |group| only_group_leader_is_listed_with(group, |_group, _members| Err(io::Error::from_raw_os_error(libc::EIO))),
+        )
+        .expect_err("an inconclusive membership query must preserve EPERM");
+
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_zombie_only_group_accepts_killpg_permission_denial() {
+        kill_after_exit_with(
+            42,
+            |group| {
+                assert_eq!(group, 42);
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            },
+            |group| {
+                only_group_leader_is_listed_with(group, |_group, members| {
+                    *members = [42, 0];
+                    Ok(1)
+                })
+            },
+        )
+        .expect("only the exited group leader remains");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_group_with_a_live_member_preserves_killpg_permission_denial() {
+        let error = kill_after_exit_with(
+            42,
+            |_group| Err(io::Error::from_raw_os_error(libc::EPERM)),
+            |group| {
+                only_group_leader_is_listed_with(group, |_group, members| {
+                    *members = [42, 43];
+                    Ok(2)
+                })
+            },
+        )
+        .expect_err("another group member means EPERM cannot be dismissed");
+
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
     }
 }

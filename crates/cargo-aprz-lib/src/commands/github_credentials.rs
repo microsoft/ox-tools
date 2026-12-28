@@ -15,6 +15,7 @@ use tokio::process::Command;
 use url::Url;
 
 use crate::facts::Endpoints;
+use crate::facts::process::{RunError, run_with_timeout, wait_with_timeout};
 
 const GITHUB_TOKEN_ENV: &str = "GITHUB_TOKEN";
 const GH_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -77,14 +78,12 @@ struct GhCommandRequest {
 
 /// Resolve the GitHub credential used by the hosting provider.
 pub(super) async fn discover(explicit: Option<&GitHubToken>, github_token_from_gh: bool, endpoints: &Endpoints) -> Option<GitHubToken> {
-    discover_with(
-        explicit,
-        github_token_from_gh,
-        endpoints,
-        || std::env::var_os(GITHUB_TOKEN_ENV),
-        query_gh,
-    )
-    .await
+    discover_with(explicit, github_token_from_gh, endpoints, github_token_from_environment, query_gh).await
+}
+
+// #[gamma::skip(fn_value.none, fn_value.some_default, tag = "native", reason = "this adapter reads process-global credentials; discover_with tests absent, blank and populated values without changing the environment")]
+fn github_token_from_environment() -> Option<OsString> {
+    std::env::var_os(GITHUB_TOKEN_ENV)
 }
 
 async fn discover_with<OutputFuture>(
@@ -97,6 +96,9 @@ async fn discover_with<OutputFuture>(
 where
     OutputFuture: Future<Output = io::Result<GhCommandOutput>>,
 {
+    #[cfg(all(test, not(miri)))]
+    crate::facts::test_logging::enable_log_argument_evaluation();
+
     if let Some(token) = explicit {
         let token = token.expose_secret().trim();
         if !token.is_empty() {
@@ -180,7 +182,8 @@ where
 }
 
 fn github_hostname(endpoints: &Endpoints) -> Option<String> {
-    let url = Url::parse(endpoints.host_url("github.com")?).ok()?;
+    let github_url = endpoints.host_url("github.com").expect("github.com is a supported endpoint key");
+    let url = Url::parse(github_url).ok()?;
     let hostname = url.host_str()?;
 
     Some(if hostname.eq_ignore_ascii_case("api.github.com") {
@@ -227,31 +230,73 @@ where
 }
 
 async fn run_gh_command(request: GhCommandRequest) -> io::Result<GhCommandOutput> {
-    let GhCommandRequest {
-        executable,
-        args,
-        stdin,
-        stdout,
-        stderr,
-        timeout,
-    } = request;
-    let child = Command::new(executable)
-        .args(args)
-        // Rejected blank values must not make gh ignore its authenticated account.
-        .env_remove(GITHUB_TOKEN_ENV)
-        .stdin(stdin.into_stdio())
-        .stdout(stdout.into_stdio())
-        .stderr(stderr.into_stdio())
-        .kill_on_drop(true)
-        .spawn()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|elapsed| io::Error::new(io::ErrorKind::TimedOut, elapsed))??;
+    run_gh_command_with_output(
+        request,
+        |request, kill_on_drop| {
+            let GhCommandRequest {
+                executable,
+                args,
+                stdin,
+                stdout,
+                stderr,
+                ..
+            } = request;
+            // Rejected blank values must not make gh ignore its authenticated account.
+            let child = Command::new(executable)
+                .args(args)
+                .env_remove(GITHUB_TOKEN_ENV)
+                .stdin(stdin.into_stdio())
+                .stdout(stdout.into_stdio())
+                .stderr(stderr.into_stdio())
+                .kill_on_drop(kill_on_drop)
+                .spawn()?;
+            Ok(child)
+        },
+        tokio::process::Child::wait_with_output,
+    )
+    .await
+}
 
-    Ok(GhCommandOutput {
-        success: output.status.success(),
-        stdout: output.stdout,
-    })
+async fn run_gh_command_with_output<C, F>(
+    request: GhCommandRequest,
+    spawn: impl FnOnce(GhCommandRequest, bool) -> io::Result<C>,
+    wait_output: impl FnOnce(C) -> F,
+) -> io::Result<GhCommandOutput>
+where
+    F: Future<Output = io::Result<std::process::Output>>,
+{
+    run_gh_command_with(
+        request,
+        |request, kill_on_drop| {
+            let child = spawn(request, kill_on_drop)?;
+            Ok(async move {
+                let output = wait_output(child).await?;
+                Ok(GhCommandOutput {
+                    success: output.status.success(),
+                    stdout: output.stdout,
+                })
+            })
+        },
+        wait_with_timeout,
+    )
+    .await
+}
+
+async fn run_gh_command_with<F, T>(
+    request: GhCommandRequest,
+    spawn: impl FnOnce(GhCommandRequest, bool) -> io::Result<F>,
+    wait: impl FnOnce(Duration, F) -> T,
+) -> io::Result<GhCommandOutput>
+where
+    F: Future<Output = io::Result<GhCommandOutput>>,
+    T: Future<Output = Result<io::Result<GhCommandOutput>, ()>>,
+{
+    run_with_timeout(request.timeout, |kill_on_drop| spawn(request, kill_on_drop), wait)
+        .await
+        .map_err(|error| match error {
+            RunError::Spawn(error) | RunError::Wait(error) => error,
+            RunError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "deadline has elapsed"),
+        })
 }
 
 async fn resolve_gh_executable() -> io::Result<PathBuf> {
@@ -266,14 +311,33 @@ async fn resolve_executable_async(resolver: impl FnOnce() -> Option<PathBuf> + S
 }
 
 fn resolve_gh_from_environment() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    let current_dir = std::env::current_dir().ok()?;
-    let path_ext = std::env::var_os("PATHEXT");
+    resolve_gh_with(
+        || std::env::var_os("PATH"),
+        process_current_dir,
+        || std::env::var_os(concat!("PATH", "EXT")),
+    )
+}
+
+fn resolve_gh_with(
+    path: impl FnOnce() -> Option<OsString>,
+    current_dir: impl FnOnce() -> Option<PathBuf>,
+    path_ext: impl FnOnce() -> Option<OsString>,
+) -> Option<PathBuf> {
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "trivial", reason = "removing PATH requires mutating process-global state and races parallel tests; resolve_executable is tested with explicit empty and populated PATH values")]
+    let path = path()?;
+    let current_dir = current_dir()?;
+    let path_ext = path_ext();
 
     resolve_executable(OsStr::new("gh"), &path, path_ext.as_deref(), &current_dir)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn process_current_dir() -> Option<PathBuf> {
+    std::env::current_dir().ok()
+}
+
 /// Resolves `program` only from explicit, non-empty PATH entries.
+// #[gamma::skip(parameter.default_shadow, reason = "This resolver probes actual executable metadata; deterministic PATH-entry failures need the deferred native lookup backend. executable-name and permission policy remain tested in memory.", tag = "native-boundary")]
 fn resolve_executable(program: &OsStr, path: &OsStr, path_ext: Option<&OsStr>, current_dir: &Path) -> Option<PathBuf> {
     debug_assert!(current_dir.is_absolute(), "the process current directory is absolute");
     let executable_names = executable_names(program, path_ext);
@@ -283,6 +347,7 @@ fn resolve_executable(program: &OsStr, path: &OsStr, path_ext: Option<&OsStr>, c
         // actual entry such as `.` keeps repository-local executables opt-in.
         .filter(|directory| !directory.as_os_str().is_empty())
         .map(|directory| {
+            // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "Path::join replaces the base for an absolute path, so always joining preserves every candidate and only adds an allocation.")]
             if directory.is_absolute() {
                 directory
             } else {
@@ -308,7 +373,6 @@ fn executable_names(program: &OsStr, path_ext: Option<&OsStr>) -> Vec<OsString> 
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OsStr::new(DEFAULT_PATH_EXT));
     std::env::split_paths(path_ext)
-        .filter(|extension| !extension.as_os_str().is_empty())
         .filter(|extension| windows_executable_image_extension(extension.as_os_str()))
         .map(|extension| {
             let extension = extension.as_os_str();
@@ -330,7 +394,7 @@ fn windows_executable_image_extension(extension: &OsStr) -> bool {
 }
 
 #[cfg(not(windows))]
-fn executable_names(program: &OsStr, _path_ext: Option<&OsStr>) -> Vec<OsString> {
+fn executable_names(program: &OsStr, _: Option<&OsStr>) -> Vec<OsString> {
     vec![program.to_owned()]
 }
 
@@ -338,9 +402,16 @@ fn executable_names(program: &OsStr, _path_ext: Option<&OsStr>) -> Vec<OsString>
 fn is_executable(candidate: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
 
-    candidate
-        .metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    is_executable_with(|| {
+        candidate
+            .metadata()
+            .map(|metadata| (metadata.is_file(), metadata.permissions().mode()))
+    })
+}
+
+#[cfg(unix)]
+fn is_executable_with(inspect: impl FnOnce() -> io::Result<(bool, u32)>) -> bool {
+    inspect().is_ok_and(|(file, mode)| file && mode & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
@@ -350,6 +421,7 @@ fn is_executable(candidate: &Path) -> bool {
 
 #[cfg(test)]
 #[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::cell::{Cell, RefCell};
     use std::fs;
@@ -357,8 +429,100 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    #[cfg(unix)]
+    fn executable_discovery_requires_a_regular_file_with_an_execute_permission() {
+        for mode in [0o100, 0o010, 0o001, 0o755] {
+            assert!(is_executable_with(|| Ok((true, mode))), "{mode:o}");
+            assert!(!is_executable_with(|| Ok((false, mode))), "directories are not executable files");
+        }
+        for mode in [0, 0o600, 0o644, 0o666] {
+            assert!(!is_executable_with(|| Ok((true, mode))), "{mode:o}");
+        }
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::PermissionDenied] {
+            assert!(!is_executable_with(|| Err(io::Error::from(kind))), "{kind:?}");
+        }
+    }
+
     fn token(value: &str) -> GitHubToken {
         value.parse().expect("GitHubToken parsing is infallible")
+    }
+
+    #[tokio::test]
+    async fn survivor_native_gh_output_wait_errors_propagate_without_panicking() {
+        let request = GhCommandRequest {
+            executable: PathBuf::from("never-spawned-gh"),
+            args: vec![OsString::from("auth"), OsString::from("token")],
+            stdin: GhStdio::Null,
+            stdout: GhStdio::Capture,
+            stderr: GhStdio::Null,
+            timeout: Duration::from_secs(1),
+        };
+        let Err(error) = run_gh_command_with_output(
+            request,
+            |request, kill_on_drop| {
+                assert_eq!(request.executable, Path::new("never-spawned-gh"));
+                assert!(kill_on_drop);
+                Ok(())
+            },
+            |()| std::future::ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "native gh output wait probe"))),
+        )
+        .await
+        else {
+            panic!("a native output-wait failure must remain an ordinary IO error");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(error.to_string(), "native gh output wait probe");
+    }
+
+    #[tokio::test]
+    async fn survivor_public_discovery_keeps_an_explicit_token_distinct_from_the_environment() {
+        let explicit = token("explicit-noncredential-fixture");
+        for (explicit, expected) in [
+            (Some(&explicit), "explicit-noncredential-fixture"),
+            (None, "environment-noncredential-fixture"),
+        ] {
+            let actual = discover_with(
+                explicit,
+                false,
+                &Endpoints::default(),
+                || Some(OsString::from("environment-noncredential-fixture")),
+                |_| async { panic!("fixed credentials must not query gh") },
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual.expose_secret(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_retains_the_explicit_token_without_environment_or_gh() {
+        let explicit = token("noncredential-test-value");
+        assert_eq!(
+            discover(Some(&explicit), false, &Endpoints::default()).await,
+            Some(explicit.clone())
+        );
+        let discovered = discover_with(
+            Some(&explicit),
+            false,
+            &Endpoints::default(),
+            || panic!("explicit token must precede environment discovery"),
+            |_| async { panic!("explicit token must precede gh discovery") },
+        )
+        .await;
+        assert_eq!(discovered.as_ref().map(GitHubToken::expose_secret), Some(explicit.expose_secret()));
+    }
+
+    #[test]
+    fn production_gh_resolution_returns_none_when_its_working_directory_was_removed() {
+        assert_eq!(
+            resolve_gh_with(
+                || Some(OsString::from("tools")),
+                || None,
+                || panic!("PATHEXT must not be read without a working directory")
+            ),
+            None
+        );
     }
 
     fn successful(stdout: &[u8]) -> GhCommandOutput {
@@ -368,94 +532,82 @@ mod tests {
         }
     }
 
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn unexpected_environment_read() -> Option<OsString> {
+        panic!("credential discovery must not read the environment")
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn unexpected_gh_query(_: String) -> std::future::Ready<io::Result<GhCommandOutput>> {
+        panic!("credential discovery must not query gh")
+    }
+
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    fn unexpected_command_run(_: GhCommandRequest) -> std::future::Ready<io::Result<GhCommandOutput>> {
+        panic!("an invalid executable path must not launch a command")
+    }
+
     #[tokio::test]
     async fn explicit_token_precedes_environment_and_gh() {
-        let environment_read = Cell::new(false);
-        let gh_called = Cell::new(false);
         let explicit = token("explicit-secret");
 
         let selected = discover_with(
             Some(&explicit),
             true,
             &Endpoints::default(),
-            || {
-                environment_read.set(true);
-                Some(OsString::from("environment-secret"))
-            },
-            |_| {
-                gh_called.set(true);
-                std::future::ready(Ok(successful(b"gh-secret")))
-            },
+            unexpected_environment_read,
+            unexpected_gh_query,
         )
         .await
         .expect("the explicit token is selected");
 
         assert_eq!(selected.expose_secret(), "explicit-secret");
-        assert!(!environment_read.get(), "an explicit token suppresses environment lookup");
-        assert!(!gh_called.get(), "an explicit token suppresses gh");
     }
 
     #[tokio::test]
     async fn blank_explicit_token_continues_credential_discovery() {
         let explicit = token(" \r\n\t ");
-        let gh_called = Cell::new(false);
         let selected = discover_with(
             Some(&explicit),
             true,
             &Endpoints::default(),
             || Some(OsString::from("environment-secret")),
-            |_| {
-                gh_called.set(true);
-                std::future::ready(Ok(successful(b"gh-secret")))
-            },
+            unexpected_gh_query,
         )
         .await
         .expect("the environment token is selected after a blank explicit token");
 
         assert_eq!(selected.expose_secret(), "environment-secret");
-        assert!(!gh_called.get(), "the environment token still suppresses gh");
     }
 
     #[tokio::test]
     async fn environment_token_precedes_gh() {
-        let gh_called = Cell::new(false);
-
         let selected = discover_with(
             None,
             true,
             &Endpoints::default(),
             || Some(OsString::from("environment-secret")),
-            |_| {
-                gh_called.set(true);
-                std::future::ready(Ok(successful(b"gh-secret")))
-            },
+            unexpected_gh_query,
         )
         .await
         .expect("the environment token is selected");
 
         assert_eq!(selected.expose_secret(), "environment-secret");
-        assert!(!gh_called.get(), "an environment token suppresses gh");
     }
 
     #[tokio::test]
     async fn default_off_never_queries_gh_for_absent_or_blank_environment_tokens() {
         for environment in [None, Some(""), Some(" \r\n\t ")] {
-            let gh_called = Cell::new(false);
-
             let selected = discover_with(
                 None,
                 false,
                 &Endpoints::default(),
                 || environment.map(OsString::from),
-                |_| {
-                    gh_called.set(true);
-                    std::future::ready(Ok(successful(b"gh-secret")))
-                },
+                unexpected_gh_query,
             )
             .await;
 
             assert!(selected.is_none());
-            assert!(!gh_called.get(), "gh must remain disabled for environment value {environment:?}");
         }
     }
 
@@ -480,6 +632,24 @@ mod tests {
 
         assert_eq!(selected.expose_secret(), "gh-secret");
         assert!(gh_called.get());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn non_utf8_environment_token_continues_to_gh_when_enabled() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let selected = discover_with(
+            None,
+            true,
+            &Endpoints::default(),
+            || Some(OsString::from_wide(&[0xd800])),
+            |_| std::future::ready(Ok(successful(b"gh-secret"))),
+        )
+        .await
+        .expect("an unusable environment token falls through to gh");
+
+        assert_eq!(selected.expose_secret(), "gh-secret");
     }
 
     #[tokio::test]
@@ -557,6 +727,14 @@ mod tests {
             |_| std::future::ready(Err(io::Error::new(io::ErrorKind::NotFound, "test gh is absent"))),
         )
         .await;
+
+        assert!(selected.is_none());
+    }
+
+    #[tokio::test]
+    async fn hostless_github_url_continues_anonymously() {
+        let endpoints = Endpoints::default().with_github_url("file:///api/v3");
+        let selected = discover_with(None, true, &endpoints, || None, unexpected_gh_query).await;
 
         assert!(selected.is_none());
     }
@@ -658,6 +836,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn malformed_or_hostless_github_urls_have_no_login_hostname() {
+        assert_eq!(github_hostname(&Endpoints::default().with_github_url("not a URL")), None);
+        assert_eq!(github_hostname(&Endpoints::default().with_github_url("file:///api/v3")), None);
+    }
+
+    #[tokio::test]
+    async fn query_gh_rejects_a_relative_executable_path() {
+        let error = query_gh_with(
+            "github.com".to_owned(),
+            || std::future::ready(Ok(PathBuf::from("gh"))),
+            unexpected_command_run,
+        )
+        .await
+        .err()
+        .expect("a relative executable must not be launched");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "resolved gh executable path was not absolute");
+    }
+
+    #[tokio::test]
+    async fn query_gh_returns_executable_resolution_errors() {
+        let result = query_gh_with(
+            "github.com".to_owned(),
+            || std::future::ready(Err(io::Error::new(io::ErrorKind::PermissionDenied, "resolver denied"))),
+            unexpected_command_run,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("resolver failures must be returned rather than unwrapped");
+        };
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "resolver denied");
+    }
+
+    #[tokio::test]
+    async fn command_start_errors_are_returned() {
+        let root = tempfile::tempdir().expect("creating command fixture");
+        let executable = root.path().join("missing-gh-executable");
+        let error = run_gh_command(GhCommandRequest {
+            executable,
+            args: Vec::new(),
+            stdin: GhStdio::Null,
+            stdout: GhStdio::Capture,
+            stderr: GhStdio::Null,
+            timeout: Duration::from_secs(1),
+        })
+        .await
+        .err()
+        .expect("a missing executable must fail to start");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn command_output_preserves_exit_success_and_stdout() {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+
+        for (status, success) in [(0, true), (1, false)] {
+            let output = run_gh_command_with_output(
+                GhCommandRequest {
+                    executable: PathBuf::from("scripted-gh"),
+                    args: vec!["auth".into(), "token".into()],
+                    stdin: GhStdio::Null,
+                    stdout: GhStdio::Capture,
+                    stderr: GhStdio::Null,
+                    timeout: GH_COMMAND_TIMEOUT,
+                },
+                |request, kill_on_drop| {
+                    assert_eq!(request.executable, Path::new("scripted-gh"));
+                    assert!(kill_on_drop);
+                    Ok(())
+                },
+                |()| {
+                    std::future::ready(Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(status),
+                        stdout: b"fixture-token\n".to_vec(),
+                        stderr: b"ignored diagnostic".to_vec(),
+                    }))
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(output.success, success);
+            assert_eq!(output.stdout, b"fixture-token\n");
+        }
+    }
+
     #[tokio::test]
     async fn command_timeout_is_reported_and_does_not_wait_for_the_child() {
         let executable = std::env::current_exe().expect("the test harness executable has an absolute path");
@@ -665,7 +935,7 @@ mod tests {
         let fixture = format!("{module}::command_timeout_child_fixture");
         let started = Instant::now();
 
-        let Err(error) = run_gh_command(GhCommandRequest {
+        let error = run_gh_command(GhCommandRequest {
             executable,
             args: ["--ignored", "--exact"]
                 .into_iter()
@@ -678,9 +948,8 @@ mod tests {
             timeout: Duration::from_millis(50),
         })
         .await
-        else {
-            panic!("the child exceeds the test timeout");
-        };
+        .err()
+        .expect("the child exceeds the test timeout");
 
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(
@@ -694,6 +963,72 @@ mod tests {
     #[cfg_attr(coverage_nightly, coverage(off))]
     fn command_timeout_child_fixture() {
         std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn timed_out_gh_children_cannot_write_a_later_marker() {
+        use std::rc::Rc;
+
+        use crate::facts::process::test_util::{ScriptedChild, expire};
+
+        let request = || GhCommandRequest {
+            executable: PathBuf::from("scripted-gh"),
+            args: vec!["auth".into(), "token".into(), "--hostname".into(), "github.com".into()],
+            stdin: GhStdio::Null,
+            stdout: GhStdio::Capture,
+            stderr: GhStdio::Null,
+            timeout: Duration::from_secs(10),
+        };
+        let completed = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let output = run_gh_command_with(
+            request(),
+            |actual, kill_on_drop| {
+                assert_eq!(actual, request());
+                assert!(kill_on_drop);
+                Ok(ScriptedChild {
+                    output: Some(GhCommandOutput {
+                        success: true,
+                        stdout: b"completed".to_vec(),
+                    }),
+                    completed: Rc::clone(&completed),
+                    dropped: Rc::clone(&dropped),
+                })
+            },
+            |timeout, child| async move {
+                assert_eq!(timeout, Duration::from_secs(10));
+                Ok(child.await)
+            },
+        )
+        .await
+        .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, b"completed");
+        assert!(completed.get());
+        assert!(dropped.get());
+
+        completed.set(false);
+        dropped.set(false);
+        let error = run_gh_command_with(
+            request(),
+            |actual, kill_on_drop| {
+                assert_eq!(actual, request());
+                assert!(kill_on_drop);
+                Ok(ScriptedChild {
+                    output: None,
+                    completed: Rc::clone(&completed),
+                    dropped: Rc::clone(&dropped),
+                })
+            },
+            expire,
+        )
+        .await
+        .err()
+        .expect("the scripted deadline must be reported");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "deadline has elapsed");
+        assert!(dropped.get(), "the pending child must be dropped before returning");
+        assert!(!completed.get(), "the timed-out child must not complete its later side effect");
     }
 
     #[test]
@@ -738,6 +1073,17 @@ mod tests {
         assert_eq!(resolved.as_deref(), Some(current_dir.join(".").join(test_gh_name()).as_path()));
     }
 
+    #[test]
+    fn a_missing_current_directory_is_reported_before_path_resolution() {
+        let resolved = resolve_gh_with(
+            || Some(OsString::from(".")),
+            || None,
+            || panic!("PATHEXT is irrelevant when the current directory cannot be read"),
+        );
+
+        assert!(resolved.is_none());
+    }
+
     #[cfg(windows)]
     #[test]
     fn path_resolution_uses_pathext_order() {
@@ -746,12 +1092,12 @@ mod tests {
         let path_dir = root.path().join("bin");
         fs::create_dir_all(&current_dir).expect("creating the project directory");
         fs::create_dir_all(&path_dir).expect("creating the PATH directory");
-        write_test_executable(&path_dir.join("gh.EXE"));
-        let expected = path_dir.join("gh.COM");
+        let expected = path_dir.join("gh.EXE");
         write_test_executable(&expected);
+        write_test_executable(&path_dir.join("gh.COM"));
         let path = std::env::join_paths([&path_dir]).expect("the fixture PATH is valid");
 
-        let resolved = resolve_executable(OsStr::new("gh"), &path, Some(OsStr::new(".CMD;.COM;.EXE")), &current_dir);
+        let resolved = resolve_executable(OsStr::new("gh"), &path, Some(OsStr::new(".EXE;.COM")), &current_dir);
 
         assert_eq!(resolved.as_deref(), Some(expected.as_path()));
     }
@@ -793,6 +1139,15 @@ mod tests {
             .expect("the resolution task does not panic")
             .expect_err("the fixture resolver returns no executable");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(error.to_string(), "gh was not found on PATH");
+    }
+
+    #[tokio::test]
+    async fn executable_resolution_converts_a_panicking_worker_to_an_io_error() {
+        let error = resolve_executable_async(|| panic!("resolver fixture panic"))
+            .await
+            .expect_err("a join failure must be returned");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
     }
 
     #[test]
@@ -802,6 +1157,26 @@ mod tests {
 
         assert!(!diagnostic.contains(secret));
         assert_eq!(diagnostic, "GitHubToken([REDACTED])");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn executable_names_honor_explicit_extensions_and_pathext_spelling() {
+        assert_eq!(
+            executable_names(OsStr::new("gh.EXE"), Some(OsStr::new(".COM"))),
+            vec![OsString::from("gh.EXE")]
+        );
+        assert_eq!(executable_names(OsStr::new("gh.CMD"), Some(OsStr::new(".EXE"))).len(), 0);
+        assert_eq!(
+            executable_names(OsStr::new("gh"), Some(OsStr::new(";.EXE;COM"))),
+            vec![OsString::from("gh.EXE"), OsString::from("gh.COM")]
+        );
+        for path_ext in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                executable_names(OsStr::new("gh"), path_ext),
+                vec![OsString::from("gh.COM"), OsString::from("gh.EXE")]
+            );
+        }
     }
 
     #[cfg(windows)]

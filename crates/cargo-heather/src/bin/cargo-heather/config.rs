@@ -137,7 +137,7 @@ fn resolve_config(raw: RawConfig) -> Result<HeatherConfig, HeatherError> {
     Ok(HeatherConfig {
         header_text: base,
         scripts: raw.scripts.unwrap_or(true),
-        dot_toml: raw.dot_toml.unwrap_or(false),
+        dot_toml: raw.dot_toml.unwrap_or_default(),
         exclude: raw.exclude.unwrap_or_default(),
     })
 }
@@ -263,7 +263,9 @@ mod tests {
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn read_config_file_missing_path_is_config_not_found() {
-        let err = read_config_file(Path::new("/definitely/missing/.cargo-heather.toml")).unwrap_err();
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing").join(".cargo-heather.toml");
+        let err = read_config_file(&missing).unwrap_err();
         assert!(matches!(err, HeatherError::ConfigNotFound(_)), "{err}");
     }
 
@@ -274,6 +276,23 @@ mod tests {
         // A directory exists() but read_to_string fails on it.
         let err = read_config_file(tmp.path()).unwrap_err();
         assert!(matches!(err, HeatherError::FileRead { .. }), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn load_config_from_path_propagates_read_error() {
+        let tmp = TempDir::new().unwrap();
+        let err = load_config_from_path(tmp.path()).expect_err("reading a directory as config must fail");
+        assert!(matches!(err, HeatherError::FileRead { .. }), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn load_config_from_path_propagates_parse_error() {
+        let tmp = TempDir::new().unwrap();
+        let path = write(tmp.path(), ".cargo-heather.toml", "not = = toml");
+        let err = load_config_from_path(&path).expect_err("malformed config must fail");
+        assert!(matches!(err, HeatherError::ConfigParse { .. }), "{err}");
     }
 
     #[test]
@@ -328,10 +347,25 @@ mod tests {
             exclude: None,
         };
         let cfg = resolve_config(raw).unwrap();
-        assert!(!cfg.header_text.is_empty());
+        assert_ne!(cfg.header_text, "");
         assert!(cfg.scripts); // default true
         assert!(!cfg.dot_toml); // default false
-        assert!(cfg.exclude.is_empty());
+        assert_eq!(cfg.exclude, [] as [std::string::String; 0]);
+    }
+
+    #[test]
+    fn resolve_config_propagates_unknown_license() {
+        let raw = RawConfig {
+            license: Some("not-an-spdx-id".into()),
+            header: None,
+            scripts: None,
+            dot_toml: None,
+            exclude: None,
+        };
+
+        let err = resolve_config(raw).expect_err("unknown configured license must be returned");
+
+        assert!(matches!(err, HeatherError::UnknownLicense(id) if id == "not-an-spdx-id"));
     }
 
     #[test]
@@ -340,7 +374,7 @@ mod tests {
 
         assert!(cfg.scripts);
         assert!(!cfg.dot_toml);
-        assert!(cfg.exclude.is_empty());
+        assert_eq!(cfg.exclude, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -373,7 +407,20 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write(tmp.path(), "Cargo.toml", "[package]\nname = \"x\"\nlicense = \"MIT\"\n");
         let cfg = load_config(tmp.path()).unwrap();
-        assert!(!cfg.header_text.is_empty());
+        assert_ne!(cfg.header_text, "");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn load_config_propagates_cargo_manifest_parse_error() {
+        let tmp = TempDir::new().unwrap();
+        let path = write(tmp.path(), "Cargo.toml", "not = = toml");
+        let err = load_config(tmp.path()).expect_err("malformed Cargo.toml must fail");
+        let HeatherError::ConfigParse { path: reported, message } = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert_eq!(reported, path);
+        assert!(message.contains("TOML parse error"), "unexpected parse diagnostic: {message}");
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -407,7 +454,29 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = write(tmp.path(), "Cargo.toml", "[workspace.package]\nlicense = \"MIT\"\n");
         let cfg = try_load_from_cargo_toml(&p).unwrap().unwrap();
-        assert!(!cfg.header_text.is_empty());
+        assert_ne!(cfg.header_text, "");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn try_load_from_cargo_toml_propagates_unknown_package_license() {
+        let tmp = TempDir::new().unwrap();
+        let path = write(tmp.path(), "Cargo.toml", "[package]\nname = \"x\"\nlicense = \"not-an-spdx-id\"\n");
+        let err = try_load_from_cargo_toml(&path).expect_err("unknown package license must be returned");
+        assert!(matches!(err, HeatherError::UnknownLicense(id) if id == "not-an-spdx-id"));
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn try_load_from_cargo_toml_propagates_unknown_workspace_package_license() {
+        let tmp = TempDir::new().unwrap();
+        let path = write(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = []\n[workspace.package]\nlicense = \"not-an-spdx-id\"\n",
+        );
+        let err = try_load_from_cargo_toml(&path).expect_err("unknown workspace license must be returned");
+        assert!(matches!(err, HeatherError::UnknownLicense(id) if id == "not-an-spdx-id"));
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -426,7 +495,7 @@ mod tests {
             "[package]\nname = \"m\"\nlicense.workspace = true\n",
         );
         let cfg = try_load_from_cargo_toml(&member).unwrap().unwrap();
-        assert!(!cfg.header_text.is_empty());
+        assert_ne!(cfg.header_text, "");
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -435,7 +504,69 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let p = write(tmp.path(), "Cargo.toml", "[package]\nname = \"x\"\n");
         let err = find_workspace_root(&p).unwrap_err();
-        assert!(matches!(err, HeatherError::ConfigInvalid(_)), "{err}");
+        let HeatherError::ConfigInvalid(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(message.contains("no workspace root Cargo.toml found"), "{message}");
+    }
+
+    #[test]
+    fn find_workspace_root_rejects_path_without_parent() {
+        let err = find_workspace_root(Path::new("")).expect_err("a parentless path must be rejected");
+        let HeatherError::ConfigInvalid(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(message.contains("cannot determine parent directory"), "{message}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn find_workspace_root_propagates_ancestor_manifest_parse_error() {
+        let tmp = TempDir::new().unwrap();
+        write(tmp.path(), "Cargo.toml", "not = = toml");
+        let package = write(tmp.path(), "member/Cargo.toml", "[package]\nname = \"member\"\n");
+
+        let err = find_workspace_root(&package).expect_err("malformed ancestor manifest must be returned");
+
+        assert!(matches!(err, HeatherError::ConfigParse { .. }), "{err}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn inherited_license_propagates_missing_workspace_root() {
+        let tmp = TempDir::new().unwrap();
+        let member = write(
+            tmp.path(),
+            "member/Cargo.toml",
+            "[package]\nname = \"member\"\nlicense.workspace = true\n",
+        );
+
+        let err = try_load_from_cargo_toml(&member).expect_err("missing workspace root must be returned");
+
+        let HeatherError::ConfigInvalid(message) = err else {
+            panic!("unexpected error: {err}");
+        };
+        assert!(message.contains("no workspace root Cargo.toml found"), "{message}");
+    }
+
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    #[test]
+    fn inherited_license_propagates_unknown_workspace_license() {
+        let tmp = TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"member\"]\n[workspace.package]\nlicense = \"not-an-spdx-id\"\n",
+        );
+        let member = write(
+            tmp.path(),
+            "member/Cargo.toml",
+            "[package]\nname = \"member\"\nlicense.workspace = true\n",
+        );
+
+        let err = try_load_from_cargo_toml(&member).expect_err("unknown inherited license must be returned");
+
+        assert!(matches!(err, HeatherError::UnknownLicense(id) if id == "not-an-spdx-id"));
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]

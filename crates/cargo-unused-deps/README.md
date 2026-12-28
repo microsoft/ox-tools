@@ -19,8 +19,8 @@ It answers three questions that usually take two other tools and still leave
 a gap:
 
 * **Catalog.** Which `[workspace.dependencies]` entries does no member
-  inherit? Inheritance is written in the manifest, so this needs no compiler
-  and cannot produce a false positive.
+  inherit? Entries whose explicit `path` points to a workspace member may
+  stay in the catalog without a consumer or an allow-list entry.
 * **Unused.** Which declared dependencies did no compiled unit load?
 * **Misplaced.** Which `[dependencies]` entries only development units load,
   and therefore belong in `[dev-dependencies]`?
@@ -53,13 +53,28 @@ impact-scoped pipeline pass its own package list straight through:
 cargo +nightly unused-deps --package my-crate --package other-crate
 ```
 
+Or read the same exact specs from UTF-8 files, one per line:
+
+```bash
+cargo +nightly unused-deps --package-file required.packages
+```
+
+`--package-file` is repeatable and combines with `--package`, but neither can
+be used with `--workspace`. LF and CRLF line endings and one leading UTF-8 BOM
+are accepted. Empty lines are ignored; whitespace, comments, glob patterns,
+and command-line tokens are not supported. Nonempty whitespace-only files,
+missing or unreadable files, invalid UTF-8, and malformed specs fail explicitly.
+Paths are relative to the current directory, not `--manifest-path`.
+Empty files add no selectors, leaving the
+workspace-global catalog check (and `--fix`) active without compiling packages.
+
 Run only the workspace-global catalog check by omitting package selection:
 
 ```bash
 cargo unused-deps
 ```
 
-Remove the catalog entries nobody inherits:
+Remove unused catalog entries, preserving workspace-member paths:
 
 ```bash
 cargo +nightly unused-deps --fix
@@ -72,8 +87,8 @@ run; `--require-workspace` turns it into an error instead.
 
 Package selection scopes the compiled evidence only. The catalog check always
 reads every member, because “no member inherits this entry” is only true if
-every member was consulted. With no `--package` or `--workspace`, no package
-is compiled and only that catalog check runs.
+every member was consulted. With no package specs or `--workspace`, no
+package is compiled and only that catalog check runs.
 
 ## Configuration
 
@@ -98,9 +113,9 @@ operationally wrong.
 `--fix` covers the catalog only. It replaces the manifest atomically – a
 temporary file in the same directory, renamed over the original, carrying the
 permissions of the manifest it replaces and following a symlinked manifest to
-its target. Before replacement it rechecks workspace membership and every
-manifest input; a change detected there aborts the write. This narrows but
-cannot close the final comparison-to-rename race.
+its target. Before replacement it rechecks workspace membership, the paths
+it plans to remove, and every manifest input. A conflict aborts the write.
+This narrows but cannot close the final comparison-to-rename race.
 
 Comments on a removed entry are carried to the next surviving entry, which
 keeps a group header attached to the group it introduces. A note about one

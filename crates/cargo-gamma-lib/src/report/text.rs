@@ -3,8 +3,11 @@
 
 //! The small pieces of phrasing every rendering here shares.
 
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
+
 /// Width of the status verb column, matching cargo.
 pub(super) const VERB_WIDTH: usize = 12;
+/// Keep tiny nonzero score gaps visible without printing insignificant floating-point digits.
 const MAX_SCORE_PRECISION: usize = 12;
 
 /// The empty status column, for a line that continues the one above it.
@@ -19,6 +22,7 @@ pub fn continuation() -> String {
 /// anything that inspects it — matching a prefix, counting columns — is asking about what the
 /// reader sees rather than about the bytes.
 #[must_use]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) fn unstyled(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut characters = text.chars();
@@ -41,6 +45,121 @@ pub(crate) fn unstyled(text: &str) -> String {
     }
 
     plain
+}
+
+pub(crate) fn unstyled_width(text: &str) -> usize {
+    unstyled(text).width()
+}
+
+#[cfg(test)]
+type FitScanObserver = Box<dyn FnMut(usize, usize)>;
+#[cfg(test)]
+thread_local! {
+    static FIT_SCAN: std::cell::RefCell<Option<FitScanObserver>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Fits terminal text to `width`, preserving complete control sequences and visible clusters.
+pub(crate) fn fit(text: &str, width: usize) -> String {
+    if unstyled_width(text) <= width {
+        return text.to_owned();
+    }
+
+    let ellipsis = ".".repeat(width.min(3));
+    let retained = width.saturating_sub(ellipsis.len());
+    let mut shown = 0usize;
+    let mut end = 0;
+    let mut at = 0;
+
+    while at < text.len() {
+        #[cfg(test)]
+        FIT_SCAN.with_borrow_mut(|observer| {
+            if let Some(observer) = observer {
+                observer(at, text.len());
+            }
+        });
+        let character = text[at..]
+            .chars()
+            .next()
+            .expect("the byte cursor is advanced only along UTF-8 character boundaries");
+        if character == '\u{1b}' {
+            let Some(sequence_end) = control_sequence_end(text, at) else {
+                break;
+            };
+            end = sequence_end;
+            // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "fitting must advance past a complete control sequence")]
+            at = sequence_end;
+            continue;
+        }
+
+        let cluster_start = at;
+        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "fitting must advance past the visible character to make progress")]
+        at += character.len_utf8();
+        while at < text.len() {
+            let next = text[at..]
+                .chars()
+                .next()
+                .expect("the byte cursor is advanced only along UTF-8 character boundaries");
+            if next == '\u{1b}' {
+                // #[gamma::skip(loop.break_to_continue, tag = "timeout", reason = "the cluster scan cannot consume an escape and must hand it back to the outer scan")]
+                break;
+            }
+            if next == '\u{200d}' {
+                at += next.len_utf8();
+                if at < text.len() {
+                    let joined = text[at..]
+                        .chars()
+                        .next()
+                        .expect("the byte cursor is advanced only along UTF-8 character boundaries");
+                    at += joined.len_utf8();
+                }
+                continue;
+            }
+            if next.width().unwrap_or(0) == 0 {
+                let previous = at;
+                at += next.len_utf8();
+                assert!(
+                    at > previous,
+                    "consuming a zero-width character must still advance its UTF-8 byte cursor"
+                );
+                continue;
+            }
+            // #[gamma::skip(loop.break_to_continue, loop.delete_break, tag = "timeout", reason = "a new visible cluster ends this scan; continuing revisits the same character")]
+            break;
+        }
+
+        let cluster_width = text[cluster_start..at].width();
+        if shown.saturating_add(cluster_width) > retained {
+            break;
+        }
+        shown += cluster_width;
+        end = at;
+    }
+
+    let mut fitted = text[..end].to_owned();
+    let styled = fitted.contains('\u{1b}');
+    fitted.push_str(&ellipsis);
+    if styled {
+        fitted.push_str("\u{1b}[0m");
+    }
+    fitted
+}
+
+fn control_sequence_end(text: &str, start: usize) -> Option<usize> {
+    let mut characters = text[start..].char_indices();
+    let (_, escape) = characters.next()?;
+    debug_assert_eq!(escape, '\u{1b}');
+    let (next_at, next) = characters.next()?;
+    let mut end = start + next_at + next.len_utf8();
+    if next != '[' {
+        return Some(end);
+    }
+    for (at, character) in characters {
+        end = start + at + character.len_utf8();
+        if matches!(character, '\u{40}'..='\u{7e}') {
+            return Some(end);
+        }
+    }
+    None
 }
 
 /// Renders a count with its noun, pluralized.
@@ -93,8 +212,74 @@ pub(crate) fn bytes(count: u64) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovered_fitting_cursor_never_visits_eof_or_revisits_an_incomplete_control_sequence() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FIT_SCAN.with_borrow_mut(|observer| *observer = None);
+            }
+        }
+        for suffix in ["", "\u{1b}["] {
+            let text = format!("{}{suffix}", "❤\u{1b}[31m\u{fe0f}".repeat(4));
+            let length = text.len();
+            let maximum = text.chars().count();
+            let boundaries = text.char_indices().map(|(at, _)| at).collect::<Vec<_>>();
+            let visits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            FIT_SCAN.with_borrow_mut(|observer| {
+                assert!(observer.is_none());
+                *observer = Some(Box::new({
+                    let visits = std::rc::Rc::clone(&visits);
+                    move |at, actual_length| {
+                        assert_eq!(actual_length, length);
+                        assert!(at < length);
+                        assert!(boundaries.contains(&at));
+                        let mut visits = visits.borrow_mut();
+                        assert!(visits.last().is_none_or(|previous| *previous < at));
+                        assert!(visits.len() < maximum);
+                        visits.push(at);
+                    }
+                }));
+            });
+            let reset = Reset;
+            let fitted = fit(&text, 7);
+            assert_eq!(visits.borrow().first(), Some(&0));
+            assert!(unstyled(&fitted).ends_with("..."));
+            assert!(fitted.ends_with("\u{1b}[0m"));
+            for (at, character) in fitted.char_indices() {
+                if character == '\u{1b}' {
+                    assert!(control_sequence_end(&fitted, at).is_some());
+                }
+            }
+            drop(reset);
+        }
+    }
+
+    #[test]
+    fn recovered_unknown_width_controls_remain_inside_the_following_joined_cluster() {
+        for control in ['\0', '\u{7}', '\u{7f}'] {
+            assert_eq!(control.width(), None);
+            let text = format!("a{control}\u{200d}bcdef");
+            assert_eq!(fit(&text, 4), "...");
+        }
+    }
+
+    #[test]
+    fn survivor_fitting_preserves_variation_selectors_joined_emoji_and_utf8_after_color_sequences() {
+        for (text, width, expected) in [
+            ("❤\u{fe0f}abcd", 4, "..."),
+            ("🏳\u{fe0f}\u{200d}🌈abcd", 5, "🏳\u{fe0f}\u{200d}🌈..."),
+            ("\u{1b}[31m界long", 4, "\u{1b}[31m...\u{1b}[0m"),
+        ] {
+            let fitted = fit(text, width);
+            assert_eq!(fitted, expected, "{text:?}");
+            assert!(unstyled_width(&fitted) <= width);
+        }
+    }
 
     #[test]
     fn styling_is_removed_without_disturbing_the_text_around_it() {
@@ -103,11 +288,63 @@ mod tests {
             "    Building [==>   ] 3/9"
         );
         assert_eq!(unstyled("nothing to strip"), "nothing to strip");
+        assert_eq!(unstyled_width("\u{1b}[1;36mBuilding\u{1b}[0m 3/9"), "Building 3/9".chars().count());
+        assert_eq!(unstyled_width("nothing to strip"), "nothing to strip".chars().count());
+        assert_eq!(unstyled_width("\u{1b}[1m界e\u{301}\u{1b}[0m"), 3);
+        assert_eq!(unstyled_width("\u{1b}[1m👩‍💻\u{1b}[0m"), 2);
     }
 
     #[test]
     fn an_escape_that_never_terminates_consumes_the_rest_rather_than_leaking_it() {
         assert_eq!(unstyled("kept\u{1b}[38;5;"), "kept");
+    }
+
+    #[test]
+    fn fit_preserves_clusters_controls_and_width() {
+        assert_eq!(fit("abcdefghij", 6), "abc...");
+        assert_eq!(fit("界界界", 5), "界...");
+        assert_eq!(fit("👩‍💻abcd", 5), "👩‍💻...");
+        assert_eq!(fit("\u{1b}[1mBuilding\u{1b}[0m", 8), "\u{1b}[1mBuilding\u{1b}[0m");
+        assert_eq!(unstyled(&fit("\u{1b}[1mBuilding\u{1b}[0m", 5)), "Bu...");
+        assert!(fit("\u{1b}[1mBuilding\u{1b}[0m", 5).ends_with("\u{1b}[0m"));
+    }
+
+    #[test]
+    fn fit_respects_widths_narrower_than_an_ellipsis() {
+        assert_eq!(fit("abc", 0), "");
+        assert_eq!(fit("abc", 1), ".");
+        assert_eq!(fit("abc", 2), "..");
+    }
+
+    #[test]
+    fn control_sequence_offsets_and_incomplete_sequences_are_exact() {
+        for (text, start, expected) in [
+            ("", 0, None),
+            ("\u{1b}", 0, None),
+            ("\u{1b}[", 0, None),
+            ("\u{1b}[31", 0, None),
+            ("\u{1b}Mtail", 0, Some(2)),
+            ("ab\u{1b}Mtail", 2, Some(4)),
+            ("ab\u{1b}[31mtail", 2, Some(7)),
+            ("ab\u{1b}界tail", 2, Some(6)),
+        ] {
+            assert_eq!(control_sequence_end(text, start), expected, "{text:?} at {start}");
+        }
+    }
+
+    #[test]
+    fn fitting_keeps_adjacent_clusters_and_escape_boundaries() {
+        for (text, width, expected) in [
+            ("abcdef\u{1b}[31mgh", 9, "abcdef\u{1b}[31mgh"),
+            ("ab\u{1b}Mabcdefgh", 6, "ab\u{1b}Ma...\u{1b}[0m"),
+            ("a\u{301}\u{302}bcdef", 5, "a\u{301}\u{302}b..."),
+            ("👩‍👩‍👧‍👦abcdef", 5, "👩‍👩‍👧‍👦..."),
+            ("a\u{200d}", 0, ""),
+            ("abcdef\u{200d}", 5, "ab..."),
+            ("ab\u{1b}[31mcdefgh", 5, "ab\u{1b}[31m...\u{1b}[0m"),
+        ] {
+            assert_eq!(fit(text, width), expected, "{text:?} at width {width}");
+        }
     }
 
     #[test]

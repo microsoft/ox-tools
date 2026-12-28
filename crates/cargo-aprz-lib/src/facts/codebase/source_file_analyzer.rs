@@ -2,7 +2,7 @@
 // Licensed under the MIT License.
 
 use ra_ap_syntax::ast::{self, HasAttrs};
-use ra_ap_syntax::{AstNode, Edition, SourceFile, SyntaxKind, SyntaxNode};
+use ra_ap_syntax::{AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode};
 
 /// Line is covered by production code.
 const LINE_PRODUCTION: u8 = 1;
@@ -66,10 +66,10 @@ impl<'a> SourceFileAnalyzer<'a> {
         // Process all child tokens and nodes
         for element in node.children_with_tokens() {
             match element {
-                ra_ap_syntax::NodeOrToken::Node(child_node) => {
+                NodeOrToken::Node(child_node) => {
                     self.analyze(&child_node);
                 }
-                ra_ap_syntax::NodeOrToken::Token(token) => {
+                NodeOrToken::Token(token) => {
                     self.process_token(&token);
                 }
             }
@@ -92,7 +92,7 @@ impl<'a> SourceFileAnalyzer<'a> {
         let kind = token.kind();
 
         // Handle comments
-        if matches!(kind, SyntaxKind::COMMENT) {
+        if kind == SyntaxKind::COMMENT {
             self.record_comment_lines_from_token(token);
         }
 
@@ -147,8 +147,9 @@ impl<'a> SourceFileAnalyzer<'a> {
                 .path()
                 .and_then(|path| path.segment())
                 .and_then(|segment| segment.name_ref())
-                .is_some_and(|name| matches!(&*name.text(), "test" | "bench" | "cfg"));
+                .is_some_and(|name| matches!(name.text(), "test" | "bench" | "cfg"));
 
+            // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "attribute_marks_test already rejects every name except test, bench, and cfg; the syntax-name check only avoids allocating text for those rejected names")]
             is_candidate && attribute_marks_test(&attr.syntax().text().to_string())
         })
     }
@@ -256,15 +257,15 @@ fn attribute_marks_test(attr_text: &str) -> bool {
         .strip_prefix('#')
         .map(|rest| rest.trim_start().trim_start_matches('!'))
         .and_then(|rest| rest.trim_start().strip_prefix('['))
-        .and_then(|rest| rest.trim_end().strip_suffix(']'))
+        .and_then(|rest| rest.strip_suffix(']'))
         .map(str::trim)
     else {
         return false;
     };
 
-    let (name, args) = meta.split_once('(').map_or((meta, None), |(name, rest)| {
-        (name.trim(), rest.trim_end().strip_suffix(')').map(str::trim))
-    });
+    let (name, args) = meta
+        .split_once('(')
+        .map_or((meta, None), |(name, rest)| (name.trim(), rest.strip_suffix(')').map(str::trim)));
 
     let name = name.rsplit("::").next().unwrap_or_default().trim();
 
@@ -321,10 +322,6 @@ fn cfg_predicate_is_test_only(predicate: &str) -> bool {
         return !parts.is_empty() && parts.iter().all(|part| cfg_predicate_is_test_only(part));
     }
 
-    if strip_call(predicate, "not").is_some() {
-        return false;
-    }
-
     predicate == "test"
 }
 
@@ -346,9 +343,48 @@ pub fn analyze_source_file(source_file: &str) -> SourceFileInfo {
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attribute_whitespace_and_line_categories_are_independent() {
+        for text in [
+            "# [ test ]",
+            "#[  test  ]",
+            "#! [ cfg ( test ) ]",
+            "# [cfg(all ( test , feature = \"x\" )) ]",
+        ] {
+            assert!(attribute_marks_test(text), "{text}");
+        }
+        for text in [
+            "#[cfg(not(test))]",
+            "# [cfg(any ( test , feature = \"x\" )) ]",
+            "# [derive(Debug) ]",
+        ] {
+            assert!(!attribute_marks_test(text), "{text}");
+        }
+
+        let mut analyzer = SourceFileAnalyzer::new("a\nb\nc\nd");
+        analyzer.mark_line(0, LINE_PRODUCTION);
+        analyzer.mark_line(1, LINE_TEST);
+        analyzer.mark_line(2, LINE_COMMENT);
+        analyzer.mark_line(3, LINE_TEST | LINE_COMMENT);
+        assert_eq!(analyzer.count_lines(LINE_PRODUCTION), 1);
+        assert_eq!(analyzer.count_lines(LINE_TEST), 2);
+        assert_eq!(analyzer.count_lines(LINE_COMMENT), 2);
+
+        let info =
+            analyze_source_file("// comment\nfn production() {\n\n    let value = 1;\n    let _ = value;\n}\n#[test]\nfn test_only() {}");
+        assert_eq!(info.production_lines, 5);
+        assert_eq!(info.test_lines, 2);
+        assert_eq!(info.comment_lines, 1);
+        assert!(!info.has_errors);
+        assert_eq!(
+            split_predicates("all(any(test, feature = \"x\"), feature = \"y\"), unix, any(test, windows)"),
+            ["all(any(test, feature = \"x\"), feature = \"y\")", "unix", "any(test, windows)"]
+        );
+    }
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri detects UB in external rowan crate")]
@@ -377,6 +413,21 @@ fn main() {
         let stats = analyze_source_file(source);
         assert!(stats.comment_lines >= 2);
         assert!(stats.production_lines > 0);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri detects UB in external rowan crate")]
+    fn documentation_comments_are_counted() {
+        for (source, expected_lines) in [
+            ("//! Module documentation\nfn main() {}\n", 1),
+            ("/// Function documentation\nfn main() {}\n", 1),
+            ("/*! Module\n documentation */\nfn main() {}\n", 2),
+            ("/** Function\n documentation */\nfn main() {}\n", 2),
+        ] {
+            let stats = analyze_source_file(source);
+            assert_eq!(stats.comment_lines, expected_lines, "{source}");
+            assert!(!stats.has_errors, "{source}");
+        }
     }
 
     #[test]
@@ -444,9 +495,85 @@ pub fn production_after_tests() {
     fn test_blank_line_detection_uses_real_line_text() {
         let analyzer = SourceFileAnalyzer::new("fn main() {}\n   \n");
 
+        assert_eq!(analyzer.line_starts, vec![0, 13, 17]);
+        assert_eq!(analyzer.get_line_text(0), Some("fn main() {}\n"));
+        assert_eq!(analyzer.get_line_text(1), Some("   \n"));
+        assert_eq!(analyzer.get_line_text(2), Some(""));
         assert!(!analyzer.is_blank_line(0));
         assert!(analyzer.is_blank_line(1));
         assert!(analyzer.is_blank_line(99));
+    }
+
+    #[test]
+    fn offset_lookup_observes_line_boundaries_exactly() {
+        let analyzer = SourceFileAnalyzer::new("abc\ndef\n");
+
+        assert_eq!(analyzer.offset_to_line(0), 0);
+        assert_eq!(analyzer.offset_to_line(3), 0);
+        assert_eq!(analyzer.offset_to_line(4), 1);
+        assert_eq!(analyzer.offset_to_line(7), 1);
+        assert_eq!(analyzer.offset_to_line(8), 2);
+    }
+
+    #[test]
+    fn marking_a_line_changes_only_that_line() {
+        let mut analyzer = SourceFileAnalyzer::new("one\ntwo\nthree");
+
+        analyzer.mark_line(1, LINE_COMMENT);
+        analyzer.mark_line(99, LINE_PRODUCTION);
+
+        assert_eq!(analyzer.line_flags, vec![0, LINE_COMMENT, 0]);
+        assert_eq!(analyzer.count_lines(LINE_COMMENT), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri detects UB in external rowan crate")]
+    fn comments_and_code_are_recorded_on_their_exact_lines() {
+        let source = "fn main() {\n\n    let value = 1;\n    // comment\n    dbg!(value);\n}\n";
+        let parse = SourceFile::parse(source, Edition::CURRENT);
+        let mut analyzer = SourceFileAnalyzer::new(source);
+        analyzer.analyze(parse.tree().syntax());
+
+        assert_eq!(analyzer.line_flags[1], 0, "the blank line must remain unmarked");
+        assert_eq!(
+            analyzer.line_flags[3] & LINE_COMMENT,
+            LINE_COMMENT,
+            "the comment flag belongs on the comment line"
+        );
+        assert_eq!(
+            analyzer.line_flags[2] & LINE_PRODUCTION,
+            LINE_PRODUCTION,
+            "code after a blank line must still be visited"
+        );
+        assert_eq!(
+            analyzer.line_flags[4] & LINE_PRODUCTION,
+            LINE_PRODUCTION,
+            "later code must not be skipped"
+        );
+        assert_eq!(
+            analyzer.line_flags[2] & LINE_COMMENT,
+            0,
+            "ordinary syntax tokens must not be treated as comments"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri detects UB in external rowan crate")]
+    fn comment_token_uses_the_comment_flag_and_exact_span() {
+        let source = "// first\n// second\n";
+        let parse = SourceFile::parse(source, Edition::CURRENT);
+        let comment = parse
+            .tree()
+            .syntax()
+            .descendants_with_tokens()
+            .filter_map(NodeOrToken::into_token)
+            .find(|token| token.kind() == SyntaxKind::COMMENT)
+            .expect("fixture contains a comment token");
+        let mut analyzer = SourceFileAnalyzer::new(source);
+
+        analyzer.record_comment_lines_from_token(&comment);
+
+        assert_eq!(analyzer.line_flags, vec![LINE_COMMENT, 0, 0]);
     }
 
     #[test]
@@ -629,6 +756,35 @@ mod tests {
         assert!(!cfg_predicate_is_test_only("any(test, feature = \"x\")"));
         assert!(!cfg_predicate_is_test_only("feature = \"test-util\""));
         assert!(!cfg_predicate_is_test_only(""));
+        assert!(!cfg_predicate_is_test_only("any()"));
+    }
+
+    #[test]
+    fn attribute_parser_rejects_incomplete_calls_and_preserves_whitespace_rules() {
+        assert!(!attribute_marks_test("#[cfg"));
+        assert!(!attribute_marks_test("#[cfg test)]"));
+        assert_eq!(strip_call("all (test)", "all"), Some("test"));
+        assert_eq!(strip_call("all test", "all"), None);
+        assert_eq!(split_predicates("test,, all(test, unix), "), vec!["test", "all(test, unix)"]);
+    }
+
+    #[test]
+    fn survivor_attribute_parenthesis_whitespace_is_trimmed_at_the_closing_boundary() {
+        for attribute in ["#[ cfg(test) ]", "#[cfg(test)   ]", "#[cfg(test   )   ]", "#[ cfg( test ) ]"] {
+            assert!(attribute_marks_test(attribute), "{attribute:?}");
+        }
+        for attribute in ["#[cfg(not(test) )]", "#[cfg(any(test, unix) )]"] {
+            assert!(!attribute_marks_test(attribute), "{attribute:?}");
+        }
+    }
+
+    #[test]
+    fn inner_test_attributes_allow_whitespace_after_the_exclamation_mark() {
+        for attribute in ["#! [cfg(test)]", "#!\t[cfg(all(test, unix))]", "# ! \n[cfg(test)]"] {
+            assert!(attribute_marks_test(attribute), "{attribute:?}");
+        }
+        assert!(!attribute_marks_test("#! [cfg(any(test, unix))]"));
+        assert!(!attribute_marks_test("#! [cfg(not(test))]"));
     }
 
     #[test]

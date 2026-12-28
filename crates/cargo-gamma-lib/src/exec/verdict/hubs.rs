@@ -36,6 +36,15 @@ use loom::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(loom)]
 use loom::sync::{Condvar, Mutex};
 
+#[cfg(all(test, not(loom)))]
+type WaitObserver = Box<dyn FnMut(&Pulse, u64, Duration)>;
+
+#[cfg(all(test, not(loom)))]
+thread_local! {
+    static WAIT_OBSERVER: std::cell::RefCell<Option<WaitObserver>> = const { std::cell::RefCell::new(None) };
+    static TIMEOUT_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A wakeup shared between the reader threads and the thread waiting on the child.
 ///
 /// Sleeping a fixed five milliseconds between polls would cost a binary that finished instantly a
@@ -58,8 +67,27 @@ pub(super) struct Pulse {
 }
 
 impl Pulse {
+    /// Observes waits before the generation lock and normal wait logic, without replacing either.
+    /// Callbacks may signal this pulse because its mutex is not yet held; observing one does not
+    /// imply a condition-variable sleep. The current-thread scope cannot nest and resets on drop.
+    #[cfg(all(test, not(loom)))]
+    pub(super) fn with_wait_observer<T>(observer: impl FnMut(&Self, u64, Duration) + 'static, body: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                WAIT_OBSERVER.with_borrow_mut(|observer| *observer = None);
+            }
+        }
+
+        WAIT_OBSERVER.with_borrow_mut(|slot| {
+            assert!(slot.is_none(), "wait observers must not be nested on one thread");
+            *slot = Some(Box::new(observer));
+        });
+        let _reset = Reset;
+        body()
+    }
+
     /// The current generation, to be passed to a later [`Pulse::wait`].
-    // #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
     pub(super) fn seen(&self) -> u64 {
         #[expect(clippy::unwrap_used, reason = "the waiter only panics if the whole process is unwinding")]
         let generation = self.generation.lock().unwrap();
@@ -72,18 +100,22 @@ impl Pulse {
         #[expect(clippy::unwrap_used, reason = "the waiter only panics if the whole process is unwinding")]
         let mut generation = self.generation.lock().unwrap();
 
-        // #[gamma::skip(all, reason = "the value controls scheduling, accounting, identity, or a conservative bound whose one-step perturbation has no safely deterministic external observation here")]
         *generation = generation.wrapping_add(1);
 
-        // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
         drop(generation);
 
         self.woken.notify_all();
     }
 
     /// Sleeps until the generation moves past `seen`, or `upto` elapses, whichever is sooner.
-    // #[gamma::skip(all, reason = "this orchestration side effect crosses a process, event, cache, or synchronization boundary that cannot be isolated safely in a deterministic unit test")]
     pub(super) fn wait(&self, seen: u64, upto: Duration) {
+        #[cfg(all(test, not(loom)))]
+        WAIT_OBSERVER.with_borrow_mut(|observer| {
+            if let Some(observer) = observer.as_mut() {
+                observer(self, seen, upto);
+            }
+        });
+
         #[expect(clippy::unwrap_used, reason = "the waiter only panics if the whole process is unwinding")]
         let generation = self.generation.lock().unwrap();
 
@@ -91,6 +123,9 @@ impl Pulse {
         if *generation != seen {
             return;
         }
+
+        #[cfg(all(test, not(loom)))]
+        TIMEOUT_WAITS.set(TIMEOUT_WAITS.get() + 1);
 
         #[cfg(not(loom))]
         #[expect(clippy::unwrap_used, reason = "the waiter only panics if the whole process is unwinding")]
@@ -201,6 +236,24 @@ impl Readers {
     }
 }
 
+#[cfg(all(test, not(loom)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::{Duration, Pulse, TIMEOUT_WAITS};
+
+    #[test]
+    fn an_unchanged_generation_waits_for_the_timeout_but_a_signal_skips_it() {
+        let pulse = Pulse::default();
+        let seen = pulse.seen();
+        let before = TIMEOUT_WAITS.get();
+        pulse.wait(seen, Duration::ZERO);
+        assert_eq!(TIMEOUT_WAITS.get() - before, 1);
+        pulse.signal();
+        pulse.wait(seen, Duration::ZERO);
+        assert_eq!(TIMEOUT_WAITS.get() - before, 1);
+    }
+}
+
 /// Deterministic-scheduler models of the two hubs above, run under [`loom`](https://docs.rs/loom).
 ///
 /// These are **not** part of the ordinary test suite. They only compile and run under `--cfg loom`,
@@ -259,6 +312,7 @@ mod loom_models {
             };
 
             pulse.wait(seen, Duration::from_secs(0));
+            assert_ne!(pulse.seen(), seen, "a wait without a timeout cannot return before a signal");
 
             announcing_reader.join().unwrap();
             other_reader.join().unwrap();

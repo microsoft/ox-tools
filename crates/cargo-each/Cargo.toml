@@ -4,7 +4,7 @@
 [package]
 name = "cargo-each"
 description = "A cargo subcommand that runs a command over a cargo-style selection of workspace members"
-version = "0.3.0"
+version = "0.10.0"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "subcommand", "workspace", "ci"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
@@ -20,11 +20,11 @@ repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-each"
 cargo_metadata = { workspace = true }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
 command-group = { workspace = true }
-mutants = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 toml = { workspace = true, features = ["parse", "serde"] }
+url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 assert_cmd = { workspace = true }

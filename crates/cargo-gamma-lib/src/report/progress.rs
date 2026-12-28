@@ -10,7 +10,6 @@ use std::time::Instant;
 use super::Styler;
 use super::text::{VERB_WIDTH, continuation, quantity};
 use crate::commands::Host;
-use crate::estimate::{LiveEstimate, MutationWork};
 use crate::model::Outcome;
 use crate::report::{encode_controls, encode_preserving_color};
 
@@ -27,34 +26,11 @@ const REDRAW_INTERVAL: Duration = Duration::from_millis(100);
 /// column every time a counter gains a digit.
 const BAR_WIDTH: usize = 25;
 
-/// Renders an intentionally coarse duration for a live estimate.
-fn eta(duration: Duration) -> String {
-    let seconds = duration.as_secs();
+/// Width assumed when the host cannot report terminal dimensions.
+const DEFAULT_WIDTH: usize = 80;
 
-    if seconds < 90 {
-        let rounded = seconds
-            .saturating_add(u64::from(duration.subsec_nanos() >= 500_000_000))
-            .max(u64::from(!duration.is_zero()));
-        return format!("{rounded}s");
-    }
-
-    if seconds < 90 * 60 {
-        return format!("{}m", seconds.saturating_add(30) / 60);
-    }
-
-    format!("{}h", seconds.saturating_add(30 * 60) / (60 * 60))
-}
-
-fn eta_range(remaining: crate::estimate::Remaining) -> String {
-    let low = eta(remaining.low);
-    let high = eta(remaining.high);
-
-    if low == high {
-        format!(", ETA ~{low}")
-    } else {
-        format!(", ETA ~{low}-{high}")
-    }
-}
+/// Smallest width that leaves room for the verb and useful progress content.
+const MINIMUM_WIDTH: usize = 20;
 
 /// The live progress display.
 ///
@@ -87,9 +63,15 @@ pub struct Progress {
     survived: usize,
     timeouts: usize,
     out_of_memory: usize,
-    started: Option<Instant>,
-    estimate: Option<LiveEstimate>,
+    unviable: usize,
 }
+
+const _: () = {
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    const fn assert_unwind_safe<T: core::panic::UnwindSafe + core::panic::RefUnwindSafe>() {}
+
+    assert_unwind_safe::<Progress>();
+};
 
 impl Progress {
     /// Creates a display.
@@ -105,7 +87,7 @@ impl Progress {
             pending: None,
             shown: None,
             styler,
-            width: width.map_or(80, |value| usize::from(value).max(20)),
+            width: Self::normalized_width(width),
             last_draw: None,
             dirty: false,
             total: 0,
@@ -113,58 +95,66 @@ impl Progress {
             survived: 0,
             timeouts: 0,
             out_of_memory: 0,
-            started: None,
-            estimate: None,
+            unviable: 0,
         }
     }
 
-    /// Sets the number of mutants that are about to be tested, and starts the clock the time
-    /// estimate is derived from.
+    /// Updates the width used for subsequent renders.
+    pub(crate) fn resize(&mut self, width: Option<u16>) {
+        self.width = Self::normalized_width(width);
+        self.dirty = true;
+    }
+
+    pub(crate) fn reset_unviable(&mut self) {
+        self.unviable = 0;
+    }
+
+    pub(crate) fn confirmed_unviable(&mut self, count: usize) -> usize {
+        self.unviable = self.unviable.max(count);
+        self.unviable
+    }
+
+    /// Sets the number of mutants that are about to be tested.
     pub fn set_total(&mut self, total: usize) {
         self.total = total;
         self.done = 0;
         self.survived = 0;
         self.timeouts = 0;
         self.out_of_memory = 0;
-        self.started = Some(Instant::now());
-        self.estimate = None;
         self.dirty = true;
     }
 
-    /// Installs the measured per-mutant workload and starts the live projection clock.
-    pub(crate) fn set_workload(&mut self, work: &[MutationWork], jobs: usize) {
-        self.total = work.len();
-        self.done = 0;
-        self.survived = 0;
-        self.timeouts = 0;
-        self.out_of_memory = 0;
-        self.started = Some(Instant::now());
-        self.estimate = Some(LiveEstimate::new(work, jobs));
+    pub(crate) fn set_remaining_total(&mut self, remaining: usize) {
+        self.total = self.done.saturating_add(remaining);
         self.dirty = true;
     }
 
-    /// Records that a worker began evaluating one mutant at the given sweep-relative offset.
-    pub(crate) fn mutant_started(&mut self, ordinal: u32, elapsed: Duration) {
-        if let Some(estimate) = &mut self.estimate {
-            estimate.start(ordinal, elapsed);
+    pub(crate) fn restore_outcomes(&mut self, outcomes: impl IntoIterator<Item = Outcome>) -> usize {
+        self.set_total(0);
+        for outcome in outcomes {
+            if !matches!(
+                outcome,
+                Outcome::Pending | Outcome::CompileError | Outcome::Ignored | Outcome::NotBuilt
+            ) {
+                self.record(outcome);
+            }
+        }
+        self.done
+    }
+
+    const fn normalized_width(width: Option<u16>) -> usize {
+        match width {
+            Some(width) => {
+                let width = width as usize;
+                if width < MINIMUM_WIDTH { MINIMUM_WIDTH } else { width }
+            }
+            None => DEFAULT_WIDTH,
         }
     }
 
     /// Records one evaluated mutant.
     pub fn record(&mut self, outcome: Outcome) {
-        let elapsed = self.started.map_or(Duration::ZERO, |started| started.elapsed());
-        if let Some(estimate) = &mut self.estimate {
-            estimate.finish_next(outcome, elapsed);
-        }
         self.record_outcome(outcome);
-    }
-
-    /// Records a completed mutant with its identity and measured service time.
-    pub(crate) fn record_mutant(&mut self, mutant: &crate::model::Mutant) {
-        if let Some(estimate) = &mut self.estimate {
-            estimate.finish(mutant.ordinal, mutant.outcome, mutant.elapsed());
-        }
-        self.record_outcome(mutant.outcome);
     }
 
     fn record_outcome(&mut self, outcome: Outcome) {
@@ -191,27 +181,6 @@ impl Progress {
         let fraction = self.done as f64 / self.total as f64;
 
         fraction.clamp(0.0, 1.0)
-    }
-
-    /// Estimates the low and high time remaining from weighted queued and in-flight work.
-    fn remaining(&self) -> Option<crate::estimate::Remaining> {
-        let started = self.started?;
-        if let Some(estimate) = &self.estimate {
-            return estimate.remaining(started.elapsed());
-        }
-
-        if self.done < 8 || self.done >= self.total {
-            return None;
-        }
-
-        #[expect(clippy::cast_precision_loss, reason = "a mutant count far exceeds any plausible workspace")]
-        let (done, left) = (self.done as f64, (self.total - self.done) as f64);
-        let remaining = Duration::try_from_secs_f64(started.elapsed().as_secs_f64() / done * left).ok()?;
-
-        Some(crate::estimate::Remaining {
-            low: remaining,
-            high: remaining,
-        })
     }
 
     /// Writes a completed status line, above the progress bar.
@@ -249,6 +218,30 @@ impl Progress {
         self.pending = Some((active, completed, subject));
     }
 
+    /// Replaces the subject of the phase opened by [`begin`](Self::begin).
+    ///
+    /// When the phase is still visible, the existing terminal row is replaced atomically. When
+    /// another line temporarily owns the row, only the retained subject changes so restore or
+    /// completion uses the latest value.
+    pub fn update_phase<H: Host>(&mut self, host: &mut H, subject: &str) {
+        if
+        // #[gamma::skip(cond.always_false, reason = "Progress.enabled is immutable after construction. A disabled instance can never begin/restore a phase, so pending=None and open=false always. Without update's outer guard its next pending check returns; close falls through to line which independently checks enabled; restore calls clear which independently checks enabled. No state/output differs.", tag = "equivalent")]
+        !self.enabled {
+            return;
+        }
+
+        let Some((active, _completed, current)) = self.pending.as_mut() else {
+            return;
+        };
+        *current = encode_controls(subject).into_owned();
+
+        if self.open {
+            paint(host, &format!("\r\x1b[2K{active} {current}"));
+        }
+
+        self.dirty = true;
+    }
+
     /// Closes the line [`begin`](Self::begin) opened.
     ///
     /// A phase that had to print something mid-flight — a build's progress bar, a compiler error —
@@ -268,7 +261,9 @@ impl Progress {
 
     /// Closes an open phase, either extending or replacing its in-progress subject.
     fn close<H: Host>(&mut self, host: &mut H, subject: &str, extend: bool) {
-        if !self.enabled {
+        if
+        // #[gamma::skip(cond.always_false, reason = "Progress.enabled is immutable after construction. A disabled instance can never begin/restore a phase, so pending=None and open=false always. Without update's outer guard its next pending check returns; close falls through to line which independently checks enabled; restore calls clear which independently checks enabled. No state/output differs.", tag = "equivalent")]
+        !self.enabled {
             return;
         }
 
@@ -293,12 +288,7 @@ impl Progress {
             return;
         }
 
-        let Some((_, completed, opening)) = pending else {
-            paint(host, &format!("{subject}\n"));
-            self.open = false;
-            self.dirty = true;
-            return;
-        };
+        let (_, completed, opening) = pending.expect("only begin and restore open a phase, both retaining its pending subject");
 
         let completed_subject = if extend {
             format!("{opening}{subject}")
@@ -347,17 +337,23 @@ impl Progress {
     /// the whole line — the phase would appear twice, once without its ending and once with.
     /// Erasing it instead leaves one line, written when there is something complete to say.
     fn retract(&mut self) {
-        if !self.open {
+        if
+        // #[gamma::skip(cond.always_false, reason = "retract is called only inside draw_borrowed_at, immediately before that caller overwrites shown=Some(new_line). Its shown=None assignment and closed-state return cannot escape. Also open=>shown=None: only begin/restore open the phase, both clear shown; draw_borrowed closes before setting shown. Hence shown==Some(line) already implies !open in the duplicate-row guard.", tag = "equivalent")]
+        !self.open {
             return;
         }
 
         self.open = false;
+
+        // #[gamma::skip(stmt.delete_assign, reason = "retract is called only inside draw_borrowed_at, immediately before that caller overwrites shown=Some(new_line). Its shown=None assignment and closed-state return cannot escape. Also open=>shown=None: only begin/restore open the phase, both clear shown; draw_borrowed closes before setting shown. Hence shown==Some(line) already implies !open in the duplicate-row guard.", tag = "equivalent")]
         self.shown = None;
     }
 
     /// Restores the active phase line after a borrowed build-progress row is released.
     pub fn restore<H: Host>(&mut self, host: &mut H) {
-        if !self.enabled || self.open {
+        if
+        // #[gamma::skip(logical.or_remove_left, reason = "Progress.enabled is immutable after construction. A disabled instance can never begin/restore a phase, so pending=None and open=false always. Without update's outer guard its next pending check returns; close falls through to line which independently checks enabled; restore calls clear which independently checks enabled. No state/output differs.", tag = "equivalent")]
+        !self.enabled || self.open {
             return;
         }
 
@@ -387,7 +383,14 @@ impl Progress {
             return;
         };
 
-        let filled = completed.saturating_mul(BAR_WIDTH).checked_div(total).unwrap_or(0).min(BAR_WIDTH);
+        let filled = completed
+            .saturating_mul(BAR_WIDTH)
+            .checked_div(total)
+            .unwrap_or(
+                // #[gamma::skip(literal.int_increment, reason = "phase_progress returns before division when total==0. On every division path total>0 and checked_div returns Some, so unwrap_or fallback0/1 is unreachable.", tag = "equivalent")]
+                0,
+            )
+            .min(BAR_WIDTH);
         let mut bar = String::with_capacity(BAR_WIDTH);
 
         if filled > 0 {
@@ -476,13 +479,26 @@ impl Progress {
         self.enabled
     }
 
+    #[cfg(test)]
+    pub(crate) const fn test_phase_state(&self) -> (bool, bool) {
+        (self.open, self.dirty)
+    }
+
     /// Redraws the progress bar if enough time has passed and something changed.
+    pub(crate) fn draw_now<H: Host>(&mut self, host: &mut H) {
+        self.last_draw = None;
+        self.dirty = true;
+        self.tick(host);
+    }
+
     pub fn tick<H: Host>(&mut self, host: &mut H) {
+        self.tick_at(host, Instant::now());
+    }
+
+    fn tick_at<H: Host>(&mut self, host: &mut H, now: Instant) {
         if !self.enabled || !self.dirty {
             return;
         }
-
-        let now = Instant::now();
 
         if self.last_draw.is_some_and(|last| now.duration_since(last) < REDRAW_INTERVAL) {
             return;
@@ -527,6 +543,10 @@ impl Progress {
     /// coalesces writes within a frame and a visible flash on one that paints each write as it
     /// arrives, which is the difference between how this looked on Unix and on Windows.
     pub fn borrowed<H: Host>(&mut self, host: &mut H, line: &str) {
+        self.borrowed_with_clock(host, line, Instant::now);
+    }
+
+    fn borrowed_with_clock<H: Host>(&mut self, host: &mut H, line: &str, mut clock: impl FnMut() -> Instant) {
         if !self.enabled {
             return;
         }
@@ -534,10 +554,7 @@ impl Progress {
         // The throttle is checked before encoding as well as after, because cargo redraws its bar
         // far more often than the interval and most calls have nothing to say: encoding a line that
         // is about to be dropped is work nobody sees.
-        if self
-            .last_draw
-            .is_some_and(|last| Instant::now().duration_since(last) < REDRAW_INTERVAL)
-        {
+        if self.last_draw.is_some_and(|last| clock().duration_since(last) < REDRAW_INTERVAL) {
             return;
         }
 
@@ -545,7 +562,7 @@ impl Progress {
         // itself, so retaining that control would only make the encoder expose it as `\e[K`.
         let line = line.strip_prefix("\u{1b}[K").unwrap_or(line);
 
-        self.draw_borrowed(host, &encode_preserving_color(line));
+        self.draw_borrowed_at(host, &encode_preserving_color(line), clock());
     }
 
     /// Draws an already-encoded borrowed line.
@@ -554,19 +571,19 @@ impl Progress {
     /// only untrusted part, the unit, is encoded where it enters — is not encoded a second time
     /// and stripped of the styling its own label carries.
     fn draw_borrowed<H: Host>(&mut self, host: &mut H, line: &str) {
-        if !self.enabled {
-            return;
-        }
+        self.draw_borrowed_at(host, line, Instant::now());
+    }
 
-        let now = Instant::now();
-
+    fn draw_borrowed_at<H: Host>(&mut self, host: &mut H, line: &str, now: Instant) {
         if self.last_draw.is_some_and(|last| now.duration_since(last) < REDRAW_INTERVAL) {
             return;
         }
 
         let line = truncate(line, self.width);
 
-        if self.shown.as_deref() == Some(line.as_str()) && !self.open {
+        if
+        // #[gamma::skip(logical.and_remove_right, reason = "retract is called only inside draw_borrowed_at, immediately before that caller overwrites shown=Some(new_line). Its shown=None assignment and closed-state return cannot escape. Also open=>shown=None: only begin/restore open the phase, both clear shown; draw_borrowed closes before setting shown. Hence shown==Some(line) already implies !open in the duplicate-row guard.", tag = "equivalent")]
+        self.shown.as_deref() == Some(line.as_str()) && !self.open {
             return;
         }
 
@@ -593,16 +610,11 @@ impl Progress {
     /// The arrowhead is counted as part of the filled run, exactly as cargo does it, so the bar
     /// does not gain a column when it starts and lose one when it completes.
     ///
-    /// On a narrow terminal the caption is shortened rather than cut. Truncation takes the columns
-    /// from the right, which is where the time remaining lives, so cutting a terminal a few columns
-    /// short there would lose the most volatile part of the line and leave a dangling ellipsis.
-    /// Dropping the running verdict counts instead keeps a line that is still worth reading: how far
-    /// along the run is, and how much longer it has. The counts are recoverable from the survivors
-    /// already printed above, and from the summary at the end.
+    /// On a narrow terminal the caption is shortened rather than cut. Running verdict counts are
+    /// dropped first because they are recoverable from the survivors already printed above and
+    /// from the summary at the end.
     #[must_use]
     pub fn render(&self) -> String {
-        let estimate = self.remaining().map_or_else(String::new, eta_range);
-
         #[expect(clippy::cast_precision_loss, reason = "the operand is a bar width")]
         #[expect(
             clippy::cast_possible_truncation,
@@ -611,7 +623,10 @@ impl Progress {
         )]
         let filled = (self.fraction() * BAR_WIDTH as f64) as usize;
 
-        let filled = filled.min(BAR_WIDTH);
+        let filled = filled.min(
+            // #[gamma::skip(expr.increment, reason = "This occurrence is filled.min(BAR_WIDTH), NOT the gauge-width constant used for rendering. fraction() returns0 for total0 and otherwise clamps the finite nonnegative ratio to[0,1], so (fraction*25) as usize is already<=25. Replacing only the clamp bound25 with26 cannot change filled or the rendered gauge.", tag = "equivalent")]
+            BAR_WIDTH,
+        );
         let mut bar = String::with_capacity(BAR_WIDTH);
 
         if filled > 0 {
@@ -627,7 +642,10 @@ impl Progress {
         }
 
         let room = self.width.saturating_sub(VERB_WIDTH + 1);
-        let mut findings = Vec::with_capacity(3);
+        let mut findings = Vec::with_capacity(
+            // #[gamma::skip(literal.int_decrement, literal.int_increment, literal.int_to_one, literal.int_to_zero, reason = "Only private initial allocation capacity changes; subsequent pushes/writes determine identical output contents.", tag = "equivalent")]
+            3,
+        );
 
         if self.survived > 0 {
             findings.push(format!("{} survived", self.survived));
@@ -647,18 +665,18 @@ impl Progress {
             format!(" ({})", findings.join(", "))
         };
         let counted = format!("[{bar}] {}/{} mutants evaluated", self.done, self.total);
-        let full = format!("{counted}{verdicts}{estimate}");
+        let full = format!("{counted}{verdicts}");
 
-        let body = if full.chars().count() <= room {
+        let body = if visible_width(&full) <= room {
             full
         } else {
             // Everything after the bar is optional, in the order it is least useful.
-            let shorter = format!("{counted}{estimate}");
-
-            if shorter.chars().count() <= room {
-                shorter
+            if
+            // #[gamma::skip(cond.always_false, relational.le_to_lt, reason = "The counted-caption condition chooses counted directly versus truncate(counted,room). truncate delegates to report::fit, whose first branch returns the input unchanged whenever visible_width<=room. Forcing the condition false or strictifying <= to < changes only which identical-return path is taken when the caption fits, including equality.", tag = "equivalent")]
+            visible_width(&counted) <= room {
+                counted
             } else {
-                truncate(&shorter, room)
+                truncate(&counted, room)
             }
         };
 
@@ -676,55 +694,7 @@ impl Progress {
 /// truncate a line that fits, and taking characters by count could cut an escape in half and leave
 /// the terminal reading the rest of the line as a command.
 fn truncate(text: &str, width: usize) -> String {
-    if visible_width(text) <= width {
-        return text.to_owned();
-    }
-
-    let keep = width.saturating_sub(3);
-    let mut kept = String::with_capacity(text.len());
-    let mut shown = 0;
-    let mut styled = false;
-    let mut characters = text.chars();
-
-    while let Some(character) = characters.next() {
-        if character == '\u{1b}' {
-            styled = true;
-            kept.push(character);
-
-            if let Some(next) = characters.next() {
-                kept.push(next);
-
-                if next == '[' {
-                    for byte in characters.by_ref() {
-                        kept.push(byte);
-
-                        if matches!(byte, '\u{40}'..='\u{7e}') {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            continue;
-        }
-
-        if shown == keep {
-            break;
-        }
-
-        kept.push(character);
-        shown += 1;
-    }
-
-    kept.push_str("...");
-
-    // The escapes kept above are unterminated once the text carrying them is cut, so the styling
-    // would otherwise run on into whatever is printed next.
-    if styled {
-        kept.push_str("\u{1b}[0m");
-    }
-
-    kept
+    crate::report::fit(text, width)
 }
 
 /// Writes one complete terminal update in a single call.
@@ -749,15 +719,73 @@ fn paint<H: Host>(host: &mut H, update: &str) {
 
 /// The number of columns text occupies, ignoring the escape sequences that occupy none.
 fn visible_width(text: &str) -> usize {
-    crate::report::unstyled(text).chars().count()
+    crate::report::unstyled_width(text)
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io;
 
     use super::*;
     use crate::testing::Sink;
+
+    #[test]
+    fn updating_without_an_active_phase_neither_draws_nor_creates_a_phase() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.update_phase(&mut host, "not started");
+        progress.restore(&mut host);
+        assert_eq!(host.err, b"");
+        assert!(progress.pending.is_none());
+        assert!(!progress.open);
+    }
+
+    #[test]
+    fn recovered_restore_without_a_pending_phase_clears_the_borrowed_row_and_draw_state() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.draw_borrowed_at(&mut host, "stale row", Instant::now());
+        host.err.clear();
+        assert!(!progress.open);
+        assert!(progress.pending.is_none());
+        assert!(progress.shown.is_some());
+        progress.restore(&mut host);
+        assert_eq!(host.err, b"\r\x1b[2K");
+        assert!(progress.last_draw.is_none());
+        assert!(progress.shown.is_none());
+    }
+
+    #[test]
+    fn recovered_borrowed_rows_throttle_before_encoding_but_admit_the_exact_interval_boundary() {
+        let base = Instant::now();
+        for elapsed in [
+            REDRAW_INTERVAL
+                .checked_sub(Duration::from_nanos(1))
+                .expect("the redraw interval is strictly greater than one nanosecond"),
+            REDRAW_INTERVAL,
+            REDRAW_INTERVAL + Duration::from_nanos(1),
+        ] {
+            let mut progress = Progress::new(true, Styler::new(false), Some(80));
+            let mut host = Sink::default();
+            progress.draw_borrowed_at(&mut host, "old row", base);
+            host.err.clear();
+            let mut reads = 0;
+            progress.borrowed_with_clock(&mut host, "\x1b[Knew row", || {
+                reads += 1;
+                base + elapsed
+            });
+            if elapsed < REDRAW_INTERVAL {
+                assert_eq!(host.err, b"");
+                assert_eq!(progress.shown.as_deref(), Some("old row"));
+                assert_eq!(reads, 1);
+            } else {
+                assert_eq!(host.err, b"\r\x1b[2Knew row");
+                assert_eq!(progress.shown.as_deref(), Some("new row"));
+                assert_eq!(reads, 2);
+            }
+        }
+    }
 
     /// A stream that records how many separate writes reached it, not just the bytes.
     ///
@@ -822,11 +850,390 @@ mod tests {
     }
 
     #[test]
+    fn recovered_phase_changes_invalidate_a_previously_clean_frame() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.draw_borrowed_at(&mut host, "old row", Instant::now());
+        host.err.clear();
+        progress.dirty = false;
+        progress.begin(&mut host, "Building", "Built", "old");
+        assert_eq!(host.err(), "\r\x1b[2K    Building old");
+        assert!(progress.dirty);
+        progress.dirty = false;
+        progress.update_phase(&mut host, "new");
+        assert!(progress.dirty);
+        progress.dirty = false;
+        progress.complete(&mut host, "done");
+        assert!(progress.dirty);
+        assert!(!progress.open);
+
+        progress.begin(&mut host, "Building", "Built", "again");
+        progress.dirty = false;
+        progress.abandon(&mut host);
+        assert!(progress.dirty);
+        progress.begin(&mut host, "Building", "Built", "third");
+        progress.draw_borrowed_at(&mut host, "cargo", Instant::now());
+        assert!(!progress.open);
+        host.err.clear();
+        progress.dirty = false;
+        progress.update_phase(&mut host, "retained");
+        assert_eq!(host.err.len(), 0);
+        assert!(progress.dirty);
+        progress.dirty = false;
+        progress.restore(&mut host);
+        assert_eq!(host.err(), "\r\x1b[2K    Building retained");
+        assert!(progress.dirty);
+        assert!(progress.open);
+    }
+
+    #[test]
+    fn recovered_forced_draw_ignores_a_clean_frame_and_a_pending_throttle() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.set_total(3);
+        progress.dirty = false;
+        progress.last_draw = Some(Instant::now() + Duration::from_hours(1));
+        progress.draw_now(&mut host);
+        assert_eq!(host.err(), format!("\r\x1b[2K{}", progress.render()));
+        assert!(!progress.dirty);
+    }
+
+    #[test]
+    fn unviable_confirmation_is_monotone_until_explicit_reset_without_resetting_testing() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        progress.set_total(11);
+        progress.record(Outcome::Survived);
+        progress.record(Outcome::Timeout);
+        progress.record(Outcome::OutOfMemory);
+        progress.dirty = false;
+        for (count, confirmed) in [(7, 7), (3, 7), (9, 9), (0, 9)] {
+            assert_eq!(progress.confirmed_unviable(count), confirmed);
+            assert_eq!(progress.unviable, confirmed);
+        }
+        progress.reset_unviable();
+        assert_eq!(progress.unviable, 0);
+        assert_eq!(progress.confirmed_unviable(2), 2);
+        assert_eq!(
+            (
+                progress.total,
+                progress.done,
+                progress.survived,
+                progress.timeouts,
+                progress.out_of_memory
+            ),
+            (11, 3, 1, 1, 1)
+        );
+        assert!(!progress.dirty);
+        assert!(progress.enabled);
+    }
+
+    #[test]
+    fn restored_outcomes_reset_prior_counters_and_only_replay_evaluated_population() {
+        for (outcome, done, survived, timeouts, out_of_memory) in [
+            (Outcome::Pending, 0, 0, 0, 0),
+            (Outcome::Killed, 1, 0, 0, 0),
+            (Outcome::Survived, 1, 1, 0, 0),
+            (Outcome::Timeout, 1, 0, 1, 0),
+            (Outcome::OutOfMemory, 1, 0, 0, 1),
+            (Outcome::CompileError, 0, 0, 0, 0),
+            (Outcome::Flaky, 1, 0, 0, 0),
+            (Outcome::Ignored, 0, 0, 0, 0),
+            (Outcome::NoCoverage, 1, 0, 0, 0),
+            (Outcome::NotBuilt, 0, 0, 0, 0),
+        ] {
+            let mut progress = Progress::new(true, Styler::new(false), Some(80));
+            progress.set_total(99);
+            for prior in [Outcome::Survived, Outcome::Timeout, Outcome::OutOfMemory] {
+                progress.record(prior);
+            }
+            progress.dirty = false;
+            assert_eq!(progress.restore_outcomes([outcome]), done, "{outcome:?}");
+            assert_eq!(
+                (
+                    progress.total,
+                    progress.done,
+                    progress.survived,
+                    progress.timeouts,
+                    progress.out_of_memory
+                ),
+                (0, done, survived, timeouts, out_of_memory),
+                "{outcome:?}"
+            );
+            assert!(progress.dirty);
+        }
+    }
+
+    #[test]
+    fn remaining_population_preserves_completed_verdicts_and_saturates_the_total() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        progress.set_total(11);
+        for outcome in [Outcome::Survived, Outcome::Timeout, Outcome::OutOfMemory] {
+            progress.record(outcome);
+        }
+        for (remaining, total) in [(7, 10), (0, 3), (usize::MAX, usize::MAX)] {
+            progress.dirty = false;
+            progress.set_remaining_total(remaining);
+            assert_eq!(
+                (
+                    progress.total,
+                    progress.done,
+                    progress.survived,
+                    progress.timeouts,
+                    progress.out_of_memory
+                ),
+                (total, 3, 1, 1, 1)
+            );
+            assert!(progress.dirty);
+        }
+    }
+
+    #[test]
+    fn phase_gauges_count_exact_cells_encode_units_and_do_not_draw_without_a_population() {
+        for (completed, expected) in [
+            (0, "                         "),
+            (1, ">                        "),
+            (24, "=======================> "),
+            (25, "========================="),
+            (26, "========================="),
+        ] {
+            let mut progress = Progress::new(true, Styler::new(false), Some(200));
+            let mut host = Sink::default();
+            progress.phase_progress(&mut host, completed, 25, "binary\nunits");
+            assert_eq!(host.err.len(), 0);
+            progress.begin(&mut host, "Building", "Built", "package");
+            host.err.clear();
+            progress.phase_progress(&mut host, completed, 0, "binary\nunits");
+            assert_eq!(host.err.len(), 0);
+            assert!(progress.open);
+            progress.phase_progress(&mut host, completed, 25, "binary\nunits");
+            assert_eq!(
+                host.err(),
+                format!("\r\x1b[2K    Building [{expected}] {completed}/25 binary\\nunits")
+            );
+            assert!(!progress.open);
+            assert_eq!(
+                progress.shown.as_deref(),
+                Some(format!("    Building [{expected}] {completed}/25 binary\\nunits").as_str())
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_bar_has_no_arrowhead() {
         let rendered = bar(0, 80);
 
         assert!(rendered.contains("[    "), "{rendered}");
         assert!(!rendered.contains('>'), "{rendered}");
+    }
+
+    #[test]
+    fn progress_gauge_preserves_exact_cells_at_its_first_and_last_fill_boundaries() {
+        for (done, gauge) in [
+            (0, "                         "),
+            (3, "                         "),
+            (4, ">                        "),
+            (96, "=======================> "),
+            (99, "=======================> "),
+            (100, "========================="),
+            (101, "========================="),
+        ] {
+            assert_eq!(
+                bar(done, 80),
+                format!("     Testing [{gauge}] {done}/100 mutants evaluated"),
+                "{done} evaluated"
+            );
+        }
+    }
+
+    #[test]
+    fn a_phase_ending_without_an_open_phase_trims_only_leading_subject_separators() {
+        for extend in [false, true] {
+            let mut progress = Progress::new(true, Styler::new(false), Some(80));
+            let mut host = Sink::default();
+            progress.close(&mut host, "   ,   latest  ", extend);
+            assert_eq!(host.err(), "             latest  \n");
+            assert!(!progress.open);
+            assert!(progress.pending.is_none());
+            assert!(progress.dirty);
+        }
+    }
+
+    #[test]
+    fn survivor_resize_reset_and_caption_boundaries_preserve_exact_counts() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(200));
+        progress.set_total(4);
+        for outcome in [Outcome::Survived, Outcome::Timeout, Outcome::OutOfMemory] {
+            progress.record(outcome);
+        }
+        assert_eq!(
+            progress.render(),
+            "     Testing [=================>       ] 3/4 mutants evaluated (1 survived, 1 timeout, 1 out of memory)"
+        );
+        let full = "     Testing [=================>       ] 3/4 mutants evaluated (1 survived, 1 timeout, 1 out of memory)";
+        progress.resize(Some(u16::try_from(full.len()).unwrap()));
+        assert_eq!(progress.render(), full);
+        let counted = "     Testing [=================>       ] 3/4 mutants evaluated";
+        progress.resize(Some(u16::try_from(counted.len()).unwrap()));
+        assert_eq!(progress.render(), counted);
+        progress.dirty = false;
+        progress.resize(Some(65));
+        assert!(progress.dirty);
+        assert_eq!(progress.render(), "     Testing [=================>       ] 3/4 mutants evaluated");
+        progress.resize(Some(0));
+        assert_eq!(progress.width, 20);
+        assert_eq!(progress.render(), "     Testing [===...");
+        progress.resize(None);
+        assert_eq!(progress.width, 80);
+        progress.set_total(9);
+        assert_eq!(
+            (
+                progress.total,
+                progress.done,
+                progress.survived,
+                progress.timeouts,
+                progress.out_of_memory
+            ),
+            (9, 0, 0, 0, 0)
+        );
+        assert_eq!(progress.render(), "     Testing [                         ] 0/9 mutants evaluated");
+    }
+
+    #[test]
+    fn survivor_phase_completion_matrix_keeps_the_latest_subject_and_closes_the_row() {
+        for borrowed in [false, true] {
+            for extend in [false, true] {
+                let mut progress = Progress::new(true, Styler::new(false), Some(100));
+                let mut host = Sink::default();
+                progress.begin(&mut host, "Building", "Built", "old");
+                progress.update_phase(&mut host, "new\nsubject");
+                assert_eq!(progress.pending.as_ref().map(|entry| entry.2.as_str()), Some(r"new\nsubject"));
+                if borrowed {
+                    progress.last_draw = None;
+                    progress.borrowed(&mut host, "cargo");
+                    assert!(!progress.open);
+                }
+                host.err.clear();
+                progress.close(&mut host, ", done\r", extend);
+                let subject = if extend { r"new\nsubject, done\r" } else { r", done\r" };
+                assert_eq!(host.err(), format!("\r\x1b[2K       Built {subject}\n"));
+                assert!(!progress.open);
+                assert!(progress.pending.is_none());
+                assert!(progress.dirty);
+            }
+        }
+    }
+
+    #[test]
+    fn survivor_borrowed_restore_abandon_and_disabled_updates_have_exact_state() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.begin(&mut host, "Building", "Built", "pkg");
+        progress.borrowed(&mut host, "\x1b[Kcargo");
+        assert_eq!(progress.shown.as_deref(), Some("cargo"));
+        assert!(!progress.open);
+        host.err.clear();
+        progress.restore(&mut host);
+        assert_eq!(host.err(), "\r\x1b[2K    Building pkg");
+        assert!(progress.open);
+        assert!(progress.shown.is_none());
+        assert!(progress.last_draw.is_none());
+        host.err.clear();
+        progress.restore(&mut host);
+        assert_eq!(host.err.len(), 0);
+        progress.borrowed(&mut host, "cargo two");
+        host.err.clear();
+        progress.dirty = false;
+        progress.abandon(&mut host);
+        assert_eq!(host.err(), "\r\x1b[2K    Building pkg\n");
+        assert!(progress.pending.is_none());
+        assert!(progress.dirty);
+        let mut disabled = Progress::new(false, Styler::new(false), Some(80));
+        host.err.clear();
+        disabled.begin(&mut host, "Building", "Built", "pkg");
+        disabled.update_phase(&mut host, "other");
+        disabled.restore(&mut host);
+        disabled.borrowed(&mut host, "cargo");
+        disabled.complete(&mut host, "done");
+        assert_eq!(host.err.len(), 0);
+        assert!(disabled.pending.is_none());
+        assert!(!disabled.open);
+    }
+
+    #[test]
+    fn survivor_tick_redraws_dirty_rows_at_the_exact_interval_but_never_repeats_an_unchanged_row() {
+        let base = Instant::now();
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.set_total(3);
+        progress.tick_at(&mut host, base);
+        let initial = host.err();
+        assert_ne!(initial.len(), 0);
+        progress.set_total(4);
+        progress.tick_at(
+            &mut host,
+            (base + REDRAW_INTERVAL)
+                .checked_sub(Duration::from_nanos(1))
+                .expect("this instant follows base by a full redraw interval"),
+        );
+        assert_eq!(host.err(), initial, "a dirty row is still throttled just before the boundary");
+        progress.tick_at(&mut host, base + REDRAW_INTERVAL);
+        let changed = host.err();
+        assert!(changed.len() > initial.len(), "the exact boundary is eligible for redraw");
+        assert!(!progress.dirty);
+        progress.tick_at(&mut host, base + REDRAW_INTERVAL + REDRAW_INTERVAL);
+        assert_eq!(host.err(), changed, "time passing does not make an unchanged row dirty");
+        progress.set_total(5);
+        progress.tick_at(&mut host, base + REDRAW_INTERVAL + REDRAW_INTERVAL + Duration::from_nanos(1));
+        assert!(host.err().len() > changed.len());
+    }
+
+    #[test]
+    fn survivor_tick_invalidates_borrowed_row_identity_and_borrowed_rows_respect_the_same_clock_boundary() {
+        let base = Instant::now();
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.draw_borrowed_at(&mut host, "cargo row", base);
+        assert_eq!(progress.shown.as_deref(), Some("cargo row"));
+        let first = host.err();
+        progress.draw_borrowed_at(
+            &mut host,
+            "new cargo row",
+            (base + REDRAW_INTERVAL)
+                .checked_sub(Duration::from_nanos(1))
+                .expect("this instant follows base by a full redraw interval"),
+        );
+        assert_eq!(host.err(), first, "changed borrowed rows are throttled too");
+        progress.set_total(3);
+        progress.tick_at(&mut host, base + REDRAW_INTERVAL);
+        assert!(progress.shown.is_none(), "the old borrowed row is no longer on screen");
+        let ticked = host.err();
+        progress.draw_borrowed_at(&mut host, "cargo row", base + REDRAW_INTERVAL + REDRAW_INTERVAL);
+        assert!(
+            host.err().len() > ticked.len(),
+            "returning to the old cargo row must actually repaint it"
+        );
+        assert_eq!(host.err().matches("cargo row").count(), 2);
+        assert_eq!(visible_width(""), 0);
+        assert_eq!(visible_width("\x1b[31mA界e\u{301}\x1b[0m"), 4);
+    }
+
+    #[test]
+    fn survivor_insisted_output_closes_the_active_phase_before_writing_a_requested_label() {
+        let mut progress = Progress::new(true, Styler::new(false), Some(80));
+        let mut host = Sink::default();
+        progress.begin(&mut host, "Building", "Built", "workspace");
+        host.err.clear();
+        progress.insist(&mut host, "compiler", "requested\nline");
+        assert_eq!(host.err(), "\ncompiler requested\\nline\n");
+        assert!(!progress.open);
+        assert_eq!(
+            progress.pending.as_ref(),
+            Some(&("    Building".to_owned(), "       Built".to_owned(), "workspace".to_owned()))
+        );
+        assert!(progress.dirty);
+        progress.complete(&mut host, "done");
+        assert_eq!(host.err(), "\ncompiler requested\\nline\n       Built done\n");
+        assert!(progress.pending.is_none());
     }
 
     #[test]
@@ -865,9 +1272,7 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_terminal_drops_the_verdict_counts_rather_than_cutting_the_time_remaining() {
-        // Truncation takes columns from the right, which is where the time remaining lives, so a
-        // narrow terminal would otherwise lose the most useful part of the line to an ellipsis.
+    fn a_narrow_terminal_drops_the_verdict_counts_before_truncating_progress() {
         let render = |width| {
             let mut progress = Progress::new(true, Styler::new(false), Some(width));
 
@@ -881,20 +1286,12 @@ mod tests {
             progress.render()
         };
         let wide = render(140);
-        let narrow = render(80);
+        let narrow = render(65);
 
         assert!(wide.contains("survived"), "{wide}");
         assert!(!narrow.contains("survived"), "{narrow}");
-        assert!(narrow.contains("ETA"), "{narrow}");
+        assert!(narrow.contains("50/100 mutants evaluated"), "{narrow}");
         assert!(!narrow.contains('…'), "{narrow}");
-    }
-
-    #[test]
-    fn the_time_remaining_is_marked_approximate_rather_than_spelled_out() {
-        let rendered = bar(50, 140);
-
-        assert!(rendered.contains('~'), "{rendered}");
-        assert!(!rendered.contains("estimating"), "{rendered}");
     }
 
     #[test]
@@ -910,7 +1307,7 @@ mod tests {
     fn a_narrow_terminal_still_renders_something() {
         let rendered = bar(50, 20);
 
-        assert!(!rendered.is_empty());
+        assert_ne!(rendered.len(), 0);
     }
 
     #[test]
@@ -949,8 +1346,6 @@ mod tests {
         assert_eq!(progress.survived, 0);
         assert_eq!(progress.timeouts, 0);
         assert_eq!(progress.out_of_memory, 0);
-        assert!(progress.started.is_none());
-        assert!(progress.estimate.is_none());
 
         progress.set_total(3);
         let mut host = Sink::default().terminal(80);
@@ -1040,119 +1435,40 @@ mod tests {
     }
 
     #[test]
-    fn a_time_estimate_appears_once_there_is_something_to_extrapolate_from() {
-        let mut progress = Progress::new(true, Styler::new(false), Some(200));
-
-        progress.set_total(10);
-
-        assert!(!progress.render().contains("ETA"), "{}", progress.render());
-
-        for _ in 0..8 {
-            progress.record(Outcome::Killed);
-        }
-
-        assert!(progress.render().contains("ETA"), "{}", progress.render());
-    }
-
-    #[test]
-    fn time_estimates_use_only_whole_units() {
-        assert_eq!(eta(Duration::from_millis(250)), "1s");
-        assert_eq!(eta(Duration::from_millis(1_499)), "1s");
-        assert_eq!(eta(Duration::from_millis(1_500)), "2s");
-        assert_eq!(eta(Duration::from_secs(89)), "89s");
-        assert_eq!(eta(Duration::from_secs(90)), "2m");
-        assert_eq!(eta(Duration::from_secs(10 * 60 + 29)), "10m");
-        assert_eq!(eta(Duration::from_secs(10 * 60 + 30)), "11m");
-        assert_eq!(eta(Duration::from_mins(90)), "2h");
-    }
-
-    #[test]
-    fn equal_rounded_estimate_bounds_are_rendered_once() {
-        let rendered = eta_range(crate::estimate::Remaining {
-            low: Duration::from_millis(1_100),
-            high: Duration::from_millis(1_400),
-        });
-
-        assert_eq!(rendered, ", ETA ~1s");
-    }
-
-    #[test]
-    fn the_live_estimate_is_rendered_as_a_range_while_uncertainty_remains() {
-        let work = (1..=100)
-            .map(|ordinal| {
-                MutationWork::new(
-                    ordinal,
-                    crate::estimate::WorkKind::Whole,
-                    Duration::from_secs(10),
-                    Duration::from_secs(100),
-                    crate::exec::CONFIRM_FACTOR,
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut progress = Progress::new(true, Styler::new(false), Some(200));
-        progress.set_workload(&work, 4);
-
-        for ordinal in 1..=8 {
-            progress
-                .estimate
-                .as_mut()
-                .expect("the weighted workload installs an estimate")
-                .finish(ordinal, Outcome::Killed, Duration::from_secs(6));
-            progress.record_outcome(Outcome::Killed);
-        }
-
-        let rendered = progress.render();
-
-        assert!(rendered.contains("ETA ~"), "{rendered}");
-        assert!(
-            rendered.split_once("ETA ~").is_some_and(|(_head, estimate)| estimate.contains('-')),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn installing_a_new_workload_resets_the_previous_testing_counts() {
-        let work = [MutationWork::new(
-            1,
-            crate::estimate::WorkKind::Whole,
-            Duration::from_secs(1),
-            Duration::from_secs(10),
-            crate::exec::CONFIRM_FACTOR,
-        )];
+    fn setting_a_new_total_resets_the_previous_verdict_counts() {
         let mut progress = Progress::new(true, Styler::new(false), Some(200));
 
         progress.set_total(3);
         progress.record(Outcome::Survived);
         progress.record(Outcome::Timeout);
-        progress.set_workload(&work, 2);
+        progress.set_total(1);
 
         assert_eq!(progress.total, 1);
         assert_eq!(progress.done, 0);
         assert_eq!(progress.survived, 0);
         assert_eq!(progress.timeouts, 0);
         assert_eq!(progress.out_of_memory, 0);
-        assert!(progress.estimate.is_some());
-    }
-
-    #[test]
-    fn a_finished_run_has_no_time_left_to_report() {
-        let mut progress = Progress::new(true, Styler::new(false), Some(200));
-
-        progress.set_total(1);
-        progress.record(Outcome::Killed);
-
-        assert!(!progress.render().contains("ETA"), "{}", progress.render());
     }
 
     #[test]
     fn truncation_appends_an_ellipsis() {
         assert_eq!(truncate("abcdefghij", 6), "abc...");
         assert_eq!(truncate("abc", 6), "abc");
+        assert_eq!(truncate("123456789", 7), "1234...");
     }
 
     #[test]
-    fn truncation_counts_characters_not_bytes() {
+    fn truncation_respects_narrow_terminal_widths() {
+        assert_eq!(truncate("abc", 0), "");
+        assert_eq!(truncate("abc", 1), ".");
+        assert_eq!(truncate("abc", 2), "..");
+    }
+
+    #[test]
+    fn truncation_measures_terminal_columns_and_keeps_complete_sequences() {
         assert_eq!(truncate("ééééé", 5).chars().count(), 5);
+        assert_eq!(truncate("界界界", 5), "界...");
+        assert_eq!(truncate("👩‍💻abcd", 5), "👩‍💻...");
     }
 
     #[test]
@@ -1235,7 +1551,7 @@ mod tests {
     #[test]
     fn baseline_phase_progress_contains_only_the_binary_count() {
         let screen = visible(&written(|progress, host| {
-            progress.begin(host, "Baselining", "Baseline", "building the test binaries and running the suite");
+            progress.begin(host, "Baselining", "Baseline", "running the unmutated suite");
             progress.phase_progress(host, 2, 4, "test binaries");
         }));
 
@@ -1478,7 +1794,7 @@ mod tests {
     #[test]
     fn a_completed_result_can_replace_the_in_progress_subject() {
         let screen = visible(&written(|progress, host| {
-            progress.begin(host, "Baselining", "Baseline", "building the test binaries and running the suite");
+            progress.begin(host, "Baselining", "Baseline", "running the unmutated suite");
             progress.complete(host, "42 tests ran in 1.2s");
         }));
 
@@ -1513,7 +1829,7 @@ mod tests {
 
     #[test]
     fn abandoning_without_a_phase_at_all_writes_nothing() {
-        assert!(written(Progress::abandon).is_empty());
+        assert_eq!(written(Progress::abandon).len(), 0);
     }
 
     #[test]

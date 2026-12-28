@@ -30,6 +30,7 @@ pub fn diff(path: &Utf8Path, before: &str, after: &str) -> String {
 }
 
 /// One line's fate in a diff.
+#[derive(Debug, PartialEq, Eq)]
 enum Step<'a> {
     Kept(&'a str),
     Added(&'a str),
@@ -87,14 +88,28 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
     // `2 · max + 1` values into a fresh allocation `d` times, for tens of megabytes of transient
     // garbage on a large diff and no more information.
     let mut rounds: Vec<isize> = Vec::new();
-    let shift = |k: isize| usize::try_from(k + isize::try_from(max).unwrap_or(isize::MAX)).unwrap_or(0);
+    let shift = |k: isize| {
+        usize::try_from(
+            k + isize::try_from(max).unwrap_or(
+                // #[gamma::skip(expr.decrement, reason = "Conversions take lengths of valid slices of &str. Their nonzero-sized16-byte elements on64-bit(8-byte on32-bit) bound lengths and the sum n+m strictly below isize::MAX. All four isize conversion fallbacks are unreachable; changing MAX to MAX-1 cannot be observed.", tag = "equivalent")]
+                isize::MAX,
+            ),
+        )
+        .unwrap_or(
+            // #[gamma::skip(literal.int_increment, reason = "shift is called only for diagonals within[-max,max], including guarded neighboring diagonals. k+max is nonnegative and within the allocated2*max+1 frontier. usize conversion succeeds, so fallback0/1 is unreachable.", tag = "equivalent")]
+            0,
+        )
+    };
 
-    for d in 0..=isize::try_from(max).unwrap_or(isize::MAX) {
+    let mut d = 0;
+    // At most n + m edits suffice: delete every old line, then insert every new line.
+    loop {
         rounds.extend_from_slice(furthest.get(shift(-d)..=shift(d)).unwrap_or_default());
 
         let mut k = -d;
 
         while k <= d {
+            let previous_diagonal = k;
             // Which of the two neighbouring diagonals to extend from: going down (an insertion)
             // when there is no diagonal to the left, or when the one to the right reaches further.
             let down = k == -d || (k != d && furthest[shift(k - 1)] < furthest[shift(k + 1)]);
@@ -113,15 +128,27 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
 
             furthest[shift(k)] = x;
 
-            if usize::try_from(x).unwrap_or(0) >= n && usize::try_from(y).unwrap_or(0) >= m {
+            if usize::try_from(x).unwrap_or(
+                // #[gamma::skip(literal.int_increment, reason = "Myers frontier starts x=0 and advances x nonnegatively; its diagonal induction ensures x>=k, hence y=x-k>=0. Both fit usize because bounded by finite source slice lengths plus edit count. Thus the final-corner x/y conversion failure fallbacks are unreachable.", tag = "equivalent")]
+                0,
+            ) >= n
+                && usize::try_from(y).unwrap_or(
+                    // #[gamma::skip(literal.int_increment, reason = "Myers frontier starts x=0 and advances x nonnegatively; its diagonal induction ensures x>=k, hence y=x-k>=0. Both fit usize because bounded by finite source slice lengths plus edit count. Thus the final-corner x/y conversion failure fallbacks are unreachable.", tag = "equivalent")]
+                    0,
+                ) >= m
+            {
                 return walk_back(old, new, &rounds, d);
             }
 
             k += 2;
+            assert!(
+                k > previous_diagonal,
+                "each edit-distance iteration must advance to the next diagonal"
+            );
         }
+        // #[gamma::skip(assign.add_to_sub, stmt.delete_assign, literal.int_decrement, literal.int_to_zero, tag = "timeout", reason = "These mutations prevent monotonic edit-distance progress; CI observed timeouts or memory exhaustion rather than an assertion.")]
+        d += 1;
     }
-
-    Vec::new()
 }
 
 /// Recovers the edit script from the recorded rounds, by walking the corner back to the origin.
@@ -132,8 +159,14 @@ fn script<'a>(old: &[&'a str], new: &[&'a str]) -> Vec<Step<'a>> {
 /// neighbours consulted are only consulted when `k` is neither `-r` nor `r`.
 fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -> Vec<Step<'a>> {
     let mut steps = Vec::new();
-    let mut x = isize::try_from(old.len()).unwrap_or(isize::MAX);
-    let mut y = isize::try_from(new.len()).unwrap_or(isize::MAX);
+    let mut x = isize::try_from(old.len()).unwrap_or(
+        // #[gamma::skip(expr.decrement, reason = "Conversions take lengths of valid slices of &str. Their nonzero-sized16-byte elements on64-bit(8-byte on32-bit) bound lengths and the sum n+m strictly below isize::MAX. All four isize conversion fallbacks are unreachable; changing MAX to MAX-1 cannot be observed.", tag = "equivalent")]
+        isize::MAX,
+    );
+    let mut y = isize::try_from(new.len()).unwrap_or(
+        // #[gamma::skip(expr.decrement, reason = "Conversions take lengths of valid slices of &str. Their nonzero-sized16-byte elements on64-bit(8-byte on32-bit) bound lengths and the sum n+m strictly below isize::MAX. All four isize conversion fallbacks are unreachable; changing MAX to MAX-1 cannot be observed.", tag = "equivalent")]
+        isize::MAX,
+    );
 
     for round in (0..=d).rev() {
         let reached = |k: isize| -> isize {
@@ -149,7 +182,11 @@ fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -
         };
 
         let k = x - y;
-        let down = k == -round || (k != round && reached(k - 1) < reached(k + 1));
+        let down = k == -round
+            || (
+                // #[gamma::skip(logical.and_remove_left, reason = "At right boundary k==round, reached(k+1) addresses the first slot of the next saved round, or missing storage default0. That slot is the newly exposed negative diagonal, recorded before first update, so it is always initial0. reached(k-1) is a nonnegative frontier x. Hence comparison <0 is false even without k!=round; all nonboundary cases preserve the conjunct's true value.", tag = "equivalent")]
+                k != round && reached(k - 1) < reached(k + 1)
+            );
         let previous = if down { k + 1 } else { k - 1 };
         let start = reached(previous);
         let (before_x, before_y) = (start, start - previous);
@@ -159,30 +196,161 @@ fn walk_back<'a>(old: &[&'a str], new: &[&'a str], rounds: &[isize], d: isize) -
             x -= 1;
             y -= 1;
 
-            if let Some(line) = usize::try_from(x).ok().and_then(|index| old.get(index)) {
-                steps.push(Step::Kept(line));
-            }
+            let index = usize::try_from(x).expect("backtracking a diagonal never crosses the start of the old text");
+            steps.push(Step::Kept(old[index]));
         }
 
         if round == 0 {
+            // #[gamma::skip(loop.break_to_continue, reason = "The loop is for round in(0..=d).rev(); round==0 is its final iteration. continue at that exact branch exits the loop exactly as break does, without executing the remaining body.", tag = "equivalent")]
             break;
         }
 
         if down {
             y -= 1;
 
-            if let Some(line) = usize::try_from(y).ok().and_then(|index| new.get(index)) {
-                steps.push(Step::Added(line));
-            }
+            let index = usize::try_from(y).expect("backtracking an insertion never crosses the start of the new text");
+            steps.push(Step::Added(new[index]));
         } else {
             x -= 1;
 
-            if let Some(line) = usize::try_from(x).ok().and_then(|index| old.get(index)) {
-                steps.push(Step::Removed(line));
-            }
+            let index = usize::try_from(x).expect("backtracking a deletion never crosses the start of the old text");
+            steps.push(Step::Removed(old[index]));
         }
     }
 
     steps.reverse();
     steps
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovered_diagonal_walk_produces_exact_edit_scripts_after_unequal_initial_lines() {
+        assert_eq!(
+            script(&["old", "common"], &["new", "common"]),
+            [Step::Removed("old"), Step::Added("new"), Step::Kept("common")]
+        );
+        assert_eq!(script(&["first", "second"], &[]), [Step::Removed("first"), Step::Removed("second")]);
+        assert_eq!(script(&[], &["first", "second"]), [Step::Added("first"), Step::Added("second")]);
+    }
+
+    #[test]
+    fn survivor_equal_frontiers_do_not_lose_a_two_edit_alignment_between_three_distinct_lines() {
+        assert_eq!(
+            script(&["a", "c"], &["b", "a"]),
+            [Step::Added("b"), Step::Kept("a"), Step::Removed("c")]
+        );
+        assert_eq!(
+            diff(Utf8Path::new("source.rs"), "a\nc\n", "b\na\n"),
+            "--- source.rs\n+++ source.rs\n+b\n a\n-c\n"
+        );
+    }
+
+    #[test]
+    fn survivor_edit_scripts_replay_both_sides_with_minimal_edits_for_repeated_lines() {
+        let mut words = vec![Vec::new()];
+        let mut level = vec![Vec::new()];
+        for _length in 1..=4 {
+            level = level
+                .into_iter()
+                .flat_map(|prefix| {
+                    ["a", "b", "c"].map(|line| {
+                        let mut word = prefix.clone();
+                        word.push(line);
+                        word
+                    })
+                })
+                .collect();
+            words.extend(level.iter().cloned());
+        }
+        for old in &words {
+            for new in &words {
+                let steps = script(old, new);
+                let recovered_old: Vec<_> = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Kept(line) | Step::Removed(line) => Some(*line),
+                        Step::Added(_) => None,
+                    })
+                    .collect();
+                let recovered_new: Vec<_> = steps
+                    .iter()
+                    .filter_map(|step| match step {
+                        Step::Kept(line) | Step::Added(line) => Some(*line),
+                        Step::Removed(_) => None,
+                    })
+                    .collect();
+                assert_eq!(&recovered_old, old, "{old:?} -> {new:?}");
+                assert_eq!(&recovered_new, new, "{old:?} -> {new:?}");
+                assert_eq!(
+                    steps.iter().filter(|step| !matches!(step, Step::Kept(_))).count(),
+                    insertion_deletion_distance(old, new),
+                    "{old:?} -> {new:?}"
+                );
+            }
+        }
+        assert_eq!(diff(Utf8Path::new("x.rs"), "a\nb\n", "b\na\n"), "--- x.rs\n+++ x.rs\n-a\n b\n+a\n");
+    }
+
+    /// Independent quadratic prefix-distance oracle (the insertion/deletion variant of
+    /// <https://en.wikipedia.org/wiki/Edit_distance#Computation>).
+    /// Empty prefixes cost their length; matches take the free diagonal, otherwise insert/delete
+    /// costs one from the left/upper prefix. Unit-cost substitutions are deliberately unavailable.
+    fn insertion_deletion_distance(old: &[&str], new: &[&str]) -> usize {
+        let mut distance = vec![vec![0; new.len() + 1]; old.len() + 1];
+        for (index, row) in distance.iter_mut().enumerate() {
+            row[0] = index;
+        }
+        for (column, value) in distance[0].iter_mut().enumerate() {
+            *value = column;
+        }
+        for row in 1..=old.len() {
+            for column in 1..=new.len() {
+                distance[row][column] = if old[row - 1] == new[column - 1] {
+                    distance[row - 1][column - 1]
+                } else {
+                    1 + distance[row - 1][column].min(distance[row][column - 1])
+                };
+            }
+        }
+        distance[old.len()][new.len()]
+    }
+
+    #[test]
+    fn survivor_diff_limit_boundary_retains_common_context_until_the_limit_is_exceeded() {
+        // Equal sides reach the combined cap; identical inputs above it still retain context,
+        // while adding one line to the changed side exceeds the cap and triggers fallback.
+        let old = vec!["common"; 1_000];
+        let mut new = old.clone();
+        new[999] = "changed";
+        let steps = script(&old, &new);
+        assert_eq!(steps.iter().filter(|step| matches!(step, Step::Kept(_))).count(), 999);
+        let unchanged = vec!["same"; 1_001];
+        assert!(script(&unchanged, &unchanged).iter().all(|step| matches!(step, Step::Kept("same"))));
+        new.push("extra");
+        let steps = script(&old, &new);
+        assert_eq!(steps.len(), 2_001);
+        assert!(steps[..1_000].iter().all(|step| matches!(step, Step::Removed("common"))));
+        assert_eq!(steps.last(), Some(&Step::Added("extra")));
+    }
+
+    #[test]
+    fn large_unrelated_inputs_use_the_bounded_fallback_without_claiming_context() {
+        let old: Vec<String> = (0..=DIFF_LIMIT).map(|index| format!("old {index}")).collect();
+        let new: Vec<String> = (0..=DIFF_LIMIT).map(|index| format!("new {index}")).collect();
+        let old: Vec<&str> = old.iter().map(String::as_str).collect();
+        let new: Vec<&str> = new.iter().map(String::as_str).collect();
+        let steps = script(&old, &new);
+
+        let expected: Vec<Step<'_>> = old
+            .iter()
+            .map(|line| Step::Removed(line))
+            .chain(new.iter().map(|line| Step::Added(line)))
+            .collect();
+
+        assert_eq!(steps, expected);
+    }
 }

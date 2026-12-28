@@ -8,10 +8,6 @@
     reason = "every raw platform call in this workspace lives in `cargo-gamma-unsafe`, behind a safe interface; enforcing that here is what makes it a property the compiler checks rather than a convention people remember"
 )]
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-#![allow(
-    clippy::redundant_pub_crate,
-    reason = "this crate's modules are private, so the lint fires on every pub(crate) item in them; taking its advice and widening them to `pub` is exactly what the private module tree exists to prevent"
-)]
 #![cfg_attr(
     not(feature = "internals"),
     allow(
@@ -82,8 +78,8 @@
 //
 // The rest stand beside the pipeline rather than inside it:
 //
-// - `estimate`: stops a run at the point it would stop measuring and start waiting, and projects
-//   the rest — so a four-hour job is discovered in the first minute rather than the last.
+// - `estimate`: assigns measured expected costs to mutation work so the scheduler can prioritize
+//   expensive work and compare learning opportunities.
 // - `advise`: turns a finished run into findings, each with a measured symptom, a remedy, and what
 //   the remedy costs in signal. This is what the advice artifact and CI job summary carry.
 // - `fix`: plans and applies the source edits behind the `suppress` command.
@@ -136,6 +132,7 @@ mod estimate;
 mod exec;
 mod fix;
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod fixtures;
 mod html;
 mod merge;
@@ -184,6 +181,7 @@ macro_rules! expose_internals {
     ($($name:ident),+ $(,)?) => {
         #[cfg(any(test, feature = "internals"))]
         #[doc(hidden)]
+        #[cfg_attr(coverage_nightly, coverage(off))]
         pub mod internals {
             $(
                 #[doc(hidden)]
@@ -197,8 +195,8 @@ macro_rules! expose_internals {
 }
 
 expose_internals!(
-    advise, bounds, cfg, ci, commands, config, diag, discover, docs, elements, error, estimate, exec, fix, html, merge, model, ops, parse,
-    report, schema, suppress
+    advise, bounds, cfg, ci, commands, config, diag, discover, docs, elements, error, exec, fix, html, merge, model, ops, parse, report,
+    schema, suppress
 );
 
 /// Shared test fixtures, reachable from the integration tests as well as the unit tests.

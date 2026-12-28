@@ -13,6 +13,15 @@ mod digest;
 mod publication;
 mod report;
 
+#[cfg(feature = "internals")]
+#[doc(hidden)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub mod native_test_util {
+    pub fn remove_if_unchanged_locked(destination: &camino::Utf8Path, path: &camino::Utf8Path, expected: &str) -> crate::Result<()> {
+        super::publication::remove_if_unchanged_locked(destination, path, expected).map(|_| ())
+    }
+}
+
 pub(crate) use digest::surviving_mutants;
 #[doc(inline)]
 pub use digest::{Digest, FileDigest, FrameworkDigest, MutantDigest, settled_mutants};
@@ -28,4 +37,4 @@ pub use report::{
     FileResult, Framework, Location, MergeProvenance, MutantResult, Position, Report, RunInfo, ShardInfo, SourceProvenance, Thresholds,
     VerdictProvenance, build, to_json, write_json,
 };
-pub(crate) use report::{build_from, supported_schema_version, validate_schema};
+pub(crate) use report::{build_from, is_flaky_status, is_not_built_status, supported_schema_version, validate_schema};

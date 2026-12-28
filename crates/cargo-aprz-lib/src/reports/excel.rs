@@ -1,9 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::io::Write;
+use std::io::{Result as IoResult, Write};
 
-use rust_xlsxwriter::{Color, DocProperties, Format, FormatAlign, Workbook};
+use rust_xlsxwriter::{Color, DocProperties, Format, FormatAlign, Workbook, Worksheet, XlsxError};
 use strum::IntoEnumIterator;
 
 use super::{ReportableCrate, common};
@@ -17,15 +17,27 @@ pub fn generate<W: Write>(crates: &[ReportableCrate], writer: &mut W) -> Result<
     generate_with_context(crates, &ctx, writer)
 }
 
-#[expect(unused_results, reason = "rust_xlsxwriter methods return &mut Worksheet for chaining")]
 fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportContext<'_>, writer: &mut W) -> Result<()> {
+    generate_with_serializer(crates, ctx, writer, Workbook::save_to_buffer)
+}
+
+#[expect(unused_results, reason = "rust_xlsxwriter methods return &mut Worksheet for chaining")]
+fn generate_with_serializer<W: Write>(
+    crates: &[ReportableCrate],
+    ctx: &ReportContext<'_>,
+    writer: &mut W,
+    serialize: impl FnOnce(&mut Workbook) -> core::result::Result<Vec<u8>, XlsxError>,
+) -> Result<()> {
     let mut workbook = Workbook::new();
 
     // Set document properties
     let properties = DocProperties::new().set_author("cargo-aprz");
     workbook.set_properties(&properties);
 
-    let worksheet = workbook.add_worksheet().set_name("Crate Metrics")?;
+    let worksheet = workbook
+        .add_worksheet()
+        .set_name("Crate Metrics")
+        .expect("the fixed worksheet name is valid and shorter than Excel's 31-character limit");
 
     // Create formats
     let bold_format = Format::new().set_bold();
@@ -34,6 +46,8 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
         .set_background_color(Color::RGB(0x00FE_D7AA))
         .set_align(FormatAlign::Left);
     let left_align_format = Format::new().set_align(FormatAlign::Left);
+    // Keep the workbook palette aligned with the report-wide low/medium/high risk semantics:
+    // muted backgrounds with darker foregrounds preserve readable contrast in each state.
     let low_risk_format = Format::new()
         .set_background_color(Color::RGB(0x00C8_E6C9))
         .set_font_color(Color::RGB(0x002E_7D32))
@@ -51,11 +65,12 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
     for (col_idx, crate_info) in crates.iter().enumerate() {
         let header = format!("{} v{}", crate_info.name, crate_info.version);
         #[expect(clippy::cast_possible_truncation, reason = "Column index limited by Excel's u16 column limit")]
-        worksheet.write_string_with_format(0, (col_idx + 1) as u16, &header, &bold_format)?;
+        propagate_xlsx(worksheet.write_string_with_format(0, (col_idx + 1) as u16, &header, &bold_format))?;
     }
 
     // Freeze the first column (metric names) and first row (headers)
-    worksheet.set_freeze_panes(1, 1)?;
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "set_freeze_panes only checks row and column bounds; the fixed (1, 1) coordinates are valid")]
+    propagate_xlsx(worksheet.set_freeze_panes(1, 1))?;
 
     // Write metrics as rows, grouped by category
     let mut row = 1;
@@ -64,7 +79,9 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
     let has_appraisals = crates.iter().any(|c| c.appraisal.is_some());
     if has_appraisals {
         // Result row with colored cells
-        worksheet.write_string_with_format(row, 0, "Appraisals", &bold_format)?;
+        worksheet
+            .write_string_with_format(row, 0, "Appraisals", &bold_format)
+            .expect("the fixed appraisal label and bounded initial row and column are valid");
         for (col_idx, crate_info) in crates.iter().enumerate() {
             if let Some(eval) = &crate_info.appraisal {
                 let (value, _) = appraisal_cell_values(eval);
@@ -73,38 +90,61 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
                     Risk::Medium => &medium_risk_format,
                     Risk::High => &high_risk_format,
                 };
+                // #[gamma::skip(try.propagate_to_unwrap, reason = "The preceding header accepted this column, and the bounded appraisal status cannot exceed Excel string limits.", tag = "equivalent")]
                 #[expect(clippy::cast_possible_truncation, reason = "Column index limited by Excel's u16 column limit")]
-                worksheet.write_string_with_format(row, (col_idx + 1) as u16, value, format)?;
+                propagate_xlsx(worksheet.write_string_with_format(row, (col_idx + 1) as u16, value, format))?;
             }
         }
         row += 1;
 
         // Reasons row
-        worksheet.write_string_with_format(row, 0, "Reasons", &bold_format)?;
-        write_eval_row(worksheet, row, crates, |eval| appraisal_cell_values(eval).1)?;
+        // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "write_string can fail only on coordinates or string length; row 2, column 0 and the fixed Reasons label are valid")]
+        propagate_xlsx(worksheet.write_string_with_format(row, 0, "Reasons", &bold_format))?;
+        propagate_report(write_eval_row(worksheet, row, crates, |eval| appraisal_cell_values(eval).1))?;
         row += 1;
 
         // Add blank row after evaluation
         row += 1;
     }
 
-    // Write metrics grouped by category
+    write_category_rows(worksheet, ctx, crates.len(), row, &category_format, &left_align_format)?;
+
+    // Auto-fit all columns
+    worksheet.autofit();
+
+    // Write workbook to output
+    let data = propagate_xlsx(serialize(&mut workbook))?;
+    propagate_io(writer.write_all(&data))?;
+
+    Ok(())
+}
+
+#[expect(unused_results, reason = "rust_xlsxwriter methods return &mut Worksheet for chaining")]
+fn write_category_rows(
+    worksheet: &mut Worksheet,
+    ctx: &ReportContext<'_>,
+    crate_count: usize,
+    mut row: u32,
+    category_format: &Format,
+    left_align_format: &Format,
+) -> Result<()> {
     for category in MetricCategory::iter() {
         if let Some(category_metric_names) = ctx.metrics_by_category.get(&category) {
             // Write category header (uppercase and bold with background color)
-            worksheet.write_string_with_format(row, 0, category.as_uppercase_str(), &category_format)?;
+            propagate_xlsx(worksheet.write_string_with_format(row, 0, category.as_uppercase_str(), category_format))?;
 
             // Fill the rest of the category row with the same background color
             #[expect(clippy::cast_possible_truncation, reason = "Column count is limited by Excel's u16 column limit")]
-            for c in 1..=crates.len() as u16 {
-                worksheet.write_blank(row, c, &category_format)?;
+            for c in 1..=crate_count as u16 {
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "the category header just validated this row and the crate headers validated each column; write_blank has no error other than out-of-range coordinates")]
+                propagate_xlsx(worksheet.write_blank(row, c, category_format))?;
             }
 
             row += 1;
 
             // Write each metric in this category
             for &metric_name in category_metric_names {
-                worksheet.write_string(row, 0, metric_name)?;
+                propagate_xlsx(worksheet.write_string(row, 0, metric_name))?;
 
                 // Write values for each crate
                 for (col_idx, metric_map) in ctx.crate_metric_maps.iter().enumerate() {
@@ -112,7 +152,8 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
                         && let Some(ref value) = metric.value
                     {
                         #[expect(clippy::cast_possible_truncation, reason = "Column index limited by Excel's u16 column limit")]
-                        write_metric_value(worksheet, row, (col_idx + 1) as u16, metric_name, value, &left_align_format)?;
+                        let result = write_metric_value(worksheet, row, (col_idx + 1) as u16, metric_name, value, left_align_format);
+                        propagate_report(result)?;
                     }
                 }
                 row += 1;
@@ -123,20 +164,31 @@ fn generate_with_context<W: Write>(crates: &[ReportableCrate], ctx: &ReportConte
         }
     }
 
-    // Auto-fit all columns
-    worksheet.autofit();
-
-    // Write workbook to output
-    let data = workbook.save_to_buffer()?;
-    writer.write_all(&data)?;
-
     Ok(())
+}
+
+fn propagate_xlsx<T>(result: core::result::Result<T, XlsxError>) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn propagate_report<T>(result: Result<T>) -> Result<T> {
+    result
+}
+
+fn propagate_io<T>(result: IoResult<T>) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[expect(unused_results, reason = "rust_xlsxwriter methods return &mut Worksheet for chaining")]
 #[expect(clippy::cast_precision_loss, reason = "Intentional conversion to f64 for Excel output")]
 fn write_metric_value(
-    worksheet: &mut rust_xlsxwriter::Worksheet,
+    worksheet: &mut Worksheet,
     row: u32,
     col: u16,
     metric_name: &str,
@@ -168,7 +220,8 @@ fn write_metric_value(
             }
         }
         MetricValue::DateTime(dt) => {
-            worksheet.write_string_with_format(row, col, dt.format("%Y-%m-%d").to_string(), format)?;
+            let date = dt.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+            worksheet.write_string_with_format(row, col, date.to_string(), format)?;
         }
         MetricValue::List(_) => {
             // Format list as comma-separated string
@@ -188,7 +241,7 @@ fn appraisal_cell_values(appraisal: &Appraisal) -> (String, String) {
 
 /// Helper function to write a evaluation row (Status or Reasons)
 #[expect(unused_results, reason = "rust_xlsxwriter methods return &mut Worksheet for chaining")]
-fn write_eval_row<F>(worksheet: &mut rust_xlsxwriter::Worksheet, row: u32, crates: &[ReportableCrate], extract_value: F) -> Result<()>
+fn write_eval_row<F>(worksheet: &mut Worksheet, row: u32, crates: &[ReportableCrate], extract_value: F) -> Result<()>
 where
     F: Fn(&Appraisal) -> String,
 {
@@ -203,7 +256,6 @@ where
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Read as _;
@@ -214,6 +266,40 @@ mod tests {
     use super::*;
     use crate::expr::{ExpressionDisposition, ExpressionOutcome};
     use crate::metrics::{Metric, MetricDef};
+
+    #[test]
+    fn category_headers_return_the_exact_excel_row_limit_error() {
+        let mut worksheet = Worksheet::new();
+        let format = Format::new().set_bold();
+        let crates = [create_test_crate("example", "1.0.0", None)];
+        let context = ReportContext::new(&crates);
+        write_category_rows(&mut worksheet, &context, crates.len(), 1_048_573, &format, &format).unwrap();
+        let error = write_category_rows(&mut worksheet, &context, crates.len(), 1_048_576, &format, &format).unwrap_err();
+        assert_eq!(error.to_string(), XlsxError::RowColumnLimitError.to_string());
+    }
+
+    #[test]
+    fn workbook_serialization_errors_are_returned_before_any_report_bytes_are_written() {
+        struct RejectWrites;
+        impl Write for RejectWrites {
+            fn write(&mut self, _buffer: &[u8]) -> IoResult<usize> {
+                Err(std::io::Error::other("injected workbook serialization failure"))
+            }
+
+            fn flush(&mut self) -> IoResult<()> {
+                Ok(())
+            }
+        }
+        let crates = [create_test_crate("example", "1.0.0", None)];
+        let context = ReportContext::new(&crates);
+        let mut output = b"untouched".to_vec();
+        let error = generate_with_serializer(&crates, &context, &mut output, |workbook| {
+            workbook.save_to_writer(RejectWrites).map(|()| Vec::new())
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("injected workbook serialization failure"), "{error}");
+        assert_eq!(output, b"untouched");
+    }
 
     static NAME_DEF: MetricDef = MetricDef {
         name: "name",
@@ -380,6 +466,58 @@ mod tests {
         None
     }
 
+    fn sheet_cell_xml(workbook: &[u8], cell: &str) -> Option<String> {
+        let sheet = xlsx_entry(workbook, "xl/worksheets/sheet1.xml");
+        let needle = format!("r=\"{cell}\"");
+        sheet
+            .split("<c ")
+            .skip(1)
+            .find(|cell_xml| cell_xml.split_once('>').is_some_and(|(tag, _)| tag.contains(&needle)))
+            .map(|cell_xml| {
+                let end = cell_xml.find("</c>").map_or(cell_xml.len(), |index| index + "</c>".len());
+                format!("<c {}", &cell_xml[..end])
+            })
+    }
+
+    fn xml_attribute<'a>(tag: &'a str, name: &str) -> &'a str {
+        let needle = format!(r#"{name}=""#);
+        let start = tag.find(&needle).expect("attribute is present") + needle.len();
+        let end = tag[start..].find('"').expect("attribute is terminated") + start;
+        &tag[start..end]
+    }
+
+    fn indexed_xml_element<'a>(xml: &'a str, section: &str, element: &str, index: usize) -> &'a str {
+        let section_start = xml.find(&format!("<{section}")).expect("style section is present");
+        let section_body = &xml[section_start..];
+        let section_end = section_body.find(&format!("</{section}>")).expect("style section is terminated");
+        let section_body = &section_body[section_body.find('>').expect("style section start is terminated") + 1..section_end];
+        let marker = format!("<{element}");
+        let start = section_body
+            .match_indices(&marker)
+            .nth(index)
+            .map(|(offset, _)| offset)
+            .expect("indexed style element is present");
+        let body = &section_body[start..];
+        let end = body.find(&format!("</{element}>")).map_or_else(
+            || body.find("/>").expect("self-closing style element is terminated") + 2,
+            |offset| offset + element.len() + 3,
+        );
+        &body[..end]
+    }
+
+    fn cell_style_palette(workbook: &[u8], cell: &str) -> (String, String) {
+        let cell_xml = sheet_cell_xml(workbook, cell).expect("styled cell is present");
+        let style_index: usize = xml_attribute(&cell_xml, "s").parse().expect("style index is numeric");
+        let styles = xlsx_entry(workbook, "xl/styles.xml");
+        let cell_format = indexed_xml_element(&styles, "cellXfs", "xf", style_index);
+        let fill_index: usize = xml_attribute(cell_format, "fillId").parse().expect("fill index is numeric");
+        let font_index: usize = xml_attribute(cell_format, "fontId").parse().expect("font index is numeric");
+        (
+            indexed_xml_element(&styles, "fills", "fill", fill_index).to_owned(),
+            indexed_xml_element(&styles, "fonts", "font", font_index).to_owned(),
+        )
+    }
+
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
     fn test_generate_empty_crates() {
@@ -388,7 +526,7 @@ mod tests {
         let result = generate(&crates, &mut output);
         result.unwrap();
         // Should generate a valid Excel file (has content)
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
     }
 
     #[test]
@@ -399,7 +537,7 @@ mod tests {
         let result = generate(&crates, &mut output);
         result.unwrap();
         // Should generate a valid Excel file
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
         // Excel files start with PK (ZIP signature)
         assert_eq!(&output[0..2], b"PK");
     }
@@ -418,7 +556,7 @@ mod tests {
         let mut output = Vec::new();
         let result = generate(&crates, &mut output);
         result.unwrap();
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
         assert_eq!(&output[0..2], b"PK");
     }
 
@@ -449,7 +587,7 @@ mod tests {
         let mut output = Vec::new();
         let result = generate(&crates, &mut output);
         result.unwrap();
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
         // Verify it's a valid ZIP/Excel file
         assert_eq!(&output[0..2], b"PK");
     }
@@ -472,7 +610,7 @@ mod tests {
         let mut output = Vec::new();
         let result = generate(&crates, &mut output);
         result.unwrap();
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
     }
 
     #[test]
@@ -483,7 +621,7 @@ mod tests {
         let result = generate(&crates, &mut output);
         result.unwrap();
         // Should still generate valid file even with missing data
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
     }
 
     #[test]
@@ -493,7 +631,7 @@ mod tests {
         let mut output = Vec::new();
         let result = generate(&crates, &mut output);
         result.unwrap();
-        assert!(!output.is_empty());
+        assert_ne!(output, [] as [u8; 0]);
     }
 
     static KEYWORDS_DEF: MetricDef = MetricDef {
@@ -578,6 +716,151 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn workbook_preserves_sheet_name_freeze_panes_and_category_fill_extent() {
+        let crates = vec![
+            create_test_crate("alpha", "1.0.0", None),
+            create_test_crate("beta", "1.0.0", None),
+            create_test_crate("gamma", "1.0.0", None),
+        ];
+        let mut output = Vec::new();
+        generate(&crates, &mut output).unwrap();
+
+        let workbook = xlsx_entry(&output, "xl/workbook.xml");
+        assert!(workbook.contains(r#"name="Crate Metrics""#), "{workbook}");
+
+        let sheet = xlsx_entry(&output, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains(r#"<pane xSplit="1" ySplit="1""#), "{sheet}");
+        assert!(sheet.contains("<cols>"), "autofit must emit column widths: {sheet}");
+        for cell in ["B2", "C2", "D2"] {
+            assert!(
+                sheet_cell_xml(&output, cell).is_some_and(|xml| xml.contains(" s=")),
+                "category fill must include {cell}: {sheet}"
+            );
+        }
+        assert!(
+            sheet_cell_xml(&output, "E2").is_none(),
+            "category fill must stop after the last crate"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn workbook_uses_the_exact_report_palette() {
+        let crates = vec![
+            create_test_crate("low", "1.0.0", Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))),
+            create_test_crate("medium", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 2, 1, 50.0))),
+            create_test_crate("high", "1.0.0", Some(Appraisal::new(Risk::High, vec![], 1, 0, 0.0))),
+        ];
+        let mut output = Vec::new();
+        generate(&crates, &mut output).unwrap();
+
+        let styles = xlsx_entry(&output, "xl/styles.xml");
+        assert!(styles.contains(r#"rgb="FFFED7AA""#), "missing category-header fill from {styles}");
+        for (cell, fill, font) in [
+            ("B2", "FFC8E6C9", "FF2E7D32"),
+            ("C2", "FFFFF9C4", "FFF57F17"),
+            ("D2", "FFFFCDD2", "FFC62828"),
+        ] {
+            let (fill_xml, font_xml) = cell_style_palette(&output, cell);
+            assert!(fill_xml.contains(&format!(r#"rgb="{fill}""#)), "{cell} used {fill_xml}");
+            assert!(font_xml.contains(&format!(r#"rgb="{font}""#)), "{cell} used {font_xml}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn one_appraised_crate_is_enough_to_emit_appraisal_rows() {
+        let crates = vec![
+            create_test_crate("plain", "1.0.0", None),
+            create_test_crate("scored", "1.0.0", Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0))),
+        ];
+        let mut output = Vec::new();
+        generate(&crates, &mut output).unwrap();
+
+        assert_eq!(sheet_cell_text(&output, "A2").as_deref(), Some("Appraisals"));
+        assert_eq!(
+            sheet_cell_text(&output, "C2").as_deref(),
+            Some("LOW RISK (score = 100, awarded points = 1, available points = 1)")
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn workbook_records_its_author() {
+        let mut output = Vec::new();
+        generate(&[], &mut output).unwrap();
+        let properties = xlsx_entry(&output, "docProps/core.xml");
+        assert!(properties.contains("<dc:creator>cargo-aprz</dc:creator>"), "{properties}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn floating_point_metrics_are_written_on_their_metric_row() {
+        let metrics = vec![Metric::with_value(&STABILITY_DEF, MetricValue::Float(12.5))];
+        let crates = vec![ReportableCrate::new(
+            "floaty".into(),
+            Arc::new("1.0.0".parse().unwrap()),
+            metrics,
+            None,
+        )];
+        let mut output = Vec::new();
+        generate(&crates, &mut output).unwrap();
+        assert_eq!(sheet_cell_text(&output, "A3").as_deref(), Some("stability.score"));
+        assert_eq!(sheet_cell_text(&output, "B3").as_deref(), Some("12.5"));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn metric_value_kinds_are_written_to_the_requested_cells() {
+        let created_at = "2024-02-03T10:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let values = [
+            ("A1", "uint", MetricValue::UInt(7), "7"),
+            ("B2", "float", MetricValue::Float(12.5), "12.5"),
+            ("C3", "boolean", MetricValue::Boolean(true), "1"),
+            (
+                "D4",
+                "url",
+                MetricValue::String("https://example.invalid".into()),
+                "https://example.invalid",
+            ),
+            ("E5", "crate.categories", MetricValue::String("web, cli".into()), "#web, #cli"),
+            ("F6", "date", MetricValue::DateTime(created_at), "2024-02-03"),
+            (
+                "G7",
+                "list",
+                MetricValue::List(vec![MetricValue::String("one".into()), MetricValue::UInt(2)]),
+                "one, 2",
+            ),
+        ];
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        let format = Format::new();
+
+        for (index, (_, metric_name, value, _)) in values.iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the deliberately small fixed fixture cannot approach the u16 index limit"
+            )]
+            write_metric_value(worksheet, index as u32, index as u16, metric_name, value, &format).unwrap();
+        }
+
+        let output = workbook.save_to_buffer().unwrap();
+        let sheet = xlsx_entry(&output, "xl/worksheets/sheet1.xml");
+        assert!(
+            sheet.contains(r#"<hyperlink ref="D4""#),
+            "the URL cell must be an active hyperlink: {sheet}"
+        );
+        for (cell, _, _, expected) in values {
+            assert_eq!(
+                sheet_cell_text(&output, cell).as_deref(),
+                Some(expected),
+                "unexpected value in {cell}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
     fn workbook_writes_keyword_metric_values_with_hash_prefixes() {
         let metrics = vec![
             Metric::with_value(&NAME_DEF, MetricValue::String("serde".into())),
@@ -594,5 +877,127 @@ mod tests {
         generate(&crates, &mut output).unwrap();
 
         assert_eq!(sheet_cell_text(&output, "B4").as_deref(), Some("#serialization, #parsing"));
+    }
+
+    #[test]
+    fn appraisal_reasons_use_semicolon_space_separators() {
+        let appraisal = Appraisal::new(
+            Risk::High,
+            vec![
+                ExpressionOutcome::new("first".into(), "First failed.".into(), ExpressionDisposition::False),
+                ExpressionOutcome::new("second".into(), "Second failed.".into(), ExpressionDisposition::False),
+            ],
+            2,
+            0,
+            0.0,
+        );
+
+        assert_eq!(
+            appraisal_cell_values(&appraisal).1,
+            "❌ first: First failed.; ❌ second: Second failed."
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn worksheet_helpers_propagate_out_of_range_errors() {
+        let mut workbook = Workbook::new();
+        let worksheet = workbook.add_worksheet();
+        let format = Format::new();
+        let created_at = "2024-02-03T10:30:00Z".parse::<jiff::Timestamp>().unwrap();
+        let values = [
+            MetricValue::UInt(1),
+            MetricValue::Float(1.5),
+            MetricValue::Boolean(true),
+            MetricValue::String("value".into()),
+            MetricValue::DateTime(created_at),
+            MetricValue::List(vec![MetricValue::UInt(1)]),
+        ];
+
+        for value in &values {
+            assert!(
+                write_metric_value(worksheet, u32::MAX, 0, "text", value, &format).is_err(),
+                "{value:?} must propagate an invalid-row error"
+            );
+        }
+        for (metric_name, value) in [
+            ("url", MetricValue::String("https://example.invalid".into())),
+            ("crate.categories", MetricValue::String("web, cli".into())),
+        ] {
+            assert!(
+                write_metric_value(worksheet, u32::MAX, 0, metric_name, &value, &format).is_err(),
+                "{metric_name} must propagate an invalid-row error"
+            );
+        }
+
+        let crates = vec![create_test_crate(
+            "scored",
+            "1.0.0",
+            Some(Appraisal::new(Risk::Low, vec![], 1, 1, 100.0)),
+        )];
+        assert!(write_eval_row(worksheet, u32::MAX, &crates, |_| "value".to_owned()).is_err());
+        assert!(propagate_xlsx::<()>(Err(XlsxError::RowColumnLimitError)).is_err());
+        assert!(propagate_report::<()>(Err(ohno::app_err!("synthetic report failure"))).is_err());
+        assert!(propagate_io::<()>(Err(std::io::Error::other("synthetic I/O failure"))).is_err());
+    }
+
+    struct FailingWriter;
+
+    impl std::io::Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("synthetic write failure"))
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot call GetSystemTimePreciseAsFileTime (rust_xlsxwriter)")]
+    fn report_generation_propagates_writer_errors() {
+        assert!(generate(&[], &mut FailingWriter).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run rust_xlsxwriter")]
+    fn report_generation_propagates_oversized_metric_name_errors() {
+        static LONG_NAME: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "x".repeat(32_768));
+        let mut context = ReportContext::new(&[]);
+        context
+            .metrics_by_category
+            .insert(MetricCategory::Metadata, vec![LONG_NAME.as_str()]);
+        let error = generate_with_context(&[], &context, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("string"), "{error}");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "Miri cannot run rust_xlsxwriter")]
+    fn report_generation_propagates_oversized_headers_reasons_and_metric_values() {
+        let oversized = "x".repeat(32_768);
+        let header = create_test_crate(&oversized, "1.0.0", None);
+        let reasons = create_test_crate(
+            "reasons",
+            "1.0.0",
+            Some(Appraisal::new(
+                Risk::High,
+                vec![ExpressionOutcome::new(
+                    "failed".into(),
+                    oversized.clone().into(),
+                    ExpressionDisposition::False,
+                )],
+                1,
+                0,
+                0.0,
+            )),
+        );
+        let mut metric = create_test_crate("metric", "1.0.0", None);
+        metric
+            .metrics
+            .push(Metric::with_value(&STABILITY_DEF, MetricValue::String(oversized.into())));
+        for crate_info in [header, reasons, metric] {
+            let error = generate(&[crate_info], &mut Vec::new()).expect_err("Excel rejects strings beyond 32767 characters");
+            assert!(format!("{error:#}").to_ascii_lowercase().contains("string"), "{error:#}");
+        }
     }
 }

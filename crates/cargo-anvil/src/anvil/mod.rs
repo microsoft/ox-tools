@@ -37,13 +37,23 @@ fn anvil_cli_meta() -> CliMeta {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use clap::CommandFactory as _;
+
     use super::*;
+    use crate::cli::Cli;
 
     #[test]
     fn anvil_catalog_has_identity_and_artifacts() {
         let catalog = Catalog::anvil();
         assert_eq!(catalog.cli().subcommand, "anvil");
         assert_eq!(catalog.cli().bin_name, "cargo-anvil");
-        assert!(!catalog.artifacts().is_empty());
+        assert_eq!(
+            catalog.cli().about,
+            Cli::command()
+                .get_about()
+                .expect("the CLI declares an about description")
+                .to_string()
+        );
+        assert_ne!(catalog.artifacts().len(), 0);
     }
 }

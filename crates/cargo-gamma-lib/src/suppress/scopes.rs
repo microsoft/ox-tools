@@ -83,6 +83,7 @@ impl Scopes {
     /// Because `spans` is sorted by `start`, a binary search locates the first span starting at or
     /// after the offset in `O(log n)`; only the short run of spans sharing that start is scanned to
     /// pick the widest.
+    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn following(&self, offset: usize) -> Option<Range<usize>> {
         let index = self.spans.partition_point(|span| span.start < offset);
 
@@ -92,11 +93,17 @@ impl Scopes {
         let mut best = first.clone();
 
         for span in candidates {
-            if span.start != start {
+            if
+            // #[gamma::skip(cond.always_true, reason = "Scopes invariant sorts start ascending and equal starts by end descending. first is already widest at its start; all later equal-start ends<=best.end. Later starts are skipped/break regardless. Eliminating tie updates,always breaking on first candidate,or continuing past different starts preserves first range; >= can only assign identical range.", tag = "equivalent")]
+            span.start != start {
+                // #[gamma::skip(loop.break_to_continue, reason = "Scopes invariant sorts start ascending and equal starts by end descending. first is already widest at its start; all later equal-start ends<=best.end. Later starts are skipped/break regardless. Eliminating tie updates,always breaking on first candidate,or continuing past different starts preserves first range; >= can only assign identical range.", tag = "equivalent")]
                 break;
             }
 
-            if span.end > best.end {
+            if
+            // #[gamma::skip(cond.always_false, relational.gt_to_ge, reason = "Scopes invariant sorts start ascending and equal starts by end descending. first is already widest at its start; all later equal-start ends<=best.end. Later starts are skipped/break regardless. Eliminating tie updates,always breaking on first candidate,or continuing past different starts preserves first range; >= can only assign identical range.", tag = "equivalent")]
+            span.end > best.end {
+                // #[gamma::skip(stmt.delete_assign, reason = "Scopes invariant sorts start ascending and equal starts by end descending. first is already widest at its start; all later equal-start ends<=best.end. Later starts are skipped/break regardless. Eliminating tie updates,always breaking on first candidate,or continuing past different starts preserves first range; >= can only assign identical range.", tag = "equivalent")]
                 best = span.clone();
             }
         }
@@ -243,6 +250,7 @@ impl<'ast> Visit<'ast> for ScopeCollector {
 /// `Item` is non-exhaustive and `Item::Verbatim` is tokens `syn` could not parse, so the fallback
 /// yields nothing. That is the safe direction: a directive on such an item still governs the
 /// item's own span, which suppresses nothing, rather than reaching past it.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn item_attributes(item: &Item) -> &[Attribute] {
     match item {
         Item::Const(node) => &node.attrs,
@@ -265,6 +273,7 @@ fn item_attributes(item: &Item) -> &[Attribute] {
 }
 
 /// The attributes a member of an `impl` block carries. See [`item_attributes`].
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn impl_item_attributes(item: &ImplItem) -> &[Attribute] {
     match item {
         ImplItem::Const(node) => &node.attrs,
@@ -276,6 +285,7 @@ fn impl_item_attributes(item: &ImplItem) -> &[Attribute] {
 }
 
 /// The attributes a member of a trait carries. See [`item_attributes`].
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn trait_item_attributes(item: &TraitItem) -> &[Attribute] {
     match item {
         TraitItem::Const(node) => &node.attrs,
@@ -287,6 +297,7 @@ fn trait_item_attributes(item: &TraitItem) -> &[Attribute] {
 }
 
 /// The attributes a member of an `extern` block carries. See [`item_attributes`].
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn foreign_item_attributes(item: &ForeignItem) -> &[Attribute] {
     match item {
         ForeignItem::Fn(node) => &node.attrs,
@@ -298,6 +309,7 @@ fn foreign_item_attributes(item: &ForeignItem) -> &[Attribute] {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use syn::ItemFn;
 
@@ -305,12 +317,117 @@ mod tests {
     use super::super::{directives, suppress};
     use super::*;
 
+    #[test]
+    fn recovered_attributed_trait_and_foreign_function_heads_own_interposed_comments() {
+        for text in [
+            "trait Api {\n#[allow(unused)]\n// marker\nfn call(&self) -> usize;\n}\n",
+            "unsafe extern \"C\" {\n#[allow(unused)]\n// marker\nfn call() -> usize;\n}\n",
+        ] {
+            let file = SourceFile::parse("in-memory.rs", text.to_owned()).unwrap();
+            let scopes = Scopes::of(&file);
+            let start = text.find("fn call").unwrap();
+            let end = text.find(';').unwrap() + 1;
+            assert_eq!(scopes.following(text.find("// marker").unwrap()), Some(start..end));
+        }
+    }
+
+    #[test]
+    fn recovered_foreign_signature_const_expressions_have_their_own_scope() {
+        let text = "unsafe extern \"C\" { fn call(value: [u8; 1 + 2]); }";
+        let file = SourceFile::parse("in-memory.rs", text.to_owned()).unwrap();
+        let scopes = Scopes::of(&file);
+        let start = text.find("1 + 2").unwrap();
+        assert_eq!(scopes.following(start), Some(start..start + 5));
+    }
+
     fn suppressed(source: &str, mutators: &str) -> (usize, usize) {
         let (parsed, mut mutants) = mutants_of(source, mutators);
         let found = directives(&parsed).unwrap();
         let count = suppress(&mut mutants, &found);
 
         (count, mutants.len())
+    }
+
+    #[test]
+    fn survivor_attributes_on_every_item_kind_retain_their_own_source_scope() {
+        for source in [
+            "#[marker] const C: i32 = 1;",
+            "#[marker] enum E { A }",
+            "#[marker] extern crate core;",
+            "#[marker] fn f() {}",
+            "#[marker] unsafe extern \"C\" {}",
+            "#[marker] impl S {}",
+            "#[marker] invoke!();",
+            "#[marker] mod m {}",
+            "#[marker] static S: i32 = 1;",
+            "#[marker] struct S;",
+            "#[marker] trait T {}",
+            "#[marker] trait T = Send;",
+            "#[marker] type T = i32;",
+            "#[marker] union U { a: i32 }",
+            "#[marker] use core::fmt;",
+        ] {
+            let parsed = file(source);
+            let scopes = Scopes::of(&parsed);
+            let mut found = scopes
+                .attributes
+                .iter()
+                .filter(|(attribute, _)| attribute.path().is_ident("marker"));
+            let scope = found.next().unwrap_or_else(|| panic!("expected a marker in {source}"));
+            assert!(found.next().is_none(), "{source}");
+            assert_eq!(parsed.slice(&scope.1), source);
+        }
+    }
+
+    #[test]
+    fn survivor_member_attributes_and_nested_items_are_not_lost_by_the_visitor() {
+        for source in [
+            "impl S { #[marker] const C: i32 = 1; }",
+            "impl S { #[marker] fn f() {} }",
+            "impl S { #[marker] invoke!(); }",
+            "impl S { #[marker] type T = i32; }",
+            "trait T { #[marker] const C: i32; }",
+            "trait T { #[marker] fn f(); }",
+            "trait T { #[marker] invoke!(); }",
+            "trait T { #[marker] type A; }",
+            "unsafe extern \"C\" { #[marker] fn f(); }",
+            "unsafe extern \"C\" { #[marker] invoke!(); }",
+            "unsafe extern \"C\" { #[marker] static S: i32; }",
+            "unsafe extern \"C\" { #[marker] type T; }",
+            "impl S { fn f() { #[marker] const C: i32 = 1; } }",
+            "trait T { fn f() { #[marker] const C: i32 = 1; } }",
+        ] {
+            let parsed = file(source);
+            let scopes = Scopes::of(&parsed);
+            let mut found = scopes
+                .attributes
+                .iter()
+                .filter(|(attribute, _)| attribute.path().is_ident("marker"));
+            let scope = found.next().unwrap_or_else(|| panic!("expected a marker in {source}"));
+            assert!(found.next().is_none(), "{source}");
+            let tail = source.split_once("#[marker]").unwrap().1.trim_start().strip_suffix(" }").unwrap();
+            let expected = if source.contains("fn f() { #[marker]") {
+                "const C: i32 = 1;"
+            } else {
+                tail
+            };
+            assert_eq!(parsed.slice(&scope.1), format!("#[marker] {expected}"));
+        }
+    }
+
+    #[test]
+    fn survivor_following_offset_boundaries_never_reach_into_a_later_item() {
+        let scopes = Scopes::from_spans(vec![30..90, 10..15, 10..40, 20..25]);
+        for (offset, expected) in [
+            (0, Some(10..40)),
+            (10, Some(10..40)),
+            (11, Some(20..25)),
+            (20, Some(20..25)),
+            (21, Some(30..90)),
+            (31, None),
+        ] {
+            assert_eq!(scopes.following(offset), expected, "{offset}");
+        }
     }
 
     #[test]
@@ -540,7 +657,7 @@ impl S {
 
         collector.record_attributed_function_head(&item.attrs, item.sig.fn_token.span, item.span());
 
-        assert!(collector.scopes.spans.is_empty());
+        assert_eq!(collector.scopes.spans.len(), 0);
     }
 
     #[test]

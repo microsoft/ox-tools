@@ -1,0 +1,42 @@
+{
+    "version": "0.1.0",
+    "description": "Spell checking for source code and prose. Prebuilt binaries; no compiler required.",
+    "homepage": "https://github.com/microsoft/ox-tools",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/microsoft/ox-tools/releases/download/cargo-spellotron-v0.1.0/spellotron-x86_64-pc-windows-msvc.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "arm64": {
+            "url": "https://github.com/microsoft/ox-tools/releases/download/cargo-spellotron-v0.1.0/spellotron-aarch64-pc-windows-msvc.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "spellotron.exe",
+    "notes": [
+        "spellotron carries an en_US dictionary, so it works as installed. A larger word list gives",
+        "better answers on technical prose: run `spellotron dict --paths` to see the directories it",
+        "searches, then put en_US.aff and en_US.dic in one of them, or name a directory under",
+        "[dictionary] search-paths in spellotron.toml. Checking a dictionary into a repository is",
+        "what makes a run reproducible."
+    ],
+    "checkver": {
+        "url": "https://api.github.com/repos/microsoft/ox-tools/releases?per_page=100",
+        "jsonpath": "$[?(@.draft == false && @.prerelease == false)].tag_name",
+        "regex": "cargo-spellotron-v(\\d+\\.\\d+\\.\\d+)(?![\\w.+-])"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/microsoft/ox-tools/releases/download/cargo-spellotron-v$version/spellotron-x86_64-pc-windows-msvc.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/microsoft/ox-tools/releases/download/cargo-spellotron-v$version/spellotron-aarch64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "$url.sha256"
+        }
+    }
+}

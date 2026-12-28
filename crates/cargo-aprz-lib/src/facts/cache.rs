@@ -9,10 +9,12 @@
 use core::time::Duration;
 use std::fs;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+#[cfg(test)]
+use jiff::ToSpan;
 use ohno::IntoAppError;
 use serde::{Deserialize, Serialize};
 
@@ -36,7 +38,7 @@ pub enum CacheResult<T> {
 /// On-disk representation of a cache entry.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct Envelope<T> {
-    timestamp: DateTime<Utc>,
+    timestamp: Timestamp,
     payload: EnvelopePayload<T>,
 }
 
@@ -81,21 +83,28 @@ impl Cache {
     where
         T: for<'de> Deserialize<'de>,
     {
+        self.load_with(filename, |path| File::open(path).map(BufReader::new))
+    }
+
+    fn load_with<T: for<'de> Deserialize<'de>, R: Read>(
+        &self,
+        filename: &str,
+        open: impl FnOnce(&Path) -> std::io::Result<R>,
+    ) -> CacheResult<T> {
         if self.ignore {
             return CacheResult::Miss;
         }
 
         let path = self.dir.join(filename);
 
-        let file = match File::open(&path) {
-            Ok(file) => file,
+        let reader = match open(&path) {
+            Ok(reader) => reader,
             Err(e) => {
                 log::debug!(target: LOG_TARGET, "Cache miss for {filename}: {e:#}");
                 return CacheResult::Miss;
             }
         };
 
-        let reader = BufReader::new(file);
         let envelope: Envelope<T> = match rmp_serde::from_read(reader) {
             Ok(data) => data,
             Err(e) => {
@@ -104,12 +113,26 @@ impl Cache {
             }
         };
 
+        self.fresh_payload(filename, envelope, Timestamp::now())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_data_for_test<T: Serialize + for<'de> Deserialize<'de>>(&self, filename: &str, data: T) -> CacheResult<T> {
+        let bytes = rmp_serde::to_vec(&Envelope {
+            timestamp: Timestamp::now() + (365_i32 * 24).hours(),
+            payload: EnvelopePayload::Data(data),
+        })
+        .expect("test cache payloads must have infallible serialization");
+        self.load_with(filename, |_path| Ok(std::io::Cursor::new(bytes)))
+    }
+
+    fn fresh_payload<T>(&self, filename: &str, envelope: Envelope<T>, now: Timestamp) -> CacheResult<T> {
         // Handle future timestamps (clock skew) — treat as fresh data
-        let age = Utc::now().signed_duration_since(envelope.timestamp);
-        if age.num_seconds() < 0 {
+        let age = now - envelope.timestamp;
+        if now < envelope.timestamp {
             log::debug!(target: LOG_TARGET, "Cache timestamp is in the future for {filename} (clock skew detected), treating as fresh");
         } else {
-            let age_duration = age.to_std().unwrap_or(Duration::MAX);
+            let age_duration = Duration::try_from(age).unwrap_or(Duration::MAX);
 
             if age_duration >= self.ttl {
                 log::debug!(
@@ -136,7 +159,7 @@ impl Cache {
         T: Serialize,
     {
         let envelope = Envelope {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             payload: EnvelopePayload::Data(data),
         };
         self.write_envelope(filename, &envelope)
@@ -146,7 +169,7 @@ impl Cache {
     pub fn save_no_data(&self, filename: &str, reason: &str) -> Result<()> {
         // The type parameter doesn't matter for NoData; we use `()` as a placeholder.
         let envelope = Envelope::<()> {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             payload: EnvelopePayload::NoData(reason.to_string()),
         };
         self.write_envelope(filename, &envelope)
@@ -163,18 +186,23 @@ impl Cache {
         let file = File::create(&path).into_app_err_with(|| format!("creating cache file '{}'", path.display()))?;
         let mut writer = BufWriter::new(file);
 
-        rmp_serde::encode::write(&mut writer, envelope).into_app_err_with(|| format!("writing cache file '{}'", path.display()))?;
+        Self::write_envelope_to(&mut writer, envelope, &path)
+    }
+
+    /// Deterministic boundary for verifying serialization and flush error propagation.
+    fn write_envelope_to<T: Serialize>(writer: &mut impl Write, envelope: &Envelope<T>, path: &Path) -> Result<()> {
+        rmp_serde::encode::write(&mut *writer, envelope).into_app_err_with(|| format!("writing cache file '{}'", path.display()))?;
         writer
             .flush()
-            .into_app_err_with(|| format!("flushing cache file '{}'", path.display()))?;
-        Ok(())
+            .into_app_err_with(|| format!("flushing cache file '{}'", path.display()))
     }
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
@@ -183,8 +211,65 @@ mod tests {
         value: u64,
     }
 
+    /// Writer test double for the cache's write and flush error-propagation branches.
+    struct FailingWriter {
+        failure_point: FailurePoint,
+    }
+
+    enum FailurePoint {
+        Write,
+        Flush,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.failure_point {
+                FailurePoint::Write => Err(std::io::Error::other("write failed")),
+                FailurePoint::Flush => Ok(buf.len()),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self.failure_point {
+                FailurePoint::Write => Ok(()),
+                FailurePoint::Flush => Err(std::io::Error::other("flush failed")),
+            }
+        }
+    }
+
     fn make_cache(dir: &Path, ttl_secs: u64) -> Cache {
         Cache::new(dir, Duration::from_secs(ttl_secs), false)
+    }
+
+    #[test]
+    fn cache_expiry_and_clock_skew_use_exact_nanosecond_boundaries() {
+        let now = Timestamp::UNIX_EPOCH + 24_i32.hours();
+        for (ttl, age, fresh) in [
+            (60, SignedDuration::new(60, -1), true),
+            (60, SignedDuration::new(60, 0), false),
+            (60, SignedDuration::new(60, 1), false),
+            (0, SignedDuration::new(0, -1), true),
+            (0, SignedDuration::new(0, 0), false),
+            (0, SignedDuration::new(0, 1), false),
+        ] {
+            let cache = make_cache(Path::new("scripted-cache"), ttl);
+            for payload in [EnvelopePayload::Data(42_u64), EnvelopePayload::NoData("absent".to_owned())] {
+                let envelope = Envelope {
+                    timestamp: now - age,
+                    payload,
+                };
+                let result = cache.fresh_payload("boundary.bin", envelope.clone(), now);
+                if fresh {
+                    match (&envelope.payload, result) {
+                        (EnvelopePayload::Data(expected), CacheResult::Data(actual)) => assert_eq!(*expected, actual),
+                        (EnvelopePayload::NoData(expected), CacheResult::NoData(actual)) => assert_eq!(*expected, actual),
+                        (_, actual) => panic!("unexpected fresh result: {actual:?}"),
+                    }
+                } else {
+                    assert!(matches!(result, CacheResult::Miss), "ttl={ttl}, age={age}, result={result:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -242,10 +327,11 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
     fn load_expired_entry() {
         // The expiry message is logged at debug level; evaluate its arguments too.
+        #[cfg(not(miri))]
         crate::facts::test_logging::enable_log_argument_evaluation();
 
         let tmp = tempfile::tempdir().unwrap();
-        let old_time = Utc::now() - chrono::Duration::hours(2);
+        let old_time = Timestamp::now() - 2_i32.hours();
 
         // Write an envelope with an old timestamp directly
         let envelope = Envelope {
@@ -268,7 +354,7 @@ mod tests {
     fn load_entry_just_before_ttl_boundary_is_fresh() {
         let tmp = tempfile::tempdir().unwrap();
         let ttl_seconds = 3600i64;
-        let fresh_time = Utc::now() - chrono::Duration::seconds(ttl_seconds - 5);
+        let fresh_time = Timestamp::now() - (ttl_seconds - 5).seconds();
 
         let envelope = Envelope {
             timestamp: fresh_time,
@@ -292,7 +378,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
     fn load_future_timestamp_treated_as_fresh() {
         let tmp = tempfile::tempdir().unwrap();
-        let future_time = Utc::now() + chrono::Duration::hours(1);
+        let future_time = Timestamp::now() + 1_i32.hour();
 
         let envelope = Envelope {
             timestamp: future_time,
@@ -313,11 +399,53 @@ mod tests {
     }
 
     #[test]
+    fn write_envelope_reports_serialization_write_failures() {
+        let envelope = Envelope {
+            timestamp: Timestamp::UNIX_EPOCH,
+            payload: EnvelopePayload::Data(TestData {
+                name: "test".to_string(),
+                value: 1,
+            }),
+        };
+        let error = Cache::write_envelope_to(
+            &mut FailingWriter {
+                failure_point: FailurePoint::Write,
+            },
+            &envelope,
+            Path::new("broken.bin"),
+        )
+        .expect_err("writer failure must be propagated");
+
+        assert!(error.to_string().contains("writing cache file 'broken.bin'"), "{error}");
+    }
+
+    #[test]
+    fn write_envelope_reports_flush_failures() {
+        let envelope = Envelope {
+            timestamp: Timestamp::UNIX_EPOCH,
+            payload: EnvelopePayload::Data(TestData {
+                name: "test".to_string(),
+                value: 1,
+            }),
+        };
+        let error = Cache::write_envelope_to(
+            &mut FailingWriter {
+                failure_point: FailurePoint::Flush,
+            },
+            &envelope,
+            Path::new("broken.bin"),
+        )
+        .expect_err("flush failure must be propagated");
+
+        assert!(error.to_string().contains("flushing cache file 'broken.bin'"), "{error}");
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
     fn zero_ttl_entry_created_this_second_is_expired() {
         let tmp = tempfile::tempdir().unwrap();
         let envelope = Envelope {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             payload: EnvelopePayload::Data(TestData {
                 name: "immediate".to_string(),
                 value: 1,
@@ -427,7 +555,7 @@ mod tests {
     fn exactly_at_ttl_boundary_is_miss() {
         let tmp = tempfile::tempdir().unwrap();
         let ttl_seconds = 3600i64;
-        let old_time = Utc::now() - chrono::Duration::seconds(ttl_seconds);
+        let old_time = Timestamp::now() - ttl_seconds.seconds();
 
         let envelope = Envelope {
             timestamp: old_time,
@@ -474,6 +602,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "Miri isolation forbids the system clock and file write")]
     fn saving_to_a_path_with_no_parent_skips_directory_creation() {
         // An empty cache directory joined with an empty filename yields an empty path,
         // which is the one case where `Path::parent` reports `None`. Nothing is created

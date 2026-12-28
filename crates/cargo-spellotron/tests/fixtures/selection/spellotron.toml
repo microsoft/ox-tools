@@ -1,0 +1,11 @@
+[dictionary]
+search-paths = ["."]
+
+[files]
+exclude = ["generated/**"]
+
+[[overrides]]
+paths = ["docs/long.rs"]
+
+[overrides.options]
+min-length = 6

@@ -27,6 +27,7 @@ pub fn plan(mutants: &[Mutant], eligible: &[Eligible]) -> Vec<Edit> {
     for mutant in mutants {
         // Belt and braces. `Eligible` cannot name a survivor, so this can only fire if someone adds
         // a variant later — which is exactly when a second check is worth having.
+        // #[gamma::skip(cond.always_false, loop.delete_continue, reason = "the closed Eligible variants never return Survived; the following eligible lookup independently rejects every survivor")]
         if matches!(mutant.outcome, Outcome::Survived) {
             continue;
         }
@@ -126,6 +127,7 @@ fn matching_directive(lines: &[String], index: usize, tag: &str) -> Option<usize
             return Some(above);
         }
 
+        // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "the suppression scan must advance to the preceding line")]
         cursor = above;
     }
 
@@ -175,9 +177,20 @@ fn generated_selectors(line: &str) -> Option<Vec<String>> {
 /// directive auditable a year later: "why is this here" is answerable from the comment alone.
 #[must_use]
 pub fn today() -> String {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    today_at(SystemTime::now())
+}
 
-    civil_from_days(i64::try_from(seconds / 86_400).unwrap_or(0))
+fn today_at(now: SystemTime) -> String {
+    let seconds = now.duration_since(UNIX_EPOCH).map_or(
+        // #[gamma::skip(literal.int_increment, reason = "Only pre-Unix-epoch fallback seconds changes0->1. Both are divided by86400 before any use, yielding identical day0 and1970-01-01.", tag = "equivalent")]
+        0,
+        |since| since.as_secs(),
+    );
+
+    civil_from_days(i64::try_from(seconds / 86_400).unwrap_or(
+        // #[gamma::skip(literal.int_increment, reason = "seconds is u64, and seconds/86400 <=213503982334601, strictly below i64::MAX. try_from cannot fail; its unwrap_or fallback0/1 is unreachable.", tag = "equivalent")]
+        0,
+    ))
 }
 
 /// Converts a count of days since the Unix epoch into `YYYY-MM-DD`.
@@ -188,7 +201,15 @@ fn civil_from_days(days: i64) -> String {
     let shifted = days + 719_468;
     let era = shifted.div_euclid(146_097);
     let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year_of_era =
+        (day_of_era
+            - day_of_era /
+    // #[gamma::skip(literal.int_decrement, reason = "day_of_era is rem_euclid146097, hence0..146096. /1459 differs from/1460 only for d in[1459k,1460k-1], k1..100. The original year numerator N lies strictly between365(4k-1)+1 and365(4k), including the at-most3 century corrections (k<=3 has none). Subtracting the additional1 leaves the same /365 quotient; subsequent year/day/month calculations are therefore unchanged.", tag = "equivalent")]
+    1460 + day_of_era /
+    // #[gamma::skip(literal.int_decrement, reason = "day_of_era0..146096. /36523 differs from/36524 only on[k*36523,k*36524-1], k1..4. On each such interval floor(d/1460)=25k and floor(d/146096)=0, so the original year numerator is in[36500k-k-1,36500k-2]. Adding1 stays strictly below36500k and above36500k-365; /365 year quotient and every derived result are unchanged.", tag = "equivalent")]
+    36_524 - day_of_era /
+    // #[gamma::skip(literal.int_decrement, reason = "day_of_era0..146096. /146095 differs from/146096 only at d146095. Original year numerator146095-100+3=145998 becomes145997; both /365 give399 (next boundary146000). Thus year_of_era and all subsequent derived calendar fields are identical.", tag = "equivalent")]
+    146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
     let month_prime = (5 * day_of_year + 2) / 153;
 
@@ -200,11 +221,173 @@ fn civil_from_days(days: i64) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::iter::once;
 
     use super::*;
     use crate::fixtures::mutant_at as mutant;
+
+    #[test]
+    fn survivor_generated_dates_change_at_exact_utc_midnight_and_handle_gregorian_century_exceptions() {
+        assert_eq!(today_at(UNIX_EPOCH - std::time::Duration::from_secs(1)), "1970-01-01");
+        for (seconds, expected) in [
+            (0, "1970-01-01"),
+            (86_399, "1970-01-01"),
+            (86_400, "1970-01-02"),
+            (172_799, "1970-01-02"),
+            (172_800, "1970-01-03"),
+        ] {
+            assert_eq!(today_at(UNIX_EPOCH + std::time::Duration::from_secs(seconds)), expected);
+        }
+        for (days, expected) in [
+            (-133_621, "1604-02-28"),
+            (-133_620, "1604-02-29"),
+            (-98_557, "1700-02-28"),
+            (-98_556, "1700-03-01"),
+            (-25_509, "1900-02-28"),
+            (-25_508, "1900-03-01"),
+            (11_015, "2000-02-28"),
+            (11_016, "2000-02-29"),
+            (11_017, "2000-03-01"),
+            (157_112, "2400-02-28"),
+            (157_113, "2400-02-29"),
+        ] {
+            assert_eq!(civil_from_days(days), expected, "independent Gregorian day offset {days}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "exhaustive 801-year calendar sweep; bounded era-boundary coverage remains enabled")]
+    fn civil_calendar_matches_independent_month_iteration_across_eight_centuries() {
+        let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let mut days = -(1600..1970).map(|year| if leap(year) { 366 } else { 365 }).sum::<i64>();
+        for year in 1600..=2400 {
+            for month in 1..=12 {
+                let length = match month {
+                    2 => {
+                        if leap(year) {
+                            29
+                        } else {
+                            28
+                        }
+                    }
+                    4 | 6 | 9 | 11 => 30,
+                    _ => 31,
+                };
+                for day in 1..=length {
+                    assert_eq!(
+                        civil_from_days(days),
+                        format!("{year:04}-{month:02}-{day:02}"),
+                        "epoch offset {days}"
+                    );
+                    days += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apply_skips_invalid_lines_without_abandoning_earlier_edits_and_keeps_blank_indents() {
+        for (text, ending) in [("first\n\nlast\n", "\n"), ("first\r\n\r\nlast\r\n", "\r\n")] {
+            let edit = |line| Edit {
+                file: "source.rs".into(),
+                line,
+                mutators: BTreeSet::from(["stmt.delete".to_owned()]),
+                tag: "timeout",
+            };
+            let invalid = edit(4);
+            let blank = edit(2);
+            let first = edit(1);
+            let zero = edit(0);
+            assert_eq!(
+                apply(text, &[&invalid, &blank, &first, &zero], "2030-01-02"),
+                format!(
+                    "{}first{ending}{}{ending}last{ending}",
+                    first.render("", "2030-01-02", ending),
+                    blank.render("", "2030-01-02", ending)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn line_ending_majority_uses_strict_half_and_preserves_dominant_carriage_returns() {
+        for (text, expected) in [
+            ("", "\n"),
+            ("a\r\nb\n", "\n"),
+            ("a\r\nb\r\nc\n", "\r\n"),
+            ("a\r\nb\nc\n", "\n"),
+            ("a\r\n", "\r\n"),
+        ] {
+            assert_eq!(ending(text), expected);
+        }
+    }
+
+    #[test]
+    fn generated_directive_parsing_rejects_missing_provenance_and_malformed_fields() {
+        for text in [
+            "// #[gamma::skip(stmt.delete, tag = \"timeout\", reason = \"handwritten\")]",
+            "not a directive written by cargo gamma suppress",
+            "// #[gamma::skip(stmt.delete, reason = \"written by cargo gamma suppress\")]",
+        ] {
+            assert_eq!(generated_tag(text), None);
+        }
+        let malformed = "// #[gamma::skip(stmt.delete,, arith.add_to_sub, reason = \"written by cargo gamma suppress\")]";
+        assert_eq!(generated_selectors(malformed), Some(vec!["stmt.delete".to_owned()]));
+        assert_eq!(generated_selectors("plain text"), None);
+        let generated =
+            "  // #[gamma::skip(stmt.delete, arith.add_to_sub, tag = \"timeout\", reason = \"written by cargo gamma suppress\")]";
+        assert_eq!(generated_tag(generated), Some("timeout"));
+        assert_eq!(
+            generated_selectors(generated),
+            Some(vec!["stmt.delete".to_owned(), "arith.add_to_sub".to_owned()])
+        );
+    }
+
+    #[test]
+    fn apply_extends_multiple_existing_sites_without_stopping_after_first_merge() {
+        let first = Edit {
+            file: "source.rs".into(),
+            line: 1,
+            mutators: BTreeSet::from(["stmt.delete".to_owned()]),
+            tag: "timeout",
+        };
+        let second = Edit { line: 2, ..first.clone() };
+        let original = apply("one\ntwo\n", &[&first, &second], "2030-01-02");
+        let first = Edit {
+            line: 2,
+            mutators: BTreeSet::from(["arith.add_to_sub".to_owned()]),
+            ..first
+        };
+        let second = Edit { line: 4, ..first.clone() };
+        let merged = apply(&original, &[&first, &second], "2030-02-03");
+        let expected = Edit {
+            mutators: BTreeSet::from(["arith.add_to_sub".to_owned(), "stmt.delete".to_owned()]),
+            ..first
+        };
+        assert_eq!(
+            merged,
+            format!(
+                "{}one\n{}two\n",
+                expected.render("", "2030-02-03", "\n"),
+                expected.render("", "2030-02-03", "\n")
+            )
+        );
+    }
+
+    #[test]
+    fn civil_date_conversion_handles_the_end_of_a_four_hundred_year_era() {
+        for (days, expected) in [
+            (-1, "1969-12-31"),
+            (0, "1970-01-01"),
+            (11_015, "2000-02-28"),
+            (11_016, "2000-02-29"),
+            (11_017, "2000-03-01"),
+        ] {
+            assert_eq!(civil_from_days(days), expected);
+        }
+    }
 
     #[test]
     fn a_survivor_is_skipped_even_if_it_reaches_the_planner() {
@@ -234,7 +417,7 @@ mod tests {
     fn ineligible_outcomes_are_not_planned() {
         let mutants = vec![mutant("aaa", "src/lib.rs", 4, "fn_value.default", Outcome::Killed)];
 
-        assert!(plan(&mutants, &[Eligible::Timeout, Eligible::Unviable]).is_empty());
+        assert_eq!(plan(&mutants, &[Eligible::Timeout, Eligible::Unviable]).len(), 0);
     }
 
     #[test]

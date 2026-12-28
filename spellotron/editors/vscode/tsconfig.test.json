@@ -1,0 +1,12 @@
+{
+  // The shipped build (tsconfig.json) leaves src/test out so the extension package never carries
+  // its own test harness. This project compiles everything, including the integration tests that
+  // run inside a real VS Code, and is used only by `npm run test:integration`.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["node", "vscode", "mocha"],
+    "skipLibCheck": true
+  },
+  "include": ["src"],
+  "exclude": []
+}

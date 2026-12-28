@@ -3,10 +3,25 @@
 
 //! The interchange schema's verdict names, and what each one does to the merged score.
 
+use crate::elements::{is_flaky_status, is_not_built_status};
 use crate::model::Scoring;
 
 /// A verdict that means the mutant was never actually run.
 pub(super) const NEVER_RUN: &str = "Pending";
+
+/// Describes how a retained verdict participates in scoring and gate completeness.
+///
+/// An outcome that contributes no score can still block a vacuous pass when it represents
+/// unresolved evidence rather than an intentional exclusion.
+#[derive(Clone, Copy)]
+pub(super) enum RetainedRole {
+    Detected,
+    Undetected,
+    BenignExclusion,
+    Pending,
+    Flaky,
+    Ungradeable,
+}
 
 /// Where a status lands in the merged score, or `None` when the schema does not define it.
 ///
@@ -33,7 +48,28 @@ pub(super) fn scoring(status: &str) -> Option<Scoring> {
     }
 }
 
+/// Classifies retained evidence by its effect on the merged population.
+pub(super) fn classify_retained(status: &str, reason: Option<&str>) -> RetainedRole {
+    if is_flaky_status(status, reason) {
+        return RetainedRole::Flaky;
+    }
+    if status == NEVER_RUN {
+        return RetainedRole::Pending;
+    }
+    if is_not_built_status(status, reason) {
+        return RetainedRole::Ungradeable;
+    }
+
+    match scoring(status) {
+        Some(Scoring::Detected) => RetainedRole::Detected,
+        Some(Scoring::Undetected) => RetainedRole::Undetected,
+        Some(Scoring::Excluded) if status == "CompileError" || status == "Ignored" => RetainedRole::BenignExclusion,
+        Some(Scoring::Excluded) | None => RetainedRole::Ungradeable,
+    }
+}
+
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

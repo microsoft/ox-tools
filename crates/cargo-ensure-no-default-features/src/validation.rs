@@ -102,6 +102,7 @@ pub fn validate_dependencies(content: &str, exceptions: &[String]) -> Result<Val
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -461,6 +462,16 @@ version = "0.1.0"
         );
 
         assert_eq!(result.unwrap_err().to_string(), "[dependencies] is not a table");
+    }
+
+    #[test]
+    fn malformed_toml_is_returned_as_an_error() {
+        let error = validate_dependencies("[workspace", &[]).expect_err("malformed TOML must be rejected");
+
+        assert!(
+            error.to_string().contains("Failed to parse Cargo.toml"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]

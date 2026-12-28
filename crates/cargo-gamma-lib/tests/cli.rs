@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #![cfg(not(miri))]
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 
 //! End-to-end tests of the command-line surface, driven through a fake host.
 
@@ -9,7 +11,7 @@ use std::fs;
 use std::process::{Command, Stdio};
 
 use camino::Utf8PathBuf;
-use cargo_gamma_lib::testing::{Sink, gamma_base, run};
+use cargo_gamma_lib::testing::{Sink, gamma_base, private_system_tempdir, run, write_fixture, write_project};
 use tempfile::TempDir;
 
 /// Exit code for a run in which every gate passed.
@@ -20,17 +22,8 @@ const EXIT_USAGE: i32 = 1;
 
 /// Builds a throwaway single-package workspace containing `source` as its library.
 fn workspace(source: &str) -> TempDir {
-    let dir = TempDir::new().expect("could not create a temporary directory");
-    let root = dir.path();
-
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
-    )
-    .expect("could not write the manifest");
-
-    fs::create_dir_all(root.join("src")).expect("could not create src");
-    fs::write(root.join("src/lib.rs"), source).expect("could not write the library");
+    let dir = private_system_tempdir("gamma-cli-");
+    write_project(dir.path(), &[("src/lib.rs", source)]);
 
     dir
 }
@@ -42,14 +35,17 @@ fn workspace(source: &str) -> TempDir {
 fn runtime_stub(root: &std::path::Path) {
     let runtime = root.join("runtime-stub");
 
-    fs::create_dir_all(runtime.join("src")).expect("could not create the runtime stub");
-    fs::write(
-        runtime.join("Cargo.toml"),
-        "[package]\nname = \"cargo-gamma-rt\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
-         [features]\nembedding = []\n",
-    )
-    .expect("could not write the runtime stub manifest");
-    fs::write(runtime.join("src/lib.rs"), "").expect("could not write the runtime stub library");
+    write_fixture(
+        &runtime,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"cargo-gamma-rt\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n\
+                 [features]\nembedding = []\n",
+            ),
+            ("src/lib.rs", ""),
+        ],
+    );
 }
 
 fn scratch_base(dir: &TempDir) -> Utf8PathBuf {
@@ -350,8 +346,20 @@ fn json_mutants_carry_a_stable_id() {
 
     let identifiers = ids(&left);
 
-    assert!(!identifiers.is_empty());
+    assert_ne!(identifiers, [] as [std::string::String; 0]);
     assert_eq!(identifiers, ids(&right));
+}
+
+#[test]
+fn explicit_mutant_help_explains_the_suppression_restriction() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "run", "--help"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let help = host.out();
+    let option = help.split("--mutant").nth(1).expect("run help documents --mutant");
+    let option = option.split("\n      --").next().expect("the option has help text");
+    let option = option.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(option.contains("Suppressed mutants cannot be requested"), "{option}");
 }
 
 #[test]
@@ -384,21 +392,28 @@ fn a_run_reports_what_it_found() {
 }
 
 #[test]
-fn test_execution_optimization_is_explicit_and_conflicts_with_whole_binaries() {
-    let dir = workspace(SUBJECT);
-    let (code, host) = invoke(&dir, &["run", "--dry-run", "--optimize-test-execution"]);
+fn removed_test_execution_option_is_rejected() {
+    let path = Utf8PathBuf::from("parser-only-workspace");
+    let (code, host) = invoke_at(&path, &["run", "--dry-run", "--optimize-test-execution"]);
 
-    assert_eq!(code, EXIT_OK, "{}", host.err());
-
-    let (conflict_code, conflict) = invoke(&dir, &["run", "--dry-run", "--optimize-test-execution", "--whole-test-binaries"]);
-
-    assert_eq!(conflict_code, EXIT_USAGE, "{}", conflict.err());
-    assert!(conflict.err().contains("--optimize-test-execution"), "{}", conflict.err());
-    assert!(conflict.err().contains("--whole-test-binaries"), "{}", conflict.err());
+    assert_eq!(code, EXIT_USAGE, "{}", host.err());
+    assert!(host.err().contains("unexpected argument"), "{}", host.err());
 }
 
 #[test]
-fn a_default_measured_run_skips_and_reports_the_census() {
+fn removed_experimental_sweep_option_is_rejected_and_absent_from_help() {
+    let path = Utf8PathBuf::from("parser-only-workspace");
+    let (code, host) = invoke_at(&path, &["run", "--dry-run", "--experimental-staged-sweep"]);
+    assert_eq!(code, EXIT_USAGE, "{}", host.err());
+    assert!(host.err().contains("unexpected argument"), "{}", host.err());
+
+    let (code, host) = invoke_at(&path, &["run", "--help"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(!host.out().contains("experimental-staged-sweep"), "{}", host.out());
+}
+
+#[test]
+fn a_default_measured_run_reports_its_active_phases() {
     let dir = workspace(SUBJECT);
     let (code, host) = invoke(&dir, &["run", "--jobs", "1"]);
 
@@ -409,11 +424,14 @@ fn a_default_measured_run_skips_and_reports_the_census() {
     let diagnostics: serde_json::Value = serde_json::from_str(&diagnostics).expect("diagnostics are JSON");
     let phases = &diagnostics["phases"];
 
-    assert_eq!(phases["censusStatus"], "disabled", "{diagnostics}");
-    assert!(
-        phases.get("census").is_none(),
-        "a disabled census must perform no measured work: {diagnostics}"
-    );
+    let mut names: Vec<_> = phases
+        .as_object()
+        .expect("phases are an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["baseline", "copy", "preflight", "sweep"], "{diagnostics}");
 }
 
 #[test]
@@ -518,7 +536,7 @@ fn results_go_to_stdout_and_progress_goes_to_stderr() {
     let dir = workspace(SUBJECT);
     let (_, host) = invoke(&dir, &["list", "mutants"]);
 
-    assert!(!host.out().is_empty());
+    assert_ne!(host.out(), "");
     assert!(!host.out().contains("Scanning"), "{}", host.out());
 }
 
@@ -584,12 +602,88 @@ fn help_goes_to_stdout_and_exits_zero() {
 }
 
 #[test]
+fn list_help_shows_modes_instead_of_unrelated_run_options() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "list", "--help"]);
+    let help = host.out();
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for mode in ["mutants", "files", "mutators", "presets"] {
+        assert!(help.contains(mode), "{help}");
+    }
+    for irrelevant in ["--jobs", "--min-score", "--test-timeout-multiplier", "--artifact-dir"] {
+        assert!(!help.contains(irrelevant), "{irrelevant} leaked into list help:\n{help}");
+    }
+}
+
+#[test]
+fn list_mode_help_contains_only_options_for_that_mode() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "list", "mutators", "--help"]);
+    let help = host.out();
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for relevant in ["--dir", "--mutators", "--config", "--json"] {
+        assert!(help.contains(relevant), "{relevant} missing from list mutators help:\n{help}");
+    }
+    for irrelevant in ["--file", "--package", "--shard-count", "--json-report", "--jobs"] {
+        assert!(!help.contains(irrelevant), "{irrelevant} leaked into list mutators help:\n{help}");
+    }
+}
+
+#[test]
+fn suppress_help_contains_no_run_or_selection_options() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "suppress", "--help"]);
+    let help = host.out();
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for relevant in ["--dir", "--cache-dir", "--apply", "--eligible", "--allow-dirty"] {
+        assert!(help.contains(relevant), "{relevant} missing from suppress help:\n{help}");
+    }
+    for irrelevant in ["--file", "--package", "--jobs", "--dry-run", "--test-timeout-multiplier"] {
+        assert!(!help.contains(irrelevant), "{irrelevant} leaked into suppress help:\n{help}");
+    }
+}
+
+#[test]
+fn hints_help_contains_no_run_options() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "hints", "--help"]);
+    let help = host.out();
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    for relevant in ["--dir", "--cache-dir", "--dry-run", "--replace"] {
+        assert!(help.contains(relevant), "{relevant} missing from hints help:\n{help}");
+    }
+
+    for irrelevant in ["--progress", "--jobs", "--file", "--package", "--test-timeout-multiplier"] {
+        assert!(!help.contains(irrelevant), "{irrelevant} leaked into hints help:\n{help}");
+    }
+}
+
+#[test]
+fn run_help_offers_the_dashboard_without_leaking_it_to_hints() {
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "run", "--help"]);
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.out().contains("--dashboard"), "{}", host.out());
+
+    let mut host = Sink::default();
+    let code = run(&mut host, ["cargo-gamma", "gamma", "hints", "--help"]);
+
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(!host.out().contains("--dashboard"), "{}", host.out());
+}
+
+#[test]
 fn an_unknown_flag_goes_to_stderr_and_exits_one() {
     let mut host = Sink::default();
     let code = run(&mut host, ["cargo-gamma", "gamma", "--not-a-flag"]);
 
     assert_eq!(code, EXIT_USAGE);
-    assert!(!host.err().is_empty());
+    assert_ne!(host.err(), "");
     assert!(host.out().is_empty(), "{}", host.out());
 }
 
@@ -630,7 +724,7 @@ fn an_empty_library_yields_no_mutants() {
     let (code, host) = invoke(&dir, &["list", "mutants"]);
 
     assert_eq!(code, EXIT_OK, "{}", host.err());
-    assert!(host.out().trim().is_empty());
+    assert_eq!(host.out().trim(), "");
 }
 
 /// A redirected runtime dependency must keep the `features` it already carried.
@@ -646,19 +740,20 @@ fn a_redirected_runtime_dependency_keeps_the_feature_gating_its_own_api() {
 
     runtime_stub(root);
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [dependencies]\ngamma_rt = { package = \"cargo-gamma-rt\", path = \"runtime-stub\", features = [\"embedding\"] }\n",
-    )
-    .expect("could not write the manifest");
-
-    fs::create_dir_all(root.join("src")).expect("could not create src");
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub fn embedded_source_count() -> usize {\n    gamma_rt::embedded::SOURCES.len()\n}\n",
-    )
-    .expect("could not write the library");
+    write_project(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\ngamma_rt = { package = \"cargo-gamma-rt\", path = \"runtime-stub\", features = [\"embedding\"] }\n",
+            ),
+            (
+                "src/lib.rs",
+                "pub fn embedded_source_count() -> usize {\n    gamma_rt::embedded::SOURCES.len()\n}\n",
+            ),
+        ],
+    );
 
     let (code, host) = invoke(&dir, &["run", "--whole-test-binaries", "--jobs", "1"]);
 
@@ -676,25 +771,25 @@ fn a_workspace_inherited_runtime_dependency_keeps_the_feature_gating_its_own_api
 
     runtime_stub(root);
 
-    fs::write(
-        root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"subject\"]\nresolver = \"2\"\n\n\
-         [workspace.dependencies]\ngamma_rt = { package = \"cargo-gamma-rt\", path = \"runtime-stub\", features = [\"embedding\"] }\n",
-    )
-    .expect("could not write the workspace manifest");
-
-    fs::create_dir_all(root.join("subject/src")).expect("could not create the member's src");
-    fs::write(
-        root.join("subject/Cargo.toml"),
-        "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [dependencies]\ngamma_rt = { workspace = true }\n",
-    )
-    .expect("could not write the member manifest");
-    fs::write(
-        root.join("subject/src/lib.rs"),
-        "pub fn embedded_source_count() -> usize {\n    gamma_rt::embedded::SOURCES.len()\n}\n",
-    )
-    .expect("could not write the member's library");
+    write_project(
+        root,
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"subject\"]\nresolver = \"2\"\n\n\
+                 [workspace.dependencies]\ngamma_rt = { package = \"cargo-gamma-rt\", path = \"runtime-stub\", features = [\"embedding\"] }\n",
+            ),
+            (
+                "subject/Cargo.toml",
+                "[package]\nname = \"subject\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                 [dependencies]\ngamma_rt = { workspace = true }\n",
+            ),
+            (
+                "subject/src/lib.rs",
+                "pub fn embedded_source_count() -> usize {\n    gamma_rt::embedded::SOURCES.len()\n}\n",
+            ),
+        ],
+    );
 
     let (code, host) = invoke(&dir, &["run", "--whole-test-binaries", "--jobs", "1"]);
 
@@ -723,9 +818,12 @@ fn population(dir: &TempDir) -> Vec<(String, String)> {
 }
 
 #[test]
-fn a_survivor_report_selects_only_its_genuine_survivor_identities() {
+fn the_effective_artifact_directory_report_selects_only_its_genuine_survivor_identities() {
     let dir = workspace(SUBJECT);
-    let prior = dir.path().join("prior-report.json");
+    let artifact_dir = dir.path().join("artifacts");
+    let artifact_arg = artifact_dir.to_str().expect("the artifact directory is UTF-8");
+    fs::create_dir_all(&artifact_dir).expect("the artifact directory is creatable");
+    let prior = artifact_dir.join("gamma-report.json");
     let prior_arg = prior.to_str().expect("the report path is UTF-8");
     let (listed, listing) = invoke(&dir, &["list", "mutants", "--json-report", prior_arg]);
 
@@ -761,14 +859,13 @@ fn a_survivor_report_selects_only_its_genuine_survivor_identities() {
 
     fs::write(&prior, serde_json::to_vec(&report).expect("the report serializes")).expect("the prior report is writable");
 
-    let (code, host) = invoke(&dir, &["run", "--dry-run", "--only-survivors-from", prior_arg]);
+    let (code, host) = invoke(&dir, &["run", "--dry-run", "--artifact-dir", artifact_arg, "--only-survivors"]);
 
     assert_eq!(code, EXIT_OK, "{}", host.err());
 
-    let selected: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(dir.path().join("target/cargo-gamma/gamma-report.json")).expect("the dry-run report exists"),
-    )
-    .expect("the dry-run report is JSON");
+    let output = artifact_dir.join("gamma-report.json");
+    let selected: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(output).expect("the dry-run report exists")).expect("the dry-run report is JSON");
     let selected_ids = selected["files"]
         .as_object()
         .expect("the selected report has files")
@@ -780,11 +877,6 @@ fn a_survivor_report_selects_only_its_genuine_survivor_identities() {
     assert_eq!(selected_ids, [survivor]);
 }
 
-/// Writes a run record naming the first mutant unviable and the second one killed by a named test.
-///
-/// Written as text rather than through the tool so that the on-disk shape of the record is pinned
-/// by something outside the code that produces it. A promotion that silently stopped reading a
-/// field would otherwise still pass every test it has.
 fn commit_workspace(dir: &TempDir) {
     let git = |arguments: &[&str]| {
         Command::new("git")
@@ -792,29 +884,39 @@ fn commit_workspace(dir: &TempDir) {
             .arg(dir.path())
             .args(arguments)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .output()
             .expect("git should start")
     };
+    let assert_git = |arguments: &[&str]| {
+        let output = git(arguments);
+        assert!(
+            output.status.success(),
+            "git {arguments:?} failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
 
-    assert!(git(&["init", "--quiet"]).success());
-    assert!(git(&["add", "Cargo.toml", "src"]).success());
-    assert!(
-        git(&[
-            "-c",
-            "user.name=cargo-gamma",
-            "-c",
-            "user.email=cargo-gamma@example.invalid",
-            "commit",
-            "--quiet",
-            "-m",
-            "fixture",
-        ])
-        .success()
-    );
+    assert_git(&["init", "--quiet"]);
+    assert_git(&["config", "core.autocrlf", "false"]);
+    assert_git(&["add", "Cargo.toml", "src"]);
+    assert_git(&[
+        "-c",
+        "user.name=cargo-gamma",
+        "-c",
+        "user.email=cargo-gamma@example.invalid",
+        "commit",
+        "--quiet",
+        "-m",
+        "fixture",
+    ]);
 }
 
+/// Writes a run record naming the first mutant unviable and the second one killed by a named test.
+///
+/// Written as text rather than through the tool so that the on-disk shape of the record is pinned
+/// by something outside the code that produces it. A promotion that silently stopped reading a
+/// field would otherwise still pass every test it has.
 fn seed_record(dir: &TempDir, population: &[(String, String)]) {
     commit_workspace(dir);
     let base = scratch_base(dir);
@@ -827,7 +929,7 @@ fn seed_record(dir: &TempDir, population: &[(String, String)]) {
     assert_eq!(file, killed_file, "the promotion fixture expects both mutants in one file");
 
     let record = serde_json::json!({
-        "version": 10,
+        "version": 12,
         "context": {
             "features": "f",
             "profile": "p",
@@ -872,7 +974,7 @@ fn promoting_hints_writes_only_what_cannot_move_a_score() {
     let written = fs::read_to_string(dir.path().join("gamma-hints.yaml")).expect("the artifact should have been written");
     let hints: yaml_serde::Value = yaml_serde::from_str(&written).expect("the artifact is YAML");
 
-    assert_eq!(hints["version"].as_u64(), Some(3), "{written}");
+    assert_eq!(hints["version"].as_u64(), Some(4), "{written}");
     assert!(
         hints["tool"].as_str().is_some_and(|tool| tool.starts_with("cargo-gamma ")),
         "the artifact has to say what wrote it: {written}"
@@ -994,7 +1096,7 @@ fn regenerating_an_unchanged_artifact_changes_no_bytes() {
 fn no_op_promotion_preserves_a_current_artifact_without_generalized_hints() {
     let dir = workspace(SUBJECT);
     let artifact = concat!(
-        "version: 3\n",
+        "version: 4\n",
         "tool: cargo-gamma older\n",
         "context:\n",
         "  repo_sha: old\n",

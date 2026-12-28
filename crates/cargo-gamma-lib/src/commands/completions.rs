@@ -22,6 +22,7 @@ pub(super) fn completions<H: Host>(host: &mut H, args: &CompletionsArgs) -> i32 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::io::Write;
 
@@ -48,7 +49,7 @@ mod tests {
         let script = String::from_utf8(host.out).expect("the script is not UTF-8");
 
         assert!(script.contains("merge"), "{script}");
-        assert!(script.contains("estimate"), "{script}");
+        assert!(script.contains("suppress"), "{script}");
     }
 
     #[test]

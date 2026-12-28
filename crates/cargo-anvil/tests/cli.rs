@@ -2,6 +2,8 @@
 // Licensed under the MIT License.
 
 #![cfg(not(miri))] // miri can't spawn subprocesses or do the FS ops these tests need.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -21,6 +23,8 @@ use std::path::Path;
 use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
+use predicates::prelude::PredicateBooleanExt as _;
+use predicates::str::contains;
 use tempfile::TempDir;
 
 /// Write `contents` to `path`, creating parent directories as needed.
@@ -68,6 +72,51 @@ fn git_init_with_origin(dir: &Path, origin: &str) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn nested_workspace_member_case_alias_is_not_an_independent_package() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    write(&root.join("rust/Cargo.toml"), "[workspace]\nmembers = ['alpha']\n");
+    write(
+        &root.join("rust/Alpha/Cargo.toml"),
+        "[package]\nname = 'alpha'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    write(&root.join("rust/Alpha/src/lib.rs"), "");
+    git_init_with_origin(root, "https://example.invalid/repository");
+    anvil(root, &["--no-backends"]).assert().success();
+    assert!(
+        std::fs::read_to_string(root.join("rust/Alpha/Cargo.toml"))
+            .unwrap()
+            .contains("[lints]\nworkspace = true")
+    );
+    assert!(!root.join("Cargo.toml").exists());
+    anvil(root, &["--no-backends", "--dry-run"]).assert().success();
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_workspace_rejects_literal_backslashes_before_mutation() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let directory = root.join("rust\\literal");
+    write(&directory.join("Cargo.toml"), "[workspace]\nmembers = ['app']\n");
+    write(
+        &directory.join("app/Cargo.toml"),
+        "[package]\nname = 'app'\nversion = '0.1.0'\nedition = '2024'\n",
+    );
+    write(&directory.join("app/src/lib.rs"), "");
+    git_init_with_origin(root, "https://example.invalid/repository");
+    let before = snapshot_tree(root);
+    for args in [vec!["--no-backends"], vec!["--no-backends", "--dry-run"]] {
+        anvil(root, &args)
+            .assert()
+            .failure()
+            .stderr(contains("workspace manifest").and(contains("must be a relative path inside the repository")));
+        assert_eq!(snapshot_tree(root), before);
+    }
+}
+
 fn snapshot_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
     walkdir::WalkDir::new(root)
         .into_iter()
@@ -86,7 +135,7 @@ fn version_flag_prints_version() {
     anvil(tmp.path(), &["--version"])
         .assert()
         .success()
-        .stdout(predicates::str::contains(env!("CARGO_PKG_VERSION")));
+        .stdout(contains(env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -95,8 +144,8 @@ fn help_flag_succeeds_and_describes_backends() {
     anvil(tmp.path(), &["--help"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("--backend"))
-        .stdout(predicates::str::contains("--no-backends"));
+        .stdout(contains("--backend"))
+        .stdout(contains("--no-backends"));
 }
 
 #[test]
@@ -105,7 +154,7 @@ fn invalid_backend_name_is_rejected() {
     anvil(ws.path(), &["--backend", "gitlab"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("gitlab"));
+        .stderr(contains("gitlab"));
 }
 
 #[test]
@@ -113,19 +162,28 @@ fn dry_run_on_fresh_workspace_reports_changes_and_exits_1() {
     let ws = workspace();
     anvil(ws.path(), &["--no-backends", "--dry-run"]).assert().failure().code(1);
     // Dry-run must not have written anything.
-    assert!(!ws.path().join("justfiles/anvil/mod.just").exists());
+    assert!(!ws.path().join(".anvil/anvil.just").exists());
 }
 
 #[test]
 fn apply_writes_files_then_dry_run_is_clean() {
     let ws = workspace();
+    let canonical_root = ws.path().canonicalize().expect("temporary workspace path should canonicalize");
     // First apply: writes the managed tree, exits 0.
     anvil(ws.path(), &["--no-backends"])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Will create"));
-    assert!(ws.path().join("justfiles/anvil/mod.just").is_file());
-    assert!(ws.path().join(".anvil.lock").is_file());
+        .stdout(contains("Will create"))
+        .stdout(contains(format!("repo_root={}", canonical_root.display())))
+        .stdout(predicates::str::contains("INFO").not())
+        .stdout(predicates::str::contains("cargo_anvil::run").not());
+    assert!(ws.path().join(".anvil/anvil.just").is_file());
+    assert!(ws.path().join(".anvil/checks.just").is_file());
+    assert!(ws.path().join(".anvil/groups.just").is_file());
+    assert!(ws.path().join(".anvil/helpers.just").is_file());
+    assert!(ws.path().join(".anvil/setup.just").is_file());
+    assert!(ws.path().join(".anvil/container.just").is_file());
+    assert!(ws.path().join(".anvil/manifest.toml").is_file());
 
     // Second dry-run against the now-up-to-date tree: no changes, exit 0.
     anvil(ws.path(), &["--no-backends", "--dry-run"]).assert().success();
@@ -135,7 +193,7 @@ fn apply_writes_files_then_dry_run_is_clean() {
 fn dry_run_fails_when_only_the_lockfile_is_stale() {
     let ws = workspace();
     anvil(ws.path(), &["--no-backends"]).assert().success();
-    let lock_path = ws.path().join(".anvil.lock");
+    let lock_path = ws.path().join(".anvil/manifest.toml");
     let current = std::fs::read_to_string(&lock_path).unwrap();
     let stale = current.replace(
         current.lines().find(|line| line.starts_with("catalog_checksum = ")).unwrap(),
@@ -147,7 +205,7 @@ fn dry_run_fails_when_only_the_lockfile_is_stale() {
         .assert()
         .failure()
         .code(1)
-        .stdout(predicates::str::contains(".anvil.lock"));
+        .stdout(contains(".anvil/manifest.toml"));
 
     assert_eq!(std::fs::read_to_string(lock_path).unwrap(), stale);
 }
@@ -163,8 +221,8 @@ fn dry_run_refusal_exits_1_without_writing() {
         .assert()
         .failure()
         .code(1)
-        .stdout(predicates::str::contains("Refused: 1 item(s)"))
-        .stdout(predicates::str::contains("Refused to manage .delta.toml"));
+        .stdout(contains("Refused: 1 item(s)"))
+        .stdout(contains("Refused to manage .delta.toml"));
 
     assert_eq!(snapshot_tree(ws.path()), before, "dry-run refusal must not modify the workspace");
 }
@@ -180,7 +238,7 @@ fn autodetect_github_backend_from_git_origin() {
         .assert()
         .failure()
         .code(1)
-        .stdout(predicates::str::contains(".github/workflows/anvil-pr.yml"));
+        .stdout(contains(".github/workflows/anvil-pr.yml"));
 }
 
 #[test]
@@ -199,10 +257,7 @@ fn apply_with_autodetected_github_backend_writes_workflows() {
 fn autodetect_fails_for_unrecognized_origin_host() {
     let ws = workspace();
     git_init_with_origin(ws.path(), "https://gitlab.com/example/repo.git");
-    anvil(ws.path(), &["--dry-run"])
-        .assert()
-        .failure()
-        .stderr(predicates::str::contains("autodetect"));
+    anvil(ws.path(), &["--dry-run"]).assert().failure().stderr(contains("autodetect"));
 }
 
 #[test]
@@ -215,4 +270,15 @@ fn autodetect_fails_without_origin_remote() {
         .expect("git should be on PATH");
     assert!(status.success());
     anvil(ws.path(), &["--dry-run"]).assert().failure();
+}
+
+#[test]
+fn missing_git_returns_an_error_instead_of_panicking() {
+    let ws = workspace();
+    anvil(ws.path(), &["--dry-run"])
+        .env("PATH", "")
+        .assert()
+        .failure()
+        .stderr(contains("failed to invoke `git config`"))
+        .stderr(contains("panicked").not());
 }

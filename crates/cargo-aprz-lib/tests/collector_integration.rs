@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(coverage_nightly, coverage(off))]
+
 //! Integration tests for the fact [`Collector`] itself.
 //!
 //! The collector owns every provider, so building one requires the whole mocked world: a synthetic
@@ -23,7 +26,7 @@ const TTL: Duration = Duration::from_hours(1);
 #[tokio::test]
 #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
 async fn collector_debug_lists_every_provider() {
-    let dump = dump_server(Dump::sample(chrono::Utc::now()).to_tar_gz(), None).await;
+    let dump = dump_server(Dump::sample(jiff::Timestamp::now()).to_tar_gz(), None).await;
     let services = failing_server(404).await;
     let cache = tempfile::tempdir().expect("creating a temp dir");
     seed_advisory_db(cache.path());

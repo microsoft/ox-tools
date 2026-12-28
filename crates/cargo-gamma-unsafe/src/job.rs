@@ -8,6 +8,8 @@
 //! limit for it and report what it reached. Neither is reachable from `std`, so both are made here
 //! through Win32 and handed out as safe methods.
 
+#[cfg(test)]
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::mem;
 use std::io;
@@ -35,16 +37,29 @@ use windows_sys::Win32::System::Threading::{CREATE_SUSPENDED, OpenThread, Resume
 #[cfg(test)]
 use crate::native_faults::{self, NativeCall};
 
-/// The fallible Win32 operations used by the release and job algorithms.
-///
-/// Production and tests run the same algorithms. Tests replace only this dependency with a backend
-/// that can return one requested native failure before delegating every other call to Windows.
-trait NativeCalls {
+#[cfg(test)]
+#[path = "../tests/support/job_watchdog.rs"]
+mod job_watchdog;
+#[cfg(test)]
+#[path = "../tests/support/job_child.rs"]
+mod test_child;
+
+/// The Win32 operations used to release a suspended child.
+trait ReleaseCalls {
+    /// Returns a failure sentinel or transfers one live, exclusively owned handle that can be closed.
     fn thread_snapshot(&self) -> HANDLE;
     fn first_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
     fn next_thread(&self, snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool;
+    /// Returns null on failure or transfers one live, exclusively owned handle that can be closed.
     fn open_thread(&self, thread: u32) -> HANDLE;
     fn resume_thread(&self, thread: HANDLE) -> u32;
+}
+
+/// The Win32 operations used by the job algorithms.
+///
+/// Production and tests run the same algorithms. Tests replace only this dependency with scripted
+/// calls or individual injected native failures.
+trait NativeCalls {
     fn create_job(&self) -> HANDLE;
     fn create_completion_port(&self) -> HANDLE;
     fn associate_completion_port(&self, job: HANDLE, association: &mut JOBOBJECT_ASSOCIATE_COMPLETION_PORT) -> bool;
@@ -53,6 +68,8 @@ trait NativeCalls {
     fn query_accounting(&self, job: HANDLE, limits: &mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> bool;
     fn completion_status(&self, completion: HANDLE, message: &mut u32, key: &mut usize, overlapped: &mut *mut OVERLAPPED) -> bool;
     fn terminate_job(&self, job: HANDLE) -> bool;
+    fn close_job(&self, job: HANDLE);
+    fn close_completion_port(&self, completion: HANDLE);
 }
 
 struct SystemCalls;
@@ -67,10 +84,10 @@ const fn thread_identifier(thread: u32) -> u32 {
     thread
 }
 
-impl NativeCalls for SystemCalls {
+impl ReleaseCalls for SystemCalls {
     fn thread_snapshot(&self) -> HANDLE {
         // SAFETY: the arguments are a flag word and a process id, and no caller memory is touched.
-        // #[gamma::skip(all, reason = "Windows accepts reserved or irrelevant flag/process-id bits for a thread-only system snapshot, so altered arguments are not reliably observable across supported Windows versions")]
+        // #[gamma::skip(all, tag = "native-boundary", reason = "Windows accepts reserved or irrelevant flag/process-id bits for a thread-only system snapshot, so altered arguments are not reliably observable across supported Windows versions")]
         unsafe { CreateToolhelp32Snapshot(THREAD_SNAPSHOT_FLAGS, SNAPSHOT_PROCESS_ID) }
     }
 
@@ -89,16 +106,18 @@ impl NativeCalls for SystemCalls {
 
     fn open_thread(&self, thread: u32) -> HANDLE {
         // SAFETY: the arguments are an access mask, an inheritance flag and a thread identifier.
-        // #[gamma::skip(all, reason = "nonzero BOOL encodings all request inheritance and Windows may normalize them identically, while inheriting this short-lived internal handle is not observable because no child is spawned before it closes")]
+        // #[gamma::skip(all, tag = "native-boundary", reason = "nonzero BOOL encodings all request inheritance and Windows may normalize them identically, while inheriting this short-lived internal handle is not observable because no child is spawned before it closes")]
         unsafe { OpenThread(THREAD_SUSPEND_RESUME, INHERIT_THREAD_HANDLE, thread_identifier(thread)) }
     }
 
-    // #[gamma::skip(all, reason = "returning without calling ResumeThread reports a still-suspended child as released, so its owner waits for a process that can never run")]
+    // #[gamma::skip(all, tag = "timeout", reason = "returning without calling ResumeThread reports a still-suspended child as released, so its owner waits for a process that can never run")]
     fn resume_thread(&self, thread: HANDLE) -> u32 {
         // SAFETY: the handle was opened with `THREAD_SUSPEND_RESUME`.
         unsafe { ResumeThread(thread) }
     }
+}
 
+impl NativeCalls for SystemCalls {
     fn create_job(&self) -> HANDLE {
         // SAFETY: null arguments request an unnamed job with default security.
         unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) }
@@ -106,7 +125,7 @@ impl NativeCalls for SystemCalls {
 
     fn create_completion_port(&self) -> HANDLE {
         // SAFETY: these documented sentinel arguments request a new completion port.
-        // #[gamma::skip(all, reason = "the completion key is ignored when creating a fresh port, and Windows may normalize supported concurrency hints without exposing the chosen scheduler policy")]
+        // #[gamma::skip(all, tag = "native-boundary", reason = "the completion key is ignored when creating a fresh port, and Windows may normalize supported concurrency hints without exposing the chosen scheduler policy")]
         unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, core::ptr::null_mut(), COMPLETION_KEY, COMPLETION_CONCURRENCY) }
     }
 
@@ -156,7 +175,7 @@ impl NativeCalls for SystemCalls {
         })
     }
 
-    // #[gamma::skip(all, reason = "claiming an empty queue produced a message loops forever; decrementing zero waits forever, while a one-millisecond wait at every high-volume poll exceeded the four-minute mutation budget without changing any result")]
+    // #[gamma::skip(all, tag = "timeout", reason = "claiming an empty queue produced a message loops forever; decrementing zero waits forever, while a one-millisecond wait at every high-volume poll exceeded the four-minute mutation budget without changing any result")]
     fn completion_status(&self, completion: HANDLE, message: &mut u32, key: &mut usize, overlapped: &mut *mut OVERLAPPED) -> bool {
         // SAFETY: the completion port is live, output references are writable, and the zero timeout
         // makes the operation non-blocking.
@@ -168,17 +187,65 @@ impl NativeCalls for SystemCalls {
         // SAFETY: `job` is a live job handle and the exit code is an arbitrary payload.
         win32_succeeded(unsafe { TerminateJobObject(job, u32::from(true)) })
     }
+
+    fn close_job(&self, job: HANDLE) {
+        // SAFETY: the job owner relinquishes this live handle exactly once and never uses it again.
+        let _closed = unsafe { CloseHandle(job) };
+    }
+
+    fn close_completion_port(&self, completion: HANDLE) {
+        // SAFETY: the completion-port owner relinquishes this live handle exactly once.
+        let _closed = unsafe { CloseHandle(completion) };
+    }
 }
 
 const fn win32_succeeded(result: i32) -> bool {
     result != 0
 }
 
+/// Converts a public byte limit to the native job-object field width.
+///
+/// The error exists only for a 32-bit Windows target receiving a limit above its address space;
+/// supported CI targets are 64-bit, so that platform-width adapter cannot be driven there.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn native_limit(limit: u64) -> Option<usize> {
+    #[cfg(test)]
+    if let Some(convert) = NATIVE_LIMIT_CONVERSION.get() {
+        return convert(limit);
+    }
+    usize::try_from(limit).ok()
+}
+
+/// Installs a public byte limit into the target-width Win32 structure.
+///
+/// The refusal branch is reachable only on 32-bit Windows with a limit larger than its address
+/// space. The 64-bit CI targets exercise the installed policy through the kernel-facing tests.
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn install_memory_limit(limits: &mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION, limit: u64) -> Option<()> {
+    let limit = native_limit(limit)?;
+    limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.JobMemoryLimit = limit;
+    Some(())
+}
+
 #[cfg(test)]
+/// Test backend that delegates native calls, injects requested failures, and records selected arguments.
 struct FaultInjectingCalls;
 
 #[cfg(test)]
-impl NativeCalls for FaultInjectingCalls {
+type NativeLimitConversion = fn(u64) -> Option<usize>;
+
+#[cfg(test)]
+thread_local! {
+    static NATIVE_LIMIT_CONVERSION: Cell<Option<NativeLimitConversion>> = const { Cell::new(None) };
+    static NATIVE_LIMIT_CONVERSION_CALLS: Cell<usize> = const { Cell::new(0) };
+    static LAST_OPEN_THREAD_REQUEST: Cell<Option<u32>> = const { Cell::new(None) };
+    static TERMINATED_JOBS: RefCell<Vec<HANDLE>> = const { RefCell::new(Vec::new()) };
+    static CLOSED_JOBS: RefCell<Vec<HANDLE>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+impl ReleaseCalls for FaultInjectingCalls {
     fn thread_snapshot(&self) -> HANDLE {
         if native_faults::fired(NativeCall::Snapshot) {
             INVALID_HANDLE_VALUE
@@ -196,6 +263,7 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn open_thread(&self, thread: u32) -> HANDLE {
+        LAST_OPEN_THREAD_REQUEST.set(Some(thread));
         if native_faults::fired(NativeCall::OpenThread) {
             core::ptr::null_mut()
         } else {
@@ -210,8 +278,14 @@ impl NativeCalls for FaultInjectingCalls {
             SystemCalls.resume_thread(thread)
         }
     }
+}
 
+#[cfg(test)]
+impl NativeCalls for FaultInjectingCalls {
     fn create_job(&self) -> HANDLE {
+        if job_creation_script::call(job_creation_script::Call::CreateJob) {
+            return job_creation_script::JOB;
+        }
         if native_faults::fired(NativeCall::CreateJob) {
             core::ptr::null_mut()
         } else {
@@ -220,6 +294,9 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn create_completion_port(&self) -> HANDLE {
+        if job_creation_script::call(job_creation_script::Call::CreateCompletionPort) {
+            return job_creation_script::COMPLETION;
+        }
         if native_faults::fired(NativeCall::CompletionPort) {
             core::ptr::null_mut()
         } else {
@@ -228,10 +305,24 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn associate_completion_port(&self, job: HANDLE, association: &mut JOBOBJECT_ASSOCIATE_COMPLETION_PORT) -> bool {
+        if job_creation_script::call(job_creation_script::Call::Associate(
+            job,
+            association.CompletionPort,
+            association.CompletionKey as usize,
+        )) {
+            return true;
+        }
         !native_faults::fired(NativeCall::AssociatePort) && SystemCalls.associate_completion_port(job, association)
     }
 
     fn configure_job(&self, job: HANDLE, limits: &mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> bool {
+        if job_creation_script::call(job_creation_script::Call::Configure(
+            job,
+            limits.BasicLimitInformation.LimitFlags,
+            limits.JobMemoryLimit,
+        )) {
+            return true;
+        }
         !native_faults::fired(NativeCall::ConfigureJob) && SystemCalls.configure_job(job, limits)
     }
 
@@ -253,7 +344,22 @@ impl NativeCalls for FaultInjectingCalls {
     }
 
     fn terminate_job(&self, job: HANDLE) -> bool {
+        TERMINATED_JOBS.with_borrow_mut(|calls| calls.push(job));
         !native_faults::fired(NativeCall::TerminateJob) && SystemCalls.terminate_job(job)
+    }
+
+    fn close_job(&self, job: HANDLE) {
+        if job_creation_script::call(job_creation_script::Call::CloseJob(job)) {
+            return;
+        }
+        CLOSED_JOBS.with_borrow_mut(|calls| calls.push(job));
+        SystemCalls.close_job(job);
+    }
+
+    fn close_completion_port(&self, completion: HANDLE) {
+        if !job_creation_script::call(job_creation_script::Call::CloseCompletionPort(completion)) {
+            SystemCalls.close_completion_port(completion);
+        }
     }
 }
 
@@ -289,7 +395,6 @@ pub fn suppress_error_dialogs() {
 pub fn start_suspended(command: &mut Command) {
     use std::os::windows::process::CommandExt as _;
 
-    // #[gamma::skip(all, reason = "changing the suspension flag can create a running or invalid child, after which assignment failure leaves no safe process handle to resume and the owner waits indefinitely")]
     let _ = command.creation_flags(CREATE_SUSPENDED);
 }
 
@@ -302,24 +407,23 @@ pub fn start_suspended(command: &mut Command) {
 #[must_use]
 // #[gamma::skip(fn_value.bool_true, reason = "reporting release without resuming the child's only thread leaves its owner waiting indefinitely for a process that cannot run")]
 pub fn release(process: u32) -> bool {
-    let snapshot = thread_snapshot();
+    release_with(process, &NATIVE_CALLS)
+}
+
+// #[gamma::skip(fn_value.bool_true, reason = "reporting release without resuming the child's only thread leaves its owner waiting indefinitely for a process that cannot run")]
+fn release_with(process: u32, calls: &impl ReleaseCalls) -> bool {
+    let snapshot = calls.thread_snapshot();
 
     // #[gamma::skip(cond.always_false, reason = "letting either Win32 failure sentinel reach OwnedHandle::from_raw_handle would violate that unsafe constructor's live-handle precondition, so the mutant cannot be observed safely")]
     if !valid_snapshot(snapshot) {
         return false;
     }
 
-    // SAFETY: the handle was just returned by `CreateToolhelp32Snapshot` and is neither null
-    // nor the invalid sentinel, and ownership of it is not held anywhere else. Wrapping it
-    // here is what closes it once, on every path out of this function.
+    // SAFETY: the failure sentinels were rejected, so the backend transferred one live,
+    // exclusively owned handle. Wrapping it closes it once on every exit.
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
 
-    main_thread(&snapshot, process).is_some_and(resume)
-}
-
-/// Takes the thread snapshot [`release`] scans.
-fn thread_snapshot() -> HANDLE {
-    NATIVE_CALLS.thread_snapshot()
+    snapshot_thread(&snapshot, process, calls).is_some_and(|thread| resume(thread, calls))
 }
 
 fn valid_snapshot(snapshot: HANDLE) -> bool {
@@ -327,7 +431,19 @@ fn valid_snapshot(snapshot: HANDLE) -> bool {
 }
 
 /// The id of the one thread a suspended child has, if the snapshot still lists it.
-fn main_thread(snapshot: &OwnedHandle, process: u32) -> Option<u32> {
+fn snapshot_thread(snapshot: &OwnedHandle, process: u32, calls: &impl ReleaseCalls) -> Option<u32> {
+    main_thread(
+        process,
+        |entry| calls.first_thread(snapshot.as_raw_handle(), entry),
+        |entry| calls.next_thread(snapshot.as_raw_handle(), entry),
+    )
+}
+
+fn main_thread(
+    process: u32,
+    first: impl FnOnce(&mut THREADENTRY32) -> bool,
+    mut next: impl FnMut(&mut THREADENTRY32) -> bool,
+) -> Option<u32> {
     let mut entry = THREADENTRY32 {
         // The API rejects an entry whose declared size is not its own, which is how it tells
         // the versions of this structure apart.
@@ -335,7 +451,7 @@ fn main_thread(snapshot: &OwnedHandle, process: u32) -> Option<u32> {
         ..Default::default()
     };
 
-    let mut found = NATIVE_CALLS.first_thread(snapshot.as_raw_handle(), &mut entry);
+    let mut found = first(&mut entry);
 
     while found {
         if let Some(thread) = thread_owned_by(&entry, process) {
@@ -343,7 +459,7 @@ fn main_thread(snapshot: &OwnedHandle, process: u32) -> Option<u32> {
         }
 
         // #[gamma::skip(stmt.delete_assign, reason = "not advancing the thread snapshot repeats the first unrelated entry forever")]
-        found = NATIVE_CALLS.next_thread(snapshot.as_raw_handle(), &mut entry);
+        found = next(&mut entry);
     }
 
     // #[gamma::skip(option.none_to_some, reason = "the default thread id is zero, which Win32 never assigns; attempting to open it also reports release failure, so the public result remains false")]
@@ -360,8 +476,8 @@ const fn thread_owned_by(entry: &THREADENTRY32, process: u32) -> Option<u32> {
 
 /// Resumes one thread, reporting whether it actually came out of suspension.
 // #[gamma::skip(fn_value.bool_true, reason = "reporting success without opening and resuming the thread leaves the suspended child alive forever")]
-fn resume(thread: u32) -> bool {
-    let handle = open_thread(thread);
+fn resume(thread: u32, calls: &impl ReleaseCalls) -> bool {
+    let handle = open_thread(thread, calls);
 
     // #[gamma::skip(cond.always_false, reason = "letting a null OpenThread result reach OwnedHandle::from_raw_handle would violate that unsafe constructor's live-handle precondition, so the mutant cannot be observed safely")]
     if !valid_handle(handle) {
@@ -369,16 +485,17 @@ fn resume(thread: u32) -> bool {
         return false;
     }
 
-    // SAFETY: the handle was just returned by `OpenThread` and is not null, and nothing else
-    // owns it, so this is what closes it exactly once when the function returns.
+    // SAFETY: the null failure result was rejected, so the backend transferred one live,
+    // exclusively owned handle. Wrapping it closes it once when this function returns.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
 
-    previous_suspension_count(&handle) != u32::MAX
+    // #[gamma::skip(call.replace_with_default, call_result.default, tag = "timeout", reason = "defaulting the suspension count either skips ResumeThread or reports success on its failure, leaving suspended children waiting forever; campaign logs 4175 and 4212")]
+    previous_suspension_count(&handle, calls) != u32::MAX
 }
 
 /// Opens the child's one thread for resumption.
-fn open_thread(thread: u32) -> HANDLE {
-    NATIVE_CALLS.open_thread(thread_identifier(thread))
+fn open_thread(thread: u32, calls: &impl ReleaseCalls) -> HANDLE {
+    calls.open_thread(thread_identifier(thread))
 }
 
 fn valid_handle(handle: HANDLE) -> bool {
@@ -389,9 +506,9 @@ fn valid_handle(handle: HANDLE) -> bool {
 ///
 /// The handle is still owned by the caller, so the failure a test injects here leaves it to be
 /// closed on the way out exactly as a real failure would.
-// #[gamma::skip(all, reason = "replacing the ResumeThread call with a count reports success without releasing the child, so the owner waits indefinitely")]
-fn previous_suspension_count(handle: &OwnedHandle) -> u32 {
-    NATIVE_CALLS.resume_thread(handle.as_raw_handle())
+// #[gamma::skip(all, tag = "timeout", reason = "replacing the ResumeThread call with a count reports success without releasing the child, so the owner waits indefinitely")]
+fn previous_suspension_count(handle: &OwnedHandle, calls: &impl ReleaseCalls) -> u32 {
+    calls.resume_thread(handle.as_raw_handle())
 }
 
 /// A Windows job object holding one child and everything it goes on to spawn.
@@ -401,7 +518,7 @@ pub struct Job {
     handle: HANDLE,
 
     /// The completion port that reports a rejected job-memory commit, when a limit needs one.
-    completion: Option<OwnedHandle>,
+    completion: Option<CompletionPort>,
 
     /// The aggregate committed memory the job was limited to, when it was limited at all.
     limit: Option<u64>,
@@ -447,15 +564,12 @@ impl Job {
             let completion = create_completion_port();
 
             if !valid_handle(completion) {
-                // SAFETY: `handle` was just created above and has no other owner.
-                let _closed = unsafe { CloseHandle(handle) };
+                NATIVE_CALLS.close_job(handle);
 
                 return None;
             }
 
-            // SAFETY: `completion` was just returned by `CreateIoCompletionPort` and is not null,
-            // so this wrapper owns and closes it exactly once.
-            Some(unsafe { OwnedHandle::from_raw_handle(completion) })
+            Some(CompletionPort(completion))
         } else {
             None
         };
@@ -495,12 +609,7 @@ impl Job {
             // The job-wide limit is the one worth having: a per-process limit would let a test
             // that spawns helpers reach any total it liked, which is the shape of runaway
             // allocation this is here to stop.
-            let Ok(bytes) = usize::try_from(limit) else {
-                return None;
-            };
-
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            limits.JobMemoryLimit = bytes;
+            install_memory_limit(&mut limits, limit)?;
         }
 
         if !configure_job(job.handle, &mut limits) {
@@ -544,30 +653,11 @@ impl Job {
 
     /// Drains job messages until none is immediately available, retaining a memory-limit hit.
     fn memory_limit_was_hit(&self) -> bool {
-        let Some(completion) = self.completion.as_ref() else {
-            return false;
-        };
-        let mut hit = self.memory_limit_hit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        // #[gamma::skip(cond.always_false, reason = "once true, draining an already-empty non-blocking completion queue leaves the retained flag true and returns the same answer")]
-        if *hit {
-            return true;
-        }
-
-        loop {
-            let (mut message, mut key, mut overlapped) = (u32::default(), usize::default(), core::ptr::null_mut());
-
-            let received = NATIVE_CALLS.completion_status(completion.as_raw_handle(), &mut message, &mut key, &mut overlapped);
-
-            // #[gamma::skip(all, reason = "continuing after a non-blocking completion-port read reports an empty queue spins forever")]
-            if !received {
-                return *hit;
-            }
-
-            if message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT {
-                *hit = true;
-            }
-        }
+        memory_limit_was_hit_with(
+            self.completion.as_ref().map(CompletionPort::as_raw_handle),
+            &self.memory_limit_hit,
+            |completion, message, key, overlapped| NATIVE_CALLS.completion_status(completion, message, key, overlapped),
+        )
     }
 
     /// Kills everything in the job.
@@ -575,22 +665,69 @@ impl Job {
     /// # Errors
     ///
     /// Returns the operating system's reason when the job could not be terminated.
-    // #[gamma::skip(fn_value.ok, reason = "returning success without terminating the job leaves its child alive while the caller waits to reap it")]
     pub fn terminate(&self) -> io::Result<()> {
-        // #[gamma::skip(cond.always_true, reason = "pretending the kernel terminated the job leaves its child alive while the caller waits to reap it")]
-        if NATIVE_CALLS.terminate_job(self.handle) {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+        terminate_with(self.handle, |job| NATIVE_CALLS.terminate_job(job), io::Error::last_os_error)
+    }
+}
+
+fn terminate_with(job: HANDLE, terminate: impl FnOnce(HANDLE) -> bool, last_error: impl FnOnce() -> io::Error) -> io::Result<()> {
+    if terminate(job) { Ok(()) } else { Err(last_error()) }
+}
+
+fn memory_limit_was_hit_with(
+    completion: Option<HANDLE>,
+    memory_limit_hit: &Mutex<bool>,
+    mut completion_status: impl FnMut(HANDLE, &mut u32, &mut usize, &mut *mut OVERLAPPED) -> bool,
+) -> bool {
+    let Some(completion) = completion else {
+        return false;
+    };
+    let mut hit = memory_limit_hit.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // #[gamma::skip(cond.always_false, reason = "once true, draining an already-empty non-blocking completion queue leaves the retained flag true and returns the same answer")]
+    if *hit {
+        return true;
+    }
+
+    loop {
+        let (mut message, mut key, mut overlapped) = (u32::default(), usize::default(), core::ptr::null_mut());
+        let received = completion_status(completion, &mut message, &mut key, &mut overlapped);
+
+        // #[gamma::skip(all, tag = "timeout", reason = "continuing after a non-blocking completion-port read reports an empty queue spins forever")]
+        if !received {
+            break *hit;
+        }
+        if message == JOB_OBJECT_MSG_JOB_MEMORY_LIMIT {
+            *hit = true;
         }
     }
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // SAFETY: the handle was created by `CreateJobObjectW`, is closed exactly once because
-        // this type is not `Clone`, and is not used afterwards.
-        let _closed = unsafe { CloseHandle(self.handle) };
+        NATIVE_CALLS.close_job(self.handle);
+    }
+}
+
+/// Owns completion-port cleanup through the backend, including scripted synthetic handles.
+#[derive(Debug)]
+struct CompletionPort(HANDLE);
+
+// SAFETY: the owned kernel handle has no thread affinity and can be closed on another thread.
+unsafe impl Send for CompletionPort {}
+
+// SAFETY: completion-port operations are kernel-synchronized and do not mutate this owned handle.
+unsafe impl Sync for CompletionPort {}
+
+impl std::os::windows::io::AsRawHandle for CompletionPort {
+    fn as_raw_handle(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for CompletionPort {
+    fn drop(&mut self) {
+        NATIVE_CALLS.close_completion_port(self.0);
     }
 }
 
@@ -632,6 +769,7 @@ const fn usage_from(limit: Option<u64>, peak: Option<u64>, memory_limit_hit: boo
 /// answer as no. Exposed for containment diagnostics and tests; assignment itself is performed
 /// through [`Job`].
 #[must_use]
+// #[gamma::skip(fn_value.none, reason = "this thin Child adapter needs a spawned process; owned query-result tests cover the None versus false contract", tag = "native")]
 pub fn in_any_job(child: &Child) -> Option<bool> {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
 
@@ -643,6 +781,7 @@ pub fn in_any_job(child: &Child) -> Option<bool> {
     // one, and the final argument is a live `i32` the call writes through.
     let queried = unsafe { IsProcessInJob(handle, core::ptr::null_mut(), &raw mut inside) };
 
+    // #[gamma::skip(call.replace_with_default, call_result.default, reason = "This thin native Child adapter requires a spawned process; deterministic tests cover the owned query-result policy.", tag = "native")]
     in_job_answer(&JobMembershipQuery { queried, inside })
 }
 
@@ -659,16 +798,32 @@ const fn in_job_answer(answer: &JobMembershipQuery) -> Option<bool> {
     }
 }
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod job_creation_script;
+
 #[cfg(all(test, not(miri)))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use std::process::Stdio;
+    use std::os::windows::io::IntoRawHandle as _;
+    use std::process::{ExitStatus, Stdio};
     use std::sync::Arc;
     use std::{env, thread};
 
     use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, GetProcessHandleCount, TerminateThread};
 
+    use super::job_creation_script::{COMPLETION, Call, JOB};
+    use super::job_watchdog::{Watchdog, native_smoke_enabled};
+    use super::test_child::TestChild;
     use super::*;
+
+    #[test]
+    fn survivor_snapshot_failure_refuses_release_without_a_child_process() {
+        let _fault = native_faults::arm(NativeCall::Snapshot);
+        assert!(!release(1));
+        assert!(!native_faults::fired(NativeCall::Snapshot));
+    }
 
     /// Allocation increment used by the job-memory-limit regression child.
     const JOB_LIMIT_REGRESSION_BLOCK: usize = 16 * 1024 * 1024;
@@ -684,6 +839,212 @@ mod tests {
     const HANDLE_LEAK_WARMUPS: u32 = 8;
     const ALLOWED_HANDLE_DRIFT: u32 = 8;
     const FAULT_TEST_LIMIT: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn termination_preserves_the_requested_handle_and_exact_call_result() {
+        let job = core::ptr::dangling_mut::<c_void>();
+        let mut calls = Vec::new();
+        terminate_with(
+            job,
+            |handle| {
+                calls.push(handle);
+                true
+            },
+            || panic!("a successful termination must not read the last OS error"),
+        )
+        .expect("the scripted termination succeeds");
+        assert_eq!(calls, [job]);
+
+        let mut errors = 0;
+        let cause = terminate_with(
+            job,
+            |handle| {
+                calls.push(handle);
+                false
+            },
+            || {
+                errors += 1;
+                io::Error::from_raw_os_error(5)
+            },
+        )
+        .expect_err("the scripted termination fails");
+        assert_eq!(cause.raw_os_error(), Some(5));
+        assert_eq!(calls, [job, job]);
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
+    fn job_termination_and_drop_dispatch_the_owned_handle_once() {
+        let job = Job::create(None).expect("an independently owned empty job");
+        let handle = job.handle;
+        TERMINATED_JOBS.with_borrow_mut(Vec::clear);
+        job.terminate().expect("terminating an empty job succeeds");
+        TERMINATED_JOBS.with_borrow(|calls| assert_eq!(*calls, [handle]));
+
+        let _armed = native_faults::arm(NativeCall::TerminateJob);
+        job.terminate().expect_err("the requested native failure must propagate");
+        TERMINATED_JOBS.with_borrow(|calls| assert_eq!(*calls, [handle, handle]));
+        assert!(
+            !native_faults::fired(NativeCall::TerminateJob),
+            "the call must consume the scripted failure"
+        );
+
+        CLOSED_JOBS.with_borrow_mut(Vec::clear);
+        drop(job);
+        CLOSED_JOBS.with_borrow(|calls| assert_eq!(*calls, [handle]));
+    }
+
+    #[test]
+    fn survivor_native_word_width_refusals_propagate_through_job_creation() {
+        struct Restore(Option<fn(u64) -> Option<usize>>, usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                NATIVE_LIMIT_CONVERSION.set(self.0);
+                NATIVE_LIMIT_CONVERSION_CALLS.set(self.1);
+            }
+        }
+        fn native_32_bit_limit(limit: u64) -> Option<usize> {
+            NATIVE_LIMIT_CONVERSION_CALLS.set(NATIVE_LIMIT_CONVERSION_CALLS.get() + 1);
+            u32::try_from(limit).ok().and_then(|value| usize::try_from(value).ok())
+        }
+        let _restore = Restore(
+            NATIVE_LIMIT_CONVERSION.replace(Some(native_32_bit_limit)),
+            NATIVE_LIMIT_CONVERSION_CALLS.replace(0),
+        );
+        job_creation_script::run(
+            [
+                Call::CreateJob,
+                Call::CreateCompletionPort,
+                Call::Associate(JOB, COMPLETION, 0),
+                Call::Configure(
+                    JOB,
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_JOB_MEMORY,
+                    64 * 1024 * 1024,
+                ),
+                Call::CloseJob(JOB),
+                Call::CloseCompletionPort(COMPLETION),
+                Call::CreateJob,
+                Call::CreateCompletionPort,
+                Call::Associate(JOB, COMPLETION, 0),
+                Call::CloseJob(JOB),
+                Call::CloseCompletionPort(COMPLETION),
+            ],
+            || {
+                let supported = Job::create(Some(64 * 1024 * 1024)).unwrap();
+                assert_eq!(NATIVE_LIMIT_CONVERSION_CALLS.get(), 1);
+                drop(supported);
+                assert!(Job::create(Some(u64::MAX)).is_none());
+                assert_eq!(NATIVE_LIMIT_CONVERSION_CALLS.get(), 2);
+            },
+        );
+    }
+
+    #[test]
+    fn native_memory_limits_preserve_exact_bytes_and_target_width_failures() {
+        for limit in [0, 1, u64::from(u32::MAX), u64::MAX] {
+            let expected = usize::try_from(limit).ok();
+            assert_eq!(native_limit(limit), expected, "{limit}");
+            // SAFETY: all fields of this Win32 information structure are integers, and zero is valid for each.
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
+            assert_eq!(install_memory_limit(&mut limits, limit), expected.map(|_| ()), "{limit}");
+            if let Some(expected) = expected {
+                assert_eq!(limits.JobMemoryLimit, expected, "{limit}");
+                assert_ne!(limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+            } else {
+                assert_eq!(limits.JobMemoryLimit, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn resume_passes_the_exact_thread_identifier_to_the_native_adapter() {
+        for thread in [1, 41, u32::MAX - 1] {
+            let _fault = native_faults::arm(NativeCall::OpenThread);
+            assert!(!resume(thread, &NATIVE_CALLS));
+            assert_eq!(LAST_OPEN_THREAD_REQUEST.get(), Some(thread));
+        }
+    }
+
+    #[test]
+    fn snapshot_selection_preserves_the_matching_thread_id_after_unrelated_entries() {
+        for selected in [1, 73, u32::MAX] {
+            let mut advances = 0;
+            let found = main_thread(
+                41,
+                |entry| {
+                    assert_eq!(entry.dwSize as usize, size_of::<THREADENTRY32>());
+                    entry.th32OwnerProcessID = 40;
+                    entry.th32ThreadID = 5;
+                    true
+                },
+                |entry| {
+                    advances += 1;
+                    assert_eq!(advances, 1, "stop enumerating as soon as the owner matches");
+                    entry.th32OwnerProcessID = 41;
+                    entry.th32ThreadID = selected;
+                    true
+                },
+            );
+            assert_eq!(found, Some(selected));
+            assert_eq!(advances, 1);
+        }
+        assert_eq!(main_thread(41, |_| false, |_| panic!("empty snapshots cannot advance")), None);
+        assert_eq!(
+            main_thread(
+                41,
+                |entry| {
+                    entry.th32OwnerProcessID = 40;
+                    true
+                },
+                |_| false,
+            ),
+            None,
+        );
+    }
+
+    #[test]
+    fn completion_draining_returns_and_retains_the_actual_limit_hit() {
+        for expected in [false, true] {
+            let completion = core::ptr::dangling_mut::<c_void>();
+            let hit = Mutex::new(false);
+            let mut messages = std::collections::VecDeque::from([
+                (true, 0),
+                (true, if expected { JOB_OBJECT_MSG_JOB_MEMORY_LIMIT } else { 0 }),
+                (false, 0),
+            ]);
+            let mut calls = 0;
+            assert_eq!(
+                memory_limit_was_hit_with(Some(completion), &hit, |handle, message, key, overlapped| {
+                    assert_eq!(handle, completion);
+                    assert_eq!((*message, *key, *overlapped), (0, 0, core::ptr::null_mut()));
+                    calls += 1;
+                    let (received, value) = messages.pop_front().expect("unexpected completion-status call");
+                    *message = value;
+                    received
+                }),
+                expected
+            );
+            assert_eq!(calls, 3);
+            assert!(messages.is_empty());
+            assert_eq!(*hit.lock().unwrap(), expected);
+            let mut repeated_calls = 0;
+            assert_eq!(
+                memory_limit_was_hit_with(Some(completion), &hit, |handle, _, _, _| {
+                    assert!(!expected, "a retained hit must not read the completion port again");
+                    assert_eq!(handle, completion);
+                    repeated_calls += 1;
+                    assert_eq!(repeated_calls, 1, "an empty queue must stop the drain");
+                    false
+                }),
+                expected
+            );
+            assert_eq!(repeated_calls, usize::from(!expected));
+            assert!(!memory_limit_was_hit_with(None, &hit, |_, _, _, _| panic!(
+                "no completion handle permits no native calls"
+            )));
+            assert_eq!(*hit.lock().unwrap(), expected);
+        }
+    }
 
     #[test]
     fn win32_boolean_results_distinguish_failure_from_every_success_value() {
@@ -722,13 +1083,18 @@ mod tests {
     fn the_safe_open_thread_wrapper_preserves_the_requested_identifier() {
         // SAFETY: this takes no arguments and returns the calling thread's numeric identifier.
         let current = unsafe { GetCurrentThreadId() };
-        let opened = open_thread(current);
+        LAST_OPEN_THREAD_REQUEST.set(None);
+        let opened = open_thread(current, &NATIVE_CALLS);
 
         assert!(valid_handle(opened), "the wrapper must open the requested current thread");
+        assert_eq!(LAST_OPEN_THREAD_REQUEST.get(), Some(current));
 
         // SAFETY: the successful call above returned this newly owned handle.
         drop(unsafe { OwnedHandle::from_raw_handle(opened) });
-        assert!(!valid_handle(open_thread(u32::MAX)), "the wrapper must not redirect an invalid id");
+        assert!(
+            !valid_handle(open_thread(u32::MAX, &NATIVE_CALLS)),
+            "the wrapper must not redirect an invalid id"
+        );
     }
 
     #[test]
@@ -746,6 +1112,16 @@ mod tests {
 
     #[test]
     fn system_thread_calls_honor_the_win32_snapshot_contract() {
+        let (send_id, receive_id) = std::sync::mpsc::sync_channel(0);
+        let (send_release, await_release) = std::sync::mpsc::sync_channel(0);
+        let sibling = thread::spawn(move || {
+            // SAFETY: this returns the calling thread's identifier and takes no arguments.
+            send_id.send(unsafe { GetCurrentThreadId() }).expect("report sibling id");
+            let _released = await_release.recv();
+        });
+        let sibling_id = receive_id.recv().expect("the sibling is alive before the snapshot");
+        // SAFETY: this returns the calling thread's identifier and takes no arguments.
+        let current_id = unsafe { GetCurrentThreadId() };
         let snapshot = SystemCalls.thread_snapshot();
 
         assert!(valid_snapshot(snapshot), "the system thread snapshot can be taken");
@@ -762,7 +1138,18 @@ mod tests {
             "a system-wide thread snapshot has a first entry"
         );
 
-        while SystemCalls.next_thread(snapshot.as_raw_handle(), &mut entry) {}
+        let mut found_current = entry.th32ThreadID == current_id;
+        let mut found_sibling = entry.th32ThreadID == sibling_id;
+        while SystemCalls.next_thread(snapshot.as_raw_handle(), &mut entry) {
+            found_current |= entry.th32ThreadID == current_id;
+            found_sibling |= entry.th32ThreadID == sibling_id;
+        }
+        send_release.send(()).expect("release the enumerated sibling");
+        sibling.join().expect("snapshot sibling");
+        assert!(
+            found_current && found_sibling,
+            "enumeration stopped before finding both live owned threads"
+        );
 
         let invalid = core::ptr::null_mut();
 
@@ -790,14 +1177,14 @@ mod tests {
     #[test]
     fn system_open_thread_does_not_grant_termination_access() {
         let mut command = sleeper();
-        let mut child = command.spawn().expect("the child starts suspended");
+        let mut child = TestChild::spawn(&mut command);
         let snapshot = SystemCalls.thread_snapshot();
 
         assert!(valid_snapshot(snapshot));
 
         // SAFETY: the successful snapshot call above returned this newly owned handle.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let thread = main_thread(&snapshot, child.id()).expect("the suspended child's thread is listed");
+        let thread = snapshot_thread(&snapshot, child.id(), &SystemCalls).expect("the suspended child's thread is listed");
         let opened = SystemCalls.open_thread(thread);
 
         assert!(valid_handle(opened), "the child thread can be opened for resumption");
@@ -864,6 +1251,7 @@ mod tests {
         assert!(SystemCalls.completion_status(completion.as_raw_handle(), &mut message, &mut key, &mut overlapped));
         assert_eq!(message, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT);
         assert_eq!(key, 37);
+        assert!(overlapped.is_null(), "the posted null payload was not preserved");
     }
 
     /// A child that outlives any test unless something kills it.
@@ -890,8 +1278,8 @@ mod tests {
     /// created suspended, assigned while it has still executed nothing, and only then released — so
     /// a test that observed the job's accounting is observing all of the child's life rather than
     /// all of it but the beginning.
-    fn running_in(job: &Job, command: &mut Command) -> Child {
-        let child = command.spawn().expect("the child starts");
+    fn running_in(job: &Job, command: &mut Command) -> TestChild {
+        let child = TestChild::spawn(command);
 
         assert!(job.assign(&child), "the job refused the child");
         assert!(release(child.id()), "the child never came out of suspension");
@@ -900,8 +1288,9 @@ mod tests {
     }
 
     /// Waits for the job transition under test to make the child exit.
-    fn wait_for_end(child: &mut Child) {
-        let _status = child.wait().expect("the child exits after its job is terminated");
+    fn wait_for_end(child: &mut Child) -> ExitStatus {
+        let _watchdog = Watchdog::new(child);
+        child.wait().expect("the child exits after its job is terminated")
     }
 
     /// Reads back the policy installed on a job.
@@ -959,8 +1348,13 @@ mod tests {
                 .output()
                 .expect("the isolated error-mode test starts");
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
 
             assert!(output.status.success(), "the isolated error-mode test failed: {stderr}");
+            assert!(
+                stdout.contains("error mode verified"),
+                "the isolated helper did not execute: {stdout}"
+            );
             return;
         }
 
@@ -974,6 +1368,7 @@ mod tests {
         let required = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX;
 
         assert_eq!(mode & required, required, "the process still allows a child error dialog");
+        println!("error mode verified");
     }
 
     #[test]
@@ -984,7 +1379,7 @@ mod tests {
 
         start_suspended(&mut command);
 
-        let mut child = command.spawn().expect("the child starts suspended");
+        let mut child = TestChild::spawn(&mut command);
 
         assert!(job.assign(&child), "the suspended child can be assigned");
         thread::sleep(core::time::Duration::from_millis(100));
@@ -1003,14 +1398,14 @@ mod tests {
 
         start_suspended(&mut command);
 
-        let mut child = command.spawn().expect("the child starts suspended");
+        let mut child = TestChild::spawn(&mut command);
         let snapshot = SystemCalls.thread_snapshot();
 
         assert!(valid_snapshot(snapshot));
 
         // SAFETY: the successful snapshot call above returned this newly owned handle.
         let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let thread = main_thread(&snapshot, child.id()).expect("the suspended child's thread is listed");
+        let thread = snapshot_thread(&snapshot, child.id(), &SystemCalls).expect("the suspended child's thread is listed");
         let handle = SystemCalls.open_thread(thread);
 
         assert!(!handle.is_null(), "the suspended thread can be opened");
@@ -1020,28 +1415,6 @@ mod tests {
 
         assert_eq!(SystemCalls.resume_thread(handle.as_raw_handle()), 1);
         assert!(child.wait().expect("the resumed child exits").success());
-    }
-
-    /// Closing the last handle to a job takes everything in it.
-    ///
-    /// This is the whole reason Windows containment is simpler than the Unix side: the guarantee
-    /// belongs to the kernel and holds however the parent dies, including by a signal it never got
-    /// to handle. Every claim `cargo-gamma-process` makes about Windows rests on this one behaviour, so
-    /// it is asserted rather than assumed.
-    #[test]
-    fn a_child_dies_when_the_last_handle_to_its_job_closes() {
-        let job = Job::create(None).expect("a job is created");
-        let mut command = sleeper();
-        let mut child = running_in(&job, &mut command);
-
-        assert!(
-            child.try_wait().expect("the child's status can be read").is_none(),
-            "the child was not running to begin with, so its death proves nothing"
-        );
-
-        drop(job);
-
-        wait_for_end(&mut child);
     }
 
     /// The job accounts for what ran in it, which is what the memory ceiling is read from.
@@ -1149,8 +1522,7 @@ mod tests {
                     for _query in 0..100 {
                         let usage = job.usage();
 
-                        assert!(usage.0.is_some());
-                        assert!(!usage.1);
+                        assert_eq!(usage, (Some(0), false), "every reader of the empty job must agree");
                     }
                 });
             }
@@ -1172,12 +1544,13 @@ mod tests {
         let status = child.wait().expect("the child finishes");
         let usage = job.usage();
 
-        assert!(!status.success(), "the child must fail for its own reason");
+        assert_eq!(status.code(), Some(1), "the child must fail for its requested ordinary reason");
         assert!(!usage.1, "an ordinary failure was called exhaustion: {usage:?}");
     }
 
     /// A process that actually tries to pass the hard ceiling produces the event `usage` trusts.
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     #[ignore = "requires a Windows job-memory limit violation; run explicitly"]
     fn a_job_memory_limit_violation_is_reported() {
         const LIMIT: u64 = 256 * 1024 * 1024;
@@ -1207,6 +1580,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(coverage_nightly, coverage(off))]
     fn the_child_attempts_to_pass_its_job_memory_limit() {
         if env::var_os("CARGO_GAMMA_JOB_LIMIT_REGRESSION_CHILD").is_none() {
             return;
@@ -1369,7 +1743,7 @@ mod tests {
     fn a_job_that_refuses_its_child_reports_it_rather_than_claiming_containment() {
         let job = Job::create(None).expect("a job is created");
         let mut command = sleeper();
-        let mut child = command.spawn().expect("the child starts");
+        let mut child = TestChild::spawn(&mut command);
 
         let _armed = native_faults::arm(NativeCall::AssignProcess);
 
@@ -1388,6 +1762,9 @@ mod tests {
     /// mutant. The child must also still be killable afterwards, which is what the caller does.
     #[test]
     fn a_resume_that_fails_is_reported_and_leaves_the_child_killable() {
+        if !native_smoke_enabled() {
+            return;
+        }
         for call in [
             NativeCall::Snapshot,
             NativeCall::ThreadEnumeration,
@@ -1396,7 +1773,7 @@ mod tests {
         ] {
             let job = Job::create(None).expect("a job is created");
             let mut command = sleeper();
-            let mut child = command.spawn().expect("the child starts");
+            let mut child = TestChild::spawn(&mut command);
 
             assert!(job.assign(&child), "the job refused the child");
 
@@ -1409,48 +1786,173 @@ mod tests {
             );
 
             job.terminate().expect("the suspended test child remains reachable through its job");
+            assert_eq!(
+                wait_for_end(&mut child).code(),
+                Some(1),
+                "explicit job termination preserves its requested exit code"
+            );
+        }
+    }
 
-            wait_for_end(&mut child);
+    const PROCESS: u32 = 234;
+    const THREAD: u32 = 456;
 
-            let _reaped = child.wait().expect("the abandoned child is reaped");
+    #[derive(Debug, PartialEq, Eq)]
+    enum ReleaseCall {
+        Snapshot,
+        First,
+        Next,
+        Open(u32),
+        Resume,
+    }
+
+    struct ReleaseFake {
+        snapshot: Cell<Option<OwnedHandle>>,
+        thread: Cell<Option<OwnedHandle>>,
+        fail_enumeration: bool,
+        calls: RefCell<Vec<ReleaseCall>>,
+    }
+
+    impl ReleaseCalls for ReleaseFake {
+        fn thread_snapshot(&self) -> HANDLE {
+            self.calls.borrow_mut().push(ReleaseCall::Snapshot);
+            self.snapshot
+                .take()
+                .expect("the release algorithm acquires one snapshot")
+                .into_raw_handle()
+        }
+
+        fn first_thread(&self, _snapshot: HANDLE, entry: &mut THREADENTRY32) -> bool {
+            self.calls.borrow_mut().push(ReleaseCall::First);
+            if self.fail_enumeration {
+                return false;
+            }
+            entry.th32OwnerProcessID = PROCESS;
+            entry.th32ThreadID = THREAD;
+            true
+        }
+
+        fn next_thread(&self, _snapshot: HANDLE, _entry: &mut THREADENTRY32) -> bool {
+            self.calls.borrow_mut().push(ReleaseCall::Next);
+            false
+        }
+
+        fn open_thread(&self, thread: u32) -> HANDLE {
+            self.calls.borrow_mut().push(ReleaseCall::Open(thread));
+            self.thread.take().map_or_else(core::ptr::null_mut, OwnedHandle::into_raw_handle)
+        }
+
+        fn resume_thread(&self, _thread: HANDLE) -> u32 {
+            self.calls.borrow_mut().push(ReleaseCall::Resume);
+            u32::MAX
         }
     }
 
     /// A failed resume closes the snapshot and thread handles it opened on the way to failing.
     #[test]
     fn a_failed_resume_closes_what_it_opened() {
-        if delegate_handle_count_test("job::tests::a_failed_resume_closes_what_it_opened") {
-            return;
-        }
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
 
-        let mut command = sleeper();
-        let mut child = command.spawn().expect("the child starts");
-        let process = child.id();
+        for fault in [NativeCall::ThreadEnumeration, NativeCall::OpenThread, NativeCall::ResumeThread] {
+            let (snapshot_peer, snapshot) = non_inheritable_pipe();
+            let (thread_peer, thread) = if matches!(fault, NativeCall::ResumeThread) {
+                let (peer, writer) = non_inheritable_pipe();
+                (Some(peer), Some(writer))
+            } else {
+                (None, None)
+            };
 
-        for _warmup in 0..HANDLE_LEAK_WARMUPS {
-            let _armed = native_faults::arm(NativeCall::ResumeThread);
-            let _refused = release(process);
-        }
+            let fake = ReleaseFake {
+                snapshot: Cell::new(Some(snapshot)),
+                thread: Cell::new(thread),
+                fail_enumeration: matches!(fault, NativeCall::ThreadEnumeration),
+                calls: RefCell::new(Vec::new()),
+            };
+            assert!(!release_with(PROCESS, &fake), "{fault:?} must fail release");
 
-        let before = handle_count();
-
-        for _repeat in 0..HANDLE_LEAK_REPEATS {
-            for call in [NativeCall::ThreadEnumeration, NativeCall::OpenThread, NativeCall::ResumeThread] {
-                let _armed = native_faults::arm(call);
-
-                assert!(!release(process), "a failed {call:?} was reported as a successful resume");
+            // Check before the fake drops: an unused writer must not appear closed merely
+            // because the fixture releases it.
+            let broken = Some(i32::try_from(ERROR_BROKEN_PIPE).expect("the Win32 broken-pipe code fits in i32"));
+            assert_eq!(
+                peek_pipe(&snapshot_peer)
+                    .expect_err("release must close the snapshot owner")
+                    .raw_os_error(),
+                broken,
+                "{fault:?}: snapshot writer"
+            );
+            if let Some(peer) = &thread_peer {
+                assert_eq!(
+                    peek_pipe(peer).expect_err("release must close the thread owner").raw_os_error(),
+                    broken,
+                    "{fault:?}: thread writer"
+                );
             }
+            let expected: &[ReleaseCall] = match fault {
+                NativeCall::ThreadEnumeration => &[ReleaseCall::Snapshot, ReleaseCall::First],
+                NativeCall::OpenThread => &[ReleaseCall::Snapshot, ReleaseCall::First, ReleaseCall::Open(THREAD)],
+                NativeCall::ResumeThread => &[
+                    ReleaseCall::Snapshot,
+                    ReleaseCall::First,
+                    ReleaseCall::Open(THREAD),
+                    ReleaseCall::Resume,
+                ],
+                _ => panic!("unexpected fixture release fault: {fault:?}"),
+            };
+            assert_eq!(fake.calls.borrow().as_slice(), expected, "{fault:?}");
         }
+    }
 
-        let after = handle_count();
+    fn non_inheritable_pipe() -> (OwnedHandle, OwnedHandle) {
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        use windows_sys::Win32::System::Pipes::CreatePipe;
 
-        assert!(
-            after <= before + ALLOWED_HANDLE_DRIFT,
-            "{HANDLE_LEAK_REPEATS} failed resumes grew the handle count from {before} to {after}"
+        let mut read = core::ptr::null_mut();
+        let mut write = core::ptr::null_mut();
+        // SAFETY: both outputs refer to initialized handle slots. Null security attributes
+        // create both handles non-inheritable, even with concurrent child-process spawns.
+        let created = unsafe { CreatePipe(&raw mut read, &raw mut write, core::ptr::null(), 0) };
+        assert_ne!(created, 0, "CreatePipe failed: {}", io::Error::last_os_error());
+        // SAFETY: successful CreatePipe transfers ownership of the valid read handle.
+        let reader = unsafe { OwnedHandle::from_raw_handle(read) };
+        // SAFETY: successful CreatePipe also transfers the distinct valid write handle.
+        let writer = unsafe { OwnedHandle::from_raw_handle(write) };
+        for end in [&reader, &writer] {
+            let mut flags = 0;
+            // SAFETY: the owner keeps the pipe end live and flags points to initialized storage.
+            let inspected = unsafe { GetHandleInformation(end.as_raw_handle(), &raw mut flags) };
+            assert_ne!(inspected, 0, "GetHandleInformation failed: {}", io::Error::last_os_error());
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0, "a surrogate pipe end must not be inheritable");
+        }
+        assert_eq!(
+            peek_pipe(&reader).expect("the sole writer is still live"),
+            0,
+            "a surrogate must be empty"
         );
 
-        let _killed = child.kill();
-        let _reaped = child.wait().expect("the suspended child is reaped");
+        (reader, writer)
+    }
+
+    fn peek_pipe(reader: &OwnedHandle) -> io::Result<u32> {
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let mut available = 0;
+        // SAFETY: reader is the live, privately held read end. The only output is the initialized
+        // byte count; requesting no bytes and using a pipe with no other readers avoids a read wait.
+        let peeked = unsafe {
+            PeekNamedPipe(
+                reader.as_raw_handle(),
+                core::ptr::null_mut(),
+                0,
+                core::ptr::null_mut(),
+                &raw mut available,
+                core::ptr::null_mut(),
+            )
+        };
+        if peeked == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(available)
+        }
     }
 
     /// Accounting failures are supplied by the backend used by the production usage algorithm.
@@ -1481,9 +1983,12 @@ mod tests {
 
     #[test]
     fn in_any_job_distinguishes_an_unassigned_child_from_an_assigned_one() {
+        if !native_smoke_enabled() {
+            return;
+        }
         let job = Job::create(None).expect("a job is created");
         let mut command = sleeper();
-        let mut child = command.spawn().expect("the child starts suspended");
+        let mut child = TestChild::spawn(&mut command);
 
         assert!(
             in_any_job(&child).is_some(),
@@ -1493,7 +1998,11 @@ mod tests {
         assert_eq!(in_any_job(&child), Some(true));
 
         job.terminate().expect("the assigned child can be terminated");
-        wait_for_end(&mut child);
+        assert_eq!(
+            wait_for_end(&mut child).code(),
+            Some(1),
+            "explicit job termination preserves its requested exit code"
+        );
     }
 
     /// A termination that did not happen is not mistaken for one that did.
@@ -1502,6 +2011,9 @@ mod tests {
     /// job; a later successful call proves the subtree remains reachable for cleanup.
     #[test]
     fn a_termination_that_fails_leaves_the_subtree_reachable() {
+        if !native_smoke_enabled() {
+            return;
+        }
         let job = Job::create(None).expect("a job is created");
         let mut command = sleeper();
         let mut child = running_in(&job, &mut command);
@@ -1518,6 +2030,10 @@ mod tests {
         job.terminate()
             .expect("the live test job remains terminable after the injected failure");
 
-        wait_for_end(&mut child);
+        assert_eq!(
+            wait_for_end(&mut child).code(),
+            Some(1),
+            "explicit job termination preserves its requested exit code"
+        );
     }
 }

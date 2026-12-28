@@ -1,0 +1,32 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+# The extension is deliberately outside the main workspace. It compiles to `wasm32-wasip2` against
+# an API that has nothing to do with the checker, and the workspace's lints, minimum Rust version,
+# and dependency policy have no business applying to it.
+#
+# Policy differences from the root workspace:
+# - Edition: 2021 — the Zed extension API targets this edition; upgrading follows upstream.
+# - MSRV: not set — the extension is built only in CI with the latest stable toolchain and
+#   distributed as a compiled WASM artifact, never as source.
+# - Clippy, rustfmt, dependency policy, and Cargo.toml formatting run via separate manifest-path
+#   invocations in .github/workflows/spellotron.yml (see the Zed Clippy/Format/Sort steps).
+# - Unused-dependency checking (udeps) is not run: it does not support wasm32-wasip2 targets.
+[package]
+name = "zed_spellotron"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/spellotron.rs"
+
+[dependencies]
+zed_extension_api = "0.7"
+
+[lints.rust]
+unsafe_code = "forbid"

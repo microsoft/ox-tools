@@ -2,22 +2,22 @@
 // Licensed under the MIT License.
 
 use core::time::Duration;
-use std::fs;
 use std::sync::Arc;
+use std::{fs, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use serde_json::Value;
 
-use super::census::{Census, CensusWork};
 use super::config::Config;
 use super::memory::MemoryPolicy;
 use super::rustc_wrapper::RustcInvocation;
-use crate::discover::{Glob, Plan};
-use crate::estimate::Workload;
+use crate::discover::{Glob, Killer, Plan};
 use crate::model::{Mutant, Outcome};
 
+pub(super) mod provenance;
+
 /// A test executable and the package that produced it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TestBinary {
     /// Where the executable is.
     pub path: Utf8PathBuf,
@@ -35,6 +35,9 @@ pub struct TestBinary {
     /// naming part of a suite — and the granularity `package` is too coarse for.
     pub target: String,
 
+    /// Cargo's target kind, used to distinguish same-named test harnesses.
+    pub(crate) target_kind: String,
+
     /// The directory holding the package's `Cargo.toml`, which is where cargo would run it.
     ///
     /// `cargo test` sets the working directory to the package root, not the workspace root, so a
@@ -47,6 +50,11 @@ pub struct TestBinary {
     ///
     /// `None` is deliberately fail-open: capture was unavailable, incomplete, or ambiguous.
     pub(crate) linked_sources: Option<crate::HashSet<Utf8PathBuf>>,
+
+    /// Whether compiler capture proves this executable uses Rust's built-in test harness.
+    ///
+    /// `None` keeps resource discovery fail-closed when capture was unavailable or ambiguous.
+    pub(crate) libtest: Option<bool>,
 
     /// How long it took with no mutant active, so the cheapest can be tried first.
     ///
@@ -87,9 +95,48 @@ pub struct TestBinary {
 
     /// The memory ceiling this binary's mutant runs are held to, when one applies.
     pub memory: Option<u64>,
+
+    /// Function groups entered by this binary's complete, passing baseline.
+    ///
+    /// Missing coverage retains whole-binary execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) functions: Option<crate::HashSet<u32>>,
 }
 
 impl TestBinary {
+    /// Returns the stable, kind-qualified target identity used in killer records.
+    #[must_use]
+    pub fn killer_target(&self) -> String {
+        if self.target_kind.is_empty() {
+            self.target.clone()
+        } else {
+            format!("{}:{}", self.target_kind, self.target)
+        }
+    }
+
+    /// Returns whether a persisted killer identifies this binary.
+    pub(crate) fn matches_killer(&self, killer: &Killer) -> bool {
+        self.matches_target(&killer.package, &killer.target)
+    }
+
+    /// Returns whether package and stable target identity identify this binary.
+    pub(crate) fn matches_target(&self, package: &str, target: &str) -> bool {
+        if self.package != package {
+            return false;
+        }
+        if self.target == target {
+            return true;
+        }
+        if self.target_kind.is_empty() {
+            return false;
+        }
+
+        target
+            .strip_prefix(&self.target_kind)
+            .and_then(|suffix| suffix.strip_prefix(':'))
+            .is_some_and(|name| name == self.target)
+    }
+
     /// Computes the timeout budget for this binary given an optional per-mutant multiplier override and a floor.
     ///
     /// An override rescales a calibrated budget; it cannot manufacture one, because on a run with
@@ -134,6 +181,7 @@ pub(super) fn calibrate(binaries: &mut [TestBinary], config: &Config, memory: &M
     binaries.sort_by_key(|binary| binary.baseline);
 
     apportion(binaries, config.test_timeout_multiplier, config.timeout_floor, config.baseline);
+
     bound(binaries, memory, config.baseline);
 }
 
@@ -193,17 +241,14 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
             continue 'messages;
         };
 
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+        // #[gamma::skip(cond.always_false, loop.delete_continue, tag = "equivalent", reason = "Cargo non-artifact messages have neither test-artifact profiles nor executable paths; later checks reject them.")]
         if !is_compiler_artifact(&message) {
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
             continue 'messages;
         }
 
         let is_test = is_test_profile(&message);
 
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
         if is_non_test_profile(is_test) {
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
             continue 'messages;
         }
 
@@ -214,6 +259,14 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
             let target = message
                 .get("target")
                 .and_then(|target| target.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let target_kind = message
+                .get("target")
+                .and_then(|target| target.get("kind"))
+                .and_then(Value::as_array)
+                .and_then(|kinds| kinds.first())
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
@@ -232,14 +285,20 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
 
             binaries.push(TestBinary {
                 path: Utf8PathBuf::from(path),
+                functions: None,
                 package,
                 package_id,
                 target,
+                target_kind,
                 manifest_dir,
                 linked_sources: captures
                     .as_ref()
                     .zip(target_source.as_ref())
                     .and_then(|(captures, source)| linked_sources(path, source, captures, &origins, root)),
+                libtest: captures
+                    .as_ref()
+                    .zip(target_source.as_ref())
+                    .and_then(|(captures, source)| libtest_harness(path, source, captures, root)),
                 baseline: Duration::ZERO,
                 budget: Option::default(),
                 tests: Option::default(),
@@ -251,6 +310,25 @@ pub(super) fn test_binaries_with_linkage(stdout: &str, root: &Utf8Path, capture_
 
     normalize_binaries(&mut binaries);
     binaries
+}
+
+fn libtest_harness(executable: &str, target_source: &Utf8Path, captures: &[RustcInvocation], root: &Utf8Path) -> Option<bool> {
+    let executable = Utf8Path::new(executable);
+    let target_source = absolute_source(target_source, root);
+    let starts: Vec<usize> = captures
+        .iter()
+        .enumerate()
+        .filter(|(_index, capture)| absolute_source(&capture.source, root) == target_source && output_matches(capture, executable))
+        .map(|(index, _capture)| index)
+        .collect();
+    let [start] = starts.as_slice() else {
+        return None;
+    };
+    if captures[*start].test {
+        captures[*start].libtest
+    } else {
+        Some(false)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,9 +346,8 @@ fn artifact_origins(stdout: &str, root: &Utf8Path) -> crate::HashMap<Utf8PathBuf
             continue 'messages;
         };
 
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+        // #[gamma::skip(cond.always_false, loop.delete_continue, tag = "equivalent", reason = "Cargo non-artifact messages have no artifact paths to contribute to origins.")]
         if !is_compiler_artifact(&message) {
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
             continue 'messages;
         }
 
@@ -278,7 +355,6 @@ fn artifact_origins(stdout: &str, root: &Utf8Path) -> crate::HashMap<Utf8PathBuf
         let manifest = manifest_path(&message);
         let origin = if external_package_id(package_id) {
             ArtifactOrigin::Registry
-        // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
         } else if workspace_manifest(manifest, root) {
             ArtifactOrigin::Workspace
         } else {
@@ -294,9 +370,13 @@ fn artifact_origins(stdout: &str, root: &Utf8Path) -> crate::HashMap<Utf8PathBuf
 }
 
 fn read_captures(directory: &Utf8Path) -> Option<Vec<RustcInvocation>> {
-    let mut captures: Vec<RustcInvocation> = Vec::new();
     let entries = fs::read_dir(directory.as_std_path()).ok()?;
+    read_capture_entries(entries)
+}
 
+/// Reads a complete normalized capture inventory or returns unavailable; only enumeration is injected.
+fn read_capture_entries(entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>) -> Option<Vec<RustcInvocation>> {
+    let mut captures: Vec<RustcInvocation> = Vec::new();
     for entry in entries {
         let entry = entry.ok()?;
         if entry.path().extension() != Some(std::ffi::OsStr::new("json")) {
@@ -347,7 +427,9 @@ fn linked_sources(
     let mut sources = crate::HashSet::default();
 
     'captures: while let Some(index) = pending.pop() {
+        // #[gamma::skip(cond.always_false, tag = "timeout", reason = "cyclic capture dependencies must not be revisited")]
         if !visit_capture(&mut visited, index) {
+            // #[gamma::skip(loop.delete_continue, tag = "timeout", reason = "re-enqueuing visited capture dependencies loops on cycles")]
             continue 'captures;
         }
 
@@ -359,10 +441,9 @@ fn linked_sources(
 
         sources.extend(dep_sources(capture, root)?);
 
-        'dependencies: for dependency in &capture.externs {
+        for dependency in &capture.externs {
             match origins.get(dependency) {
-                Some(ArtifactOrigin::Registry) => continue 'dependencies,
-                Some(ArtifactOrigin::Opaque) => return None,
+                Some(ArtifactOrigin::Registry | ArtifactOrigin::Opaque) => return None,
                 Some(ArtifactOrigin::Workspace) | None => {}
             }
 
@@ -384,6 +465,7 @@ fn linked_sources(
     Some(sources)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn output_matches(invocation: &RustcInvocation, artifact: &Utf8Path) -> bool {
     if artifact.parent() != Some(invocation.out_dir.as_path()) {
         return false;
@@ -410,13 +492,18 @@ fn dep_sources(invocation: &RustcInvocation, root: &Utf8Path) -> Option<Vec<Utf8
         .join(format!("{}{}.d", invocation.crate_name, invocation.extra_filename));
     let text = fs::read_to_string(dep_file.as_std_path()).ok()?;
     let mut sources = Vec::new();
-    let mut dependency_lines = 0_usize;
+    let mut dependency_lines =
+    // #[gamma::skip(literal.int_increment, reason = "dep_sources uses dependency_lines only in dep_sources_complete(lines,sources,primary), whose condition is lines!=0 && sources contains primary. Every source is pushed only after a parsed dependency line increments the count, so a primary source implies lines>0 under initial0 or1 and increment1 or2 (saturating addition never wraps). With no parsed lines sources is empty and both variants return false.", tag = "equivalent")]
+    0_usize;
 
     for line in text.lines() {
         let Some((_artifact, dependencies)) = line.split_once(": ") else {
             continue;
         };
-        dependency_lines = dependency_lines.saturating_add(1);
+        dependency_lines = dependency_lines.saturating_add(
+            // #[gamma::skip(literal.int_increment, reason = "dep_sources uses dependency_lines only in dep_sources_complete(lines,sources,primary), whose condition is lines!=0 && sources contains primary. Every source is pushed only after a parsed dependency line increments the count, so a primary source implies lines>0 under initial0 or1 and increment1 or2 (saturating addition never wraps). With no parsed lines sources is empty and both variants return false.", tag = "equivalent")]
+            1,
+        );
 
         for dependency in super::build::messages::dependencies(dependencies) {
             if let Some(relative) = workspace_relative(Utf8Path::new(&dependency), root) {
@@ -429,7 +516,7 @@ fn dep_sources(invocation: &RustcInvocation, root: &Utf8Path) -> Option<Vec<Utf8
 }
 
 fn absolute_source(path: &Utf8Path, root: &Utf8Path) -> Utf8PathBuf {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    // #[gamma::skip(cond.always_false, tag = "equivalent", reason = "Joining an absolute path replaces the base and yields that same path.")]
     if path.is_absolute() { path.to_owned() } else { root.join(path) }
 }
 
@@ -476,13 +563,15 @@ fn visit_capture(visited: &mut crate::HashSet<usize>, index: usize) -> bool {
 }
 
 fn external_package_id(package_id: &str) -> bool {
+    // #[gamma::skip(collection.reverse_array, reason = "Array is consumed only by any() over pure string membership predicates; reversing evaluation order changes neither existential result nor state.", tag = "equivalent")]
     ["registry+", "git+"].iter().any(|marker| package_id.starts_with(marker))
-        || ["(registry+", "(git+"].iter().any(|marker| package_id.contains(marker))
+        ||
+        // #[gamma::skip(collection.reverse_array, reason = "Array is consumed only by any() over pure string membership predicates; reversing evaluation order changes neither existential result nor state.", tag = "equivalent")]
+        ["(registry+", "(git+"].iter().any(|marker| package_id.contains(marker))
 }
 
-// #[gamma::skip(all, reason = "the mutation affects internal orchestration state with no safely deterministic observation at this layer")]
 fn pending_mutant(mutant: &Mutant) -> bool {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "Discovery assigns positive ordinals to live pending mutants; resume rejects pending ordinal zero.")]
     mutant.ordinal != 0 && mutant.outcome == Outcome::Pending
 }
 
@@ -505,7 +594,9 @@ fn workspace_relative(path: &Utf8Path, root: &Utf8Path) -> Option<Utf8PathBuf> {
             camino::Utf8Component::ParentDir | camino::Utf8Component::RootDir | camino::Utf8Component::Prefix(_)
         )
     }) {
-        return no_target_selection();
+        return
+        // #[gamma::skip(return_value.default, call_result.default, reason = "no_target_selection<T>() returns None without side effects; in this Option-valued return position Default is also None.", tag = "equivalent")]
+        no_target_selection();
     }
 
     Some(Utf8PathBuf::from(super::build::messages::normalize_separators(relative.as_str())))
@@ -516,7 +607,7 @@ fn workspace_relative(path: &Utf8Path, root: &Utf8Path) -> Option<Utf8PathBuf> {
 /// This has to run before the baseline, not after, so the baseline only runs and measures binaries
 /// that will actually decide verdicts.
 pub(super) fn restrict(binaries: &mut Vec<TestBinary>, include: &[String], exclude: &[String]) {
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    // #[gamma::skip(call.replace_with_default, call_result.default, cond.always_false, tag = "equivalent", reason = "Empty include and exclude patterns also retain every binary in its original order.")]
     if no_target_patterns(include, exclude) {
         return;
     }
@@ -550,127 +641,12 @@ pub(super) fn retain_linked_to_population(binaries: &mut Vec<TestBinary>, plan: 
     });
 }
 
-/// Cargo target selectors for test artifacts that may link a pending mutated source.
-///
-/// The identities come from Cargo's own successful preflight artifact messages. Any missing
-/// capture, ambiguous association, or unsupported target kind abandons narrowing entirely.
-pub(super) fn linked_target_args(stdout: &str, root: &Utf8Path, capture_dir: Option<&Utf8Path>, plan: &Plan) -> Option<Vec<String>> {
-    let captures = read_captures(capture_dir?)?;
-    let origins = artifact_origins(stdout, root);
-    let pending: crate::HashSet<&Utf8Path> = plan
-        .mutants
-        .iter()
-        .filter(|mutant| pending_mutant(mutant))
-        .map(|mutant| mutant.file.as_ref())
-        .collect();
-    let mut selectors = Vec::new();
-    let mut saw_test_target = false;
-
-    'messages: for line in stdout.lines() {
-        let Ok(message) = serde_json::from_str::<Value>(line) else {
-            continue 'messages;
-        };
-
-        if !is_compiler_artifact(&message)
-            || message
-                .get("profile")
-                .and_then(|profile| profile.get("test"))
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
-            continue 'messages;
-        }
-
-        saw_test_target = true;
-        let target = message.get("target")?;
-        let name = target.get("name").and_then(Value::as_str)?;
-        let source = target.get("src_path").and_then(Value::as_str).map(Utf8Path::new)?;
-        let artifacts: Vec<&str> = message
-            .get("filenames")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        // Cargo's `filenames` are outputs of this compilation unit. Even a PDB or metadata output
-        // carries the same crate stem and is matched by `output_matches`; silently discarding one
-        // would let a partially captured unit look exact, so every listed output must agree.
-        let associations: Vec<crate::HashSet<Utf8PathBuf>> = artifacts
-            .iter()
-            .map(|artifact| linked_sources(artifact, source, &captures, &origins, root))
-            .collect::<Option<_>>()?;
-        // #[gamma::skip(iter.first_to_last, reason = "the next check requires every association to equal this slice, so choosing the first or last equal slice returns the same sources")]
-        let sources = associations.first()?;
-
-        if !all_associations_equal(&associations, sources) {
-            return no_target_selection();
-        }
-
-        let linked = populations_intersect(&pending, sources);
-
-        if !linked {
-            continue 'messages;
-        }
-
-        let is_integration_test = target
-            .get("kind")
-            .and_then(Value::as_array)?
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|kind| kind == "test");
-        let selector = if is_integration_test {
-            ["--test".to_owned(), name.to_owned()]
-        } else {
-            // `cargo build --lib`, `--bin`, and `--example` build ordinary targets, not their
-            // unit-test harnesses. Cargo cannot select those harnesses exactly under `build`, so
-            // retain the package-scoped `--tests` fallback instead.
-            return no_target_selection();
-        };
-
-        selectors.push(selector);
-    }
-
-    if target_selection_failed(saw_test_target, &selectors) {
-        return None;
-    }
-
-    selectors.sort();
-    // #[gamma::skip(iter.remove_dedup, reason = "duplicate Cargo target selectors select the same target population and Cargo accepts repeated identical selector flags")]
-    selectors.dedup();
-
-    Some(selectors.into_iter().flatten().filter(|value| !value.is_empty()).collect())
-}
-
 fn populations_intersect(pending: &crate::HashSet<&Utf8Path>, sources: &crate::HashSet<Utf8PathBuf>) -> bool {
     pending.iter().any(|source| sources.contains(*source))
 }
 
-fn all_associations_equal(associations: &[crate::HashSet<Utf8PathBuf>], sources: &crate::HashSet<Utf8PathBuf>) -> bool {
-    associations.iter().all(|candidate| candidate == sources)
-}
-
-fn census_duration(census: Option<&Census>, binary: &TestBinary, ordinal: u32) -> Option<Duration> {
-    match census.map_or(CensusWork::Whole, |census| census.work(binary, ordinal)) {
-        CensusWork::Whole | CensusWork::Hinted(_) => Some(binary.baseline),
-        CensusWork::Uncovered => None,
-        CensusWork::Selected(duration) => Some(duration),
-    }
-}
-
-fn target_selection_failed(saw_test_target: bool, selectors: &[[String; 2]]) -> bool {
-    !saw_test_target || selectors.is_empty()
-}
-
 const fn no_target_selection<T>() -> Option<T> {
     None
-}
-
-/// Whether a target name survives the include and exclude patterns.
-///
-/// Exclusion is checked first and wins, which is what makes `--include-test "*"` plus a few
-/// exclusions mean what it looks like. An empty include list admits everything, so exclusion alone
-/// is a subtraction from the whole suite rather than a selection of nothing.
-pub(super) fn admits_target(name: &str, include: &[String], exclude: &[String]) -> bool {
-    TargetPatterns::new(include, exclude).admits(name)
 }
 
 /// Returns the first `--include-test` or `--exclude-test` pattern that names no test target.
@@ -777,15 +753,15 @@ fn reaches_mutant(binary: &TestBinary, mutant: &Mutant, plan: &Plan, scope: &Tes
             .is_none_or(|sources| sources.contains(mutant.file.as_ref()))
 }
 
-/// Orders an unhinted mutant's reachable binaries without changing which binaries are reachable.
+/// Builds the baseline reference order without changing which binaries are reachable.
 ///
 /// Tests from the package that owns the mutant are normally the closest oracle. Within the own
 /// package and remaining-package tiers, measured baseline cost comes first, followed by stable
 /// identity fields so Cargo's artifact order cannot make two equivalent runs diverge.
 ///
-/// Exact per-mutant and learned file-local killers are applied later by the verdict path and
-/// therefore still take precedence over this cold-run order; so does [`Census`]'s own
-/// current-cost order, which further reorders this tier's tail once a census is available.
+/// The verdict path applies exact and inferred hints first, then reorders fallback execution by
+/// live kill counts within these package tiers. This reference order breaks kill-count ties and
+/// determines non-killing outcome precedence independently of execution order.
 pub(super) fn order_reachable(binaries: &mut [&TestBinary], mutant_package: &str) {
     binaries.sort_by(|left, right| {
         let tier = |binary: &TestBinary| u8::from(binary.package != mutant_package);
@@ -801,18 +777,15 @@ pub(super) fn order_reachable(binaries: &mut [&TestBinary], mutant_package: &str
 
 /// Which binaries can reach each package holding a pending mutant, indexed once.
 ///
-/// Census economics, workload projection, and sweep scheduling each need this exact relationship,
-/// and previously each derived it independently: three passes over the same pending mutants and
-/// binaries, with three different owned key and value representations discarded in succession.
-/// This is built once, after the binaries and the baseline are known, and lent to all three.
+/// Sweep scheduling and execution share this index, built once after the baseline.
 ///
-/// Package reachability is a coarser fact than a census: it says a binary is *permitted* to be
+/// Package reachability says a binary is *permitted* to be
 /// consulted for a mutant's package, never that a specific test or a specific mutation site is
-/// covered. Nothing here may ever be read as evidence that a site or a test is uncovered — only
-/// [`Census`], and only when its own census for that binary completed, settles that.
+/// covered. Site-level evidence comes from ordinary active-mutant reach observations.
 #[derive(Debug, Default)]
 pub(super) struct Reachability<'binaries> {
     by_source: crate::HashMap<(Arc<str>, Arc<Utf8Path>), Vec<&'binaries TestBinary>>,
+    pub(super) functions: crate::HashMap<u32, u32>,
 }
 
 impl<'binaries> Reachability<'binaries> {
@@ -828,9 +801,8 @@ impl<'binaries> Reachability<'binaries> {
             let key = (Arc::clone(&mutant.package), Arc::clone(&mutant.file));
 
             let vacant = !by_source.contains_key(&key);
-            // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+            // #[gamma::skip(cond.always_false, loop.delete_continue, tag = "equivalent", reason = "Repeating a package and file key recomputes the identical reachability list from the fixed plan and binaries.")]
             if !vacant {
-                // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
                 continue 'mutants;
             }
 
@@ -844,7 +816,17 @@ impl<'binaries> Reachability<'binaries> {
             let _fresh = by_source.insert(key, found);
         }
 
-        Self { by_source }
+        Self {
+            by_source,
+            functions: crate::HashMap::default(),
+        }
+    }
+
+    pub(super) fn with_functions(mut self, functions: &crate::HashMap<u32, u32>, enabled: bool) -> Self {
+        if enabled {
+            self.functions.clone_from(functions);
+        }
+        self
     }
 
     /// The binaries that can reach `package`'s mutants, or `None` when this index was never asked
@@ -925,7 +907,7 @@ pub(super) fn reaching_packages(
 ) -> Option<Vec<String>> {
     // Reach is keyed by every workspace member, so its keys are the population being narrowed from.
     // Without it there is nothing to compare a subset against, so there is no subset.
-    // #[gamma::skip(all, reason = "the branch handles process, filesystem, platform, or synchronization state that cannot be forced safely and deterministically in unit tests")]
+    // #[gamma::skip(call.replace_with_default, call_result.default, cond.always_false, tag = "equivalent", reason = "Iterating empty reachability still reaches the zero-length subset check and returns None.")]
     if no_reachability(reach) {
         return None;
     }
@@ -961,50 +943,6 @@ pub(super) fn reaching_packages(
 
 fn no_reachability(reach: &crate::HashMap<String, crate::HashSet<String>>) -> bool {
     reach.is_empty()
-}
-
-/// Totals the work every live mutant represents, counting only the binaries that can reach it.
-///
-/// Returns the serial suite time and the serial budget: what testing each live mutant once would
-/// cost if every reachable binary ran to completion, and what it would cost if every reachable
-/// binary instead ran out its timeout. Both are summed per mutant rather than taken from the whole
-/// suite, because that is what a run actually does — a mutant in a leaf crate never starts the
-/// binaries that cannot link it.
-pub(super) fn workload(mutants: &[Mutant], reach: &Reachability<'_>, census: Option<&Census>) -> Workload {
-    let mut total = Workload::default();
-
-    // Its cost remains per-mutant when a census is present because each site has its own measured
-    // set of tests; only the reachable set behind it is shared across every mutant of a package.
-    for mutant in mutants.iter().filter(|mutant| pending_mutant(mutant)) {
-        let reachable = reach
-            .reachable(mutant)
-            .expect("the shared reachability index was built from these same pending mutants");
-
-        let mut suite = Duration::ZERO;
-        let mut worst = Duration::ZERO;
-        let mut running = 0_usize;
-
-        for binary in reachable {
-            let Some(duration) = census_duration(census, binary, mutant.ordinal) else {
-                continue;
-            };
-            suite = suite.saturating_add(duration);
-
-            worst += binary.budget.unwrap_or_default();
-            running = running.saturating_add(1);
-        }
-
-        // A mutant that hangs hangs in one binary and is judged there, so what one costs is a
-        // single binary's budget rather than every binary's. Which one it will be is unknown,
-        // so the average stands in for it.
-        let single = u32::try_from(running).map_or(worst, |count| worst.checked_div(count).unwrap_or(worst));
-
-        total.suite += suite;
-        total.budget += worst;
-        total.single += single;
-    }
-
-    total
 }
 
 /// Which test binaries a run is allowed to consult.
@@ -1058,8 +996,15 @@ fn package_name(id: &str) -> String {
 /// The release part of a version is digits and dots and nothing else, which no package name can be
 /// mistaken for; anything after the first `-` or `+` is a pre-release or build tag and is ignored,
 /// since those are made of the same letters a name is.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn is_version(fragment: &str) -> bool {
-    let release = fragment.split(['-', '+']).next().unwrap_or(fragment);
+    let release = fragment
+        .split(
+            // #[gamma::skip(collection.reverse_array, reason = "The character array is a pattern membership set; reversing its order leaves every match unchanged.", tag = "equivalent")]
+            ['-', '+'],
+        )
+        .next()
+        .unwrap_or(fragment);
     let mut characters = release.chars();
     let Some(first) = characters.next() else {
         return false;
@@ -1069,8 +1014,349 @@ fn is_version(fragment: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use serde_json::{from_str, json, to_vec};
+
     use super::*;
+    use crate::HashMap;
+
+    #[test]
+    fn recovered_capture_inventory_returns_none_at_the_first_native_entry_error_without_consuming_later_entries() {
+        let entries = core::iter::once(Err(io::Error::new(io::ErrorKind::PermissionDenied, "unreadable capture entry"))).chain(
+            core::iter::once_with(|| panic!("capture inventory must stop at the first entry error")),
+        );
+        assert!(read_capture_entries(entries).is_none());
+    }
+
+    #[test]
+    fn recovered_target_identity_never_crosses_a_package_boundary_even_for_the_same_target() {
+        let binary = TestBinary {
+            package: "expected-package".into(),
+            target: "same-name".into(),
+            target_kind: "test".into(),
+            ..crate::testing::test_binary("unused")
+        };
+        for target in ["same-name", "test:same-name"] {
+            assert!(binary.matches_target("expected-package", target));
+            assert!(!binary.matches_target("other-package", target));
+        }
+    }
+
+    #[test]
+    fn executable_discovery_rejects_an_ordinary_nontest_binary_between_two_test_artifacts() {
+        let stdout = [("first", true), ("ordinary", false), ("last", true)]
+            .map(|(name, test)| {
+                json!({
+                    "reason": "compiler-artifact",
+                    "profile": {"test": test},
+                    "package_id": "subject 0.1.0 (path+file:///workspace)",
+                    "target": {"name": name, "kind": ["bin"]},
+                    "executable": name,
+                })
+                .to_string()
+            })
+            .join("\n");
+        let found = test_binaries(&stdout);
+        assert_eq!(
+            found.iter().map(|binary| binary.target.as_str()).collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+    }
+
+    #[test]
+    fn only_pending_work_contributes_sources_to_the_runtime_linkage_filter() {
+        let mutants = [
+            ("src/pending.rs", 1, Outcome::Pending),
+            ("src/killed.rs", 2, Outcome::Killed),
+            ("src/ignored.rs", 0, Outcome::Ignored),
+        ]
+        .map(|(file, ordinal, outcome)| Mutant {
+            file: Arc::from(Utf8Path::new(file)),
+            ordinal,
+            outcome,
+            ..crate::fixtures::mutant()
+        });
+        let plan = crate::fixtures::plan(mutants.to_vec());
+        let mut binaries = ["src/pending.rs", "src/killed.rs", "src/ignored.rs"]
+            .map(|file| TestBinary {
+                target: file.into(),
+                linked_sources: Some(crate::HashSet::from_iter([Utf8PathBuf::from(file)])),
+                ..crate::testing::test_binary(file)
+            })
+            .to_vec();
+        retain_linked_to_population(&mut binaries, &plan);
+        assert_eq!(
+            binaries.iter().map(|binary| binary.target.as_str()).collect::<Vec<_>>(),
+            ["src/pending.rs"]
+        );
+    }
+
+    #[test]
+    fn recovered_capture_visitation_records_the_exact_zero_and_nonzero_indices_once() {
+        let mut visited = crate::HashSet::default();
+        for index in [0, 7, 2] {
+            assert!(visit_capture(&mut visited, index));
+            assert!(visited.contains(&index));
+            assert!(!visit_capture(&mut visited, index));
+        }
+        assert_eq!(visited, crate::HashSet::from_iter([0, 2, 7]));
+    }
+
+    #[test]
+    fn recovered_partial_source_overlap_is_enough_but_empty_populations_do_not_intersect() {
+        let pending = crate::HashSet::from_iter([Utf8Path::new("one.rs"), Utf8Path::new("two.rs")]);
+        let linked = crate::HashSet::from_iter([Utf8PathBuf::from("two.rs")]);
+        assert!(populations_intersect(&pending, &linked));
+        assert!(!populations_intersect(&crate::HashSet::default(), &linked));
+        assert!(!populations_intersect(&pending, &crate::HashSet::default()));
+    }
+
+    fn survivor_capture(source: &str, output: &str, test: bool) -> RustcInvocation {
+        RustcInvocation {
+            crate_name: "subject".into(),
+            crate_types: vec!["bin".into()],
+            test,
+            libtest: Some(test),
+            source: source.into(),
+            out_dir: output.into(),
+            extra_filename: "-123".into(),
+            externs: Vec::new(),
+            opaque_extern: false,
+        }
+    }
+
+    #[test]
+    fn harness_capture_requires_both_the_source_and_output_and_an_unambiguous_match() {
+        let root = Utf8Path::new("workspace");
+        let target = Utf8Path::new("src/lib.rs");
+        let matching = survivor_capture("src/lib.rs", "build", true);
+        let wrong_source = survivor_capture("src/other.rs", "build", false);
+        let wrong_output = survivor_capture("src/lib.rs", "elsewhere", false);
+        let executable = format!("build/subject-123{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(libtest_harness(&executable, target, &[], root), None);
+        assert_eq!(
+            libtest_harness(&executable, target, &[wrong_source, wrong_output, matching.clone()], root),
+            Some(true)
+        );
+        assert_eq!(libtest_harness(&executable, target, &[matching.clone(), matching], root), None);
+        let custom = survivor_capture("src/lib.rs", "build", false);
+        assert_eq!(libtest_harness(&executable, target, &[custom], root), Some(false));
+        for provenance in [None, Some(false)] {
+            let mut custom_framework = survivor_capture("src/lib.rs", "build", true);
+            custom_framework.libtest = provenance;
+            assert_eq!(libtest_harness(&executable, target, &[custom_framework], root), provenance);
+        }
+        let capture = survivor_capture("src/lib.rs", "build", true);
+        let mut legacy = serde_json::to_value(capture).unwrap();
+        legacy.as_object_mut().unwrap().remove("libtest");
+        let legacy = serde_json::from_value(legacy).unwrap();
+        assert_eq!(libtest_harness(&executable, target, &[legacy], root), None);
+    }
+
+    #[test]
+    fn executable_capture_requires_test_source_and_output_independently_and_rejects_nameless_artifacts() {
+        let root = Utf8Path::new("workspace");
+        let source = root.join("src/lib.rs");
+        let executable = Utf8Path::new("build/subject-123");
+        for (test, input, output, expected) in [
+            (true, "src/lib.rs", "build", true),
+            (false, "src/lib.rs", "build", false),
+            (true, "src/other.rs", "build", false),
+            (true, "src/lib.rs", "elsewhere", false),
+            (false, "src/other.rs", "elsewhere", false),
+        ] {
+            let capture = survivor_capture(input, output, test);
+            assert_eq!(capture_starts_executable(&capture, executable, &source, root), expected);
+        }
+        let capture = survivor_capture("src/lib.rs", "", true);
+        for artifact in [".", ".."] {
+            assert_eq!(Utf8Path::new(artifact).parent(), Some(Utf8Path::new("")));
+            assert!(!output_matches(&capture, Utf8Path::new(artifact)));
+        }
+    }
+
+    #[test]
+    fn binary_discovery_keeps_and_sorts_linked_and_unlinked_test_targets() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let output = root.join("out");
+        let captures = root.join("captures");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&captures).unwrap();
+        let mut messages = vec!["not JSON".to_owned(), json!({"reason":"compiler-message"}).to_string()];
+        for name in ["unlinked", "zulu", "alpha"] {
+            let mut capture = survivor_capture(root.join(format!("tests/{name}.rs")).as_str(), output.as_str(), true);
+            capture.crate_name = name.into();
+            let mut sources = vec![capture.source.clone()];
+            if name != "unlinked" {
+                sources.push(root.join("src/lib.rs"));
+            }
+            write_dep(&capture, &sources);
+            write_capture(&captures, name, &capture);
+            let executable = output.join(format!("{name}-123{}", std::env::consts::EXE_SUFFIX));
+            let mut message: Value = from_str(&artifact_stream(&[(name, &capture.source, &executable)])).unwrap();
+            message["target"]["kind"] = json!(["test", "bin"]);
+            messages.push(message.to_string());
+        }
+        let stream = messages.join("\n");
+        let binaries = test_binaries_with_linkage(&stream, &root, Some(&captures));
+        assert_eq!(binaries.len(), 3);
+        assert!(
+            binaries
+                .iter()
+                .all(|binary| binary.target_kind == "test" && binary.libtest == Some(true))
+        );
+        assert_eq!(
+            binaries.iter().map(|binary| binary.target.as_str()).collect::<Vec<_>>(),
+            ["alpha", "unlinked", "zulu"]
+        );
+        for binary in &binaries {
+            assert_eq!(
+                binary.linked_sources.as_ref().unwrap().contains(Utf8Path::new("src/lib.rs")),
+                binary.target != "unlinked"
+            );
+        }
+    }
+
+    #[test]
+    fn executable_linkage_uses_only_its_matching_complete_output_capture() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let output = root.join("out");
+        let captures = root.join("captures");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&captures).unwrap();
+        let source = root.join("tests/subject.rs");
+        let mut executables = Vec::new();
+        for suffix in ["first", "second"] {
+            let mut capture = survivor_capture(source.as_str(), output.as_str(), true);
+            capture.extra_filename = format!("-{suffix}");
+            write_dep(&capture, &[source.clone(), root.join(format!("src/{suffix}.rs"))]);
+            write_capture(&captures, suffix, &capture);
+            executables.push(output.join(format!("subject-{suffix}{}", std::env::consts::EXE_SUFFIX)));
+        }
+        let stream = artifact_stream(&[("subject", &source, &executables[0])]);
+        let first_binary = test_binaries_with_linkage(&stream, &root, Some(&captures));
+        let first_sources = first_binary[0].linked_sources.as_ref().unwrap();
+        assert!(first_sources.contains(Utf8Path::new("src/first.rs")));
+        assert!(!first_sources.contains(Utf8Path::new("src/second.rs")));
+        let second = artifact_stream(&[("subject", &source, &executables[1])]);
+        let second_binary = test_binaries_with_linkage(&second, &root, Some(&captures));
+        let second_sources = second_binary[0].linked_sources.as_ref().unwrap();
+        assert!(second_sources.contains(Utf8Path::new("src/second.rs")));
+        assert!(!second_sources.contains(Utf8Path::new("src/first.rs")));
+    }
+
+    #[test]
+    fn registry_intermediates_fail_open_while_previously_visited_cycles_preserve_linkage() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let output = root.join("out");
+        fs::create_dir(&output).unwrap();
+        let mut primary = survivor_capture(root.join("tests/subject.rs").as_str(), output.as_str(), true);
+        let mut later = survivor_capture(root.join("src/later.rs").as_str(), output.as_str(), false);
+        later.crate_name = "later".into();
+        write_dep(&primary, core::slice::from_ref(&primary.source));
+        write_dep(&later, core::slice::from_ref(&later.source));
+        let executable = output.join(format!("subject-123{}", std::env::consts::EXE_SUFFIX));
+        let dependency = output.join("liblater-123.rlib");
+        let registry = output.join("libregistry.rlib");
+        let origins = HashMap::from_iter([(registry.clone(), ArtifactOrigin::Registry)]);
+        let expected = crate::HashSet::from_iter([Utf8PathBuf::from("tests/subject.rs"), Utf8PathBuf::from("src/later.rs")]);
+        for cycle in [false, true] {
+            primary.externs = if cycle {
+                vec![dependency.clone(), executable.clone()]
+            } else {
+                vec![registry.clone(), dependency.clone()]
+            };
+            assert_eq!(
+                linked_sources(
+                    executable.as_str(),
+                    &primary.source,
+                    &[primary.clone(), later.clone()],
+                    &origins,
+                    &root
+                ),
+                cycle.then(|| expected.clone()),
+                "cycle={cycle}"
+            );
+        }
+        fs::remove_file(output.join("later-123.d")).unwrap();
+        assert_eq!(
+            linked_sources(executable.as_str(), &primary.source, &[primary.clone(), later], &origins, &root),
+            None
+        );
+        assert_eq!(dep_sources(&survivor_capture("../outside.rs", output.as_str(), true), &root), None);
+    }
+
+    #[test]
+    fn artifact_origins_skip_malformed_prefixes_and_retain_workspace_manifest_identity() {
+        let root = Utf8Path::new(if cfg!(windows) { "C:/artifact-policy" } else { "/artifact-policy" });
+        let artifact = root.join("out/subject");
+        let stream = format!(
+            "not JSON\n{}\n{}",
+            json!({"reason":"compiler-message"}),
+            json!({
+                "reason":"compiler-artifact",
+                "package_id":"path+file:///workspace#subject@0.0.0",
+                "manifest_path":root.join("Cargo.toml"),
+                "filenames":[artifact]
+            })
+        );
+        assert_eq!(
+            artifact_origins(&stream, root),
+            HashMap::from_iter([(artifact, ArtifactOrigin::Workspace)])
+        );
+    }
+
+    #[test]
+    fn legacy_target_identity_rejects_a_bare_colon_and_unknown_binary_packages_stay_conservative() {
+        let mut legacy = binary("subject");
+        legacy.target = "subject".into();
+        legacy.target_kind.clear();
+        assert!(legacy.matches_target("subject", "subject"));
+        assert!(!legacy.matches_target("subject", ":subject"));
+        let plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
+        legacy.package.clear();
+        legacy.tests = Some(1);
+        let local = TestScope {
+            package_local: true,
+            ..ANY
+        };
+        assert!(reaches(&legacy, "subject", &plan, &local));
+        legacy.tests = Some(0);
+        assert!(!reaches(&legacy, "subject", &plan, &local));
+    }
+
+    #[test]
+    fn capture_reader_sorts_deduplicates_and_fails_closed_on_corrupt_json() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let first = survivor_capture("a.rs", "out", true);
+        let last = survivor_capture("z.rs", "out", true);
+        fs::write(root.join("c.json"), to_vec(&first).unwrap()).unwrap();
+        fs::write(root.join("b.json"), to_vec(&last).unwrap()).unwrap();
+        fs::write(root.join("a.json"), to_vec(&first).unwrap()).unwrap();
+        fs::write(root.join("incomplete.tmp"), "invalid JSON is not a capture").unwrap();
+        assert_eq!(read_captures(root), Some(vec![first, last]));
+        fs::write(root.join("bad.json"), "invalid JSON").unwrap();
+        assert_eq!(read_captures(root), None);
+        assert_eq!(read_captures(&root.join("absent")), None);
+        fs::remove_file(root.join("bad.json")).unwrap();
+        fs::create_dir(root.join("unreadable.json")).unwrap();
+        assert_eq!(read_captures(root), None);
+    }
+
+    #[test]
+    fn version_fragments_require_a_leading_digit_and_all_release_characters_to_be_valid() {
+        for valid in ["0", "1.2.3", "1.2.3-alpha+metadata", "1+metadata"] {
+            assert!(is_version(valid), "{valid}");
+        }
+        for invalid in ["", "-alpha", "+metadata", "a1", ".1", "1a", "1.2x", " 1"] {
+            assert!(!is_version(invalid), "{invalid}");
+        }
+    }
 
     /// A scope that admits every binary, which is what most of these tests are not about.
     const ANY: TestScope<'static> = TestScope {
@@ -1112,7 +1398,7 @@ mod tests {
     fn an_artifact_with_no_executable_string_contributes_no_binary() {
         let stdout = r#"{"reason":"compiler-artifact","profile":{"test":true},"executable":null}"#;
 
-        assert!(test_binaries(stdout).is_empty());
+        assert_eq!(test_binaries(stdout).len(), 0);
     }
 
     #[test]
@@ -1130,6 +1416,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: root.join("src/lib.rs"),
             out_dir: out.clone(),
             extra_filename: "-libhash".to_owned(),
@@ -1140,6 +1427,7 @@ mod tests {
             crate_name: "linked".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/linked.rs"),
             out_dir: out.clone(),
             extra_filename: "-linkedhash".to_owned(),
@@ -1150,6 +1438,7 @@ mod tests {
             crate_name: "independent".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/independent.rs"),
             out_dir: out.clone(),
             extra_filename: "-independenthash".to_owned(),
@@ -1170,44 +1459,30 @@ mod tests {
             ("linked", &root.join("tests/linked.rs"), &linked_executable),
             ("independent", &root.join("tests/independent.rs"), &independent_executable),
         ]);
+        // Cargo emits this shape for a build-script execution. It deliberately looks like a test
+        // artifact, including `profile.test`, to prove the selector rejects the message by
+        // `reason` before consulting artifact-only fields.
+        let stdout = format!(
+            "{stdout}\n{}",
+            json!({
+                "reason": "build-script-executed",
+                "profile": {"test": true},
+                "target": {"name": "not-a-test", "src_path": root.join("build.rs"), "kind": ["custom-build"]},
+                "filenames": [],
+            })
+        );
         let binaries = test_binaries_with_linkage(&stdout, &root, Some(&captures));
         let mut plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
         plan.mutants[0].file = Utf8PathBuf::from("src/lib.rs").into();
-        let target_args = linked_target_args(&stdout, &root, Some(&captures), &plan).expect("exact target selection");
         let mut admitted = binaries.clone();
         retain_linked_to_population(&mut admitted, &plan);
         let reach = Reachability::build(&plan, &binaries, &ANY);
         let reachable = reach.reachable(&plan.mutants[0]).expect("pending mutant");
 
-        assert_eq!(
-            target_args,
-            ["--test", "linked"],
-            "one of two compiler targets is selected for mutant builds"
-        );
         assert_eq!(admitted.len(), 1, "only the linked target reaches baseline");
         assert_eq!(admitted[0].target, "linked");
         assert_eq!(reachable.len(), 1);
         assert_eq!(reachable[0].target, "linked");
-
-        fs::write(
-            root.join("Cargo.toml").as_std_path(),
-            "[package]\nname = \"subject\"\nversion = \"0.0.0\"\nedition = \"2024\"\n",
-        )
-        .expect("fixture manifest");
-        fs::write(root.join("tests/linked.rs").as_std_path(), "#[test]\nfn linked() {}\n").expect("linked target");
-        fs::write(root.join("tests/independent.rs").as_std_path(), "#[test]\nfn independent() {}\n").expect("independent target");
-        let cargo_target = root.join("cargo-target");
-        let initial = built_test_targets(&root, &cargo_target, &["build", "--tests"]);
-        let mut narrowed = vec!["build"];
-        narrowed.extend(target_args.iter().map(String::as_str));
-        let subsequent = built_test_targets(&root, &cargo_target, &narrowed);
-
-        assert_eq!(initial, ["independent", "linked"], "initial discovery builds both compiler targets");
-        assert_eq!(
-            subsequent,
-            ["linked"],
-            "the subsequent mutant build invokes only the linked compiler target"
-        );
     }
 
     #[test]
@@ -1218,6 +1493,7 @@ mod tests {
             crate_name: "library_tests".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: "tests/library_tests.rs".into(),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1227,65 +1503,6 @@ mod tests {
         let executable = out.join(format!("library_tests-hash{}", std::env::consts::EXE_SUFFIX));
 
         assert!(output_matches(&invocation, &executable));
-    }
-
-    #[test]
-    fn unit_test_target_kinds_disable_exact_cargo_build_selection() {
-        let directory = tempfile::tempdir().expect("capture directory");
-        let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("utf-8 root");
-        let out = Utf8PathBuf::from_path_buf(directory.path().join("target").join("deps")).expect("utf-8 target");
-        let captures = Utf8PathBuf::from_path_buf(directory.path().join("captures")).expect("utf-8 captures");
-        fs::create_dir_all(root.join("src").as_std_path()).expect("source directory");
-        fs::create_dir_all(out.as_std_path()).expect("output directory");
-        fs::create_dir_all(captures.as_std_path()).expect("capture directory");
-
-        let mut messages = vec!["not cargo JSON".to_owned()];
-        for (name, kind) in [("library", "lib"), ("binary", "bin"), ("example", "example")] {
-            let invocation = RustcInvocation {
-                crate_name: name.to_owned(),
-                crate_types: vec!["bin".to_owned()],
-                test: true,
-                source: root.join(format!("src/{name}.rs")),
-                out_dir: out.clone(),
-                extra_filename: format!("-{name}hash"),
-                externs: Vec::new(),
-                opaque_extern: false,
-            };
-            write_capture(&captures, name, &invocation);
-            write_dep(&invocation, &[root.join("src/lib.rs"), invocation.source.clone()]);
-            let artifact = out.join(format!("{name}-{name}hash{}", std::env::consts::EXE_SUFFIX));
-            assert!(
-                output_matches(&invocation, &artifact),
-                "{name} did not match {} in {} with suffix {:?}",
-                artifact,
-                invocation.out_dir,
-                invocation.extra_filename
-            );
-            assert!(
-                dep_sources(&invocation, &root).is_some_and(|sources| sources.contains(&Utf8PathBuf::from("src/lib.rs"))),
-                "{name} did not read its linked source"
-            );
-            messages.push(
-                serde_json::json!({
-                    "reason": "compiler-artifact",
-                    "profile": {"test": true},
-                    "target": {
-                        "name": name,
-                        "src_path": invocation.source,
-                        "kind": [kind],
-                    },
-                    "filenames": [artifact],
-                })
-                .to_string(),
-            );
-        }
-        let mut plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
-        plan.mutants[0].file = Utf8PathBuf::from("src/lib.rs").into();
-
-        assert!(
-            linked_target_args(&messages.join("\n"), &root, Some(&captures), &plan).is_none(),
-            "cargo build cannot name lib, bin, or example unit-test harnesses exactly"
-        );
     }
 
     #[test]
@@ -1300,20 +1517,26 @@ mod tests {
 
         let executable = out.join(format!("opaque-hash{}", std::env::consts::EXE_SUFFIX));
         let stdout = artifact_stream(&[("opaque", &root.join("tests/opaque.rs"), &executable)]);
-        let plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
         assert!(test_binaries_with_linkage(&stdout, &root, None)[0].linked_sources.is_none());
-        assert!(linked_target_args(&stdout, &root, None, &plan).is_none());
+        assert_eq!(test_binaries_with_linkage(&stdout, &root, None)[0].libtest, None);
 
         let mut opaque = RustcInvocation {
             crate_name: "opaque".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: None,
             source: root.join("tests/opaque.rs"),
             out_dir: out,
             extra_filename: "-hash".to_owned(),
             externs: Vec::new(),
             opaque_extern: true,
         };
+        let mut custom_harness = opaque.clone();
+        custom_harness.test = false;
+        assert_eq!(
+            libtest_harness(executable.as_str(), &custom_harness.source, &[custom_harness.clone()], &root),
+            Some(false)
+        );
         write_capture(&captures, "opaque", &opaque);
         write_dep(&opaque, &[root.join("tests/opaque.rs")]);
         assert!(
@@ -1321,7 +1544,6 @@ mod tests {
                 .linked_sources
                 .is_none()
         );
-        assert!(linked_target_args(&stdout, &root, Some(&captures), &plan).is_none());
 
         opaque.opaque_extern = false;
         opaque.crate_types.push("rlib".to_owned());
@@ -1330,53 +1552,6 @@ mod tests {
             test_binaries_with_linkage(&stdout, &root, Some(&captures))[0]
                 .linked_sources
                 .is_none()
-        );
-        assert!(linked_target_args(&stdout, &root, Some(&captures), &plan).is_none());
-    }
-
-    #[test]
-    fn one_unmatched_filename_among_multiple_artifacts_disables_target_narrowing() {
-        let directory = tempfile::tempdir().expect("capture directory");
-        let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("utf-8 root");
-        let out = Utf8PathBuf::from_path_buf(directory.path().join("target").join("deps")).expect("utf-8 target");
-        let captures = Utf8PathBuf::from_path_buf(directory.path().join("captures")).expect("utf-8 captures");
-        fs::create_dir_all(root.join("tests").as_std_path()).expect("source directory");
-        fs::create_dir_all(out.as_std_path()).expect("output directory");
-        fs::create_dir_all(captures.as_std_path()).expect("capture directory");
-
-        let invocation = RustcInvocation {
-            crate_name: "linked".to_owned(),
-            crate_types: vec!["bin".to_owned()],
-            test: true,
-            source: root.join("tests/linked.rs"),
-            out_dir: out.clone(),
-            extra_filename: "-hash".to_owned(),
-            externs: Vec::new(),
-            opaque_extern: false,
-        };
-        write_capture(&captures, "linked", &invocation);
-        write_dep(&invocation, &[root.join("tests/linked.rs"), root.join("src/lib.rs")]);
-
-        let matched = out.join(format!("linked-hash{}", std::env::consts::EXE_SUFFIX));
-        let unmatched = out.join("linked-unmatched.rmeta");
-        let stdout = serde_json::json!({
-            "reason": "compiler-artifact",
-            "profile": {"test": true},
-            "package_id": "path+file:///workspace#subject@0.0.0",
-            "target": {
-                "name": "linked",
-                "src_path": root.join("tests/linked.rs"),
-                "kind": ["test"],
-            },
-            "filenames": [matched, unmatched],
-        })
-        .to_string();
-        let mut plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
-        plan.mutants[0].file = Utf8PathBuf::from("src/lib.rs").into();
-
-        assert!(
-            linked_target_args(&stdout, &root, Some(&captures), &plan).is_none(),
-            "an unresolved relevant artifact must fail open to the package-level build"
         );
     }
 
@@ -1389,14 +1564,14 @@ mod tests {
         let path_artifact = Utf8PathBuf::from("/target/libpath_dep.rlib");
         let registry_artifact = Utf8PathBuf::from("/target/libregistry_dep.rlib");
         let stdout = [
-            serde_json::json!({
+            json!({
                 "reason": "compiler-artifact",
                 "package_id": "path+file:///outside/path-dep#0.0.0",
                 "manifest_path": outside_manifest,
                 "filenames": [path_artifact],
             })
             .to_string(),
-            serde_json::json!({
+            json!({
                 "reason": "compiler-artifact",
                 "package_id": "registry+https://github.com/rust-lang/crates.io-index#dep@1.0.0",
                 "manifest_path": "/cargo/registry/src/dep/Cargo.toml",
@@ -1427,6 +1602,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: "src/lib.rs".into(),
             out_dir: root.join("target/deps"),
             extra_filename: "-hash".to_owned(),
@@ -1451,6 +1627,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/subject.rs"),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1462,8 +1639,8 @@ mod tests {
 
         assert_eq!(
             linked_sources(executable.as_str(), &capture.source, &[capture.clone()], &origins, &root),
-            Some(std::iter::once(Utf8PathBuf::from("tests/subject.rs")).collect()),
-            "a cycle is visited once and a registry dependency needs no workspace capture"
+            None,
+            "a registry dependency may link a patched workspace member; without its capture exclusion is unproven"
         );
 
         let opaque = out.join("libopaque.rlib");
@@ -1493,7 +1670,7 @@ mod tests {
                 executable.as_str(),
                 &capture.source,
                 &[capture.clone(), duplicate.clone(), duplicate],
-                &crate::HashMap::default(),
+                &HashMap::default(),
                 &root,
             )
             .is_none(),
@@ -1502,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_dep_info_and_unsupported_targets_disable_narrowing() {
+    fn dep_info_ignores_malformed_lines_and_outside_sources() {
         let directory = tempfile::tempdir().expect("workspace parent");
         let root = Utf8PathBuf::from_path_buf(directory.path().join("workspace")).expect("utf-8 root");
         let out = root.join("target/deps");
@@ -1514,6 +1691,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["bin".to_owned()],
             test: true,
+            libtest: Some(true),
             source: root.join("tests/subject.rs"),
             out_dir: out.clone(),
             extra_filename: "-hash".to_owned(),
@@ -1527,31 +1705,12 @@ mod tests {
         .expect("dep-info");
         assert_eq!(dep_sources(&invocation, &root), Some(vec![Utf8PathBuf::from("tests/subject.rs")]));
         assert!(!output_matches(&invocation, Utf8Path::new("/")));
-
-        write_capture(&captures, "subject", &invocation);
-        let artifact = out.join(format!("subject-hash{}", std::env::consts::EXE_SUFFIX));
-        let message = serde_json::json!({
-            "reason": "compiler-artifact",
-            "profile": {"test": true},
-            "target": {
-                "name": "subject",
-                "src_path": invocation.source,
-                "kind": ["bench"],
-            },
-            "filenames": [artifact],
-        })
-        .to_string();
-        let mut plan = plan_mutating(&[("subject", &["subject"])], &["subject"]);
-        plan.mutants[0].file = Utf8PathBuf::from("tests/subject.rs").into();
-
-        assert!(linked_target_args(&message, &root, Some(&captures), &plan).is_none());
-        assert!(linked_target_args("not json", &root, Some(&captures), &plan).is_none());
     }
 
     fn write_capture(directory: &Utf8Path, name: &str, capture: &RustcInvocation) {
         fs::write(
             directory.join(format!("{name}.json")).as_std_path(),
-            serde_json::to_vec(capture).expect("capture serializes"),
+            to_vec(capture).expect("capture serializes"),
         )
         .expect("capture writes");
     }
@@ -1564,6 +1723,7 @@ mod tests {
             crate_name: "subject".to_owned(),
             crate_types: vec!["lib".to_owned()],
             test: false,
+            libtest: Some(false),
             source: "src/lib.rs".into(),
             out_dir: "target/debug/deps".into(),
             extra_filename: "-hash".to_owned(),
@@ -1588,7 +1748,7 @@ mod tests {
         targets
             .iter()
             .map(|(target, source, executable)| {
-                serde_json::json!({
+                json!({
                     "reason": "compiler-artifact",
                     "profile": {"test": true},
                     "package_id": "path+file:///workspace#subject@0.0.0",
@@ -1602,44 +1762,6 @@ mod tests {
             .join("\n")
     }
 
-    fn built_test_targets(root: &Utf8Path, target: &Utf8Path, args: &[&str]) -> Vec<String> {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = std::process::Command::new(cargo)
-            .current_dir(root.as_std_path())
-            .env("CARGO_TARGET_DIR", target.as_std_path())
-            .env_remove("RUSTC_WRAPPER")
-            .env_remove("RUSTC_WORKSPACE_WRAPPER")
-            .args(args)
-            .arg("--message-format=json")
-            .output()
-            .expect("fixture cargo runs");
-
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-
-        let mut targets: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|message| {
-                message.get("reason").and_then(Value::as_str) == Some("compiler-artifact")
-                    && message
-                        .get("target")
-                        .and_then(|target| target.get("kind"))
-                        .and_then(Value::as_array)
-                        .is_some_and(|kinds| kinds.iter().any(|kind| kind.as_str() == Some("test")))
-            })
-            .filter_map(|message| {
-                message
-                    .get("target")
-                    .and_then(|target| target.get("name"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-        targets.sort();
-        targets.dedup();
-        targets
-    }
-
     /// Nothing to apportion is not an error.
     #[test]
     fn apportioning_across_no_binaries_does_nothing() {
@@ -1647,7 +1769,7 @@ mod tests {
 
         apportion(&mut binaries, 1.2, Duration::from_secs(1), true);
 
-        assert!(binaries.is_empty());
+        assert_eq!(binaries.len(), 0);
     }
 
     /// A binary the graph says nothing about is admitted, because a missed optimization is cheap
@@ -1813,7 +1935,7 @@ mod tests {
     #[test]
     fn the_target_name_is_kept_from_cargo_json() {
         let stdout = concat!(
-            r#"{"reason":"compiler-artifact","profile":{"test":true},"target":{"name":"conformance_xsd"},"executable":"/tmp/c"}"#,
+            r#"{"reason":"compiler-artifact","profile":{"test":true},"target":{"name":"conformance_xsd","kind":["test"]},"executable":"/tmp/c"}"#,
             "\n"
         );
 
@@ -1821,6 +1943,8 @@ mod tests {
 
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].target, "conformance_xsd");
+        assert_eq!(found[0].target_kind, "test");
+        assert_eq!(found[0].killer_target(), "test:conformance_xsd");
     }
 
     /// Cargo has always reported this, but an older or stubbed stream must not lose the binary.
@@ -1898,7 +2022,7 @@ mod tests {
     }
 
     fn plan_reaching(edges: &[(&str, &[&str])]) -> Plan {
-        let mut reach = crate::HashMap::default();
+        let mut reach = HashMap::default();
 
         for (from, to) in edges {
             let _previous = reach.insert((*from).to_owned(), to.iter().map(|name| (*name).to_owned()).collect());
@@ -1906,7 +2030,7 @@ mod tests {
 
         Plan {
             skipped: Vec::new(),
-            digests: crate::HashMap::default(),
+            digests: HashMap::default(),
             root: Utf8PathBuf::from("/w"),
             files: Vec::new(),
             mutants: Vec::new(),
@@ -1915,7 +2039,7 @@ mod tests {
             sharded_out: 0,
             settled_out: 0,
             reach,
-            specs: crate::HashMap::default(),
+            specs: HashMap::default(),
         }
     }
 
@@ -1942,12 +2066,14 @@ mod tests {
                 original: "a + b".to_owned().into(),
                 replacement: "a - b".to_owned().into(),
                 shape: crate::ops::collect::Shape::Expr,
+                confidence: cargo_gamma_engine::ops::collect::Confidence::Proven,
                 outcome: Outcome::Pending,
                 suppression: None,
                 expectation: None,
                 test_timeout_multiplier: None,
                 elapsed_ms: 0,
                 killed_by: None,
+                killer: None,
                 note: None,
             })
             .collect();
@@ -2003,59 +2129,21 @@ mod tests {
         app_dependent.baseline = Duration::from_millis(1);
         let mut own = binary("core");
         own.baseline = Duration::from_secs(1);
-        let binaries = vec![app_dependent, own];
+        own.path = "target/a-tests".into();
+        let mut other_own = own.clone();
+        other_own.path = "target/z-tests".into();
+        let binaries = vec![other_own, app_dependent, own];
 
         let reach = Reachability::build(&plan, &binaries, &ANY);
         let ordered = reach.reachable(&plan.mutants[0]).expect("core holds a pending mutant");
 
         assert_eq!(
             ordered.iter().map(|binary| binary.package.as_str()).collect::<Vec<_>>(),
-            ["core", "app"],
+            ["core", "core", "app"],
             "own package first, exactly as order_reachable orders it directly"
         );
-    }
-
-    /// With no census, every reachable binary is costed at its whole baseline, and a mutant's
-    /// share of the run-out-of-time budget averages that binary set's own budgets.
-    #[test]
-    fn workload_sums_reachable_binary_baselines_with_no_census() {
-        let plan = plan_mutating(&graph(), &["core"]);
-        let mut app_dependent = binary("app");
-        app_dependent.baseline = Duration::from_millis(300);
-        app_dependent.budget = Some(Duration::from_secs(3));
-        let mut own = binary("core");
-        own.baseline = Duration::from_millis(700);
-        own.budget = Some(Duration::from_secs(7));
-        let binaries = vec![app_dependent, own];
-
-        let reach = Reachability::build(&plan, &binaries, &ANY);
-        let work = workload(&plan.mutants, &reach, None);
-
-        assert_eq!(
-            work.suite,
-            Duration::from_secs(1),
-            "one mutant, whole-binary cost for both of its reachable binaries"
-        );
-        assert_eq!(work.budget, Duration::from_secs(10), "both binaries' budgets, summed");
-        assert_eq!(work.single, Duration::from_secs(5), "the average of the two binaries' budgets");
-    }
-
-    /// `workload` shares [`test_all`]'s exact invariant: the `Reachability` it is given must have
-    /// been built from the very same pending mutants it iterates, so every pending mutant's package
-    /// is guaranteed present. A package silently missing used to be skipped, which would silently
-    /// under-count the workload instead of surfacing the mismatch that caused it.
-    #[test]
-    #[should_panic(expected = "the shared reachability index was built from these same pending mutants")]
-    fn workload_refuses_a_reachability_missing_a_pending_mutants_package() {
-        let plan = plan_mutating(&graph(), &["core"]);
-        let binaries = vec![binary("core")];
-
-        // Built from a plan that never mutates `core`, so the index has no entry for it — exactly
-        // the mismatch `test_all` itself guards against with the same `.expect(...)`.
-        let stale_plan = plan_mutating(&graph(), &["aside"]);
-        let reach = Reachability::build(&stale_plan, &binaries, &ANY);
-
-        let _work = workload(&plan.mutants, &reach, None);
+        assert_eq!(ordered[0].path, Utf8Path::new("target/a-tests"));
+        assert_eq!(ordered[1].path, Utf8Path::new("target/z-tests"));
     }
 
     #[test]
@@ -2435,8 +2523,8 @@ mod tests {
 
     #[test]
     fn artifact_and_reachability_predicates_cover_positive_and_negative_rows() {
-        let artifact = serde_json::json!({"reason":"compiler-artifact","profile":{"test":true}});
-        let message = serde_json::json!({"reason":"compiler-message","profile":{"test":false}});
+        let artifact = json!({"reason":"compiler-artifact","profile":{"test":true}});
+        let message = json!({"reason":"compiler-message","profile":{"test":false}});
         assert!(is_compiler_artifact(&artifact));
         assert!(!is_compiler_artifact(&message));
         assert!(is_test_profile(&artifact));
@@ -2444,7 +2532,7 @@ mod tests {
         assert!(!is_non_test_profile(true));
         assert!(is_non_test_profile(false));
 
-        let rooted = serde_json::json!({
+        let rooted = json!({
             "manifest_path": "/workspace/crate/Cargo.toml",
             "filenames": ["/target/a", "/target/b"],
             "executable": "/target/test"
@@ -2486,12 +2574,7 @@ mod tests {
         let different = crate::HashSet::from_iter([Utf8PathBuf::from("src/other.rs")]);
         assert!(populations_intersect(&pending, &matching));
         assert!(!populations_intersect(&pending, &different));
-        assert!(all_associations_equal(&[matching.clone(), matching.clone()], &matching));
-        assert!(!all_associations_equal(&[matching.clone(), different], &matching));
-        assert!(!target_selection_failed(true, &[["--lib".to_owned(), String::new()]]));
-        assert!(target_selection_failed(false, &[["--lib".to_owned(), String::new()]]));
-        assert!(target_selection_failed(true, &[]));
-        assert!(no_reachability(&crate::HashMap::default()));
+        assert!(no_reachability(&HashMap::default()));
         let mut visited = crate::HashSet::default();
         assert!(visit_capture(&mut visited, 3));
         assert!(!visit_capture(&mut visited, 3));

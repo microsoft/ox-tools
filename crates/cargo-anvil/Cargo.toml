@@ -3,7 +3,7 @@
 
 [package]
 name = "cargo-anvil"
-version = "0.13.0"
+version = "0.38.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,9 +11,9 @@ authors = ["The Oxidizer Project Authors"]
 description = "Opinionated, unified Rust build and cloud-workflow scaffolding for GitHub Actions and Azure DevOps"
 readme = "README.md"
 repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil"
-homepage = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil"
 keywords = ["cargo", "subcommand", "workflows", "just", "github-actions"]
 categories = ["development-tools::cargo-plugins"]
+exclude = ["/tests/repository_policy.rs"]
 
 [package.metadata.cargo_check_external_types]
 # - `ohno::app::error::AppError`: project-wide app error type from
@@ -28,14 +28,24 @@ allowed_external_types = ["ohno::app::error::AppError"]
 name = "cargo-anvil"
 path = "src/main.rs"
 
+[features]
+# Exposes engine internals only to this crate's integration tests. The targets
+# below opt in explicitly; downstream consumers should use the supported
+# crate-root API.
+test-util = []
+
 [dependencies]
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "string"] }
-mutants = { workspace = true }
+jsonc-parser.workspace = true
 ohno = { workspace = true, features = ["app-err"] }
+saphyr-parser = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 sha2.workspace = true
-toml_edit = { workspace = true }
+toml_edit = { workspace = true, features = ["parse", "display"] }
+toml_parser = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt"] }
+xmlparser.workspace = true
 
 [dev-dependencies]
 assert_cmd = { workspace = true }
@@ -45,6 +55,42 @@ predicates = { workspace = true }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
 walkdir = { workspace = true }
+
+[[test]]
+name = "container_upgrade"
+required-features = ["test-util"]
+
+[[test]]
+name = "extensibility"
+required-features = ["test-util"]
+
+[[test]]
+name = "fixtures"
+required-features = ["test-util"]
+
+[[test]]
+name = "pr_miri"
+required-features = ["test-util"]
+
+[[test]]
+name = "pr_title"
+required-features = ["test-util"]
+
+[[test]]
+name = "recipe_contracts"
+required-features = ["test-util"]
+
+[[test]]
+name = "schemas"
+required-features = ["test-util"]
+
+[[test]]
+name = "snapshots"
+required-features = ["test-util"]
+
+[[test]]
+name = "toml_adoption"
+required-features = ["test-util"]
 
 # >>> anvil-managed: anvil-lints
 [lints]

@@ -1,139 +1,156 @@
 # Scheduling
 
-This document describes how cargo-gamma chooses test work, beginning with
-target-linkage discovery before the unmutated baseline. It covers the current
-implementation, not a proposed replacement.
-
 ## Contents
 
-1. [Target-linkage discovery](#1-target-linkage-discovery)
-2. [Baselining](#2-baselining)
-3. [Loading hints](#3-loading-hints)
-4. [Census admission](#4-census-admission)
-5. [Census walk](#5-census-walk)
-6. [Projecting census results](#6-projecting-census-results)
-7. [Scheduling mutant work](#7-scheduling-mutant-work)
-8. [Testing one mutant](#8-testing-one-mutant)
-9. [Learning during the sweep](#9-learning-during-the-sweep)
-10. [Persistence and reporting](#10-persistence-and-reporting)
+* [Shared test resources](#shared-test-resources)
+* [Target-linkage discovery](#1-target-linkage-discovery)
+  * [Coarse package admission](#11-coarse-package-admission)
+  * [Compiler-captured exact source linkage](#12-compiler-captured-exact-source-linkage)
+* [Baselining](#2-baselining)
+* [Loading hints](#3-loading-hints)
+* [Scheduling mutant work](#4-scheduling-mutant-work)
+* [Testing one mutant](#5-testing-one-mutant)
+* [Learning during the sweep](#6-learning-during-the-sweep)
+* [Persistence and reporting](#7-persistence-and-reporting)
+
+This document describes how cargo-gamma chooses test work.
+It starts with target linkage, the source files linked into test binaries.
+Gamma discovers this linkage before running the unmutated baseline.
+This document describes the current implementation, not a proposed replacement.
 
 ```mermaid
 flowchart TD
     build[1. Build and target-linkage discovery]
     baseline[2. Baseline measurements]
     hints[3. Loaded execution hints]
-    candidates[4. Census candidates and budget]
-    census[5. Per-binary reach observations]
-    selections[6. Mutant/binary selections]
-    queue[7. Assignment-time scheduler]
-    tests[8. Mutant verdicts]
-    learning[9. Updated in-memory knowledge]
-    persistence[10. Run record and diagnostics]
+    queue[4. Assignment-time scheduler]
+    tests[5. Mutant verdicts]
+    learning[6. Updated in-memory knowledge]
+    persistence[7. Run record and diagnostics]
 
     build --> baseline
-    baseline --> candidates
-    hints --> candidates
-    candidates --> census --> selections
     baseline --> queue
     hints --> queue
-    selections --> queue --> tests --> learning --> persistence
+    queue --> tests --> learning --> persistence
 ```
+
+## Shared test resources
+
+Tests can declare a named shared resource with `#[gamma::resource("name")]`.
+A function annotation applies to that exact test.
+It requires a test attribute such as `#[test]` or `#[tokio::test]`.
+An inline-module annotation applies to every execution of its containing test
+target.
+The source declares resource identity, not machine policy.
+
+The `[resources]` table in `gamma.toml` sets capacities.
+Repeatable `--resource-concurrency NAME=N` arguments override those values.
+Omitted capacities default to one.
+Capacities for resources outside the selected packages remain inactive.
+They do not invalidate a package-scoped campaign.
+
+Before launching a baseline, mutant, or confirmation process, Gamma reserves all
+resources for that selection together.
+It releases them when the complete process tree ends.
+Reservations apply to the
+actual test selection rather than the union of a mutant's possible future work.
+The process-level reservation remains authoritative. Unrelated tests remain
+parallel.
 
 ## 1. Target-linkage discovery
 
-**Goal:** avoid building, baselining, censusing, or running test binaries that
-can be proven unrelated to every pending mutant.
-
-This is a logical scheduling phase within the existing build/preflight work; it
-does not currently have its own progress-display label. Its purpose is to
-remove test targets proven unable to link any pending mutated source before
-paying to baseline or census them.
+This phase removes test binaries proven unrelated to every pending mutant.
+It avoids building, baselining, or running those binaries.
+The phase forms part of build preparation and has no separate progress label.
 
 ### 1.1. Coarse package admission
 
-**Goal:** establish the broad set of test binaries policy and Cargo's package
-graph permit to judge each mutant.
+Package admission establishes which test binaries can judge each mutant.
+It follows configured policy and Cargo's package graph.
+The test oracle is the admitted set of tests.
 
 - The configured test scope first admits packages:
-  - package-local testing admits the mutant's own package;
-  - `--test-package` admits named oracle packages;
+  - Package-local testing admits the mutant's own package.
+  - `--test-package` admits named oracle packages.
   - `--test-workspace` admits the workspace.
 - Cargo dependency analysis then removes admitted package/binary relationships
   that cannot reach the mutated package.
 - Unknown package relationships fail open and remain admitted.
 
-This is crate/package-level reachability. It says that a binary may link the
+This is crate/package-level reachability. It says that a binary can link the
 mutated crate, not that it links a particular source file or executes a
 particular mutation site.
 
-**Output:** a conservative mapping from each mutant's package to the test
+The output maps each mutant's package to the test
 binaries permitted to judge it.
 
 ### 1.2. Compiler-captured exact source linkage
 
-**Goal:** refine package-level candidates to test binaries that actually link
-each pending mutated source file.
+Exact source linkage narrows package-level candidates to binaries that link each
+pending mutated source file.
+It uses compiler records rather than package relationships alone.
+Unknown linkage retains the package-level selection.
 
 Phase 1.2 cannot replace phase 1.1:
 
-- package admission is policy: a reverse-dependent package may link the source
+- Package admission is policy. A reverse-dependent package can link the source
   but is not allowed to judge it unless `--test-package` or `--test-workspace`
-  admits that package;
-- exact linkage is optional evidence and can be unavailable or ambiguous, so
-  phase 1.1 is the conservative fallback;
-- exact linkage only narrows the admitted set; it never introduces a binary
+  admits that package.
+- Exact linkage is optional evidence and can be unavailable or ambiguous.
+  Phase 1.1 remains the conservative fallback.
+- Exact linkage only narrows the admitted set. It never introduces a binary
   excluded by package policy.
 
 Conceptually, final candidates are the package-policy candidates intersected
 with proven source-linked binaries when exact evidence is available. Without
 that evidence, the package-policy candidates remain unchanged.
 
-During the successful Cargo preflight, cargo-gamma installs itself as a
+During the successful Cargo preparation build, cargo-gamma installs itself as a
 `RUSTC_WRAPPER`. The wrapper:
 
-- forwards every invocation to the configured original wrapper or `rustc`;
-- returns that compiler process's representable exit code to Cargo unchanged
-  (or failure when it cannot launch the compiler or obtain an exit code);
-- records only successful compiler invocations;
-- records the crate name and type, `--test` state, primary Rust source,
-  output directory, extra filename, and every path-bearing `--extern`;
-- marks an invocation opaque when an external dependency cannot be associated
+- Forwards every invocation to the configured original wrapper or `rustc`.
+- Returns the compiler's representable exit code to Cargo unchanged.
+  Failure to launch the compiler or obtain an exit code returns failure.
+- Records only successful compiler invocations.
+- Records the crate name and type, `--test` state, primary Rust source,
+  output directory, extra filename, and every path-bearing `--extern`.
+- Marks an invocation opaque when an external dependency cannot be associated
   with a concrete artifact path.
 
 If Cargo configuration declares either `build.rustc-wrapper` or
 `build.rustc-workspace-wrapper`, cargo-gamma conservatively stands down from
 compiler interposition. A relative configured wrapper is resolved from the
 configuration that declared it, and moving that path into the scratch
-workspace could invoke a different program. Package-level reachability remains
+workspace can invoke a different program. Package-level reachability remains
 the safe fallback when exact compiler capture is unavailable.
 
 Cargo's JSON `compiler-artifact` messages independently identify each package,
 target kind, target source, executable, and emitted artifact. Cargo-gamma
 associates a test artifact with a compiler capture only when:
 
-- the target source matches;
-- the capture is a test compilation;
-- output directory, crate name, and extra filename identify the artifact; and
-- every artifact Cargo reported for that compilation yields the same answer.
+- The target source matches.
+- The capture is a test compilation.
+- Output directory, crate name, and extra filename identify the artifact.
+- Every artifact Cargo reports for that compilation yields the same answer.
 
 Starting at that test compilation, cargo-gamma walks the captured `--extern`
 graph:
 
-- registry and Git artifacts terminate traversal because their source is
-  outside the workspace;
-- workspace artifacts are resolved to exactly one captured compiler
-  invocation and traversed recursively;
-- each invocation's dep-info file contributes its workspace-relative Rust
-  source dependencies;
-- the dep-info must include the invocation's primary source.
+- Registry and Git artifacts terminate traversal because their source is
+  outside the workspace.
+- Workspace artifacts resolve to exactly one captured compiler invocation.
+  Gamma traverses them recursively.
+- Each invocation's dep-info file contributes workspace-relative Rust source
+  dependencies.
+- The dep-info must include the invocation's primary source.
 
 The result is a set of workspace source files proven to feed each test binary.
-Cargo-gamma uses it twice:
+Cargo-gamma uses this information to:
 
-- derive exact `--test <name>` Cargo selectors for integration-test targets;
-- retain package-level `--tests` selection for library, binary, and example
-  unit-test harnesses, which `cargo build` cannot name exactly;
-- discard built test binaries whose proven linked-source set contains no
+- Derive exact `--test <name>` Cargo selectors for integration-test targets.
+- Retain package-level `--tests` selection for library, binary, and example
+  unit-test harnesses, which `cargo build` cannot name exactly.
+- Discard built test binaries whose proven linked-source set contains no
   pending mutated file.
 
 This analysis is an optimization, never exclusion by assumption. Missing or
@@ -143,40 +160,41 @@ abandon exact narrowing. The run retains the coarser package-level result. If
 the exact-selector build fails, cargo-gamma retries the build with all test
 targets before that failure can affect a mutant.
 
-**Output:**
+The outputs are:
 
-- each test binary annotated with either a proven set of linked workspace
-  source files or `unknown`;
-- exact Cargo target selectors when every relevant association is known;
-- the retained test-binary set, after removing only binaries proven unrelated
+- Each test binary annotated with proven linked workspace source files or `unknown`.
+- Exact Cargo target selectors when every relevant association is known.
+- The retained test-binary set, after removing only binaries proven unrelated
   to every pending mutant.
 
 ## 2. Baselining
 
-**Goal:** prove that the unmutated test oracle is green and measure the
-execution characteristics later mutant runs must be compared against.
+The baseline runs every retained test binary without an active mutant.
+It establishes that the selected tests pass.
+It also measures the execution characteristics used to assess later mutant runs.
 
-Cargo-gamma runs every retained test binary without an active mutant.
+For each test binary, the baseline records:
 
-**Output:** for each test binary:
+- Package, target, executable, and the linked-source result established above.
+- Whole-binary duration.
+- Number of tests, when the harness reports it.
+- Timeout, stall, and memory calibration.
+- Candidate mutated source files.
+  Exact capture supplies proven linked files.
+  Unknown linkage retains conservative package-level candidates.
 
-- package, target, executable, and the linked-source result established above;
-- whole-binary duration;
-- number of tests, when the harness reported it;
-- timeout, stall, and memory calibration;
-- the binary's candidate mutated source files: proven linked files when exact
-  capture succeeded, or conservative package-level candidates when linkage is
-  unknown. Neither case proves that a test executes a particular mutation
-  site; that is the census's job.
+Neither source-file result proves that a test executes a particular mutation site.
+Ordinary active-mutant launches observe site execution separately.
 
 ## 3. Loading hints
 
-**Goal:** start with previously learned test ordering instead of rediscovering
-every likely killer and useful binary from scratch.
+Hints preserve test ordering learned by earlier campaigns.
+Gamma uses them to try likely killing tests and useful binaries earlier.
+Hints do not replace fresh test results.
 
 When incremental behavior is enabled, cargo-gamma merges:
 
-- `gamma-hints.yaml`, the checked-in hints artifact; and
+- `gamma-hints.yaml`, the checked-in hints artifact.
 - `last-gamma-run.json`, the local run record, which wins on conflicts.
 
 A mutant ID is the content-derived identifier of one specific generated
@@ -187,17 +205,29 @@ unrelated edits elsewhere in a file do not invalidate it.
 
 Hints can contain:
 
-- an exact previously killing `{ package, target, test }` for a mutant ID;
-- ranked exact tests for a stable `(source file, enclosing item)`;
-- ranked test binaries for a source file;
-- test sets known to reach a stable source site;
-- likely compiler-unviable mutants, used only for build ordering.
+- An exact previously killing `{ package, kind-qualified target, test }` for a mutant ID.
+- Ranked exact tests for a stable `(source file, enclosing item)`.
+- Ranked test binaries for a source file.
+- Test sets known to reach a stable source site.
+- Historical compiler-unviable mutant IDs.
 
-Hints are guesses, not verdicts. A test or binary named by a hint is run again
-before it can affect the result. Missing, stale, corrupt, or unsupported hints
-fall back to colder scheduling.
+Test and reach hints are guesses, not verdicts.
+Gamma runs a hinted test or binary again before it affects the result.
+Missing, stale, corrupt, or unsupported hints use scheduling without those hints.
 
-The version-3 YAML artifact groups exact mutant hints by workspace-relative source
+Compiler history in retained campaign records has a separate policy role.
+When `compiler-exclusions.json` does not exist, historical compiler-unviable
+IDs from completed or incomplete run records initialize that inventory. Its applicable exact IDs
+are excluded from execution and scoring, not merely reordered.
+This is explicit exclusion policy, not a cache requiring matching compiler context.
+Repairs to schema generation or attribution require fresh assessment of affected
+evidence.
+Gamma does not seed an existing inventory again, so user removals remain effective.
+
+Compiler-unviable IDs in checked-in hints only affect build ordering. They
+do not initialize exclusions or withdraw fresh candidates.
+
+The version-4 YAML artifact groups exact mutant hints by workspace-relative source
 file. Each file group contains a deterministic table of distinct killer
 identities, and its mutant entries refer to those identities by index. The
 source path and repeated package, target, and test strings therefore occur
@@ -206,313 +236,287 @@ reach hints retain their independently versioned representation and interned
 reach-test sets.
 
 Its `context` contains the repository HEAD SHA and UTC generation date only.
-Those fields explain where the artifact generation came from; they do not gate
-score-neutral hints or attribute incrementally retained knowledge to that
-commit. Malformed artifacts, foreign producers, and unsupported versions are
+Those fields describe the artifact generation's origin.
+They do not control hint eligibility or attribute retained knowledge to that commit.
+Malformed artifacts, foreign producers, and unsupported versions are
 ignored rather than partially trusted.
 
-**Output:**
+Loading produces these mappings:
 
-- mutant ID to exact candidate killer;
-- `(source file, item)` to ranked candidate tests;
-- source file to ranked candidate binaries;
-- stable source site to previously observed reaching tests;
-- likely-unviable mutant IDs for build ordering only.
+- Mutant ID to exact candidate killing test.
+- `(source file, item)` to ranked candidate tests.
+- Source file to ranked candidate binaries.
+- Stable source site to previously observed reaching tests.
+- Historical compiler-unviable IDs for build ordering.
 
-## 4. Census admission
+## 4. Scheduling mutant work
 
-**Goal:** decide whether spending test launches now to learn site reachability
-is likely to avoid more test execution during the mutant sweep.
-
-The census is disabled by default. `--optimize-test-execution` or the equivalent
-`optimize-test-execution = true` configuration enables this experimental phase;
-without the opt-in, cargo-gamma performs no census listing or sampling launches.
-`--whole-test-binaries` conflicts with the opt-in and explicitly suppresses all
-case-level selection.
-
-When enabled, the census asks which baseline tests execute each pending mutation site.
-Here, **cost** is the estimated time spent listing tests and launching census
-scopes. **Savings** is the upper bound on future whole-binary baseline time
-that narrower test selections could avoid across all pending mutants.
-
-- Only binaries that may link pending mutated code are candidates.
-- A mutant with a usable exact killer hint does not add to the census's
-  potential savings, although its site may ride along in a census justified by
-  other mutants.
-- Maximum possible savings is the sum of whole-binary baseline durations over
-  eligible mutant/binary pairs.
-- Each binary is asked to list its tests, with a 30-second listing limit.
-- Initial scopes are top-level test-module groups when names expose that
-  structure; otherwise they are deterministic contiguous chunks.
-- Estimated initial census cost is:
-
-  ```text
-  max(test-listing duration, 5 ms) * initial scope count
-  ```
-
-- The census is skipped when that estimate is not less than the maximum
-  possible savings.
-- If admitted, the maximum possible savings also becomes the global census
-  deadline.
-
-**Output:**
-
-- a mapping from each pending `(mutated package, source file)` to its potential
-  test binaries;
-- a mapping from each census-candidate binary to the pending site ordinals it
-  should observe;
-- initial test scopes for each candidate binary;
-- estimated census cost, maximum possible savings, and the admission decision.
-
-When census is disabled or declined, the empty census carries no negative
-reachability evidence. Exact and generalized probes remain active, and a probe
-that does not kill falls back to the complete reachable binary.
-
-Diagnostics classify census as `disabled`, `declined`, `incomplete`, or
-`complete`. Attempted census timing, candidate binary and site counts, listing
-attempts and successes, estimated walk cost and admission, sampling launches,
-and complete versus partial binary evidence accompany the latter two states,
-allowing its sweep savings to be compared with its cost.
-
-## 5. Census walk
-
-**Goal:** measure which baseline test groups execute which pending mutation
-sites, without changing program behavior.
-
-The current census walk is serial: binaries and their scopes are sampled one
-after another even though `jobs` is passed into the census API.
-
-For each scope:
-
-- No mutant is active.
-- Every reached guard writes its site ordinal to the census stream.
-- The scope must pass and produce a complete, sealed, internally consistent
-  stream.
-- Every reached site is conservatively attributed to every test in that
-  scope.
-
-A scope is subdivided only when:
-
-- it contains more than one test;
-- it reaches some, but not all, wanted sites; and
-- twice the estimated subdivision launch cost is less than the remaining
-  mutant-test work that subdivision could save.
-
-The resulting per-binary data contains:
-
-- ordered test names;
-- mutation-site ordinal to reaching-test-set mappings;
-- deduplicated reaching-test sets;
-- measured scope costs;
-- whether the hierarchy completed;
-- the number of sample processes launched.
-
-**Output:** per test binary, a site-ordinal-to-reaching-test-set map, measured
-scope costs, a completeness flag, and the total number of census launches.
-
-## 6. Projecting census results
-
-**Goal:** turn raw reach observations into conservative instructions the
-mutant sweep can execute safely.
-
-For each mutant and test binary, census data becomes one of:
-
-| Selection | Meaning | Sweep behavior |
-|---|---|---|
-| `Whole` | No usable narrowing | Run the complete binary |
-| `Uncovered` | A complete census proved no test reaches the site | Skip the binary |
-| `Selected` | A complete census identified the reaching tests | Run only those tests |
-| `Hinted` | An incomplete census observed some reaching tests | Try them first, then fall back to the whole binary |
-
-Additional rules:
-
-- A reaching set containing more than half the binary's tests becomes `Whole`.
-- Missing, malformed, failed, or inconsistent evidence never proves absence.
-- A non-passing `Selected` run is repeated against the whole binary before its
-  outcome is accepted because filtering can change resource use and failure
-  order.
-
-**Output:** a `(mutant, test binary) -> Whole | Uncovered | Selected(tests) |
-Hinted(tests)` selection map used by cost estimation and execution.
-
-## 7. Scheduling mutant work
-
-**Goal:** overlap independent work, expose useful learning before related work
-starts, and avoid leaving expensive work as a long serial tail.
+Scheduling overlaps independent work and shares useful results before related
+work starts.
+It also avoids leaving expensive work until only one worker remains active.
+Workers request assignments when they are ready.
 
 Cargo-gamma estimates each pending mutant's serial test cost:
 
-- exact killer hint: baseline duration of the hinted binary;
-- `Selected`: measured duration of the selected tests;
-- `Whole`: whole-binary baseline duration;
-- `Hinted`: whole-binary baseline duration because fallback may be required;
-- `Uncovered`: zero.
+- Exact killer hint: a short filtered probe plus a small fallback allowance
+  weighted by misses.
+- Whole-binary fallback: half the whole-binary baseline as the initial cost
+  assumption for a killed mutant.
 
-The cost order is still partitioned into package queues and interleaved. That
-order supplies deterministic package-fair, longest-work-first secondary
-priority, but workers no longer claim it through a fixed cursor. A worker asks
-the scheduler for an assignment only when it is ready to run one.
+Saved selection hints seed inferred candidates' scheduling probability and probe
+cost from the hint artifact's hit, miss, measured-time, and sample counters.
+Inferred-test probes have a bounded candidate set.
+A miss or inconclusive probe falls back to the admitted selection.
+Gamma does not enumerate every possible test subset.
+
+Gamma partitions the cost order into package queues and interleaves them.
+This order provides repeatable package fairness and longest-work-first secondary
+priority.
+Workers request assignments rather than advancing a fixed cursor.
 
 Each package keeps an ordered queue of its currently eligible candidates, and
 the global frontier contains only the best candidate from each package.
-Selection reads the first global entry instead of rescanning all mutants.
-Claims and completions rekey only candidates in the affected source file;
-package-turn fairness updates only that package's global entry. Claimed work is
-removed permanently, and a separate remaining count distinguishes an exhausted
-sweep from a cold same-item tail that is waiting for its scout.
+The frontier is the set of candidates available for selection.
+Selection reads its first entry instead of scanning all mutants again.
+Claims and completions update ordering keys only for candidates in the affected
+source file.
+Package-turn fairness updates only that package's global entry. Claimed work is
+removed permanently within each pass, and a separate remaining count identifies
+an exhausted pass.
 
-For unhinted work the scheduler ranks distance first:
+After the global exact-hint pass, completed mutants leave the
+frontier and sibling benefits and full-binary discovery costs are recomputed
+for the unresolved population.
 
-1. an item in a file with no active mutant;
-2. an inactive item in an active file, preferring the least-contended file;
-3. no assignment for a still-cold item that already has an unhinted scout
-   active.
+The scheduler preserves package-turn fairness first. Within a package, a
+function with a fresh named killer takes priority while that candidate's
+seed-plus-transfer-hit count is at least its transfer-miss count. Freshness
+requires a named kill in this campaign, not merely a persisted hint. Repeated
+misses remove this exploitation boost without retiring the candidate.
 
-The third rule is stronger than file separation because an exact same-item
-test is more reusable than file-level binary evidence. Within the same
-distance tier the scheduler preserves package turns, prefers greater learning
-leverage per estimated evaluation cost, retains longest-work-first value, and
-finally uses the stable pre-sweep order. Learning leverage is the number of
-pending siblings that can reuse the scout.
+The next priority is discovery distance:
 
-A mutant with an exact killer hint is already informed and may share an active
-item. It still participates in file contention so cold work is steered toward
-more independent files when possible.
+1. An item in a file with no active mutant.
+2. An inactive item in an active file, preferring the least-contended file.
+3. Another mutant in an already-active item.
 
-The explicit tail policy is **wait for learning**: when only unhinted
-same-item conflicts remain for a cold item, capacity stays idle until the
-active item changes state. Once that scout publishes, its informed siblings
-may run concurrently. The waiter holds no file or item reservation and blocks
-on the scheduler condition variable; there is no duration-based sleep or
-timeout.
+Within the same distance tier the scheduler prefers
+greater learning leverage per estimated evaluation cost, retains longest-work-first
+value, and finally uses the stable pre-sweep order. Learning leverage is the
+number of pending siblings that can reuse the completed mutant's observations.
 
-**Output:** immutable work metadata and a synchronized assignment-time
-scheduler tracking remaining work and active file/item reservations.
+Same-item mutants can execute concurrently.
+Gamma does not leave workers idle to wait for results from queued siblings.
+Every phase uses the configured job
+count, even when it exceeds available CPU parallelism. There is no aggregate
+memory reservation or scheduler-imposed memory envelope. Users reduce the job
+count when concurrent execution exhausts system memory. Per-process memory
+limits and named-resource capacities remain enforced.
 
-The same immutable work metadata seeds the live completion estimate. Worker
-assignment and completion events let it distinguish queued work from in-flight
-residuals. It calibrates exact, selected, hinted, whole-binary, and uncovered
-predictions against recent killed, full-suite, and resource-limited outcomes,
-then places the remaining costs across the configured worker lanes. The
-progress display therefore reports a range for the projected wall-time tail
-rather than scaling completed-mutant count, which would be biased whenever
-cheap or expensive work is scheduled first.
+The output is fixed scheduling-cost metadata and a synchronized
+assignment-time scheduler tracking remaining work and active file and item
+reservations.
 
-## 8. Testing one mutant
+## 5. Testing one mutant
 
-**Goal:** reach the first trustworthy verdict with the least test work while
-preserving canonical failure, resource, and metering precedence.
+Gamma tests one mutant until it obtains a trustworthy verdict.
+It tries likely killing tests before whole binaries.
+Passing selected cases does not establish survival.
 
-Reachable binaries have a canonical order:
+Whole-binary inference and fallback use the same ordering:
 
-1. binaries from the mutant's own package;
-2. binaries from other selected test packages;
-3. shorter baseline duration first within each tier;
-4. stable package, target, and path tie-breakers.
+1. Binaries with killing evidence for the same item, usually a function.
+2. Binaries with killing evidence elsewhere in the same source file.
+3. Remaining binaries from the mutant's own package, then other selected packages.
 
-Evidence is attempted in this order:
+Within each tier, Gamma divides killing evidence by one plus observed whole-binary
+passes, then by whole-binary duration. Larger values rank first.
+Gamma uses item-local timings, then file-local timings, then the baseline.
+Individual test timings do not stand in for whole-binary timings.
+Shorter duration and stable reachable order break ties.
+When an inferred pass updates both pass counters, Gamma counts it once for this ranking.
 
-1. The mutant's exact checked-in or local killer hint.
-2. Persisted exact-site reach candidates.
-3. Ranked same-item exact tests.
-4. Binaries observed reaching the same item.
-5. Binaries observed reaching another site in the same file.
-6. Binaries that killed another mutant in the same file.
-7. Canonical census-selected or whole-binary execution.
+Counts are seeded from known exact-killer hints, including historical mutants,
+and updated by observed kills from any execution stage. Rechecking a known
+mutant does not count it twice. A different killer moves that mutant's credit
+to the new binary. Unnamed kills also count. Passing, flaky, and
+resource-failing probes do not add kills.
 
-The first valid detection stops testing that mutant. Candidate results from a
-later binary are held until canonical iteration reaches that binary, so they
-cannot bypass an earlier timeout, resource failure, flake, or metering error.
+Each mutant snapshots the latest evidence when entering either whole-binary stage.
+Concurrent discoveries affect later snapshots.
+Baseline-sorted reachable order remains the reference for final non-killing
+outcome precedence, independently of execution order.
 
-Generalized evidence distinguishes the exact kill or reach observation that
+The campaign drains exact hints across the population first. Each worker then
+takes an unresolved mutant through the remaining stages to a final verdict:
+
+1. Exact checked-in or local killing-test hints.
+2. Ranked same-item exact tests, followed by persisted exact-site reach candidates.
+   Both libtest and nextest retain the first six eligible distinct cases and
+   execute them individually in priority order, without grouping by binary.
+3. Every distinct inferred full binary, best-first, including binaries identified
+   by named cases, item/file reach observations, and file-local kills.
+4. Remaining reachable full binaries in the same cost-aware order, reusing all full-binary
+   results from phase 3.
+
+Only the exact-hint pass is a global barrier. Each later stage reads the current
+learning state. A named killer discovered by full-binary execution is published
+before the worker claims another mutant, so queued siblings can immediately
+benefit from named inference.
+
+A kill settles immediately, regardless of its binary's position.
+Loss of containment aborts the campaign immediately. Without a kill, the first
+non-passing full-binary result in stable reachable order determines the outcome.
+Only passing named probes suppress duplicate cases. Inconclusive named probes
+remain eligible. Passing selected cases never proves survival.
+
+Each mutant runs
+one selection at a time, including under nextest. Parallelism is across mutants.
+Unreachable, filtered, duplicate, and already-passing cases do not consume the
+six-case allowance. Full-binary inference retains all candidates regardless of
+the named-case cap.
+
+Inferred-test evidence distinguishes the exact kill or reach observation that
 seeded a candidate from transfer evidence gathered against other mutants. A
-candidate is admitted only while its smoothed transfer probability can repay
-its measured launch cost from the fallback work it may avoid. Unmeasured
-candidates may be explored once; two misses without a transfer hit retire
-them. One mutant tries at most two same-item tests and one candidate binary
-from each generalized tier. After eight attempts without a hit, that tier's
-campaign-wide circuit breaker rejects further exploration. Exact hints and
-canonical fallback remain available.
+candidate's transfer history ranks it without an economic admission filter,
+two-miss retirement, or a campaign-wide cold-start circuit breaker.
 
-**Output:** one mutant outcome, elapsed time, optional killing test, and
+A candidate failure is a transfer hit and a clean pass is a transfer miss.
+Passing named attempts also teach Gamma the minimum observed duration for that
+case and test binary. This needs no extra baseline runs.
+Among same-item candidates with equal negative evidence and killing records,
+that minimum supplies the execution cost. Without a passing sample, Gamma uses
+the existing mean duration. Site-reach candidates retain their upstream order.
+
+Later exact and inferred named attempts use this minimum with the effective
+timeout multiplier. The configured timeout floor still applies, and the budget
+never exceeds the ordinary whole-binary timeout.
+Before a passing sample exists, Gamma keeps the ordinary timeout.
+If a binary has no timeout, named attempts also have no timeout.
+Failed, timed-out, and otherwise inconclusive attempts never lower the minimum.
+The timing is shared across files within the sweep and starts cold after resume.
+An expired named attempt still advances to the required whole-binary execution.
+Whole-binary budgets and resource confirmation keep their existing rules.
+
+Timeouts, stalls, memory exhaustion, flakes, enumeration failures, metering
+loss, and unjudged launches are inconclusive and do not alter that candidate's
+hit or miss counters.
+Canonical execution means the required whole-binary fallback.
+Its passing outcomes reduce the priority of existing binary candidates under
+the whole-binary ranking above. Conclusive fallback outcomes also update existing
+file candidates' transfer counters and whole-binary timings.
+This evidence never creates a candidate, excludes required work, or determines a verdict.
+
+The output is one mutant outcome, elapsed time, an optional killing test, and
 optional diagnostic note.
 
-## 9. Learning during the sweep
+## 6. Learning during the sweep
 
-**Goal:** let completed mutant work improve the ordering of related mutants
-that have not yet committed to their test work.
+Completed mutant work improves ordering for related mutants.
+This applies before those mutants commit to their test work.
+Workers share observations before releasing their assignments.
 
-The scheduler makes the first assigned unhinted mutant in an item its scout.
-Same-item siblings remain unreserved while it runs. Workers use unrelated
-files first, then inactive items in the least-contended active file. If no
-independent item remains, they wait for a scheduler state-change notification
-rather than for an elapsed duration.
+Workers prefer independent files and items, but do not withhold same-item
+siblings while waiting for learning. All exact hinted kills are published before
+the inferred named-test phase starts.
 
 A completed mutant publishes:
 
-- its exact killing test for later mutants in the same item;
-- its killing or reaching binary for later mutants in the same file;
-- safe negative reach evidence for another replacement at the exact same
+- Its exact killing test for later mutants in the same item.
+- Its killing or reaching binary for later mutants in the same file.
+- Lower-weight negative ranking evidence when a known candidate binary passes
+  cleanly during canonical execution.
+- Safe negative reach evidence for another replacement at the exact same
   stable source site.
 
-The worker publishes all exact-test, reaching-binary, file-binary, and safe
-negative-reach learning before releasing its file/item reservation. Releasing
-the reservation wakes waiters, so a related follow-on assignment observes the
-completed learning. Hinted mutants are not spaced, but their checked result is
-published before their reservation is released in the same way.
+The unmutated baseline records entry into supported functions with live mutants.
+Each function group uses its smallest live ordinal in the final compiled schema.
+Normal selection omits a binary for every mutant in an unvisited group.
+Missing or invalid coverage retains execution. This assumes repeatable paths
+and applies with resource protections enabled. Skipped binaries have no
+per-mutant resource measurement; executed binaries retain their limits.
+The map stays within the campaign and survives same-campaign resume.
 
-**Output:** updated in-memory exact killers, bounded ranked item/file
-candidates with separate seed and transfer evidence, and safe exact-site reach
-exclusions for work that has not started yet.
+Ordinary active-mutant launches also report reach through `GAMMA_REACH`.
+Only a complete, sealed, passing
+whole-binary observation can establish that its binary did not reach the
+active site. That absence transfers only to another replacement at the same
+stable site while deterministic reach narrowing is enabled. Filtered,
+failed, incomplete, and nondeterministic observations never establish absence.
+`--whole-test-binaries` suppresses case-level probes, function-based exclusions,
+and deterministic reach narrowing.
 
-## 10. Persistence and reporting
+The worker publishes all learning before releasing its file/item reservation.
+This includes exact tests, reaching binaries, file binaries, soft canonical
+negatives, and safe negative reach.
+Related follow-on assignments therefore observe completed learning.
 
-**Goal:** preserve score-neutral scheduling knowledge for later campaigns and
-report whether census and hints repaid their execution cost.
+The output contains updated exact killing tests and ranked item/file candidates
+in memory.
+Candidates retain separate seed and transfer evidence.
+It also contains safe exact-site reach exclusions for work that is not yet started.
+
+## 7. Persistence and reporting
+
+Persistence saves scheduling knowledge for later campaigns without carrying
+forward a score.
+Reporting shows whether hints and reach evidence reduced execution cost.
+The run record and diagnostics retain the measured work.
 
 After the sweep:
 
-- exact mutant killers and generalized item/file/reach knowledge are stored in
-  the local run record;
+- Exact mutant killers and generalized item/file/reach knowledge are stored in
+  the local run record.
 - `cargo gamma hints` incrementally promotes applicable knowledge into
-  `gamma-hints.yaml`, preserving entries outside its selection; `--replace`
-  deliberately rebuilds it from the selected population;
-- build-round diagnostics attribute each round's withdrawals to packages. The
+  `gamma-hints.yaml` and preserves entries outside its selection.
+  `--replace` rebuilds it from the selected population.
+- Build-round diagnostics attribute each round's withdrawals to packages. The
   elapsed time remains the measured workspace-wide Cargo invocation and is not
-  divided into fictitious package durations;
-- census diagnostics report admission size, listing and sampling work, and
-  complete versus partial evidence;
-- selection diagnostics count whole, case-selected, hinted-fallback, and
-  uncovered decisions, plus selected and available named tests;
-- hint funnels report candidates, attempts, hits, and economically, cap-, or
-  circuit-breaker-rejected opportunities for exact mutant hints and
-  generalized item, reach, file, and census tiers;
-- package sweep timelines report first start, final completion, and wall span
-  relative to sweep start. These spans can overlap under concurrency and are
-  distinct from the package CPU totals; and
-- diagnostics retain total launches and launches saved, including the subset
-  saved by learned reach evidence.
+  divided into fictitious package durations.
+- Selection diagnostics count whole-binary and uncovered decisions.
+- Hint funnels report candidates, attempts, and hits for exact mutant hints and
+  inferred item, reach, and file tiers.
+- `gamma-selection.jsonl` receives each mutant's completed attempts as one worker-side batch.
+  It records and immediately flushes every retained attempt.
+  Each entry contains mutant ordinal, candidate tier and rank, binary and optional
+  test identity, result, elapsed time, and canonical fallback estimate.
+  Results distinguish hit, miss, and inconclusive attempts.
+  Serialization reuses one buffer and issues one write per complete record.
 
-Promotion writes version 3 YAML atomically. File groups, mutant entries, killer
-tables, generalized identities, and interned reach sets use canonical ordering,
-so equivalent knowledge produces identical reviewable bytes regardless of
-discovery or completion order. A no-op preserves `generated_on` and produces no
+  The journal retains at most 64 MiB per campaign, then appends a truncation record.
+  Diagnostic growth cannot stop mutant execution.
+  The complete retained records can be replayed but do not establish verdicts.
+- Package sweep records report first start, final completion, and wall span
+  relative to sweep start. These spans can overlap under concurrency and are
+  distinct from the package CPU totals.
+- Diagnostics retain total launches and launches saved, including the subset
+  saved by learned reach evidence.
+  The dashboard estimates hint savings against the canonical fallback cost.
+  It subtracts every attempted selection in a successful mutant's chain, not
+  only the final successful launch.
+
+Promotion writes version 4 YAML atomically.
+File groups, mutant entries, killer tables, generalized identities, and shared
+reach sets use canonical ordering.
+Equivalent knowledge therefore produces identical bytes regardless of discovery
+or completion order. A no-op preserves `generated_on` and produces no
 file change. A changed generation records the current HEAD SHA and UTC date.
+
 Incremental promotion refuses a malformed, foreign, or unsupported existing
-artifact rather than treating it as empty; `--replace` is the explicit
+artifact rather than treating it as empty. `--replace` is the explicit
 permission to discard such a generation. This includes unsupported
 independently versioned generalized data, which today's serializer cannot
-round-trip without losing future fields. Publication and legacy cleanup compare
-against the exact YAML and JSON bytes used by the merge, so a concurrent update
+round-trip without losing future fields. Publication compares against the exact
+YAML bytes used by the merge, so a concurrent update
 is left intact and reported as a conflict.
 
-The generalized section uses schema version 2, separating seed observations
-from transfer hits and misses. Version-1 identities migrate as seeds while
-their formerly conflated transfer statistics and measured cost reset.
+The generalized section uses schema version 3, separating seed observations
+from transfer hits and misses and storing kind-qualified target identities. Versions 1 and 2 are
+migrated on read. Other generalized schemas are unsupported.
 
 Persisted knowledge changes ordering and selection only. It never carries a
 verdict into a new campaign without executing the relevant test again.
 
-**Output:** `last-gamma-run.json`, promoted `gamma-hints.yaml` when requested,
-final reports, and diagnostics containing census and sweep effectiveness
+The outputs are `last-gamma-run.json`, promoted `gamma-hints.yaml` when requested,
+final reports, and diagnostics containing hint and sweep effectiveness
 metrics.

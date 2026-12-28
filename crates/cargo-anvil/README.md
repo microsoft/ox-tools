@@ -33,7 +33,7 @@ A generated setup includes:
 
 * commands for individual checks, groups of related checks, and complete
   pull-request or scheduled validation tiers;
-* pinned Rust nightly and Cargo tool versions;
+* pinned Rust nightly toolchains and minimum-versioned Cargo tools;
 * impact analysis that limits pull-request work to affected crates while
   retaining full-workspace scheduled validation;
 * GitHub Actions workflows, Azure DevOps pipelines, or both;
@@ -51,6 +51,17 @@ coherent baseline rather than a collection of switches that every
 repository must assemble differently.
 
 ### Install and adopt
+
+Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
+the repository’s declared MSRV. Building this release of cargo-anvil from
+source requires **Rust 1.97 or newer**. Generated recipes require
+**Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is
+needed for container commands and as the recipe interpreter on Windows.
+They target one Cargo workspace or single-crate package, at the repository
+root or in a nested directory. Generated files stay at the Git root.
+Older adopter toolchains and multi-workspace orchestration are unsupported.
+Container bootstrap requires a repository-root `Cargo.toml`; nested
+workspaces use the native generated checks.
 
 Install the generator:
 
@@ -82,12 +93,36 @@ when an update is pending, generated state is inconsistent, or content
 cannot be inspected safely. `cargo anvil --force` permits an intentional
 switch from another tool built on the cargo-anvil engine.
 
+With the GitHub backend, Anvil also adds its generated workflow and action
+files to existing GitHub Actions Dependabot jobs’ `exclude-paths`. It preserves
+repository settings and updates for repository-owned workflows; it does not
+enable Dependabot or suppress security updates. Catalog source repositories
+can retain generated-action update PRs by putting the exact comment
+`# anvil: keep-generated-action-updates` in the configuration’s leading
+comment block. Existing exclusions are never removed.
+
+The GitHub backend also generates `codecov.yml` as a managed owned file.
+Anvil retains per-platform coverage uploads, enables manual Codecov
+notification triggering (`codecov.notify.manual_trigger: true`), and adds a
+non-blocking `Publish Codecov` job that calls `send-notifications` after all
+test legs finish. It disables `codecov/project` (overall coverage) and
+`codecov/patch` (changed-line coverage), while Anvil’s coverage gate
+continues to determine the verdict. Customizing `codecov.yml` transfers
+ownership to the repository under the standard owned-file contract.
+
 ### Running checks
 
 The generated command interface uses
 [`just`][__link0], a cross-platform command runner.
-A repository’s `Justfile` imports the generated recipes under
-`justfiles/anvil/`; each recipe invokes ordinary Rust and Cargo tools.
+A repository’s `Justfile` imports the `.anvil/anvil.just` hub, which loads
+generated checks, groups, helpers, setup, and container recipe files.
+
+For a nested workspace, Anvil sets Just’s global working directory to that
+workspace. Remove any repository-owned `set working-directory` declaration:
+Just rejects duplicate settings even when their values match. Recipes that
+need the repository root can use `[working-directory: justfile_directory()]`.
+A relative `"."` still resolves under the global workspace directory.
+Root workspaces do not add a global setting.
 
 Run the complete pull-request tier locally:
 
@@ -107,7 +142,7 @@ Other useful entry points are:
 just anvil-build
 just anvil-build --package my-crate
 just anvil-doc-build --open
-just anvil-examples --run
+just anvil-examples
 just anvil-fmt --fix
 just anvil-miri --package my-crate --example basic
 just anvil-readme --fix
@@ -121,25 +156,30 @@ see a recipe’s options.
 
 ### Pull-request and scheduled validation
 
-The pull-request tier is impact-scoped. It computes which workspace
-packages changed and which packages depend on them, then gives each check
-the scope required for correctness. Independent groups run in parallel in
-the generated cloud workflow:
+The pull-request tier uses impact analysis to identify changed workspace
+packages and their dependents, then gives each scoped check the inputs it
+needs. Independent groups run in parallel in the generated cloud workflow:
 
 * **fast checks** cover formatting, Clippy, documentation, dependency
   policy, spelling, README drift, API compatibility, and metadata;
 * **tests and coverage** run tests, documentation tests, coverage gates,
-  and example compilation;
+  example compilation, and execution of selected examples;
 * **MSRV tests** execute affected tests with the repository’s declared
   minimum supported Rust version;
-* **runtime analysis** runs Miri, cargo-careful, Loom, and a short Bolero
-  fuzzing pass;
+* **fuzzing** runs a short Bolero fuzzing pass on Linux;
 * **mutation testing** tests mutants in the pull-request diff.
 
+The tier also checks packaged archives for release candidates across the
+workspace, independently of impact analysis. A failed release check does
+not fail the tier. To run it directly and get a nonzero exit status on
+failure, run `just anvil-release-dependencies` with `cargo-ark` installed
+(`just anvil-pr-release-setup` installs Ark). The check targets crates.io.
+
 The scheduled tier runs full-workspace backstops and expensive checks that
-do not belong on every pull request, including extended Miri profiles, full
-mutation testing, feature-powerset checks, and benchmark compilation.
-GitHub scheduled failures can be published to a durable issue.
+do not belong on every pull request, including runtime analysis (Miri
+profiles, cargo-careful, and Loom), full mutation testing, feature-powerset
+checks, and benchmark compilation. GitHub scheduled failures can be
+published to a durable issue.
 
 Local and cloud runs call the same generated recipes with the same check
 arguments. Cloud workflows add orchestration for matrices, permissions,
@@ -151,13 +191,17 @@ checks.
 Ordinary checks select Rust deterministically, in this order:
 
 1. a caller-provided `RUSTUP_TOOLCHAIN`;
-1. a root `rust-toolchain` or `rust-toolchain.toml`;
-1. the root package or workspace `rust-version`.
+1. a `rust-toolchain` or `rust-toolchain.toml` discovered from the Cargo
+   workspace directory through its ancestors;
+1. the selected package or workspace `rust-version`.
 
 Repositories with none of these fail instead of silently using a runner’s
 ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 separately installs and tests the minimum version declared by the
 repository.
+Cargo catalog tools use inclusive minimum versions: setup installs the
+latest available release at or above each minimum, while validation accepts
+any installed version at or above it.
 
 Tool installation is explicit:
 
@@ -176,43 +220,41 @@ above compose these recipes into the default policy:
 
 * **Source and package hygiene:** [`rustfmt`][__link1]
   (`fmt`), [`Clippy`][__link2] (`clippy`),
-  [`cargo-sort`][__link3], license headers with
-  [`cargo-heather`][__link4],
-  [`cargo-ensure-no-cyclic-deps`][__link5],
-  [`cargo-ensure-no-default-features`][__link6],
-  and [`cargo-unique-target-names`][__link7]
+  package-isolated target checks with
+  [`cargo-each`][__link3] (`check-all-targets`),
+  [`cargo-sort`][__link4], license headers with
+  [`cargo-heather`][__link5],
+  [`cargo-ensure-no-cyclic-deps`][__link6],
+  [`cargo-ensure-no-default-features`][__link7],
+  and [`cargo-unique-target-names`][__link8]
   (`unique-target-names`), which rejects workspace targets that uplift to the
   same file under `target/<profile>/` — the collisions Cargo reports as
   `output filename collision` — across the whole workspace, because a target
   in a changed package can collide with a target in an unchanged package.
 * **Documentation and repository policy:** Cargo documentation
   (`doc-build`), documentation tests (`doc-test`), generated README checks
-  with [`cargo-doc2readme`][__link8],
-  [`cargo-spellcheck`][__link9], and
-  [Conventional Commits][__link10] pull-request
+  with [`cargo-doc2readme`][__link9],
+  [`cargo-spellotron`][__link10], and
+  [Conventional Commits][__link11] pull-request
   titles.
-* **Dependencies and public API:** [`cargo-deny`][__link11],
-  [`cargo-audit`][__link12],
-  [`cargo-aprz`][__link13],
-  [`cargo-udeps`][__link14],
-  [`cargo-semver-checks`][__link15], and
-  [`cargo-check-external-types`][__link16].
+* **Dependencies and public API:** [`cargo-deny`][__link12],
+  [`cargo-audit`][__link13],
+  [`cargo-aprz`][__link14],
+  [`cargo-udeps`][__link15],
+  [`cargo-unused-deps`][__link16],
+  [`cargo-check-external-types`][__link17].
 * **Tests and coverage:** tests under the declared MSRV, coverage with
-  [`cargo-llvm-cov`][__link17] and
-  [`cargo-coverage-gate`][__link18],
-  documentation tests, and example compilation or optional execution.
-* **Runtime analysis:** [`Miri`][__link19],
-  [`cargo-careful`][__link20],
-  [`Loom`][__link21], and
-  [`Bolero`][__link22].
+  [`cargo-llvm-cov`][__link18] and
+  [`cargo-coverage-gate`][__link19],
+  documentation tests, example compilation, and execution of selected examples.
+* **Runtime analysis:** [`Miri`][__link20],
+  [`cargo-careful`][__link21],
+  [`Loom`][__link22], and
+  [`Bolero`][__link23].
 * **Broader validation:** diff-scoped and full
-  [`cargo-mutants`][__link23] runs,
-  [`cargo-hack`][__link24] feature-powerset
+  [`cargo-gamma`][__link24] runs,
+  [`cargo-hack`][__link25] feature-powerset
   checks, and benchmark compilation.
-
-`docs/design/checks.md` records the exact commands, impact scope, feature
-configurations, operating-system matrix, tier placement, and rationale for
-each check.
 
 ### Configuring checks
 
@@ -222,7 +264,7 @@ the code it governs and lets the same configuration work with Anvil,
 direct Cargo commands, and editor integrations.
 
 cargo-anvil updates owned recipe and workflow files, plus marked regions in
-shared configuration files. Checksums in `.anvil.lock` record the generated
+shared configuration files. Checksums in `.anvil/manifest.toml` record the generated
 state. Repository configuration outside `anvil-managed` regions is
 preserved. If generated content is edited directly, cargo-anvil preserves
 the edit and writes changed catalog content to an `.anvil-proposed` sibling
@@ -248,26 +290,58 @@ API surface that requires the exception.
 
 #### Spelling
 
-Add project names, acronyms, and domain terms to the repository’s
-`.spelling` file, one term per line. `anvil-spellcheck` converts it to the
-dictionary format expected by cargo-spellcheck.
+`anvil-spellcheck` runs `cargo spellotron check` over the repository.
+Anvil enables Spellotron’s built-in programming and Rust vocabularies in the
+root `Cargo.toml` metadata. Add project names, acronyms, and domain terms to
+a word list, one term per line, and name it in a repository-owned
+`spellotron.toml`:
+
+```toml
+[vocabulary]
+word-files = ["words.txt"]
+```
+
+Repositories migrating from cargo-spellcheck can delete `spellcheck.toml`
+once its settings are carried over, and move the words in `.spelling` into
+a configured word list. Anvil reports both files until then.
 
 #### Coverage
 
-[`cargo-coverage-gate`][__link25]
+[`cargo-coverage-gate`][__link26]
 metadata controls workspace and package thresholds, target-specific policy,
-and intentional exclusions. Coverage enforcement is local to the generated
-check; a hosted coverage service is optional reporting rather than the
-source of the verdict.
+and intentional exclusions. The generated check delegates both supported
+feature configurations to `cargo coverage-gate run`, which filters coverage
+to released Cargo library and binary surfaces before atomically publishing
+`target/coverage/lcov-all-features.info` and
+`target/coverage/lcov-no-default.info`. The local gate and hosted reporting
+consume those exact files, so provably test-only regions such as
+`#[cfg(test)]` modules and their assertion guards or helpers need no
+`coverage(off)` annotations merely to stay out of production coverage.
+Feature-exposed helpers such as `cfg(feature = "test-util")` remain part of
+the released surface and are still counted. Hosted coverage remains
+reporting rather than the source of the verdict.
+
+Impact selection controls which packages are tested and gated, while the
+released-surface source index validates every target in the workspace.
+Unsupported or ambiguous module layouts anywhere in the workspace therefore
+fail closed. Adoption may require semantics-preserving changes to test
+fixtures so their source remains available to parser or discovery tests
+without mounting an unsupported layout as a Cargo target.
+
+The generated recipe intentionally uses the invoking rustc host target.
+`cargo coverage-gate run` passes that target explicitly, overriding
+`CARGO_BUILD_TARGET` and Cargo `build.target`; each Anvil matrix leg measures
+its native target. Repositories that require non-host coverage need a native
+runner for that target or a documented repository-specific check until the
+catalog supports explicit coverage-target configuration.
 
 #### Miri
 
-Anvil compiles the selected scope together once with all features enabled,
-preserving Cargo feature unification, and runs the resulting Miri test
-executables concurrently.
-Each executable is one Cargo test target containing one or more libtest
-tests.
-`ANVIL_MIRI_JOBS` overrides the default worker count. Local callers can use
+Anvil compiles the selected package scope together once with all features
+enabled, then uses cargo-each’s JSON-record mode to run the emitted Miri test
+executables from their package roots. `ANVIL_MIRI_JOBS` controls concurrent
+artifact processes while cargo-each provides deterministic output,
+process-tree cleanup, and aggregate failure. Local callers can use
 `--package` to override impact scope, `--test` to select libtest names, or
 `--example` with `--package` to run one example instead of the test suite.
 
@@ -287,6 +361,32 @@ Tests that cannot run in the interpreter can carry an ordinary ignore:
 
 ```text
 #[cfg_attr(miri, ignore = "spawns a process")]
+```
+
+Pull-request and direct `anvil-miri` runs do not set
+`cfg(anvil_miri_exhaustive)`, so adopter tests can use representative
+inputs there. The scheduled runtime-analysis group enables
+`cfg(anvil_miri_exhaustive)` for adopter tests to use in its four Miri
+profiles. Cargo fingerprints the input mode.
+
+If `CARGO_ENCODED_RUSTFLAGS` is present, including an empty value, Anvil
+selects it and retains its existing arguments. Otherwise, Anvil selects
+`RUSTFLAGS` and retains its existing arguments. Cargo does not merge this
+environment source with `build.rustflags` or `target.*.rustflags`. Put any
+required extra flags in the selected environment variable. Cargo Careful
+and Loom keep their normal compiler environments.
+
+Generated `Cargo.toml` lint configuration also lists
+`cfg(anvil_miri_exhaustive)` in
+`[workspace.lints.rust].unexpected_cfgs.check-cfg`. Rust 1.80 and later
+therefore accept the cfg without an `unexpected_cfgs` warning. An adopter
+that takes ownership of this lint assignment must keep the entry.
+
+```text
+#[cfg(any(not(miri), anvil_miri_exhaustive))]
+let inputs = exhaustive_inputs();
+#[cfg(all(miri, not(anvil_miri_exhaustive)))]
+let inputs = representative_inputs();
 ```
 
 The scheduled Tree Borrows, strict-provenance, and race-coverage profiles
@@ -322,15 +422,18 @@ declares Loom support but exposes no matching test target.
 
 #### Examples
 
-`anvil-examples` always compiles selected examples. An unfiltered
-`--run` skips interactive, credentialed, or otherwise unsuitable examples
-declared by their package:
+`anvil-examples` always builds and runs selected examples, whether invoked
+directly or through PR and scheduled tests. Runs use `ANVIL_EXAMPLE=1`, no
+application arguments, and a 30-second per-example timeout. Nonzero exits
+and timeouts fail the check. Unfiltered runs skip interactive, credentialed,
+service-dependent, or otherwise unsuitable examples declared by their package:
 
 ```toml
 [package.metadata.anvil.examples]
 no-run = ["interactive-demo", "needs-production-credentials"]
 ```
 
+Excluded examples still compile.
 Explicit `--package` and `--example` selection overrides the default
 exclusion because the caller has deliberately chosen that example.
 
@@ -352,7 +455,15 @@ just anvil-container just anvil-clippy
 just anvil-container cargo build
 ```
 
-The image contains the same tool versions used by the generated checks.
+`GITHUB_TOKEN` is not forwarded by default, and the launcher never acquires
+host GitHub CLI credentials. To use an explicitly supplied token, run
+`just anvil-container --github-token just anvil-aprz` (or omit the command
+for an authenticated shell). A missing token fails before engine resolution.
+Only use credentials with reviewed, trusted code: recipes and hooks run on
+the host, and opt-in prevents accidental exposure, not malicious code.
+
+The image installs pinned Rust toolchains and minimum-versioned Cargo catalog
+tools through `just anvil-setup binstall`.
 Its tag is derived from the Dockerfile and its ignore file, the generated
 recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 the repository owns one, so changes to those inputs select a different
@@ -366,9 +477,9 @@ customization.
 ### Building another tool on the engine
 
 The crate also exposes the catalog engine used by `cargo-anvil`. A
-downstream tool can start from [`Catalog::anvil`][__link26], add, replace, or remove
-[`Artifact`][__link27] values, select its own CLI identity, and pass the result to
-[`run_app`][__link28]:
+downstream tool can start from [`Catalog::anvil`][__link27], add, replace, or remove
+[`Artifact`][__link28] values, select its own CLI identity, and pass the result to
+[`run_app`][__link29]:
 
 ```rust
 use std::process::ExitCode;
@@ -379,10 +490,14 @@ fn catalog() -> Catalog {
     Catalog::anvil()
         .into_builder()
         .subcommand("myforge")
-        .with_artifact(Artifact::owned_file(
-            "justfiles/anvil/extra.just",
+        .with_artifact(Artifact::owned_file_section(
+            ".anvil/checks.just",
+            "source:myforge/checks/extra.just",
             "# generated by myforge\n",
         ))
+        .replace_artifact(
+            artifacts::justfile::checks::clippy().with_body("# custom clippy recipe\n"),
+        )
         .without_artifact(artifacts::region::clippy())
         .build()
         .expect("the customized catalog has one artifact per target")
@@ -393,8 +508,30 @@ fn main() -> ExitCode {
 }
 ```
 
-The engine format remains `anvil`-named on disk so tools built on it can
-coexist safely and share the same update rules.
+The engine format remains `anvil`-named on disk. Only one tool manages a
+repository at a time; switching tools requires `--force` and preserves the
+normal content-conflict protections.
+
+### In-process catalog updates
+
+[`update`][__link30] runs the same update engine as the CLI with explicit
+[`UpdateOptions`][__link31] and caller-supplied [`UpdateIo`][__link32]. It parses the workspace
+and lock, plans changes, and applies them through that boundary, without
+reading process arguments, initializing tracing, consulting Git, or
+accessing the host environment or current directory.
+
+Implement `UpdateIo` over an in-memory repository to test a downstream
+catalog’s actual generation and upgrade behavior, not a mocked result.
+[`UpdateResult`][__link33] reports drift, refusals, diagnostics, and the plan summary;
+inspect generated files and `.anvil/manifest.toml` in the supplied repository.
+Use `dry_run` to perform the same planning without writes or deletions.
+An empty backend set explicitly selects local-only generation.
+
+These APIs are supported without any dependency feature, including with
+`default-features = false`; do not enable `test-util` or use `test_support`.
+The `memory_catalog` example includes a complete downstream catalog and
+an in-memory `UpdateIo` implementation. Historical fixtures can be loaded
+using `include_str!` rather than read or copied at test runtime.
 
 More detailed design and operational guidance is available in the
 `docs/design/` folder.
@@ -405,33 +542,38 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb5b1-XtdYTn4b4fnwzq-JNvwbR6RVLkNHVQAb-sHyZJtzd_5hZIGDa2NhcmdvLWFudmlsZjAuMTMuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbEHQjjPur9mIbJuKETBdex_wb__OAIPgz2WIbLLdpykQ1c8JhZIGDa2NhcmdvLWFudmlsZjAuMzguMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
- [__link10]: https://www.conventionalcommits.org/
- [__link11]: https://embarkstudios.github.io/cargo-deny/
- [__link12]: https://crates.io/crates/cargo-audit
- [__link13]: https://crates.io/crates/cargo-aprz
- [__link14]: https://crates.io/crates/cargo-udeps
- [__link15]: https://crates.io/crates/cargo-semver-checks
- [__link16]: https://crates.io/crates/cargo-check-external-types
- [__link17]: https://crates.io/crates/cargo-llvm-cov
- [__link18]: https://crates.io/crates/cargo-coverage-gate
- [__link19]: https://github.com/rust-lang/miri
+ [__link10]: https://crates.io/crates/cargo-spellotron
+ [__link11]: https://www.conventionalcommits.org/
+ [__link12]: https://embarkstudios.github.io/cargo-deny/
+ [__link13]: https://crates.io/crates/cargo-audit
+ [__link14]: https://crates.io/crates/cargo-aprz
+ [__link15]: https://crates.io/crates/cargo-udeps
+ [__link16]: https://crates.io/crates/cargo-unused-deps
+ [__link17]: https://crates.io/crates/cargo-check-external-types
+ [__link18]: https://crates.io/crates/cargo-llvm-cov
+ [__link19]: https://crates.io/crates/cargo-coverage-gate
  [__link2]: https://doc.rust-lang.org/clippy/
- [__link20]: https://crates.io/crates/cargo-careful
- [__link21]: https://crates.io/crates/loom
- [__link22]: https://crates.io/crates/bolero
- [__link23]: https://mutants.rs/
- [__link24]: https://crates.io/crates/cargo-hack
- [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.13.0/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.13.0/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.13.0/cargo_anvil/fn.run_app.html
- [__link3]: https://crates.io/crates/cargo-sort
- [__link4]: https://crates.io/crates/cargo-heather
- [__link5]: https://crates.io/crates/cargo-ensure-no-cyclic-deps
- [__link6]: https://crates.io/crates/cargo-ensure-no-default-features
- [__link7]: https://crates.io/crates/cargo-unique-target-names
- [__link8]: https://crates.io/crates/cargo-doc2readme
- [__link9]: https://crates.io/crates/cargo-spellcheck
+ [__link20]: https://github.com/rust-lang/miri
+ [__link21]: https://crates.io/crates/cargo-careful
+ [__link22]: https://crates.io/crates/loom
+ [__link23]: https://crates.io/crates/bolero
+ [__link24]: https://crates.io/crates/cargo-gamma
+ [__link25]: https://crates.io/crates/cargo-hack
+ [__link26]: https://crates.io/crates/cargo-coverage-gate
+ [__link27]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=Catalog::anvil
+ [__link28]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=Artifact
+ [__link29]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/fn.run_app.html
+ [__link3]: https://crates.io/crates/cargo-each
+ [__link30]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=update
+ [__link31]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=UpdateOptions
+ [__link32]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=UpdateIo
+ [__link33]: https://docs.rs/cargo-anvil/0.38.0/cargo_anvil/?search=UpdateResult
+ [__link4]: https://crates.io/crates/cargo-sort
+ [__link5]: https://crates.io/crates/cargo-heather
+ [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps
+ [__link7]: https://crates.io/crates/cargo-ensure-no-default-features
+ [__link8]: https://crates.io/crates/cargo-unique-target-names
+ [__link9]: https://crates.io/crates/cargo-doc2readme

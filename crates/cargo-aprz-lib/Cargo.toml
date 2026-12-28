@@ -4,11 +4,10 @@
 [package]
 name = "cargo-aprz-lib"
 description = "Internal library for cargo-aprz"
-version = "1.2.0"
+version = "1.2.2"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "dependencies", "analysis", "quality"]
 categories = ["development-tools"]
-exclude = ["tests/fixtures/*.tar.gz", "tests/fixtures/*.zst", "tests/fixtures/*.svg"]
 
 edition.workspace = true
 rust-version.workspace = true
@@ -30,28 +29,10 @@ allowed_external_types = []
 # public rustdoc for cargo-doc2readme to turn into a README.
 disable = true
 
-# `unicode-ident` is a deliberate compatibility bound, never referenced from this crate's
-# code. See the dependency comment below.
-[package.metadata.cargo-udeps.ignore]
-normal = ["unicode-ident"]
-
-[package.metadata.unused-deps]
-allowed = ["unicode-ident"]
-
-# Coverage threshold slightly below the repo-wide 100% default.
-#
-# On Linux this crate is at 100%: every network-backed provider is driven against a
-# mock server or a local fixture, so the whole crate is exercised offline.
-#
-# Windows lands a little lower for one reason that no test can remove: a handful of
-# I/O-failure branches (an unreadable workflow file, a directory that cannot be walked,
-# a file that cannot be stat'ed or read) are provoked by clearing Unix permission bits.
-# Windows has no std-only equivalent, so those tests are `#[cfg(unix)]` and the branches
-# they cover go unexercised there.
-#
-# Prefer making a test cross-platform over lowering this number.
-[package.metadata.coverage-gate]
-min-lines-percent = 99.5
+# The unit-test binary alone exceeds GitHub Actions' six-hour job limit under Miri.
+# Standard, coverage, and mutation checks continue to exercise the complete test suite.
+[package.metadata.anvil.miri]
+exclude = true
 
 [features]
 # Re-exports the crate internals under `internals` so the crate's own integration tests can reach
@@ -65,11 +46,12 @@ min-lines-percent = 99.5
 internals = []
 
 [dependencies]
+blake3 = { workspace = true }
 bytes = { workspace = true }
 camino = { workspace = true }
 cargo_metadata = { workspace = true }
 cel = { workspace = true, features = ["chrono"] }
-chrono = { workspace = true, features = ["serde", "clock", "std", "now"] }
+chrono = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = [
     "std",
     "derive",
@@ -84,21 +66,30 @@ clap = { workspace = true, features = [
 compact_str = { workspace = true, features = ["std", "serde"] }
 csv = { workspace = true }
 env_logger = { workspace = true }
+fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
 flate2 = { workspace = true, features = ["zlib-rs"] }
 futures = { workspace = true }
 futures-util = { workspace = true }
+http-body-util = { workspace = true }
 indicatif = { workspace = true }
+jiff = { workspace = true, features = [
+    "serde",
+    "std",
+    "tz-system",
+    "tz-fat",
+    "tzdb-bundle-platform",
+    "tzdb-zoneinfo",
+    "tzdb-concatenated",
+] }
 layered = { workspace = true }
 log = { workspace = true }
 mmap-rs = { workspace = true }
-mutants = { workspace = true }
 ohno = { workspace = true, features = ["app-err"] }
 owo-colors = { workspace = true }
 pastey = { workspace = true }
 percent-encoding = { workspace = true, features = ["alloc"] }
 ra_ap_syntax = { workspace = true }
 regex = { workspace = true, features = ["std", "unicode-case", "unicode-perl"] }
-reqwest = { workspace = true, features = ["json", "rustls", "stream"] }
 rmp-serde = { workspace = true }
 rust_xlsxwriter = { workspace = true, features = ["zlib"] }
 rustc-hash = { workspace = true, features = ["std"] }
@@ -110,22 +101,20 @@ rustdoc-types-v54 = { workspace = true }
 rustdoc-types-v55 = { workspace = true }
 rustdoc-types-v56 = { workspace = true }
 rustdoc-types-v57 = { workspace = true }
-rustsec = { workspace = true, features = ["git", "gix-reqwest"] }
+rustsec = { workspace = true }
 seatbelt = { workspace = true, features = ["retry", "timeout"] }
 semver = { workspace = true, features = ["serde"] }
-serde = { workspace = true, features = ["derive", "std"] }
+serde = { workspace = true, features = ["derive", "rc", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 strsim = { workspace = true }
 strum = { workspace = true, features = ["derive"] }
 tar = { workspace = true }
+tempfile = { workspace = true }
 terminal_size = { workspace = true }
 tick = { workspace = true, features = ["tokio"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "process", "time"] }
 toml = { workspace = true, features = ["parse", "serde", "display"] }
-# Never named in this crate's code. It is here only to bound the `unicode-ident` that
-# `ra_ap_syntax` -> `ra-ap-rustc_lexer` resolves; see the catalog entry in the workspace
-# manifest for why. Removing it breaks every consumer that resolves dependencies freshly.
-unicode-ident = { workspace = true }
+unicode-width = { workspace = true }
 url = { workspace = true }
 vu128 = { workspace = true }
 walkdir = { workspace = true }
@@ -141,15 +130,26 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+cargo-gamma-attrs = { workspace = true }
+fakeable = { workspace = true }
+fetch = { workspace = true, features = ["test-util"] }
+future_assert = { workspace = true }
 insta = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+tick = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util"] }
+tracing = { workspace = true, features = ["std"] }
 wiremock = { workspace = true }
 
 # Every integration test reaches into the crate through the `internals` facade, directly or
 # through `tests/support`, so they are all gated on that feature.
 [[test]]
 name = "advisory_provider_integration"
+required-features = ["internals"]
+
+[[test]]
+name = "archive_integration"
 required-features = ["internals"]
 
 [[test]]

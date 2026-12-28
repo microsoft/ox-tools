@@ -121,11 +121,13 @@ fn metric_value_to_json(value: &MetricValue, buf: &mut String) -> serde_json::Va
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::fmt;
+    use std::panic::catch_unwind;
     use std::sync::Arc;
 
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
 
     use super::*;
     use crate::expr::{Appraisal, ExpressionOutcome};
@@ -178,9 +180,7 @@ mod tests {
 
     #[test]
     fn test_metric_value_to_json_datetime() {
-        let dt = DateTime::parse_from_rfc3339("2024-01-15T10:30:00Z").unwrap();
-        let dt_utc: DateTime<Utc> = dt.into();
-        let value = MetricValue::DateTime(dt_utc);
+        let value = MetricValue::DateTime("2024-01-15T10:30:00Z".parse::<Timestamp>().unwrap());
         let json = metric_value_to_json(&value, &mut String::new());
         assert!(json.as_str().unwrap().contains("2024-01-15"));
     }
@@ -328,5 +328,21 @@ mod tests {
         // Pretty-printed JSON should have newlines and indentation
         assert!(output.contains('\n'));
         assert!(output.contains("  "));
+    }
+
+    struct FailWriter;
+
+    impl fmt::Write for FailWriter {
+        fn write_str(&mut self, _s: &str) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+
+    #[test]
+    fn generate_propagates_writer_errors_without_panicking() {
+        let result = catch_unwind(|| generate(&[], &mut FailWriter));
+
+        assert!(result.is_ok(), "writer errors must not panic");
+        assert!(result.expect("checked above").is_err());
     }
 }

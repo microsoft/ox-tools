@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use compact_str::{CompactString, ToCompactString};
+use jiff::civil::Date;
+use jiff::{Timestamp, ToSpan};
 use semver::Version as SemverVersion;
 use strsim::normalized_damerau_levenshtein;
 use url::Url;
@@ -20,7 +21,7 @@ use super::owner::Owner;
 use super::owner_kind::OwnerKind as PublicOwnerKind;
 use super::tables::{
     CategoriesTableIndex, CategoryId, CrateId, CratesTableIndex, KeywordId, KeywordsTableIndex, OwnerKind as TableOwnerKind, Table,
-    TableMgr, TeamId, TeamsTableIndex, UserId, UsersTableIndex, VersionId, VersionsTableIndex,
+    TableMgr, TeamId, TeamsTableIndex, UserId, UsersTableIndex, VersionDownloadRow, VersionId, VersionsTableIndex, encode_epoch_day,
 };
 use crate::facts::crate_spec::CrateSpec;
 use crate::facts::progress::Progress;
@@ -44,7 +45,7 @@ pub const DEFAULT_DUMP_URL: &str = "https://static.crates.io/db-dump.tar.gz";
 #[derive(Debug, Clone)]
 pub struct Provider {
     table_mgr: Arc<TableMgr>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 }
 
 #[derive(Debug)]
@@ -76,17 +77,23 @@ type LookupTables = (
     HashMap<TeamId, TeamsTableIndex>,
 );
 
+// #[gamma::skip(parameter.default_shadow, tag = "timeout", reason = "the campaign discarded the mock dump URL in this parser and attempted the production crates.io download for eighteen minutes")]
+fn parse_dump_url(dump_url: Option<&str>) -> Result<Url> {
+    Ok(Url::parse(dump_url.unwrap_or(DEFAULT_DUMP_URL))?)
+}
+
 impl Provider {
+    // #[gamma::skip(parameter.default_shadow, tag = "timeout", reason = "discarding the injected dump URL makes the test contact the production crates.io dump endpoint and exceeded the campaign timeout")]
     pub async fn new(
         cache_dir: impl AsRef<Path>,
         cache_ttl: Duration,
         progress: Arc<dyn Progress>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         ignore_cached: bool,
         dump_url: Option<&str>,
     ) -> Result<Self> {
         let cache_dir = cache_dir.as_ref().to_path_buf();
-        let url = Url::parse(dump_url.unwrap_or(DEFAULT_DUMP_URL))?;
+        let url = parse_dump_url(dump_url)?;
         let table_mgr = TableMgr::new(&url, &cache_dir, cache_ttl, now, ignore_cached, progress).await?;
 
         Ok(Self {
@@ -197,6 +204,7 @@ impl Provider {
             self.phase7_collect_downloads(&mut crate_data, &version_ids, &all_version_to_crate);
 
         // Phase 8: Count dependents
+        // #[gamma::skip(call_result.default, tag = "equivalent", reason = "count_dependents returns unit and still populates every dependent count before unit is replaced with unit")]
         count_dependents(&mut crate_data, &crate_to_dependent_versions, &version_id_to_crate_id);
 
         let results: Vec<_> = requested
@@ -261,31 +269,35 @@ impl Provider {
         let mut crate_data = hash_map_with_capacity(requested_names.len());
 
         // Pre-compute normalized versions of requested names for efficient similarity matching (only if suggestions enabled)
-        let normalized_requested: HashMap<CompactString, CompactString> = if suggestions {
-            requested_names
+        let (normalized_requested, mut suggestions_map): (
+            HashMap<CompactString, CompactString>,
+            HashMap<CompactString, [Option<(CompactString, f64)>; MAX_NAME_SUGGESTIONS]>,
+        ) = if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled the later candidate and extraction branches ignore these maps, so building them cannot change query results")]
+        suggestions {
+            let normalized: HashMap<_, _> = requested_names
                 .iter()
                 .filter(|name| name.len() >= MIN_SUGGESTABLE_LEN)
                 .map(|&name| (name.to_compact_string(), normalize_name(name)))
-                .collect()
-        } else {
-            HashMap::default()
-        };
-
-        let mut suggestions_map: HashMap<CompactString, [Option<(CompactString, f64)>; MAX_NAME_SUGGESTIONS]> = if suggestions {
-            normalized_requested
+                .collect();
+            let best = normalized
                 .keys()
-                .map(|s| (s.clone(), [const { None }; MAX_NAME_SUGGESTIONS]))
-                .collect()
+                .map(|name| (name.clone(), [const { None }; MAX_NAME_SUGGESTIONS]))
+                .collect();
+            (normalized, best)
         } else {
-            HashMap::default()
+            (HashMap::default(), HashMap::default())
         };
 
         // Reusable buffer for normalizing crate table names (avoids allocations, only needed if suggestions enabled)
-        let mut normalized_buffer = CompactString::new("");
+        let mut normalized_buffer = CompactString::default();
 
         let mut remaining = requested_names.len();
 
-        if remaining != 0 {
+        let should_scan = !requested_names.is_empty();
+        if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when there are no requested names the suggestion maps are also empty and every scanned row is rejected, leaving all returned maps empty")]
+        should_scan {
             for (row, index) in self.table_mgr.crates_table().iter() {
                 if requested_names.contains(row.name) {
                     // Exact match found
@@ -305,16 +317,17 @@ impl Provider {
                         },
                     );
 
-                    // Remove from suggestions since we found an exact match (only if suggestions enabled)
-                    if suggestions {
-                        let _ = suggestions_map.remove(row.name);
-                    }
+                    // An exact match is never also a suggestion. The map is empty when suggestions
+                    // are disabled, so applying this unconditionally keeps that mode branch-free.
+                    let _ = suggestions_map.remove(row.name);
 
                     remaining -= 1;
                     if remaining == 0 {
                         break;
                     }
-                } else if suggestions {
+                } else if
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled suggestions_map is empty, so this branch only normalizes a name and its candidate loop does no work")]
+                suggestions {
                     // Check for similar names using Damerau-Levenshtein on normalized names
                     normalize_name_into(row.name, &mut normalized_buffer);
 
@@ -323,6 +336,7 @@ impl Provider {
                         let score = normalized_damerau_levenshtein(normalized_requested, &normalized_buffer);
                         if score >= MIN_SUGGESTION_SCORE {
                             // Find the lowest score in the array (or first empty slot)
+                            // #[gamma::skip(literal.int_increment, tag = "equivalent", reason = "an empty slot leaves min_score infinite and the index unused; a full array always overwrites min_idx with the first finite score before replacement")]
                             let mut min_idx = 0;
                             let mut min_score = f64::INFINITY;
 
@@ -342,6 +356,7 @@ impl Provider {
                             }
 
                             // If we found a score to beat (didn't find empty slot), replace it
+                            // #[gamma::skip(logical.and_remove_left, reason = "score is finite, so score > positive infinity is false and the left operand is redundant to the result")]
                             if min_score != f64::INFINITY && score > min_score {
                                 best[min_idx] = Some((CompactString::new(row.name), score));
                             }
@@ -352,14 +367,16 @@ impl Provider {
         }
 
         // Extract just the names, sorted by score (only if suggestions enabled)
-        let final_suggestions: HashMap<CompactString, Vec<CompactString>> = if suggestions {
+        let final_suggestions: HashMap<CompactString, Vec<CompactString>> = if
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "when suggestions are disabled suggestions_map is empty and collecting it returns the same empty map as the false branch")]
+        suggestions {
             suggestions_map
                 .into_iter()
                 .map(|(name, top3)| {
                     let mut suggestions: Vec<_> = top3.into_iter().flatten().collect();
 
                     // Sort by score descending
-                    suggestions.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(core::cmp::Ordering::Equal));
+                    suggestions.sort_by(|a, b| b.1.total_cmp(&a.1));
 
                     // Extract just the names
                     let names = suggestions.into_iter().map(|(name, _)| name).collect();
@@ -388,7 +405,9 @@ impl Provider {
         requested: &[CrateRef],
         crate_name_to_id: &HashMap<CompactString, CrateId>,
     ) -> (HashMap<CrateId, HashMap<SemverVersion, CrateRef>>, HashMap<CrateId, CrateRef>) {
+        // #[gamma::skip(expr.increment, tag = "equivalent", reason = "reserving one extra slot changes allocation only; version requirement entries are unchanged")]
         let mut needed_versions = hash_map_with_capacity(requested.len());
+        // #[gamma::skip(expr.increment, tag = "equivalent", reason = "reserving one extra slot changes allocation only; latest-version request entries are unchanged")]
         let mut need_latest_version = hash_map_with_capacity(requested.len());
 
         for crate_ref in requested {
@@ -426,17 +445,16 @@ impl Provider {
         let mut crate_to_dependent_versions = hash_map_with_capacity(crate_data.len());
 
         // No requested crate exists in the database, so every row would be rejected.
-        if crate_data.is_empty() {
-            return (needed_version_ids, crate_to_dependent_versions);
-        }
-
-        for (row, _) in self.table_mgr.dependencies_table().iter() {
-            if crate_data.contains_key(&row.crate_id) {
-                let _ = needed_version_ids.insert(row.version_id);
-                let _ = crate_to_dependent_versions
-                    .entry(row.crate_id)
-                    .or_insert_with(HashSet::default)
-                    .insert(row.version_id);
+        // #[gamma::skip(cond.always_true, reason = "with no requested crate data every dependency row is rejected; this guard only avoids an unnecessary full scan")]
+        if !crate_data.is_empty() {
+            for (row, _) in self.table_mgr.dependencies_table().iter() {
+                if crate_data.contains_key(&row.crate_id) {
+                    let _ = needed_version_ids.insert(row.version_id);
+                    let _ = crate_to_dependent_versions
+                        .entry(row.crate_id)
+                        .or_insert_with(HashSet::default)
+                        .insert(row.version_id);
+                }
             }
         }
 
@@ -486,9 +504,9 @@ impl Provider {
         let mut remaining_mappings = needed_version_ids.len();
 
         // Calculate cutoff dates for counting versions in the last 90/180/365 days
-        let cutoff_90 = self.now - chrono::Duration::days(90);
-        let cutoff_180 = self.now - chrono::Duration::days(180);
-        let cutoff_365 = self.now - chrono::Duration::days(365);
+        let cutoff_90 = self.now - (90 * 24).hours();
+        let cutoff_180 = self.now - (180 * 24).hours();
+        let cutoff_365 = self.now - (365 * 24).hours();
 
         for (lean_row, index) in self.table_mgr.versions_table().iter_lean() {
             // For versions belonging to our crates: do a full row read to access num and created_at.
@@ -548,6 +566,7 @@ impl Provider {
             }
 
             // Early-exit once we've found everything (can't early-exit for latest versions since we need full scan)
+            // #[gamma::skip(reason = "when no latest version is requested, breaking after all exact versions and dependency mappings are found is only a scan optimization")]
             if remaining_versions == 0 && remaining_mappings == 0 && need_latest_version.is_empty() {
                 break;
             }
@@ -555,12 +574,13 @@ impl Provider {
 
         // Convert latest version indices to version_data_map entries
         for (crate_id, (versions_index, version, _)) in latest_version_indices {
-            if let Some(crate_ref) = need_latest_version.get(&crate_id) {
-                let version_id = self.table_mgr.versions_table().get(versions_index).id;
-                let _ = version_data_map.insert(crate_ref.clone(), (version_id, versions_index));
-                let _ = version_ids.insert(version_id);
-                let _ = resolved_versions.insert(crate_ref.clone(), version);
-            }
+            let crate_ref = need_latest_version
+                .get(&crate_id)
+                .expect("latest_version_indices only receives keys present in the unchanged need_latest_version map");
+            let version_id = self.table_mgr.versions_table().get(versions_index).id;
+            let _ = version_data_map.insert(crate_ref.clone(), (version_id, versions_index));
+            let _ = version_ids.insert(version_id);
+            let _ = resolved_versions.insert(crate_ref.clone(), version);
         }
 
         (
@@ -609,7 +629,8 @@ impl Provider {
     /// Each table is scanned once in full (no early-exit possible since crates can have
     /// multiple owners/categories/keywords).
     fn phase6_populate_join_table_data(&self, crate_data: &mut HashMap<CrateId, PerCrateData>) {
-        if crate_data.is_empty() {
+        // #[gamma::skip(cond.always_false, reason = "with no requested crates all three join-table scans and merges are no-ops; this return only avoids unnecessary work")]
+        if crate_data.keys().next().is_none() {
             return;
         }
 
@@ -629,21 +650,24 @@ impl Provider {
         });
 
         for (crate_id, values) in owners {
-            if let Some(data) = crate_data.get_mut(&crate_id) {
-                data.owners = values;
-            }
+            crate_data
+                .get_mut(&crate_id)
+                .expect("collect_crate_owners only returns keys present in the unchanged crate_data map")
+                .owners = values;
         }
 
         for (crate_id, values) in categories {
-            if let Some(data) = crate_data.get_mut(&crate_id) {
-                data.categories = values;
-            }
+            crate_data
+                .get_mut(&crate_id)
+                .expect("collect_crate_categories only returns keys present in the unchanged crate_data map")
+                .categories = values;
         }
 
         for (crate_id, values) in keywords {
-            if let Some(data) = crate_data.get_mut(&crate_id) {
-                data.keywords = values;
-            }
+            crate_data
+                .get_mut(&crate_id)
+                .expect("collect_crate_keywords only returns keys present in the unchanged crate_data map")
+                .keywords = values;
         }
     }
 
@@ -661,7 +685,7 @@ impl Provider {
         crate_data: &mut HashMap<CrateId, PerCrateData>,
         version_ids: &HashSet<VersionId>,
         all_version_to_crate: &HashMap<VersionId, CrateId>,
-    ) -> (HashMap<VersionId, Vec<(NaiveDate, u64)>>, HashMap<CrateId, Vec<(NaiveDate, u64)>>) {
+    ) -> (HashMap<VersionId, Vec<(Date, u64)>>, HashMap<CrateId, Vec<(Date, u64)>>) {
         self.collect_crate_downloads(crate_data);
         self.aggregate_all_monthly_downloads(version_ids, all_version_to_crate, crate_data)
     }
@@ -674,7 +698,7 @@ impl Provider {
     fn assemble_query_result(
         &self,
         crate_ref: &CrateRef,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         crate_name_to_id: &HashMap<CompactString, CrateId>,
         version_data_map: &HashMap<CrateRef, (VersionId, VersionsTableIndex)>,
         resolved_versions: &HashMap<CrateRef, SemverVersion>,
@@ -683,16 +707,14 @@ impl Provider {
         keywords: &HashMap<KeywordId, KeywordsTableIndex>,
         users: &HashMap<UserId, UsersTableIndex>,
         teams: &HashMap<TeamId, TeamsTableIndex>,
-        version_monthly_downloads: &HashMap<VersionId, Vec<(NaiveDate, u64)>>,
-        crate_monthly_downloads: &HashMap<CrateId, Vec<(NaiveDate, u64)>>,
+        version_monthly_downloads: &HashMap<VersionId, Vec<(Date, u64)>>,
+        crate_monthly_downloads: &HashMap<CrateId, Vec<(Date, u64)>>,
         suggestions: &HashMap<CompactString, Vec<CompactString>>,
     ) -> (CrateSpec, ProviderResult<CratesData>) {
         // Check if the crate exists
         let Some(&crate_id) = crate_name_to_id.get(crate_ref.name()) else {
             // Build CrateSpec with whatever version we have (or a placeholder)
-            let crate_spec = crate_ref
-                .to_spec()
-                .unwrap_or_else(|| CrateSpec::from_arcs(crate_ref.name_arc(), Arc::new(SemverVersion::new(0, 0, 0))));
+            let crate_spec = missing_crate_spec(crate_ref);
 
             // Get suggestions for this crate name if available
             let similar_names: Arc<[CompactString]> = suggestions
@@ -705,9 +727,7 @@ impl Provider {
         // Check if the version was found
         let Some(&(version_id, version_index)) = version_data_map.get(crate_ref) else {
             // Build CrateSpec with the version we were looking for
-            let crate_spec = crate_ref
-                .to_spec()
-                .unwrap_or_else(|| CrateSpec::from_arcs(crate_ref.name_arc(), Arc::new(SemverVersion::new(0, 0, 0))));
+            let crate_spec = missing_crate_spec(crate_ref);
             return (crate_spec, ProviderResult::VersionNotFound);
         };
 
@@ -751,7 +771,8 @@ impl Provider {
     }
 
     fn load_categories(&self) -> HashMap<CategoryId, CategoriesTableIndex> {
-        let mut map = hash_map_with_capacity(self.table_mgr.categories_table().len());
+        // Fixed-width table iterators report their exact row count as the lower size hint.
+        let mut map = hash_map_with_capacity(self.table_mgr.categories_table().iter().size_hint().0);
         for (row, index) in self.table_mgr.categories_table().iter() {
             let _ = map.insert(row.id, index);
         }
@@ -759,7 +780,7 @@ impl Provider {
     }
 
     fn load_keywords(&self) -> HashMap<KeywordId, KeywordsTableIndex> {
-        let mut map = hash_map_with_capacity(self.table_mgr.keywords_table().len());
+        let mut map = hash_map_with_capacity(self.table_mgr.keywords_table().iter().size_hint().0);
         for (row, index) in self.table_mgr.keywords_table().iter() {
             let _ = map.insert(row.id, index);
         }
@@ -767,7 +788,7 @@ impl Provider {
     }
 
     fn load_users(&self) -> HashMap<UserId, UsersTableIndex> {
-        let mut map = hash_map_with_capacity(self.table_mgr.users_table().len());
+        let mut map = hash_map_with_capacity(self.table_mgr.users_table().iter().size_hint().0);
         for (row, index) in self.table_mgr.users_table().iter() {
             let _ = map.insert(row.id, index);
         }
@@ -775,7 +796,7 @@ impl Provider {
     }
 
     fn load_teams(&self) -> HashMap<TeamId, TeamsTableIndex> {
-        let mut map = hash_map_with_capacity(self.table_mgr.teams_table().len());
+        let mut map = hash_map_with_capacity(self.table_mgr.teams_table().iter().size_hint().0);
         for (row, index) in self.table_mgr.teams_table().iter() {
             let _ = map.insert(row.id, index);
         }
@@ -813,16 +834,19 @@ impl Provider {
     }
 
     fn collect_crate_downloads(&self, crate_data: &mut HashMap<CrateId, PerCrateData>) {
-        let mut needed = crate_data.len();
-        if needed != 0 {
-            for (row, _) in self.table_mgr.crate_downloads_table().iter() {
-                if let Some(data) = crate_data.get_mut(&row.crate_id) {
-                    data.downloads = row.downloads;
+        // #[gamma::skip(cond.always_false, reason = "with no requested crates every download row is rejected; this return only avoids an unnecessary full scan")]
+        if crate_data.keys().next().is_none() {
+            return;
+        }
 
-                    needed -= 1;
-                    if needed == 0 {
-                        break;
-                    }
+        let mut needed = crate_data.len();
+        for (row, _) in self.table_mgr.crate_downloads_table().iter() {
+            if let Some(data) = crate_data.get_mut(&row.crate_id) {
+                data.downloads = row.downloads;
+
+                needed -= 1;
+                if needed == 0 {
+                    break;
                 }
             }
         }
@@ -839,25 +863,47 @@ impl Provider {
         version_ids: &HashSet<VersionId>,
         all_version_to_crate: &HashMap<VersionId, CrateId>,
         crate_data: &HashMap<CrateId, PerCrateData>,
-    ) -> (HashMap<VersionId, Vec<(NaiveDate, u64)>>, HashMap<CrateId, Vec<(NaiveDate, u64)>>) {
-        let mut version_monthly: HashMap<VersionId, BTreeMap<(i32, u32), u64>> = hash_map_with_capacity(version_ids.len());
-        let mut crate_monthly: HashMap<CrateId, BTreeMap<(i32, u32), u64>> = hash_map_with_capacity(crate_data.len());
-
+    ) -> (HashMap<VersionId, Vec<(Date, u64)>>, HashMap<CrateId, Vec<(Date, u64)>>) {
         // Nothing was resolved, so every row would be rejected: skip the largest scan entirely.
+        // #[gamma::skip(cond.always_false, reason = "with no resolved versions every download row is rejected and both result maps remain empty; this return is only a fast path")]
         if all_version_to_crate.is_empty() {
             return (HashMap::default(), HashMap::default());
         }
+
+        Self::aggregate_monthly_rows(
+            self.now,
+            self.table_mgr.version_downloads_table().iter().map(|(row, _)| row),
+            version_ids,
+            all_version_to_crate,
+            crate_data,
+        )
+    }
+
+    #[expect(
+        clippy::type_complexity,
+        reason = "the two maps distinguish requested-version downloads from all crate downloads"
+    )]
+    fn aggregate_monthly_rows(
+        now: Timestamp,
+        rows: impl IntoIterator<Item = VersionDownloadRow>,
+        version_ids: &HashSet<VersionId>,
+        all_version_to_crate: &HashMap<VersionId, CrateId>,
+        crate_data: &HashMap<CrateId, PerCrateData>,
+    ) -> (HashMap<VersionId, Vec<(Date, u64)>>, HashMap<CrateId, Vec<(Date, u64)>>) {
+        let mut version_monthly: HashMap<VersionId, BTreeMap<(i16, i8), u64>> = hash_map_with_capacity(version_ids.len());
+        let mut crate_monthly: HashMap<CrateId, BTreeMap<(i16, i8), u64>> = hash_map_with_capacity(crate_data.len());
 
         // Only the recent window is aggregated. The daily rows can extend arbitrarily far
         // back, and consumers of this series report downloads over the last 90 days: taking
         // the most recent months present in the data instead would report years-old traffic
         // for a crate that has stopped being downloaded.
-        let cutoff = (self.now - chrono::Duration::days(RECENT_DOWNLOADS_DAYS)).date_naive();
-        let cutoff_days = u64::try_from(cutoff.to_epoch_days()).unwrap_or(0);
+        let cutoff = now - (RECENT_DOWNLOADS_DAYS * 24).hours();
+        let cutoff_date = cutoff.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
+        let cutoff_days = encode_epoch_day(cutoff_date);
 
         // Rows keep their date encoded so the two rejection tests below are plain integer and
         // hash comparisons. Only rows that pass both pay for the date conversion.
-        for (row, _) in self.table_mgr.version_downloads_table().iter() {
+        for row in rows {
             if row.date < cutoff_days {
                 continue;
             }
@@ -865,7 +911,14 @@ impl Provider {
             // Check crate membership first — version_ids is always a subset of all_version_to_crate keys,
             // so a single lookup handles the common rejection path (~99.99% of rows match neither).
             if let Some(&crate_id) = all_version_to_crate.get(&row.version_id) {
-                let date = row.date_naive();
+                let Some(date) = row.date() else {
+                    log::warn!(
+                        target: LOG_TARGET,
+                        "Ignoring version download row with invalid encoded date {}",
+                        row.date
+                    );
+                    continue;
+                };
                 let month_key = (date.year(), date.month());
 
                 *crate_monthly.entry(crate_id).or_default().entry(month_key).or_insert(0) += row.downloads;
@@ -886,7 +939,7 @@ impl Provider {
         &self,
         crate_name: &str,
         _version: &SemverVersion,
-        _timestamp: DateTime<Utc>,
+        _timestamp: Timestamp,
         crate_id: CrateId,
         version_id: VersionId,
         version_index: VersionsTableIndex,
@@ -895,8 +948,8 @@ impl Provider {
         keywords: &HashMap<KeywordId, KeywordsTableIndex>,
         users: &HashMap<UserId, UsersTableIndex>,
         teams: &HashMap<TeamId, TeamsTableIndex>,
-        version_monthly_downloads: &HashMap<VersionId, Vec<(NaiveDate, u64)>>,
-        crate_monthly_downloads: &HashMap<CrateId, Vec<(NaiveDate, u64)>>,
+        version_monthly_downloads: &HashMap<VersionId, Vec<(Date, u64)>>,
+        crate_monthly_downloads: &HashMap<CrateId, Vec<(Date, u64)>>,
     ) -> CratesData {
         let version_row = self.table_mgr.versions_table().get(version_index);
         let version_data = CrateVersionData {
@@ -929,7 +982,7 @@ impl Provider {
                     if let Some(&user_index) = users.get(user_id) {
                         let row = self.table_mgr.users_table().get(user_index);
                         Some(Owner {
-                            login: row.gh_login.into(),
+                            login: row.username.into(),
                             kind: PublicOwnerKind::User,
                             name: (!row.name.is_empty()).then(|| row.name.into()),
                         })
@@ -1004,22 +1057,29 @@ impl Provider {
 }
 
 /// Convert monthly download maps to sorted vectors.
-fn monthly_btree_to_vec<K: Eq + core::hash::Hash>(monthly: HashMap<K, BTreeMap<(i32, u32), u64>>) -> HashMap<K, Vec<(NaiveDate, u64)>> {
+fn monthly_btree_to_vec<K: Eq + core::hash::Hash>(monthly: HashMap<K, BTreeMap<(i16, i8), u64>>) -> HashMap<K, Vec<(Date, u64)>> {
     monthly
         .into_iter()
         .map(|(key, month_map)| {
             let vec = month_map
                 .into_iter()
-                .filter_map(|((year, month), downloads)| NaiveDate::from_ymd_opt(year, month, 1).map(|date| (date, downloads)))
+                .filter_map(|((year, month), downloads)| Date::new(year, month, 1).ok().map(|date| (date, downloads)))
                 .collect();
             (key, vec)
         })
         .collect()
 }
 
+fn missing_crate_spec(crate_ref: &CrateRef) -> CrateSpec {
+    crate_ref
+        .to_spec()
+        .unwrap_or_else(|| CrateSpec::from_arcs(crate_ref.name_arc(), Arc::new(SemverVersion::new(0, 0, 0))))
+}
+
 /// Normalize a crate name for similarity matching by converting to lowercase and removing separators.
 fn normalize_name_into(name: &str, buffer: &mut CompactString) {
     buffer.clear();
+    // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "CompactString grows during push as needed, so removing reserve does not change the normalized bytes")]
     buffer.reserve(name.len());
     for byte in name.bytes() {
         if byte == b'-' || byte == b'_' || byte == b' ' {
@@ -1063,22 +1123,25 @@ fn count_dependents(
 }
 
 #[cfg(test)]
-#[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use core::time::Duration as StdDuration;
-    use std::sync::Arc;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
 
-    use chrono::{DateTime, Duration, Utc};
     use compact_str::CompactString;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use jiff::civil::Date;
+    use jiff::{Timestamp, ToSpan};
     use semver::Version;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use super::{Provider, normalize_name};
+    use super::{PerCrateData, Provider, VersionDownloadRow, count_dependents, missing_crate_spec, monthly_btree_to_vec, normalize_name};
+    use crate::facts::crates::tables::{CategoryId, CrateId, CratesTableIndex, KeywordId, OwnerKind as TableOwnerKind, UserId, VersionId};
     use crate::facts::{CrateRef, Progress, ProviderResult};
+    use crate::{HashMap, HashSet};
 
     struct NoOpProgress;
 
@@ -1094,8 +1157,31 @@ mod tests {
         fn done(&self) {}
     }
 
-    fn timestamp(value: DateTime<Utc>) -> String {
-        value.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string()
+    /// Captures the latest indeterminate-message callback while ignoring other progress signals.
+    #[derive(Default)]
+    struct RecordingProgress {
+        message: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
+    }
+
+    impl Progress for RecordingProgress {
+        fn set_phase(&self, _phase: &str) {}
+
+        fn set_determinate(&self, _callback: Box<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>) {}
+
+        fn set_indeterminate(&self, callback: Box<dyn Fn() -> String + Send + Sync + 'static>) {
+            *self.message.lock().expect("progress message mutex is not poisoned") = Some(callback);
+        }
+
+        fn println(&self, _msg: &str) {}
+
+        fn done(&self) {}
+    }
+
+    fn timestamp(value: Timestamp) -> String {
+        value
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%d %H:%M:%S%.6f+00")
+            .to_string()
     }
 
     fn csv(headers: &[&str], rows: Vec<Vec<String>>) -> String {
@@ -1134,11 +1220,11 @@ mod tests {
             .expect("finishing an in-memory gzip stream must not fail")
     }
 
-    fn crate_row(id: u64, name: &str, now: DateTime<Utc>) -> Vec<String> {
+    fn crate_row(id: u64, name: &str, now: Timestamp) -> Vec<String> {
         vec![
             id.to_string(),
             name.to_owned(),
-            timestamp(now - Duration::days(400)),
+            timestamp(now - (400 * 24).hours()),
             timestamp(now),
             format!("the {name} crate"),
             String::new(),
@@ -1160,8 +1246,8 @@ mod tests {
         yanked: bool,
     }
 
-    fn version_row(fields: VersionRowFields<'_>, now: DateTime<Utc>) -> Vec<String> {
-        let created_at = now - Duration::days(fields.age_days);
+    fn version_row(fields: VersionRowFields<'_>, now: Timestamp) -> Vec<String> {
+        let created_at = now - (fields.age_days * 24).hours();
         vec![
             fields.id.to_string(),
             fields.crate_id.to_string(),
@@ -1185,8 +1271,14 @@ mod tests {
         ]
     }
 
-    fn crates_table_csv(now: DateTime<Utc>) -> (&'static str, String) {
-        let mut rows = vec![crate_row(10, "offset-target", now), crate_row(20, "latest-target", now)];
+    fn crates_table_csv(now: Timestamp) -> (&'static str, String) {
+        let mut rows = vec![
+            crate_row(10, "offset-target", now),
+            crate_row(20, "latest-target", now),
+            crate_row(50, "cutoff-target", now),
+            crate_row(60, "no-download-target", now),
+            crate_row(70, "abcde", now),
+        ];
         rows.extend([
             crate_row(1000, "abcdefghik", now),
             crate_row(1001, "abcdefxhij", now),
@@ -1240,7 +1332,7 @@ mod tests {
         }
     }
 
-    fn versions_table_csv(now: DateTime<Utc>) -> (&'static str, String) {
+    fn versions_table_csv(now: Timestamp) -> (&'static str, String) {
         (
             "versions.csv",
             csv(
@@ -1281,20 +1373,31 @@ mod tests {
                     version_row(version_fields(203, 20, "2.0.0", "preferred stable row", 888, 17, false), now),
                     version_row(version_fields(204, 20, "2.0.0", "duplicate stable row", 999, 16, false), now),
                     version_row(version_fields(1103, 11, "1.2.3", "duplicate crate id target", 123, 15, false), now),
+                    version_row(version_fields(500, 50, "1.0.0", "90-day boundary", 1, 90, false), now),
+                    version_row(version_fields(501, 50, "0.9.0", "outside 90 days", 1, 91, false), now),
+                    version_row(version_fields(502, 50, "0.8.0", "180-day boundary", 1, 180, false), now),
+                    version_row(version_fields(503, 50, "0.7.0", "outside 180 days", 1, 181, false), now),
+                    version_row(version_fields(504, 50, "0.6.0", "365-day boundary", 1, 365, false), now),
+                    version_row(version_fields(505, 50, "0.5.0", "outside 365 days", 1, 366, false), now),
+                    version_row(version_fields(600, 60, "1.0.0", "no downloads", 0, 400, false), now),
                 ],
             ),
         )
     }
 
-    fn version_downloads_csv(now: DateTime<Utc>) -> (&'static str, String) {
+    fn version_downloads_csv(now: Timestamp) -> (&'static str, String) {
+        let today = now.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
         (
             "version_downloads.csv",
             csv(
                 &["version_id", "downloads", "date"],
                 vec![
-                    vec![103.to_string(), 12.to_string(), (now.date_naive() - Duration::days(1)).to_string()],
-                    vec![103.to_string(), 90.to_string(), (now.date_naive() - Duration::days(90)).to_string()],
-                    vec![203.to_string(), 34.to_string(), (now.date_naive() - Duration::days(1)).to_string()],
+                    vec![103.to_string(), 12.to_string(), (today - 1.days()).to_string()],
+                    vec![100.to_string(), 77.to_string(), (today - 1.days()).to_string()],
+                    vec![103.to_string(), 90.to_string(), (today - 90.days()).to_string()],
+                    vec![103.to_string(), 999.to_string(), (today - 91.days()).to_string()],
+                    vec![103.to_string(), 7.to_string(), "1970-01-01".to_owned()],
+                    vec![203.to_string(), 34.to_string(), (today - 1.days()).to_string()],
                 ],
             ),
         )
@@ -1353,6 +1456,18 @@ mod tests {
                         "0".to_owned(),
                         String::new(),
                     ],
+                    vec![
+                        "4".to_owned(),
+                        "300".to_owned(),
+                        "999".to_owned(),
+                        "^1".to_owned(),
+                        "f".to_owned(),
+                        "t".to_owned(),
+                        "{}".to_owned(),
+                        String::new(),
+                        "0".to_owned(),
+                        String::new(),
+                    ],
                 ],
             ),
         )
@@ -1372,15 +1487,27 @@ mod tests {
         )
     }
 
-    fn provider_dump(now: DateTime<Utc>) -> Vec<u8> {
+    fn provider_dump(now: Timestamp) -> Vec<u8> {
         tar_gz(&[
             crates_table_csv(now),
             versions_table_csv(now),
             version_downloads_csv(now),
             dependencies_csv(),
             crate_downloads_csv(),
-            ("crates_categories.csv", csv(&["crate_id", "category_id"], Vec::new())),
-            ("crates_keywords.csv", csv(&["crate_id", "keyword_id"], Vec::new())),
+            (
+                "crates_categories.csv",
+                csv(
+                    &["crate_id", "category_id"],
+                    vec![vec!["10".to_owned(), "1".to_owned()], vec!["999".to_owned(), "2".to_owned()]],
+                ),
+            ),
+            (
+                "crates_keywords.csv",
+                csv(
+                    &["crate_id", "keyword_id"],
+                    vec![vec!["10".to_owned(), "3".to_owned()], vec!["999".to_owned(), "4".to_owned()]],
+                ),
+            ),
             (
                 "categories.csv",
                 csv(
@@ -1396,12 +1523,18 @@ mod tests {
             ("users.csv", csv(&["id", "gh_login", "name", "gh_avatar", "gh_id"], Vec::new())),
             (
                 "crate_owners.csv",
-                csv(&["crate_id", "owner_id", "created_at", "created_by", "owner_kind"], Vec::new()),
+                csv(
+                    &["crate_id", "owner_id", "created_at", "created_by", "owner_kind"],
+                    vec![
+                        vec!["10".to_owned(), "5".to_owned(), timestamp(now), "1".to_owned(), "0".to_owned()],
+                        vec!["999".to_owned(), "6".to_owned(), timestamp(now), "1".to_owned(), "0".to_owned()],
+                    ],
+                ),
             ),
         ])
     }
 
-    async fn provider_from_dump(now: DateTime<Utc>) -> Provider {
+    async fn provider_from_dump(now: Timestamp) -> Provider {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/db-dump.tar.gz"))
@@ -1429,6 +1562,20 @@ mod tests {
         )
     }
 
+    fn empty_per_crate_data() -> PerCrateData {
+        PerCrateData {
+            crate_index: CratesTableIndex::from(0),
+            owners: Vec::new(),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            downloads: 0,
+            dependents: 0,
+            versions_last_90_days: 0,
+            versions_last_180_days: 0,
+            versions_last_365_days: 0,
+        }
+    }
+
     #[test]
     fn normalize_name_skips_each_separator_independently() {
         assert_eq!(normalize_name("-"), "");
@@ -1437,11 +1584,20 @@ mod tests {
         assert_eq!(normalize_name("Mi-X_Ed Case"), "mixedcase");
     }
 
+    #[test]
+    fn missing_crate_specs_use_the_zero_version_placeholder() {
+        assert_eq!(missing_crate_spec(&crate_ref("missing", None)).version().to_string(), "0.0.0");
+        assert_eq!(
+            missing_crate_spec(&crate_ref("missing", Some("1.2.3"))).version().to_string(),
+            "1.2.3"
+        );
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn empty_query_returns_no_results() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested: [CrateRef; 0] = [];
@@ -1451,10 +1607,397 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_timestamp_matches_the_downloaded_table_header() {
+        let now = Timestamp::from_second(1_704_067_200).unwrap();
+        let provider = provider_from_dump(now).await;
+        assert_eq!(provider.table_mgr.created_at(), now);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn progress_distinguishes_single_and_multiple_crate_queries() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let progress = RecordingProgress::default();
+
+        let one = [crate_ref("missing", None)];
+        let _ = provider.get_crates_data(&one, &progress, false).await.count();
+        let one_message = progress
+            .message
+            .lock()
+            .expect("progress message mutex is not poisoned")
+            .take()
+            .expect("query installs a progress message");
+        assert_eq!(one_message(), "Looking for crate 'missing'");
+
+        let two = [crate_ref("missing", None), crate_ref("also-missing", None)];
+        let _ = provider.get_crates_data(&two, &progress, false).await.count();
+        let two_message = progress
+            .message
+            .lock()
+            .expect("progress message mutex is not poisoned")
+            .take()
+            .expect("query installs a progress message");
+        assert_eq!(two_message(), "Looking for 2 crates");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn short_names_are_not_offered_suggestions() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("abcd", None)];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, true)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::CrateNotFound(suggestions) = result else {
+            panic!("the short crate name is absent");
+        };
+
+        assert!(suggestions.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn minimum_length_names_are_offered_suggestions() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("abcdf", None)];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, true)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::CrateNotFound(suggestions) = result else {
+            panic!("the requested crate is absent");
+        };
+
+        assert_eq!(suggestions.as_ref(), [CompactString::from("abcde")]);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn disabled_suggestions_return_no_similar_names() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("abcdefghij", None)];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, false)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::CrateNotFound(suggestions) = result else {
+            panic!("the requested crate is absent");
+        };
+
+        assert!(suggestions.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn phase1_honors_suggestion_selection_and_score_order_directly() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = HashSet::from_iter(["abcdefghijklmnopqrst"]);
+
+        let (_, _, disabled) = provider.phase1_build_crate_maps(&requested, false);
+        assert!(disabled.is_empty());
+
+        let (_, _, enabled) = provider.phase1_build_crate_maps(&requested, true);
+        assert_eq!(
+            enabled["abcdefghijklmnopqrst"],
+            [
+                CompactString::from("abcdefghijklmnopqrsu"),
+                CompactString::from("xbcdefghijklmnopqrsx"),
+                CompactString::from("abcxefghxjklxnxpqrst")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn join_table_collectors_reject_unrequested_crates() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+
+        assert_eq!(
+            provider.collect_crate_owners(&crate_data),
+            HashMap::from_iter([(CrateId(10), vec![TableOwnerKind::User(UserId(5))])])
+        );
+        assert_eq!(
+            provider.collect_crate_categories(&crate_data),
+            HashMap::from_iter([(CrateId(10), vec![CategoryId(1)])])
+        );
+        assert_eq!(
+            provider.collect_crate_keywords(&crate_data),
+            HashMap::from_iter([(CrateId(10), vec![KeywordId(3)])])
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn dependency_discovery_rejects_rows_for_other_crates() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let crate_data = HashMap::from_iter([(CrateId(20), empty_per_crate_data())]);
+
+        let (version_ids, dependent_versions) = provider.phase3_discover_dependencies(&crate_data);
+
+        assert!(version_ids.is_empty());
+        assert!(dependent_versions.is_empty());
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn version_age_counts_include_each_exact_boundary() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("cutoff-target", None)];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, false)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::Found(data) = result else {
+            panic!("the cutoff crate exists");
+        };
+
+        assert_eq!(data.overall_data.versions_last_90_days, 1);
+        assert_eq!(data.overall_data.versions_last_180_days, 3);
+        assert_eq!(data.overall_data.versions_last_365_days, 5);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn absent_download_and_dependent_rows_leave_zero_counts() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("no-download-target", None)];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, false)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::Found(data) = result else {
+            panic!("the no-download crate exists");
+        };
+
+        assert_eq!(data.overall_data.downloads, 0);
+        assert_eq!(data.overall_data.dependents, 0);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn missing_crates_use_the_zero_version_placeholder() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("missing", None)];
+        let (spec, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, false)
+            .await
+            .next()
+            .expect("one request returns one result");
+
+        assert!(matches!(result, ProviderResult::CrateNotFound(_)));
+        assert_eq!(spec.version().to_string(), "0.0.0");
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn recent_download_window_includes_day_90_but_not_day_91() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let requested = [crate_ref("offset-target", Some("1.2.3"))];
+        let (_, result) = provider
+            .get_crates_data(&requested, &NoOpProgress, false)
+            .await
+            .next()
+            .expect("one request returns one result");
+        let ProviderResult::Found(data) = result else {
+            panic!("the exact version exists");
+        };
+
+        assert_eq!(
+            data.version_data
+                .monthly_downloads
+                .iter()
+                .map(|(_, downloads)| downloads)
+                .sum::<u64>(),
+            102
+        );
+        assert_eq!(
+            data.overall_data
+                .monthly_downloads
+                .iter()
+                .map(|(_, downloads)| downloads)
+                .sum::<u64>(),
+            179
+        );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn pre_epoch_recent_window_includes_epoch_downloads() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let mut provider = provider_from_dump(now).await;
+        provider.now = Timestamp::UNIX_EPOCH;
+        let version_ids = HashSet::from_iter([VersionId(103)]);
+        let all_versions = HashMap::from_iter([(VersionId(103), CrateId(10))]);
+        let crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+
+        let (versions, _) = provider.aggregate_all_monthly_downloads(&version_ids, &all_versions, &crate_data);
+        let downloads = versions[&VersionId(103)].iter().map(|(_, downloads)| downloads).sum::<u64>();
+
+        assert_eq!(downloads, 1_108);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
+    async fn monthly_aggregation_only_creates_version_series_for_requested_versions() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let provider = provider_from_dump(now).await;
+        let version_ids = HashSet::from_iter([VersionId(103)]);
+        let all_versions = HashMap::from_iter([(VersionId(100), CrateId(10)), (VersionId(103), CrateId(10))]);
+        let crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+
+        let (versions, crates) = provider.aggregate_all_monthly_downloads(&version_ids, &all_versions, &crate_data);
+
+        assert_eq!(versions.keys().copied().collect::<Vec<_>>(), [VersionId(103)]);
+        assert_eq!(versions[&VersionId(103)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 102);
+        assert_eq!(crates[&CrateId(10)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 179);
+
+        let version_ids = HashSet::from_iter([VersionId(103), VersionId(203)]);
+        let all_versions = HashMap::from_iter([(VersionId(103), CrateId(10)), (VersionId(203), CrateId(20))]);
+        let crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data()), (CrateId(20), empty_per_crate_data())]);
+        let (versions, crates) = provider.aggregate_all_monthly_downloads(&version_ids, &all_versions, &crate_data);
+        assert_eq!(versions[&VersionId(103)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 102);
+        assert_eq!(versions[&VersionId(203)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 34);
+        assert_eq!(crates[&CrateId(20)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 34);
+    }
+
+    #[test]
+    fn monthly_aggregation_keeps_the_exact_far_future_cutoff_day() {
+        let now = "9999-12-30T00:00:00Z"
+            .parse::<Timestamp>()
+            .expect("the fixed test timestamp is valid");
+        let version_ids = HashSet::from_iter([VersionId(103)]);
+        let all_versions = HashMap::from_iter([(VersionId(103), CrateId(10))]);
+        let crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+        let rows = [
+            VersionDownloadRow {
+                version_id: VersionId(103),
+                downloads: 42,
+                date: 2_932_805,
+            },
+            VersionDownloadRow {
+                version_id: VersionId(103),
+                downloads: 999,
+                date: 2_932_804,
+            },
+        ];
+
+        let (versions, _) = Provider::aggregate_monthly_rows(now, rows, &version_ids, &all_versions, &crate_data);
+
+        assert_eq!(versions[&VersionId(103)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 42);
+    }
+
+    #[test]
+    fn monthly_aggregation_skips_corrupt_dates_without_losing_later_rows() {
+        let now = "2026-08-11T04:13:36Z".parse::<Timestamp>().unwrap();
+        let valid_date = u64::try_from(
+            now.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .date()
+                .at(0, 0, 0, 0)
+                .in_tz("UTC")
+                .unwrap()
+                .timestamp()
+                .as_second()
+                .div_euclid(86_400),
+        )
+        .unwrap();
+        let ids = HashSet::from_iter([VersionId(103)]);
+        let all_versions = HashMap::from_iter([(VersionId(103), CrateId(10))]);
+        let crates = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+        for date in [u64::MAX, i32::MAX as u64] {
+            let rows = [
+                VersionDownloadRow {
+                    version_id: VersionId(103),
+                    downloads: 999,
+                    date,
+                },
+                VersionDownloadRow {
+                    version_id: VersionId(103),
+                    downloads: 42,
+                    date: valid_date,
+                },
+            ];
+            let logs = crate::facts::test_logging::capture_logs(|| {
+                let (versions, crate_totals) = Provider::aggregate_monthly_rows(now, rows, &ids, &all_versions, &crates);
+                assert_eq!(versions[&VersionId(103)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 42);
+                assert_eq!(crate_totals[&CrateId(10)].iter().map(|(_, downloads)| downloads).sum::<u64>(), 42);
+            });
+            assert_eq!(
+                logs.into_iter().map(|(level, _, message)| (level, message)).collect::<Vec<_>>(),
+                [(
+                    log::Level::Warn,
+                    format!("Ignoring version download row with invalid encoded date {date}")
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn monthly_conversion_uses_the_first_day_of_each_month() {
+        let monthly = HashMap::from_iter([(CrateId(1), BTreeMap::from_iter([((2026, 8), 42)]))]);
+
+        let converted = monthly_btree_to_vec(monthly);
+
+        assert_eq!(converted[&CrateId(1)], [(Date::constant(2026, 8, 1), 42)]);
+    }
+
+    #[test]
+    fn dependent_counts_are_unique_by_dependent_crate() {
+        let mut crate_data = HashMap::from_iter([(CrateId(10), empty_per_crate_data())]);
+        let dependent_versions = HashMap::from_iter([
+            (
+                CrateId(10),
+                HashSet::from_iter([VersionId(1), VersionId(2), VersionId(3), VersionId(4)]),
+            ),
+            (CrateId(11), HashSet::from_iter([VersionId(1)])),
+        ]);
+        let version_crates = HashMap::from_iter([
+            (VersionId(1), CrateId(20)),
+            (VersionId(2), CrateId(20)),
+            (VersionId(3), CrateId(30)),
+        ]);
+
+        let logs = crate::facts::test_logging::capture_logs(|| {
+            count_dependents(&mut crate_data, &dependent_versions, &version_crates);
+        });
+
+        assert_eq!(crate_data[&CrateId(10)].dependents, 2);
+        assert_eq!(crate_data.len(), 1, "dependency rows must not create missing crate records");
+        assert_eq!(
+            logs.into_iter().map(|(level, _, message)| (level, message)).collect::<Vec<_>>(),
+            [(
+                log::Level::Debug,
+                format!(
+                    "Version ID {:?} references non-existent crate in dependencies calculation for crate '{:?}'",
+                    VersionId(4),
+                    CrateId(10)
+                )
+            )]
+        );
+    }
+
+    #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn exact_version_lookup_reads_the_matched_table_row() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("offset-target", Some("1.2.3"))];
@@ -1483,7 +2026,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn latest_version_lookup_uses_the_preferred_stable_row() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("latest-target", None)];
@@ -1513,7 +2056,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn exact_version_lookup_stops_before_later_duplicate_rows() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("offset-target", Some("1.2.3"))];
@@ -1544,7 +2087,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn exact_version_lookup_is_not_overwritten_during_a_mixed_latest_query() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("offset-target", Some("1.2.3")), crate_ref("latest-target", None)];
@@ -1564,13 +2107,22 @@ mod tests {
         };
         assert_eq!(data.version_data.description, "fourth-row exact target");
         assert_eq!(data.version_data.downloads, 444);
+
+        let latest = results
+            .iter()
+            .find_map(|(spec, result)| (spec.name() == "latest-target").then_some(result))
+            .expect("the mixed query includes latest-target");
+        let ProviderResult::Found(latest) = latest else {
+            panic!("expected latest-target to be found");
+        };
+        assert_eq!(latest.overall_data.downloads, 2000);
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn suggestions_keep_the_first_three_equal_best_matches() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("abcdefghij", None)];
@@ -1595,7 +2147,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "Miri cannot memory-map files or run a mock HTTP server")]
     async fn suggestions_replace_the_lowest_scoring_full_slot() {
         let now = "2026-08-11T04:13:36Z"
-            .parse::<DateTime<Utc>>()
+            .parse::<Timestamp>()
             .expect("the fixed test timestamp is valid");
         let provider = provider_from_dump(now).await;
         let requested = [crate_ref("abcdefghijklmnopqrst", None)];
