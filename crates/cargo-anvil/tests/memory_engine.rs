@@ -1256,6 +1256,70 @@ fn case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
 }
 
 #[test]
+fn held_case_only_recipe_rename_retains_checksum_until_release() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    let groups = io.files.remove(".anvil/groups.just").unwrap();
+    io.insert(".anvil/Groups.just", &groups);
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove(".anvil/checks.just");
+    let released = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    let checks = io
+        .files
+        .iter()
+        .find_map(|(path, body)| path.eq_ignore_ascii_case(".anvil/checks.just").then_some(body))
+        .unwrap_or_else(|| {
+            panic!(
+                "released update must restore checks: files={:?}, summary={}",
+                io.files.keys(),
+                released.summary
+            )
+        });
+    assert_eq!(checks, "checks new\n");
+    let groups = io
+        .files
+        .iter()
+        .find_map(|(path, body)| path.eq_ignore_ascii_case(".anvil/groups.just").then_some(body))
+        .expect("released update must preserve the case-only renamed groups recipe");
+    assert_eq!(groups, "groups new\n", "{:?}", io.files);
+}
+
+#[test]
+fn leave_alone_case_only_rename_keeps_tracking_without_reproposing() {
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove(".anvil/checks.just");
+    io.insert(".anvil/Checks.just", "customized checks\n");
+
+    update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+    let repeat = update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(repeat.in_sync, "{}", repeat.summary);
+    assert_eq!(io.files[".anvil/Checks.just"], "customized checks\n");
+    assert!(!io.files.contains_key(".anvil/Checks.just.anvil-proposed"));
+}
+
+#[test]
 fn dry_run_has_identical_planning_without_mutations() {
     for mut io in [repository(), historical()] {
         let before = io.files.clone();

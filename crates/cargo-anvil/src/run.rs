@@ -407,6 +407,7 @@ fn build_plan_with_hosts(
         })?);
     }
 
+    couple_generated_recipe_updates(&mut plan);
     plan_removals_with_array_hosts(repo_root, manifest, &mut plan, hosts, &composed, &recorded_json_scanner_hosts)?;
 
     let mut retained_scanner_hosts: BTreeSet<String> = composed
@@ -434,8 +435,6 @@ fn build_plan_with_hosts(
     {
         note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
     }
-
-    couple_generated_recipe_updates(&mut plan);
 
     Ok(plan)
 }
@@ -2238,12 +2237,14 @@ fn plan_removals_with_array_hosts(
         let exact_exists = hosts.read_file(&repo_root.join(path))?.is_some();
         if live_files.contains(&resolved) {
             if &resolved != path {
+                retain_case_renamed_file_checksum(plan, path, &resolved, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;
         }
         if !exact_exists && let Some(alias) = live_files.iter().find(|live| live.eq_ignore_ascii_case(path)) {
             if alias != path {
+                retain_case_renamed_file_checksum(plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             }
             continue;
@@ -2417,6 +2418,17 @@ fn plan_removals_with_array_hosts(
     }
 
     Ok(())
+}
+
+fn retain_case_renamed_file_checksum(plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
+    if previous_path != live_path && !plan.file_has_checksum_update(live_path) {
+        plan.push(PlanItem::insync(
+            Target::File {
+                path: live_path.to_owned(),
+            },
+            previous_checksum.to_owned(),
+        ));
+    }
 }
 
 #[cfg(test)]

@@ -362,7 +362,11 @@ impl Plan {
             .items
             .iter()
             .any(|item| is_coupled(item) && item.decision == Decision::Write && item.file_has_pending_template_update);
-        let held = has_proposal || has_customization && has_pending_update;
+        let has_regeneration_request = self
+            .items
+            .iter()
+            .any(|item| is_coupled(item) && item.decision == Decision::Write && !item.file_has_pending_template_update);
+        let held = !has_regeneration_request && (has_proposal || has_customization && has_pending_update);
         if !held {
             return;
         }
@@ -408,6 +412,12 @@ impl Plan {
                     } if item_host == host && item_id == id
                 )
         })
+    }
+
+    pub(crate) fn file_has_checksum_update(&self, path: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.rendered_checksum.is_some() && matches!(&item.target, Target::File { path: item_path } if item_path == path))
     }
 
     pub(crate) fn region_tracking_removed(&self, host: &str, id: &str) -> bool {
