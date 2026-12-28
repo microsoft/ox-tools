@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: scope coupled recipe holds to upgrades
   - cargo-anvil: keep coupled recipe proposals compatible
   - cargo-anvil: recover coupled recipe updates
   - cargo-anvil: preserve coupled recipe upgrades
@@ -22,6 +23,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 compatibility notes
   - cargo-anvil: update 0.38.0 recovery notes
 
 ## [0.37.0] - 2026-12-22
