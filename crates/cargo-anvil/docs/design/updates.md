@@ -74,6 +74,12 @@ the physical file, and a later catalog change proposes the complete file.
 Section identities contribute to the catalog checksum, while the manifest
 stores one rendered checksum for the composed file.
 
+The generated checks, groups, helpers, and setup files form one parse-time
+recipe set. If one of those files is customized while a catalog update changes
+it, cargo-anvil proposes every changed file in that set instead of updating the
+clean files independently. The live recipe tree therefore stays on one
+compatible revision until the repository accepts the proposals together.
+
 ## 3. Managed regions
 
 Repository-only settings belong after the closing marker and before the next

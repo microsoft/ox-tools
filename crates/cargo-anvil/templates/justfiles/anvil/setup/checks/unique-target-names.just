@@ -7,9 +7,9 @@
 # Install prerequisites for the `anvil-unique-target-names` recipe.
 [group("anvil-setup")]
 [private]
-anvil-unique-target-names-setup installer="install": (anvil-tool-cargo-unique-target-names-install installer)
+anvil-unique-target-names-setup installer="install": (anvil-tool-cargo-unique-target-names-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-unique-target-names` recipe.
 [group("anvil-setup")]
 [private]
-anvil-unique-target-names-validate-prereqs: anvil-tool-cargo-unique-target-names-validate-prereqs
+anvil-unique-target-names-validate-prereqs: anvil-tool-cargo-unique-target-names-validate-prereqs anvil-tool-rustc-validate-prereqs anvil-tool-cargo-each-validate-prereqs

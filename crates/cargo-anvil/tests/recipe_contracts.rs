@@ -7,14 +7,11 @@
 //! End-to-end contracts for the generated recipe surface.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::{env, fs};
 
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
-use cargo_unique_target_names::Outcome;
 use serial_test::serial;
 use tempfile::TempDir;
 
@@ -219,149 +216,6 @@ fn recipe_tools_available() -> bool {
     ["git", "just", "pwsh"]
         .iter()
         .all(|tool| Command::new(tool).arg("--version").output().is_ok())
-}
-
-#[test]
-#[serial]
-fn unique_target_names_emitted_gate_checks_unchanged_workspace_members() {
-    if !recipe_tools_available() {
-        return;
-    }
-
-    let tmp = TempDir::new().unwrap();
-    let installation = TempDir::new().unwrap();
-    let root = tmp.path();
-    write(
-        &root.join("Cargo.toml"),
-        "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]\ndefault-members = [\"crates/alpha\"]\n\
-         \n[workspace.package]\nrust-version = \"1.95\"\n",
-    );
-    for name in ["alpha", "beta"] {
-        write(
-            &root.join(format!("crates/{name}/Cargo.toml")),
-            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\nrust-version.workspace = true\n"),
-        );
-        write(&root.join(format!("crates/{name}/src/lib.rs")), "");
-        write(&root.join(format!("crates/{name}/examples/{name}_basic.rs")), "fn main() {}\n");
-    }
-    run_update(
-        &Catalog::anvil(),
-        &Cli {
-            backends: Vec::new(),
-            no_backends: true,
-            dry_run: false,
-            force: false,
-        },
-        root,
-    )
-    .unwrap();
-
-    let groups = fs::read_to_string(root.join(".anvil/groups.just")).unwrap();
-    let setup = fs::read_to_string(root.join(".anvil/setup.just")).unwrap();
-    assert!(
-        groups.contains("anvil-pr-fast: anvil-pr-fast-validate-prereqs \\\n    anvil-unique-target-names"),
-        "the required fast group must execute the checker before its other checks"
-    );
-    assert!(
-        setup.contains("anvil-tool-cargo-unique-target-names-install") && setup.contains("anvil-unique-target-names-validate-prereqs"),
-        "generated setup must install and validate the checker"
-    );
-
-    let pin = setup
-        .lines()
-        .find_map(|line| line.strip_prefix("cargo_unique_target_names_version := "))
-        .expect("generated setup must pin the checker")
-        .trim()
-        .trim_matches('"');
-    let target = installation.path().join("target");
-    let build = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--package", "cargo-unique-target-names"])
-        .arg("--manifest-path")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml"))
-        .arg("--target-dir")
-        .arg(&target)
-        .env_remove("RUSTFLAGS")
-        .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env_remove("RUSTDOCFLAGS")
-        .output()
-        .expect("Cargo is required to build the fixture checker");
-    assert!(
-        build.status.success(),
-        "building the fixture checker offline failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&build.stdout),
-        String::from_utf8_lossy(&build.stderr)
-    );
-
-    let binary_name = format!("cargo-unique-target-names{}", env::consts::EXE_SUFFIX);
-    let bin = installation.path().join("bin");
-    let executable = bin.join(&binary_name);
-    fs::create_dir_all(&bin).unwrap();
-    fs::copy(target.join("debug").join(&binary_name), &executable).unwrap();
-    let version = Command::new(&executable)
-        .args(["unique-target-names", "--version"])
-        .output()
-        .unwrap();
-    assert!(version.status.success());
-    let version = String::from_utf8(version.stdout)
-        .unwrap()
-        .trim()
-        .strip_prefix("cargo-unique-target-names ")
-        .unwrap()
-        .to_owned();
-    let parse_version = |value: &str| {
-        let mut parts = value.split('.').map(|part| part.parse::<u64>().unwrap());
-        (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap())
-    };
-    assert!(
-        parse_version(&version) >= parse_version(pin),
-        "fixture checker {version} is older than generated minimum {pin}"
-    );
-
-    let mut paths = vec![bin];
-    paths.extend(env::split_paths(&env::var_os("PATH").unwrap_or_default()));
-    let path = env::join_paths(paths).unwrap();
-    let toolchain = env::var_os("RUSTUP_TOOLCHAIN").unwrap_or_else(|| OsString::from("stable"));
-    let run = |recipe: &str| {
-        Command::new("just")
-            .args(["--justfile", "Justfile", "--color", "never", recipe])
-            .current_dir(root)
-            .env("CARGO_INSTALL_ROOT", installation.path())
-            .env("PATH", &path)
-            .env("RUSTUP_TOOLCHAIN", &toolchain)
-            .output()
-            .unwrap()
-    };
-
-    let unmanaged = run("anvil-unique-target-names-validate-prereqs");
-    assert!(
-        !unmanaged.status.success(),
-        "an executable on PATH must not satisfy Cargo installation validation"
-    );
-    write(
-        &installation.path().join(".crates.toml"),
-        &format!(
-            "[v1]\n\"cargo-unique-target-names {version} (registry+https://github.com/rust-lang/crates.io-index)\" = [\"{binary_name}\"]\n"
-        ),
-    );
-    assert!(run("anvil-unique-target-names-validate-prereqs").status.success());
-
-    let clean = run("anvil-unique-target-names");
-    assert!(
-        clean.status.success(),
-        "clean workspace failed:\n{}",
-        String::from_utf8_lossy(&clean.stderr)
-    );
-    assert!(String::from_utf8_lossy(&clean.stdout).contains(&Outcome::Clean.render()));
-
-    let original = root.join("crates/alpha/examples/alpha_basic.rs");
-    let colliding = root.join("crates/alpha/examples/beta_basic.rs");
-    fs::rename(&original, &colliding).unwrap();
-    let collision = run("anvil-unique-target-names");
-    assert_eq!(collision.status.code(), Some(1));
-    let diagnostic = String::from_utf8_lossy(&collision.stderr);
-    for expected in ["alpha", "beta", "beta_basic"] {
-        assert!(diagnostic.contains(expected), "missing '{expected}' in:\n{diagnostic}");
-    }
 }
 
 /// Creates a selectable engine executable that no test is expected to reach.

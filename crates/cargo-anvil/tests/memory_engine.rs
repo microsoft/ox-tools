@@ -1069,6 +1069,52 @@ fn preexisting_and_customized_owned_files_are_preserved_with_real_proposals() {
 }
 
 #[test]
+fn customized_recipe_files_defer_coupled_recipe_updates() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
+        for path in [
+            ".anvil/checks.just",
+            ".anvil/groups.just",
+            ".anvil/helpers.just",
+            ".anvil/setup.just",
+        ] {
+            builder = builder.with_artifact(Artifact::owned_file(path, format!("{path} {suffix}\n")));
+        }
+        builder.build().unwrap()
+    };
+
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(result.summary.contains("Will propose: 4 item(s)"), "{}", result.summary);
+    assert!(
+        result
+            .notes
+            .iter()
+            .any(|note| note.contains("Review and accept the generated .anvil-proposed files together")),
+        "{:?}",
+        result.notes
+    );
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    for path in [".anvil/groups.just", ".anvil/helpers.just", ".anvil/setup.just"] {
+        assert_eq!(io.files[path], format!("{path} old\n"));
+    }
+    for path in [
+        ".anvil/checks.just",
+        ".anvil/groups.just",
+        ".anvil/helpers.just",
+        ".anvil/setup.just",
+    ] {
+        assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
+    }
+}
+
+#[test]
 fn dry_run_has_identical_planning_without_mutations() {
     for mut io in [repository(), historical()] {
         let before = io.files.clone();

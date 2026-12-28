@@ -322,6 +322,40 @@ impl Plan {
         &self.items
     }
 
+    /// Keep a set of generated owned files on one live revision.
+    ///
+    /// If one file is customized while its template changes, Anvil normally
+    /// proposes only that file and writes independent clean files. Generated
+    /// recipe files can reference definitions across file boundaries, so a
+    /// partial write can make the entire imported recipe tree fail to parse.
+    /// Convert clean writes in the set to proposals until the customized file
+    /// is reconciled.
+    pub(crate) fn couple_owned_file_updates(&mut self, paths: &[&str]) {
+        let is_coupled = |item: &PlanItem| matches!(&item.target, Target::File { path } if paths.contains(&path.as_str()));
+        let held = self
+            .items
+            .iter()
+            .any(|item| is_coupled(item) && matches!(item.decision, Decision::Propose | Decision::LeaveAlone));
+        if !held {
+            return;
+        }
+
+        let mut deferred = false;
+        for item in &mut self.items {
+            if is_coupled(item) && item.decision == Decision::Write {
+                debug_assert!(item.rendered.is_some() && item.rendered_checksum.is_some());
+                item.decision = Decision::Propose;
+                deferred = true;
+            }
+        }
+        if deferred {
+            self.note(
+                "Deferred coupled .anvil recipe-file updates because at least one file contains repository customizations. \
+                 Review and accept the generated .anvil-proposed files together.",
+            );
+        }
+    }
+
     pub(crate) fn set_json_scanner_hosts(&mut self, hosts: BTreeSet<String>) {
         self.json_scanner_hosts = hosts;
         self.json_scanner_hosts_authoritative = true;

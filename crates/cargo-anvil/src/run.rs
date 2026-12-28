@@ -435,6 +435,13 @@ fn build_plan_with_hosts(
         note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
     }
 
+    plan.couple_owned_file_updates(&[
+        ".anvil/checks.just",
+        ".anvil/groups.just",
+        ".anvil/helpers.just",
+        ".anvil/setup.just",
+    ]);
+
     Ok(plan)
 }
 
