@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: transfer case-only recipe ownership
   - cargo-anvil: retain pending coupled recipe holds
   - cargo-anvil: scope coupled recipe holds to upgrades
   - cargo-anvil: keep coupled recipe proposals compatible
@@ -24,6 +25,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 coupling notes
   - cargo-anvil: update 0.38.0 upgrade notes
   - cargo-anvil: update 0.38.0 compatibility notes
   - cargo-anvil: update 0.38.0 recovery notes
