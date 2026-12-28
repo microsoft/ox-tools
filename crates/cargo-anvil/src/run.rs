@@ -435,14 +435,19 @@ fn build_plan_with_hosts(
         note_spelling_migration_leftovers(repo_root, &workspace.manifest_relpath, &mut plan, hosts)?;
     }
 
-    plan.couple_owned_file_updates(&[
+    couple_generated_recipe_updates(&mut plan);
+
+    Ok(plan)
+}
+
+fn couple_generated_recipe_updates(plan: &mut Plan) {
+    let paths = [
         ".anvil/checks.just",
         ".anvil/groups.just",
         ".anvil/helpers.just",
         ".anvil/setup.just",
-    ]);
-
-    Ok(plan)
+    ];
+    plan.couple_owned_file_updates(&paths);
 }
 
 /// Reports cargo-spellcheck configuration that the Spellotron check no longer reads.
@@ -2224,12 +2229,16 @@ fn plan_removals_with_array_hosts(
 
     for (path, last) in &previous.files {
         // The lock carries the casing the path had when the entry was written,
-        // while every live plan item carries the casing resolved from disk, so
-        // the two are compared through the same resolution. Without it a
-        // case-only rename makes anvil's own file look retired and the removal
-        // below deletes the artifact this very pass just wrote.
+        // while every live plan item carries either that resolved casing or a
+        // canonical path for a missing file being regenerated. Compare both
+        // resolved and case-insensitive identities so a case-only rename, even
+        // when the renamed file was then deleted, cannot queue removal of the
+        // artifact this pass writes.
         let resolved = hosts.resolve_path(repo_root, path)?;
-        if live_files.contains(&resolved) {
+        if live_files
+            .iter()
+            .any(|live| live.eq_ignore_ascii_case(path) || live.eq_ignore_ascii_case(&resolved))
+        {
             continue;
         }
         // A path that is no longer an owned file but *is* the host of a live

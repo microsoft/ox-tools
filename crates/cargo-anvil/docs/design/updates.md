@@ -75,10 +75,13 @@ Section identities contribute to the catalog checksum, while the manifest
 stores one rendered checksum for the composed file.
 
 The generated checks, groups, helpers, and setup files form one parse-time
-recipe set. If one of those files is customized while a catalog update changes
-it, cargo-anvil proposes every changed file in that set instead of updating the
-clean files independently. The live recipe tree therefore stays on one
-compatible revision until the repository accepts the proposals together.
+recipe set. If one of those files is customized, cargo-anvil proposes catalog
+changes to the other existing files in that set instead of updating them
+independently. The live recipe tree therefore stays on one compatible revision
+until the repository accepts the proposals together. Deferred proposals retain
+the previous tracking checksum, so restoring or deleting the customized file
+releases the complete update on the next run. A missing live file is always
+regenerated, including when another file in the set is customized.
 
 ## 3. Managed regions
 

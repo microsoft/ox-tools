@@ -29,6 +29,20 @@ fn recipe_tools_available() -> bool {
         .all(|tool| Command::new(tool).arg("--version").output().is_ok())
 }
 
+fn write_cargo_each_stub(bin: &Path) {
+    #[cfg(windows)]
+    write(&bin.join("cargo-each.cmd"), "@exit /b 0\r\n");
+
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = bin.join("cargo-each");
+        write(&path, "#!/bin/sh\nexit 0\n");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 #[test]
 #[serial]
 fn emitted_gate_checks_unchanged_workspace_members() {
@@ -116,6 +130,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
     let executable = bin.join(&binary_name);
     fs::create_dir_all(&bin).unwrap();
     fs::copy(target.join("debug").join(&binary_name), &executable).unwrap();
+    write_cargo_each_stub(&bin);
     let version = Command::new(&executable)
         .args(["unique-target-names", "--version"])
         .output()
@@ -151,7 +166,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
             .unwrap()
     };
 
-    let unmanaged = run("anvil-unique-target-names-validate-prereqs");
+    let unmanaged = run("anvil-tool-cargo-unique-target-names-validate-prereqs");
     assert!(
         !unmanaged.status.success(),
         "an executable on PATH must not satisfy Cargo installation validation"

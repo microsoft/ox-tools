@@ -1087,7 +1087,8 @@ fn customized_recipe_files_defer_coupled_recipe_updates() {
     let new = recipe_catalog("2.0.0", "new");
     let mut io = repository();
     update(&old, &UpdateOptions::default(), &mut io).unwrap();
-    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/checks.just");
+    io.insert(".anvil/Checks.just", "customized checks\n");
 
     let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
@@ -1100,16 +1101,68 @@ fn customized_recipe_files_defer_coupled_recipe_updates() {
         "{:?}",
         result.notes
     );
-    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/Checks.just"], "customized checks\n");
     for path in [".anvil/groups.just", ".anvil/helpers.just", ".anvil/setup.just"] {
         assert_eq!(io.files[path], format!("{path} old\n"));
     }
+    assert_eq!(io.files[".anvil/Checks.just.anvil-proposed"], ".anvil/checks.just new\n");
+    for path in [".anvil/groups.just", ".anvil/helpers.just", ".anvil/setup.just"] {
+        assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
+    }
+
+    io.files.remove(".anvil/Checks.just");
+    let released = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(released.has_changes, "{}", released.summary);
     for path in [
         ".anvil/checks.just",
         ".anvil/groups.just",
         ".anvil/helpers.just",
         ".anvil/setup.just",
     ] {
+        let body = io
+            .files
+            .iter()
+            .find_map(|(actual, body)| actual.eq_ignore_ascii_case(path).then_some(body))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing regenerated recipe file {path}: files={:?}, summary={}, mutations={:?}",
+                    io.files.keys(),
+                    released.summary,
+                    io.mutations
+                )
+            });
+        assert_eq!(body, &format!("{path} new\n"));
+    }
+}
+
+#[test]
+fn missing_recipe_file_is_regenerated_while_other_recipe_updates_are_deferred() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
+        for path in [
+            ".anvil/checks.just",
+            ".anvil/groups.just",
+            ".anvil/helpers.just",
+            ".anvil/setup.just",
+        ] {
+            builder = builder.with_artifact(Artifact::owned_file(path, format!("{path} {suffix}\n")));
+        }
+        builder.build().unwrap()
+    };
+
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/groups.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/groups.just"], ".anvil/groups.just new\n");
+    for path in [".anvil/helpers.just", ".anvil/setup.just"] {
+        assert_eq!(io.files[path], format!("{path} old\n"));
         assert_eq!(io.files[&format!("{path}.anvil-proposed")], format!("{path} new\n"));
     }
 }
