@@ -86,9 +86,12 @@ and change that value. Cargo's version-requirement parser enforces SemVer
 ordering. The jobs use standard GitHub-hosted tools: Cargo, Bash, Git, `jq`, and
 GitHub CLI.
 
-Without an agent, configure `ANVIL_PUBLISH_TOKEN` with a publication-only
-writer token that can push generated workflow changes and open pull requests.
-The token is available only in `publish`; generator commands never receive it.
+The built-in `GITHUB_TOKEN` cannot publish these updates because generated
+changes can include `.github/workflows/`; GitHub rejects workflow-file pushes
+from that token because it has no `workflows` permission. Configure
+`ANVIL_PUBLISH_TOKEN` with a publication-only writer token that can push
+generated workflow changes and open pull requests. The token is available only
+in `publish`; generator commands never receive it.
 
 Set repository variable `ANVIL_UPDATE_AGENT` to `agent-merge` and configure
 secret `ANVIL_AGENT_TOKEN` to attach Agent Merge to the published PR. The token

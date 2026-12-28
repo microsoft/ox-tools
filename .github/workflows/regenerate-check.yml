@@ -18,13 +18,7 @@ name: regenerate-check
 on:
   pull_request: {}
   merge_group: {}
-  workflow_dispatch:
-    inputs:
-      github_token_probe:
-        description: Test whether GITHUB_TOKEN can push a workflow change and open a PR.
-        required: false
-        default: false
-        type: boolean
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -34,37 +28,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  github-token-probe:
-    if: github.event_name == 'workflow_dispatch' && inputs.github_token_probe
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Push workflow change and open pull request
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BASE_BRANCH: ${{ github.ref_name }}
-          PROBE_BRANCH: anvil-github-token-probe-${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          printf '\n# GITHUB_TOKEN workflow push probe %s\n' "$GITHUB_RUN_ID" \
-            >> .github/workflows/anvil-pr-impl.yml
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$PROBE_BRANCH"
-          git add .github/workflows/anvil-pr-impl.yml
-          git commit -m "test: probe GITHUB_TOKEN workflow update"
-          git push origin "$PROBE_BRANCH"
-          gh pr create \
-            --base "$BASE_BRANCH" \
-            --head "$PROBE_BRANCH" \
-            --title "test: probe GITHUB_TOKEN workflow update" \
-            --body "Temporary PR proving whether the built-in GITHUB_TOKEN can push a workflow-file change and create a pull request."
-
   regenerate-check:
     runs-on: ubuntu-latest
     steps:
