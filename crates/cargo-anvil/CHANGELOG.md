@@ -6,10 +6,15 @@
 
 - ✨ Features
 
+  - cargo-anvil: update unique target names gate
+  - cargo-anvil: install catalog tools using >= minimum versions ([#537](https://github.com/microsoft/ox-tools/pull/537))
+  - cargo-anvil: honor Cargo source redirection in binstall and containers ([#526](https://github.com/microsoft/ox-tools/pull/526))
   - cargo-anvil: reject colliding workspace target outputs
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: preserve coupled recipe upgrades
+  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
   - cargo-anvil: address review of the unique-target-names gate
   - cargo-anvil: provision the checker in recipe tests
 
