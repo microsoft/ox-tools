@@ -532,6 +532,58 @@ fn nested_workspace_cache_inputs_escape_github_expression_strings() {
 }
 
 #[test]
+fn nested_workspace_ado_roots_escape_all_powershell_single_quote_delimiters() {
+    let mut io = MemoryRepository::default();
+    io.insert("team'‘’‚‛s/rust/Cargo.toml", CARGO);
+    let catalog = workspace_catalog().into_builder().with_artifact(ado::setup_step()).build().unwrap();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::Ado];
+    update(&catalog, &options, &mut io).unwrap();
+    assert!(
+        io.files[".anvil/ado/steps/setup.yml"]
+            .contains("@($env:BUILD_SOURCESDIRECTORY, '.', (Join-Path $env:BUILD_SOURCESDIRECTORY 'team''‘‘’’‚‚‛‛s'))"),
+        "{}",
+        io.files[".anvil/ado/steps/setup.yml"]
+    );
+}
+
+#[test]
+fn nested_workspace_line_breaks_are_rejected_without_writes() {
+    for character in ['\n', '\r'] {
+        let mut io = MemoryRepository::default();
+        io.insert(&format!("team{character}name/rust/Cargo.toml"), CARGO);
+        let before = io.files.clone();
+        let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert!(
+            error.to_string().contains("must not contain control characters or line breaks"),
+            "{error}"
+        );
+        assert_eq!(io.files, before);
+        assert_eq!(io.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
+fn nested_workspace_ci_expression_and_yaml_breakers_are_rejected_without_writes() {
+    for sequence in ["${{", "}}", "$(", ": ", " #"] {
+        let mut io = MemoryRepository::default();
+        let path = format!("team{sequence}name/rust/Cargo.toml");
+        io.insert(&path, CARGO);
+        let before = io.files.clone();
+        let error = update(&workspace_catalog(), &UpdateOptions::default(), &mut io).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "workspace manifest '{}' must not contain unsafe sequence '{sequence}'",
+                path.escape_debug()
+            ),
+        );
+        assert_eq!(io.files, before);
+        assert_eq!(io.mutations, Vec::<String>::new());
+    }
+}
+
+#[test]
 fn nested_workspace_globs_match_literal_bracket_components() {
     let mut io = MemoryRepository::default();
     io.insert("Rust[team]/Cargo.toml", CARGO);

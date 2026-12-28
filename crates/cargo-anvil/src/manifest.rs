@@ -87,7 +87,8 @@ pub struct RegionKey {
 ///
 /// Returns an error naming `context` and the offending path when it is
 /// absolute, carries a drive or network-share prefix or a backslash, contains
-/// a `..` component, or names no file at all.
+/// a `..` component, contains control characters or line breaks, or names no
+/// file at all.
 pub(crate) fn ensure_contained(path: &str, context: &str) -> Result<(), AppError> {
     ensure_contained_with(path, context, contained_path_shape)
 }
@@ -97,6 +98,16 @@ fn ensure_contained_with<'a>(
     context: &str,
     shape: impl FnOnce(&'a str, &str) -> Result<(usize, &'a str), AppError>,
 ) -> Result<(), AppError> {
+    // `is_control()` covers `\r`, `\n`, `\0`, and C0/C1 controls including
+    // U+0085 NEL. Along with Unicode line/paragraph separators, these are not
+    // portable repository paths and can corrupt emitted YAML, XML, and shell
+    // scripts.
+    if path.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')) {
+        bail!(
+            "{context} '{}' must not contain control characters or line breaks",
+            path.escape_debug()
+        );
+    }
     // The format is `/`-separated, and the platforms disagree about `\`:
     // Windows treats it as a separator, Unix as an ordinary filename character.
     // A path carrying one therefore denotes different things on different
@@ -569,6 +580,34 @@ mod tests {
             error.to_string(),
             "`json_scanner_hosts` entry '../outside.json' must be a relative path inside the repository"
         );
+    }
+
+    #[test]
+    fn contained_paths_reject_controls_and_unicode_line_breaks() {
+        for character in ['\n', '\r', '\0', '\u{0085}', '\u{2028}', '\u{2029}'] {
+            let path = format!("unsafe{character}file");
+            let error = ensure_contained(&path, "campaign").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "campaign '{}' must not contain control characters or line breaks",
+                    path.escape_debug()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn manifest_entries_reject_controls_and_unicode_line_breaks() {
+        for character in ['\n', '\r', '\0', '\u{0085}', '\u{2028}', '\u{2029}'] {
+            let escaped = format!("unsafe\\u{:04X}file", u32::from(character));
+            let text = format!("version = 2\n\n[[file]]\npath = \"{escaped}\"\nchecksum = \"sha256:test\"\n");
+            let error = Manifest::parse(&text).unwrap_err();
+            assert!(
+                error.to_string().contains("must not contain control characters or line breaks"),
+                "unexpected error for {character:?}: {error}"
+            );
+        }
     }
 
     #[test]
