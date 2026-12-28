@@ -1219,6 +1219,43 @@ fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
 }
 
 #[test]
+fn case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    let groups = io.files.remove(".anvil/groups.just").unwrap();
+    io.insert(".anvil/Groups.just", &groups);
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/Groups.just");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    let groups = io
+        .files
+        .iter()
+        .find_map(|(path, body)| path.eq_ignore_ascii_case(".anvil/groups.just").then_some(body))
+        .expect("same-version regeneration must restore the case-only renamed recipe");
+    assert_eq!(groups, "groups new\n");
+    assert!(
+        !io.files
+            .keys()
+            .any(|path| path.eq_ignore_ascii_case(".anvil/groups.just.anvil-proposed"))
+    );
+}
+
+#[test]
 fn dry_run_has_identical_planning_without_mutations() {
     for mut io in [repository(), historical()] {
         let before = io.files.clone();

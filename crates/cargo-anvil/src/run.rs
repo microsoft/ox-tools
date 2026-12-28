@@ -2236,7 +2236,16 @@ fn plan_removals_with_array_hosts(
         // artifact this pass writes.
         let resolved = hosts.resolve_path(repo_root, path)?;
         let exact_exists = hosts.read_file(&repo_root.join(path))?.is_some();
-        if live_files.contains(&resolved) || (!exact_exists && live_files.iter().any(|live| live.eq_ignore_ascii_case(path))) {
+        if live_files.contains(&resolved) {
+            if &resolved != path {
+                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+            }
+            continue;
+        }
+        if !exact_exists && let Some(alias) = live_files.iter().find(|live| live.eq_ignore_ascii_case(path)) {
+            if alias != path {
+                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+            }
             continue;
         }
         // A path that is no longer an owned file but *is* the host of a live
