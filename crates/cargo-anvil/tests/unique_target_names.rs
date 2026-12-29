@@ -10,6 +10,10 @@ use cargo_anvil::{Catalog, UpdateOptions, update};
 use memory::MemoryRepository;
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "full-catalog generation and hashing are expensive to interpret; focused engine behavior is covered by Miri-enabled memory tests"
+)]
 fn emitted_gate_is_unscoped_and_validates_registered_tools() {
     let mut io = MemoryRepository::default();
     io.insert(
