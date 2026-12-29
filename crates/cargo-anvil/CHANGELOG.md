@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: couple the recipe entry point
   - cargo-anvil: address generated recipe review
   - cargo-anvil: tolerate unreadable proposal aliases
   - cargo-anvil: select matching proposal sidecars
@@ -35,6 +36,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 review notes
   - cargo-anvil: update 0.38.0 fallback notes
   - cargo-anvil: update 0.38.0 sidecar notes
   - cargo-anvil: update 0.38.0 alias notes
