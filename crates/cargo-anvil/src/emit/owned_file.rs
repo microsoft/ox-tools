@@ -61,7 +61,9 @@ pub fn plan_owned_file(
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),
     };
 
-    Ok(item.with_owned_file_state(on_disk.is_none(), last_rendered.is_some()))
+    Ok(item
+        .with_owned_file_state(on_disk.is_none(), last_rendered.is_some())
+        .with_observed_file_checksum(disk_checksum))
 }
 
 #[cfg(test)]

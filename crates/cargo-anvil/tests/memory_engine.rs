@@ -1424,6 +1424,226 @@ fn zz_accepted_customized_recipe_proposal_settles_and_releases_later_regeneratio
 }
 
 #[test]
+fn zz_accepted_recipe_set_advances_without_same_version_rerun() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/anvil.just", format!("entry {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", format!("helpers {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", format!("setup {suffix}\n")))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let proposed = recipe_catalog("2.0.0", "proposed");
+    let next = recipe_catalog("3.0.0", "next");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&proposed, &UpdateOptions::default(), &mut io).unwrap();
+    for path in ["anvil.just", "checks.just", "groups.just", "helpers.just", "setup.just"] {
+        let proposal = io.files.remove(&format!(".anvil/{path}.anvil-proposed")).unwrap();
+        io.insert(&format!(".anvil/{path}"), &proposal);
+    }
+
+    update(&next, &UpdateOptions::default(), &mut io).unwrap();
+
+    for path in ["anvil.just", "checks.just", "groups.just", "helpers.just", "setup.just"] {
+        assert!(io.files[&format!(".anvil/{path}")].contains("next"));
+        assert!(!io.files.contains_key(&format!(".anvil/{path}.anvil-proposed")));
+    }
+}
+
+#[test]
+fn zz_dismissed_recipe_proposals_do_not_release_incompatible_writes() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/anvil.just", format!("entry {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", format!("helpers {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", format!("setup {suffix}\n")))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    for path in ["checks.just", "groups.just", "setup.just"] {
+        io.insert(&format!(".anvil/{path}"), &format!("customized {path}\n"));
+    }
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.retain(|path, _| !path.ends_with(".anvil-proposed"));
+    io.files.remove(".anvil/groups.just");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks.just\n");
+    assert_eq!(io.files[".anvil/setup.just"], "customized setup.just\n");
+}
+
+#[test]
+fn zz_missing_deferred_file_without_proposal_remains_unaccepted() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove(".anvil/groups.just");
+    io.files.remove(".anvil/groups.just.anvil-proposed");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+}
+
+#[test]
+fn zz_new_deferred_file_accepts_merged_content_after_proposal_removal() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "merged setup\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/setup.just", "merged setup\nrepository customization\n");
+    io.files.remove(".anvil/setup.just.anvil-proposed");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/setup.just"], "merged setup\nrepository customization\n");
+    assert!(!io.files.contains_key(".anvil/setup.just.anvil-proposed"));
+}
+
+#[test]
+fn zz_hold_restores_missing_tracked_recipe_when_its_template_is_unchanged() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "entry old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers unchanged\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "entry new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers unchanged\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/helpers.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/helpers.just"], "helpers unchanged\n");
+    assert!(!io.files.contains_key(".anvil/helpers.just.anvil-proposed"));
+    assert_eq!(io.files[".anvil/groups.just"], "groups old\n");
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+}
+
+#[test]
+fn zz_held_recipe_retirement_keeps_container_recipe_and_inputs_together() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "entry old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/container.just", "container recipe\n"))
+        .with_artifact(Artifact::owned_file(
+            ".anvil/container/Dockerfile.dockerignore",
+            "container input\n",
+        ))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "entry new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/container.just"], "container recipe\n");
+    assert_eq!(io.files[".anvil/container/Dockerfile.dockerignore"], "container input\n");
+}
+
+#[test]
+fn zz_retired_case_renamed_file_is_not_confused_with_missing_live_alias() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Jobs/CI.just", "retired\n"))
+        .with_artifact(Artifact::owned_file("jobs/keep.txt", "keep\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "live\n"))
+        .with_artifact(Artifact::owned_file("jobs/keep.txt", "keep\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    let retired = io.files.remove("Jobs/CI.just").unwrap();
+    io.insert("Jobs/ci.just", &retired);
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(!io.files.contains_key("Jobs/ci.just"));
+    assert_eq!(io.files["jobs/ci.just"], "live\n");
+}
+
+#[test]
 fn zz_case_renamed_customized_recipe_keeps_matching_proposal_hold() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
@@ -1456,8 +1676,8 @@ fn zz_case_renamed_customized_recipe_keeps_matching_proposal_hold() {
 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
-    assert!(!io.repository.files.contains_key(".anvil/groups.just"));
-    assert_eq!(io.repository.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+    assert_eq!(io.repository.files[".anvil/groups.just"], "groups new\n");
+    assert!(!io.repository.files.contains_key(".anvil/groups.just.anvil-proposed"));
 }
 
 #[test]
@@ -2071,6 +2291,42 @@ impl UpdateIo for FailingIo {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "scripted delete failure"));
         }
         self.repository.remove_file(path)
+    }
+}
+
+#[test]
+fn promotion_errors_stop_before_planning() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .build()
+        .unwrap();
+    let mut repository = repository();
+    update(&old, &UpdateOptions::default(), &mut repository).unwrap();
+    repository.insert(".anvil/checks.just", "customized checks\n");
+    update(&new, &UpdateOptions::default(), &mut repository).unwrap();
+    repository.mutations.clear();
+
+    for (read, directory, expected) in [
+        (Some(".anvil/checks.just"), None, "scripted read failure"),
+        (None, Some(""), "scripted directory failure"),
+    ] {
+        let mut io = FailingIo {
+            repository: repository.clone(),
+            read: read.map(str::to_owned),
+            directory: directory.map(str::to_owned),
+            ..FailingIo::default()
+        };
+        let error = update(&new, &UpdateOptions::default(), &mut io).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(io.repository.mutations.len(), 0);
     }
 }
 

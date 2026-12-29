@@ -133,6 +133,8 @@ fn update_with_backend_resolution(
         |root, manifest| {
             let io = shared.borrow();
             let io = &**io;
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies that deferred-state I/O errors are returned without publication; distinguishing this propagation boundary from panic adds no supported behavior")]
+            promote_accepted_files(io, root, manifest)?;
             let workspace = workspace::load_workspace_with_io(io)?;
             if let Some(directory) = Path::new(&workspace.manifest_relpath)
                 .parent()
@@ -193,11 +195,11 @@ fn run_update_with(
     args: &Cli,
     start_dir: &Path,
     discover: impl FnOnce(&Path) -> Result<(PathBuf, Manifest, bool), AppError>,
-    plan_update: impl FnOnce(&Path, &Manifest) -> Result<(Plan, Vec<Backend>), AppError>,
+    plan_update: impl FnOnce(&Path, &mut Manifest) -> Result<(Plan, Vec<Backend>), AppError>,
     read_manifest: impl FnOnce(&Path) -> Result<Option<String>, AppError>,
     publish: impl FnOnce(&Path, &Plan, &Manifest) -> Result<(), AppError>,
 ) -> Result<RunOutcome, AppError> {
-    let (repo_root, manifest, legacy_manifest_present) = discover(start_dir)?;
+    let (repo_root, mut manifest, legacy_manifest_present) = discover(start_dir)?;
 
     // The single-tool guard: a repository is managed by exactly one
     // anvil-family tool. If the lock records a *different* tool, refuse
@@ -212,7 +214,7 @@ fn run_update_with(
     // parsing, which could otherwise surface unrelated errors first.
     enforce_single_tool_guard(catalog, args, &manifest)?;
 
-    let (mut plan, backends) = plan_update(&repo_root, &manifest)?;
+    let (mut plan, backends) = plan_update(&repo_root, &mut manifest)?;
     let mut next = plan.projected_manifest(&manifest);
     next.tool = Some(catalog.cli().subcommand.clone());
     next.tool_version = Some(catalog.cli().version.clone());
@@ -240,6 +242,31 @@ fn manifest_matches(current: Result<Option<String>, AppError>, expected: &str) -
     Ok(current
         .as_deref()
         .is_some_and(|current| normalize_line_endings(current.as_bytes()) == normalize_line_endings(expected.as_bytes())))
+}
+
+fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: &mut Manifest) -> Result<(), AppError> {
+    for (path, deferred) in std::mem::take(&mut manifest.deferred_files) {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-path resolution failures propagate before publication")]
+        let resolved = crate::io::resolve_with_io(io, repo_root, &path)?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-file read failures propagate before publication")]
+        let disk_checksum = io.read_file(&repo_root.join(&resolved))?.as_deref().map(checksum_str);
+        let proposal_path = format!("{path}.anvil-proposed");
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred proposal-path resolution failures propagate before publication")]
+        let resolved_proposal = crate::io::resolve_with_io(io, repo_root, &proposal_path)?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred proposal reads propagate before publication")]
+        let proposal_exists = io.read_file(&repo_root.join(resolved_proposal))?.is_some();
+        let accepted = disk_checksum.as_deref() == Some(deferred.checksum.as_str())
+            || !proposal_exists
+                && match (&deferred.live_checksum, &disk_checksum) {
+                    (Some(previous), Some(current)) => previous != current,
+                    (None, Some(_)) => true,
+                    _ => false,
+                };
+        if accepted {
+            manifest.files.insert(resolved, deferred.checksum);
+        }
+    }
+    Ok(())
 }
 
 /// Enforce the single-tool guard: refuse if the lock names a different tool
@@ -2314,23 +2341,23 @@ fn plan_removals_with_array_hosts(
             .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
             && alias != path
         {
-            let exact_entry_exists = match hosts.exact_file_entry_exists(repo_root, path) {
+            let exact_entry_exists = match hosts.exact_file_entry_exists(repo_root, &resolved) {
                 Ok(exists) => exists,
                 // #[gamma::skip(result.err_to_ok, tag = "native-boundary", reason = "this requires an injected directory-enumeration failure; read_directory_and_late_lock_failures_stop_before_publication verifies the error and zero-mutation outcome")]
                 Err(error) => return Err(error),
             };
             if !exact_entry_exists {
-                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
                 continue;
             }
         }
         if plan.recipe_set_is_held() {
             let folded = path.to_ascii_lowercase();
-            if folded.starts_with(".anvil/")
-                && Path::new(&folded)
-                    .extension()
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("just"))
+            if folded.starts_with(".anvil/container/")
+                || folded.starts_with(".anvil/")
+                    && Path::new(&folded)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("just"))
             {
                 continue;
             }
@@ -2824,6 +2851,51 @@ mod tests {
         fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
             unreachable!("read-only test I/O")
         }
+    }
+
+    #[test]
+    fn accepted_file_promotion_distinguishes_exact_and_still_pending_content() {
+        let mut exact = Manifest::default();
+        exact.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                live_checksum: Some(checksum_str("old\n")),
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut exact).unwrap();
+        let checks_checksum = checksum_str("checks\n");
+        assert_eq!(
+            exact.files.get(".anvil/checks.just").map(String::as_str),
+            Some(checks_checksum.as_str())
+        );
+
+        let mut pending = Manifest::default();
+        pending.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                live_checksum: Some(checksum_str("old\n")),
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending).unwrap();
+        assert!(pending.files.is_empty());
+    }
+
+    #[test]
+    fn accepted_file_promotion_propagates_io_errors() {
+        let mut manifest = Manifest::default();
+        manifest.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                live_checksum: Some(checksum_str("old\n")),
+            },
+        );
+
+        let error = promote_accepted_files(&ErrorProposalIo, Path::new(""), &mut manifest).unwrap_err();
+
+        assert!(error.to_string().contains("failed to read"), "{error}");
     }
 
     fn scripted_directory_error(_: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {

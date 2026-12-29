@@ -49,6 +49,10 @@ pub struct Manifest {
     /// forward-slash path.
     pub files: BTreeMap<String, String>,
 
+    /// Deferred proposal state per owned file. The live generated checksum
+    /// remains in [`Self::files`] until the proposal is accepted.
+    pub deferred_files: BTreeMap<String, DeferredFile>,
+
     /// Last-rendered checksum per managed region, keyed by `(host_path,
     /// region_id)`.
     pub regions: BTreeMap<RegionKey, String>,
@@ -69,6 +73,15 @@ pub struct RegionKey {
     pub host: String,
     /// The region's stable `id` from the sentinel comments.
     pub id: String,
+}
+
+/// Persisted state for a compatibility-held owned-file proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredFile {
+    /// Checksum of the proposed generated content.
+    pub checksum: String,
+    /// Checksum of the live file when the proposal was created.
+    pub live_checksum: Option<String>,
 }
 
 /// Reject a manifest path that would resolve outside the repository root, or
@@ -266,6 +279,30 @@ impl Manifest {
             }
         }
 
+        let mut deferred_files = BTreeMap::new();
+        if let Some(arr) = doc.get("deferred_file").and_then(Item::as_array_of_tables) {
+            for table in arr {
+                let path = table
+                    .get("path")
+                    .and_then(Item::as_str)
+                    .ok_or_else(|| app_err!("[[deferred_file]] entry is missing `path`"))?
+                    .to_owned();
+                let checksum = table
+                    .get("checksum")
+                    .and_then(Item::as_str)
+                    .ok_or_else(|| app_err!("[[deferred_file]] entry '{path}' is missing `checksum`"))?
+                    .to_owned();
+                let live_checksum = table.get("live_checksum").and_then(Item::as_str).map(str::to_owned);
+                if deferred_files
+                    .insert(path.clone(), DeferredFile { checksum, live_checksum })
+                    .is_some()
+                {
+                    bail!("duplicate [[deferred_file]] entry for '{path}'");
+                }
+                ensure_contained(&path, "[[deferred_file]] entry")?;
+            }
+        }
+
         let mut regions = BTreeMap::new();
         let mut json_array_paths = BTreeMap::new();
         if let Some(arr) = doc.get("region").and_then(Item::as_array_of_tables) {
@@ -328,6 +365,7 @@ impl Manifest {
             tool_version,
             catalog_checksum,
             files,
+            deferred_files,
             regions,
             json_array_paths,
             json_scanner_hosts,
@@ -368,6 +406,21 @@ impl Manifest {
             file_tables.push(table);
         }
         doc.insert("file", Item::ArrayOfTables(file_tables));
+
+        // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "toml_edit serializes an empty array-of-tables as no output, so inserting it for an empty map produces the same manifest text")]
+        if !self.deferred_files.is_empty() {
+            let mut deferred_file_tables = ArrayOfTables::new();
+            for (path, deferred) in &self.deferred_files {
+                let mut table = Table::new();
+                table.insert("path", value(path.as_str()));
+                table.insert("checksum", value(deferred.checksum.as_str()));
+                if let Some(live_checksum) = &deferred.live_checksum {
+                    table.insert("live_checksum", value(live_checksum.as_str()));
+                }
+                deferred_file_tables.push(table);
+            }
+            doc.insert("deferred_file", Item::ArrayOfTables(deferred_file_tables));
+        }
 
         let mut region_tables = ArrayOfTables::new();
         for (key, checksum) in &self.regions {
@@ -643,6 +696,13 @@ mod tests {
         };
         m.set_file("Justfile", "sha256:aaaa");
         m.set_file("justfiles/anvil/checks/fmt.just", "sha256:bbbb");
+        m.deferred_files.insert(
+            "justfiles/anvil/groups.just".to_owned(),
+            DeferredFile {
+                checksum: "sha256:pending".to_owned(),
+                live_checksum: Some("sha256:live".to_owned()),
+            },
+        );
         m.set_region("Cargo.toml", "anvil-workspace-lints", "sha256:cccc");
         m.set_region("Justfile", "anvil-imports", "sha256:dddd");
         m.json_array_paths.insert(
@@ -663,6 +723,32 @@ mod tests {
         let text = m1.to_toml();
         let m2 = Manifest::parse(&text).unwrap();
         assert_eq!(m1, m2);
+    }
+
+    #[test]
+    fn deferred_files_validate_paths_and_required_fields() {
+        for (text, expected) in [
+            (
+                "version = 2\n[[deferred_file]]\npath = \"../outside\"\nchecksum = \"sha256:x\"\n",
+                "[[deferred_file]] entry '../outside' must be a relative path inside the repository",
+            ),
+            ("version = 2\n[[deferred_file]]\nchecksum = \"sha256:x\"\n", "is missing `path`"),
+            ("version = 2\n[[deferred_file]]\npath = \"inside\"\n", "is missing `checksum`"),
+        ] {
+            let error = Manifest::parse(text).unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_deferred_files_are_rejected() {
+        let error = Manifest::parse(
+            "version = 2\n\
+             [[deferred_file]]\npath = \"inside\"\nchecksum = \"sha256:a\"\n\
+             [[deferred_file]]\npath = \"inside\"\nchecksum = \"sha256:b\"\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate [[deferred_file]] entry"), "{error}");
     }
 
     #[test]

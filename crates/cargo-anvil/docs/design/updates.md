@@ -9,6 +9,8 @@ region bodies belong to the catalog and edits require reconciliation.
 Commit `.anvil/manifest.toml` with the generated files. It records the managing
 tool, tool version, catalog checksum, and last-rendered checksum of each owned
 file and `(host, region ID)`. Do not edit checksums to accept an update.
+Generated proposals also retain their deferred checksum so a later run can
+recognize an accepted proposal without forgetting the live revision.
 
 The current schema is 2. A manifest with a newer schema is refused: upgrade the
 generator rather than deleting its ownership history. Paths are relative to
@@ -79,14 +81,14 @@ one parse-time recipe set. If one of those files is customized, cargo-anvil prop
 changes to the other existing files in that set instead of updating them
 independently. The live recipe tree therefore stays on one compatible revision
 until the repository accepts the proposals together. Deferred proposals retain
-the previous tracking checksum, so deleting the customized file or accepting
-the complete proposal set releases the update on the next run. Retired generated
-recipe files also remain live and tracked while the set is deferred, so the old
-entry point cannot retain an import to a file removed in the same pass. A missing live
-file normally requests regeneration. When another file in the coupled set is
-customized and a catalog update is pending for that set, the missing file is
-proposed with the rest instead, because writing one new file beside deferred
-old files could leave the recipe tree unparseable. On first adoption, missing
+both the live and proposed checksums. Accepting a proposal advances ownership
+on the next run, while dismissing it keeps the live revision and repeats the
+proposal. Retired generated recipe files and their required container inputs
+also remain live and tracked while the set is deferred, so an imported recipe
+cannot outlive a file it requires. A missing tracked recipe whose template has
+not changed is restored during a hold. Other missing files are proposed with
+the rest, because writing one new revision beside deferred old files could
+leave the recipe tree unparseable. On first adoption, missing
 files have no older generated revision to preserve. If only part of the coupled
 set already exists with repository customizations, cargo-anvil refuses the
 unsafe adoption before writing anything; restore a complete compatible set or

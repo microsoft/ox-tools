@@ -24,10 +24,11 @@ use std::path::{Path, PathBuf};
 
 use ohno::{AppError, IntoAppError as _, bail};
 
+use crate::checksum::checksum_str;
 use crate::decision::Decision;
 #[cfg(any(test, feature = "test-util"))]
 use crate::io::resolve_existing_case_insensitive;
-use crate::manifest::{Manifest, RegionKey};
+use crate::manifest::{DeferredFile, Manifest, RegionKey};
 
 /// What is being changed by a single plan item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,9 +77,13 @@ pub struct PlanItem {
     pub spliced_host: Option<String>,
     /// Checksum of catalog-owned content. Repository-file patches and
     /// marker-only repairs do not record a checksum. The manifest records
-    /// it for `Write`, `Propose` and `InSync` whenever it is present, so a
-    /// decision that leaves it `None` leaves the previous checksum untouched.
+    /// it for `Write` and `InSync` whenever it is present. `Propose` records it
+    /// separately as a deferred checksum, so the live checksum remains owned.
     pub rendered_checksum: Option<String>,
+    /// Checksum observed for the live owned file while planning.
+    observed_file_checksum: Option<String>,
+    /// Whether this proposal is held to preserve a compatible recipe set.
+    proposal_tracking: ProposalTracking,
     /// Whether the current owned-file template differs from its tracked
     /// template, including a brand-new file with no tracked checksum.
     pub(crate) file_has_pending_template_update: bool,
@@ -102,6 +107,12 @@ enum MissingFile {
     Tracked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProposalTracking {
+    Ordinary,
+    Deferred,
+}
+
 impl PlanItem {
     /// Write marker-only cleanup without changing the recorded body checksum.
     #[must_use]
@@ -115,6 +126,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -133,6 +146,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -158,6 +173,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -175,6 +192,8 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(checksum),
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: true,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -212,6 +231,11 @@ impl PlanItem {
         self
     }
 
+    pub(crate) fn with_observed_file_checksum(mut self, checksum: Option<String>) -> Self {
+        self.observed_file_checksum = checksum;
+        self
+    }
+
     /// Patch an existing repository-owned file without recording whole-file ownership.
     #[must_use]
     pub(crate) fn patch_file(path: impl Into<String>, rendered: String) -> Self {
@@ -221,6 +245,8 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -245,6 +271,8 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -265,6 +293,8 @@ impl PlanItem {
             rendered: Some(body),
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -284,6 +314,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -306,6 +338,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -326,6 +360,8 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -455,14 +491,14 @@ impl Plan {
             if !is_coupled(item) {
                 continue;
             }
-            if item.decision == Decision::Write {
+            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "proposal tracking is consulted only for Propose decisions, so assigning Deferred to other coupled decisions cannot affect projection")]
+            if item.decision == Decision::Propose {
+                item.proposal_tracking = ProposalTracking::Deferred;
+            }
+            if item.decision == Decision::Write && (item.file_has_pending_template_update || item.missing_file != MissingFile::Tracked) {
                 debug_assert!(item.rendered.is_some() && item.rendered_checksum.is_some());
                 item.decision = Decision::Propose;
-                // This is a temporary compatibility hold, not an accepted
-                // proposal. Retain the previous checksum so deleting the
-                // customized file, or accepting all proposals together,
-                // releases the whole set on the next run.
-                item.rendered_checksum = None;
+                item.proposal_tracking = ProposalTracking::Deferred;
                 deferred = true;
             }
         }
@@ -502,9 +538,11 @@ impl Plan {
     }
 
     pub(crate) fn file_has_checksum_update(&self, path: &str) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.rendered_checksum.is_some() && matches!(&item.target, Target::File { path: item_path } if item_path == path))
+        self.items.iter().any(|item| {
+            item.rendered_checksum.is_some()
+                && item.proposal_tracking == ProposalTracking::Ordinary
+                && matches!(&item.target, Target::File { path: item_path } if item_path == path)
+        })
     }
 
     pub(crate) fn region_tracking_removed(&self, host: &str, id: &str) -> bool {
@@ -626,10 +664,8 @@ impl Plan {
     /// - `Write` items write their owned-file content or splice region
     ///   bodies into host files and record their checksums in the new
     ///   manifest.
-    /// - `Propose` items write a `.anvil-proposed` sibling and
-    ///   bump the manifest entry to the new template checksum so
-    ///   subsequent runs see the divergence as resolved
-    ///   (`LeaveAlone`) until the template moves again.
+    /// - `Propose` items write a `.anvil-proposed` sibling and retain both the
+    ///   live checksum and the proposed generated checksum.
     /// - `InSync` items refresh their manifest checksum; `LeaveAlone`
     ///   items preserve their existing manifest entries.
     /// - Stale entries — items present in `previous_manifest` but not
@@ -725,6 +761,7 @@ impl Plan {
             tool_version: previous_manifest.tool_version.clone(),
             catalog_checksum: previous_manifest.catalog_checksum.clone(),
             files: previous_manifest.files.clone(),
+            deferred_files: BTreeMap::new(),
             regions: previous_manifest.regions.clone(),
             json_array_paths: previous_manifest.json_array_paths.clone(),
             json_scanner_hosts: if self.json_scanner_hosts_authoritative {
@@ -743,7 +780,22 @@ impl Plan {
                 next.json_scanner_hosts.insert(host.clone());
             }
             match item.decision {
-                Decision::Write | Decision::Propose | Decision::InSync => {
+                Decision::Propose => {
+                    if let (Target::File { path }, Some(rendered)) = (&item.target, &item.rendered) {
+                        if item.proposal_tracking == ProposalTracking::Deferred {
+                            next.deferred_files.insert(
+                                path.clone(),
+                                DeferredFile {
+                                    checksum: checksum_str(rendered),
+                                    live_checksum: item.observed_file_checksum.clone(),
+                                },
+                            );
+                        } else if let Some(checksum) = &item.rendered_checksum {
+                            next.files.insert(path.clone(), checksum.clone());
+                        }
+                    }
+                }
+                Decision::Write | Decision::InSync => {
                     if let Some(checksum) = &item.rendered_checksum {
                         match &item.target {
                             Target::File { path } => {
@@ -986,6 +1038,8 @@ mod tests {
             rendered: Some("[advisories]\n".to_owned()),
             spliced_host: None,
             rendered_checksum: None,
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
             proposal_pending: false,
@@ -1237,6 +1291,11 @@ mod tests {
             PlanItem::remove_region("host", "id", "removed-splice".to_owned()),
             PlanItem::orphaned_kept(Target::File { path: "orphan".to_owned() }),
         ];
+        assert!(
+            cases
+                .iter()
+                .all(|item| item.observed_file_checksum.is_none() && item.proposal_tracking == ProposalTracking::Ordinary)
+        );
         let actual: Vec<_> = cases
             .iter()
             .map(|item| {
@@ -1360,8 +1419,44 @@ mod tests {
         assert!(plan.recipe_set_is_held());
         assert!(plan.items[0].proposal_pending);
         assert_eq!(plan.items[1].decision, Decision::Propose);
-        assert_eq!(plan.items[1].rendered_checksum, None);
+        assert_eq!(plan.items[1].rendered_checksum.as_deref(), Some("groups-sum"));
         assert_eq!(plan.items[2].decision, Decision::Write);
+    }
+
+    #[test]
+    fn zz_one_pending_proposal_holds_the_set_without_a_pending_write() {
+        let mut plan = Plan::default();
+        for path in [".anvil/checks.just", ".anvil/groups.just"] {
+            plan.push(PlanItem::noop(Target::File { path: path.into() }, Decision::LeaveAlone).with_owned_file_state(false, true));
+        }
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |path| {
+            Ok(path.ends_with("checks.just"))
+        })
+        .unwrap();
+
+        assert!(plan.items[0].proposal_pending);
+        assert!(!plan.items[1].proposal_pending);
+        assert!(plan.recipe_set_is_held());
+    }
+
+    #[test]
+    fn zz_held_set_defers_an_untracked_missing_file_even_when_its_template_is_not_changed() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, true));
+        plan.push(PlanItem::write_missing_file(
+            ".anvil/setup.just",
+            "setup\n".into(),
+            "setup-sum".into(),
+            false,
+            false,
+        ));
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false))
+            .unwrap();
+
+        assert_eq!(plan.items[1].decision, Decision::Propose);
+        assert_eq!(plan.items[1].proposal_tracking, ProposalTracking::Deferred);
     }
 
     #[test]
@@ -1793,17 +1888,73 @@ mod tests {
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
-    fn apply_writes_proposed_file_sibling_and_bumps_manifest() {
+    fn apply_writes_ordinary_proposed_file_sibling_and_bumps_manifest() {
         let tmp = TempDir::new().unwrap();
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file("a.txt", "new content\n".into(), "sha256:newt".into()));
         let m = plan.apply(tmp.path(), &Manifest::default()).unwrap();
         assert!(tmp.path().join("a.txt.anvil-proposed").is_file());
         assert!(!tmp.path().join("a.txt").exists());
-        // The manifest L is bumped to the new template checksum so the
-        // next run sees the divergence as resolved (LeaveAlone), not as
-        // a fresh proposal.
         assert_eq!(m.files.get("a.txt").map(String::as_str), Some("sha256:newt"));
+        assert!(m.deferred_files.is_empty());
+    }
+
+    #[test]
+    fn projected_manifest_distinguishes_ordinary_and_deferred_proposals() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file("ordinary", "ordinary\n".into(), "ordinary-sum".into()));
+        plan.push(
+            PlanItem::propose_file("deferred", "deferred\n".into(), "deferred-sum".into())
+                .with_observed_file_checksum(Some("live-sum".into())),
+        );
+        plan.items[1].proposal_tracking = ProposalTracking::Deferred;
+
+        let manifest = plan.projected_manifest(&Manifest::default());
+
+        assert_eq!(manifest.files.get("ordinary").map(String::as_str), Some("ordinary-sum"));
+        let deferred = manifest.deferred_files.get("deferred").unwrap();
+        assert_eq!(deferred.checksum, checksum_str("deferred\n"));
+        assert_eq!(deferred.live_checksum.as_deref(), Some("live-sum"));
+    }
+
+    #[test]
+    fn projected_manifest_ignores_a_proposal_without_a_generated_checksum() {
+        let mut item = PlanItem::propose_file("proposal", "body\n".into(), "sum".into());
+        item.rendered_checksum = None;
+        let mut plan = Plan::default();
+        plan.push(item);
+
+        let manifest = plan.projected_manifest(&Manifest::default());
+
+        assert!(manifest.files.is_empty());
+        assert!(manifest.deferred_files.is_empty());
+    }
+
+    #[test]
+    fn projected_manifest_ignores_an_invalid_region_proposal() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem {
+            target: Target::Region {
+                host: "host".into(),
+                id: "region".into(),
+            },
+            decision: Decision::Propose,
+            rendered: Some("body\n".into()),
+            spliced_host: None,
+            rendered_checksum: Some("sum".into()),
+            observed_file_checksum: None,
+            proposal_tracking: ProposalTracking::Ordinary,
+            file_has_pending_template_update: false,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
+            json_array_path: None,
+            json_scanner: false,
+        });
+
+        let manifest = plan.projected_manifest(&Manifest::default());
+
+        assert!(manifest.files.is_empty());
+        assert!(manifest.regions.is_empty());
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
