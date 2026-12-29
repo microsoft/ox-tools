@@ -48,11 +48,13 @@ pub fn plan_owned_file(
     let item = match decide(&inputs) {
         UpdateDecision::InSync => PlanItem::insync(target, template_checksum),
         UpdateDecision::LeaveAlone => PlanItem::noop(target, Decision::LeaveAlone),
+        // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "with_owned_file_state below overwrites missing-file identity from the observed disk state, and both Write constructors carry the same pending-template state here")]
         UpdateDecision::Write if on_disk.is_none() => PlanItem::write_missing_file(
             relpath,
             rendered.to_owned(),
             template_checksum.clone(),
             last_rendered != Some(template_checksum.as_str()),
+            // #[gamma::skip(option.is_some_to_is_none, tag = "equivalent", reason = "with_owned_file_state below overwrites tracked identity from the same last_rendered value")]
             last_rendered.is_some(),
         ),
         UpdateDecision::Write => PlanItem::write_file(relpath, rendered.to_owned(), template_checksum),

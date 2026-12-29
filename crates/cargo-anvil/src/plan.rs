@@ -1454,6 +1454,21 @@ mod tests {
         nonwrite
             .couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false))
             .unwrap();
+
+        let mut noncoupled_proposal = Plan::default();
+        noncoupled_proposal.push(
+            PlanItem::propose_file("outside", "outside\n".into(), "sum".into()).with_owned_file_state(false, false),
+        );
+        noncoupled_proposal.push(PlanItem::write_missing_file(
+            ".anvil/setup.just",
+            "setup\n".into(),
+            "sum".into(),
+            true,
+            false,
+        ));
+        noncoupled_proposal
+            .couple_owned_file_updates(&[".anvil/setup.just"], |_| Ok(false))
+            .unwrap();
     }
 
     #[test]
