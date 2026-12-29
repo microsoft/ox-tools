@@ -84,6 +84,9 @@ pub struct PlanItem {
     pub(crate) file_has_pending_template_update: bool,
     /// Whether an owned file was present or absent with prior tracking.
     missing_file: MissingFile,
+    /// Whether a matching current-template proposal still exists beside a
+    /// customized owned file.
+    proposal_pending: bool,
     /// Structural JSON array selector whose provenance must be retained in
     /// the manifest. `None` for every other plan item.
     pub(crate) json_array_path: Option<Vec<String>>,
@@ -93,7 +96,8 @@ pub struct PlanItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MissingFile {
-    Present,
+    PresentUntracked,
+    PresentTracked,
     Untracked,
     Tracked,
 }
@@ -112,7 +116,8 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -129,7 +134,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -153,7 +159,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -169,7 +176,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(checksum),
             file_has_pending_template_update: true,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -194,6 +202,16 @@ impl PlanItem {
         item
     }
 
+    pub(crate) fn with_owned_file_state(mut self, was_missing: bool, was_tracked: bool) -> Self {
+        self.missing_file = match (was_missing, was_tracked) {
+            (false, false) => MissingFile::PresentUntracked,
+            (false, true) => MissingFile::PresentTracked,
+            (true, false) => MissingFile::Untracked,
+            (true, true) => MissingFile::Tracked,
+        };
+        self
+    }
+
     /// Patch an existing repository-owned file without recording whole-file ownership.
     #[must_use]
     pub(crate) fn patch_file(path: impl Into<String>, rendered: String) -> Self {
@@ -204,7 +222,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -227,7 +246,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -246,7 +266,8 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -264,7 +285,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -285,7 +307,8 @@ impl PlanItem {
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -304,7 +327,8 @@ impl PlanItem {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         }
@@ -381,9 +405,35 @@ impl Plan {
     /// partial write can make the entire imported recipe tree fail to parse.
     /// Convert clean writes in the set to proposals until the customized file
     /// is reconciled.
-    pub(crate) fn couple_owned_file_updates(&mut self, paths: &[&str]) {
+    pub(crate) fn couple_owned_file_updates(
+        &mut self,
+        paths: &[&str],
+        mut proposal_pending: impl FnMut(&str) -> Result<bool, AppError>,
+    ) -> Result<(), AppError> {
         let is_coupled = |item: &PlanItem| matches!(&item.target, Target::File { path } if paths.iter().any(|candidate| candidate.eq_ignore_ascii_case(path)));
+        for item in &mut self.items {
+            if is_coupled(item)
+                && item.decision == Decision::LeaveAlone
+                && let Target::File { path } = &item.target
+            {
+                item.proposal_pending = proposal_pending(path)?;
+            }
+        }
+        let unsafe_initial_adoption = self
+            .items
+            .iter()
+            .any(|item| is_coupled(item) && item.decision == Decision::Propose && item.missing_file == MissingFile::PresentUntracked)
+            && self
+                .items
+                .iter()
+                .any(|item| is_coupled(item) && item.decision == Decision::Write && item.missing_file == MissingFile::Untracked);
+        if unsafe_initial_adoption {
+            bail!(
+                "cannot safely adopt a partial customized .anvil recipe set; restore the complete compatible recipe set or remove the pre-existing customized recipe files before running cargo anvil"
+            );
+        }
         let has_proposal = self.items.iter().any(|item| is_coupled(item) && item.decision == Decision::Propose);
+        let has_pending_proposal = self.items.iter().any(|item| is_coupled(item) && item.proposal_pending);
         let has_customization = self
             .items
             .iter()
@@ -392,9 +442,9 @@ impl Plan {
             .items
             .iter()
             .any(|item| is_coupled(item) && item.decision == Decision::Write && item.file_has_pending_template_update);
-        let held = has_proposal || has_customization && has_pending_update;
+        let held = has_proposal || has_pending_proposal || has_customization && has_pending_update;
         if !held {
-            return;
+            return Ok(());
         }
 
         let mut deferred = false;
@@ -402,13 +452,7 @@ impl Plan {
             if !is_coupled(item) {
                 continue;
             }
-            if item.decision == Decision::Propose {
-                // Coupled proposals remain pending until the repository
-                // accepts the compatible set together. Preserve the old
-                // checksum rather than making a customized old revision look
-                // current on the next run.
-                item.rendered_checksum = None;
-            } else if item.decision == Decision::Write && item.missing_file != MissingFile::Untracked {
+            if item.decision == Decision::Write && item.missing_file != MissingFile::Untracked {
                 debug_assert!(item.rendered.is_some() && item.rendered_checksum.is_some());
                 item.decision = Decision::Propose;
                 // This is a temporary compatibility hold, not an accepted
@@ -425,6 +469,7 @@ impl Plan {
                  Review and accept the generated .anvil-proposed files together.",
             );
         }
+        Ok(())
     }
 
     pub(crate) fn set_json_scanner_hosts(&mut self, hosts: BTreeSet<String>) {
@@ -470,7 +515,8 @@ impl Plan {
 
     pub(crate) fn file_was_missing(&self, path: &str) -> bool {
         self.items.iter().any(|item| {
-            item.missing_file != MissingFile::Present && matches!(&item.target, Target::File { path: item_path } if item_path == path)
+            matches!(item.missing_file, MissingFile::Untracked | MissingFile::Tracked)
+                && matches!(&item.target, Target::File { path: item_path } if item_path == path)
         })
     }
 
@@ -933,7 +979,8 @@ mod tests {
             spliced_host: None,
             rendered_checksum: None,
             file_has_pending_template_update: false,
-            missing_file: MissingFile::Present,
+            missing_file: MissingFile::PresentTracked,
+            proposal_pending: false,
             json_array_path: None,
             json_scanner: false,
         });

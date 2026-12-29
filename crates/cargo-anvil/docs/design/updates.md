@@ -85,8 +85,10 @@ file normally requests regeneration. When another file in the coupled set is
 customized and a catalog update is pending for that set, the missing file is
 proposed with the rest instead, because writing one new file beside deferred
 old files could leave the recipe tree unparseable. On first adoption, missing
-files have no older generated revision to preserve, so cargo-anvil writes them
-beside any proposal for a pre-existing customized file.
+files have no older generated revision to preserve. If only part of the coupled
+set already exists with repository customizations, cargo-anvil refuses the
+unsafe adoption before writing anything; restore a complete compatible set or
+remove the pre-existing recipe files and regenerate them together.
 
 ## 3. Managed regions
 

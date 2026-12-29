@@ -52,22 +52,34 @@ fn compile_cargo_each_stub(root: &Path, bin: &Path, version: &str) -> String {
     name
 }
 
-fn host_target() -> String {
-    let output = Command::new("rustc")
-        .arg("-vV")
+fn cargo_host_target(manifest: &Path, target: &Path) -> String {
+    let output = Command::new("cargo")
+        .args([
+            "rustc",
+            "--locked",
+            "--offline",
+            "--package",
+            "cargo-unique-target-names",
+            "--bin",
+            "cargo-unique-target-names",
+        ])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .args(["--", "--print", "host-tuple"])
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTDOCFLAGS")
         .output()
-        .expect("Rust is required to identify the host target");
+        .expect("Cargo is required to identify its compiler's host target");
     assert!(
         output.status.success(),
-        "querying the Rust host target failed:\n{}",
+        "querying Cargo's compiler host target failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .expect("rustc -vV must report a host target")
-        .to_owned()
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 #[test]
@@ -134,7 +146,8 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .trim()
         .trim_matches('"');
     let target = installation.path().join("target");
-    let host = host_target();
+    let checker_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml");
+    let host = cargo_host_target(&checker_manifest, &target);
     let build = Command::new("cargo")
         .args([
             "build",
@@ -147,7 +160,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
             &host,
         ])
         .arg("--manifest-path")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml"))
+        .arg(&checker_manifest)
         .arg("--target-dir")
         .arg(&target)
         .env_remove("RUSTFLAGS")

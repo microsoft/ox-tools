@@ -407,7 +407,7 @@ fn build_plan_with_hosts(
         })?);
     }
 
-    couple_generated_recipe_updates(&mut plan);
+    couple_generated_recipe_updates(repo_root, manifest, &mut plan, hosts)?;
     plan_removals_with_array_hosts(repo_root, manifest, &mut plan, hosts, &composed, &recorded_json_scanner_hosts)?;
 
     let mut retained_scanner_hosts: BTreeSet<String> = composed
@@ -439,14 +439,20 @@ fn build_plan_with_hosts(
     Ok(plan)
 }
 
-fn couple_generated_recipe_updates(plan: &mut Plan) {
+fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: &mut Plan, hosts: &HostTextCache) -> Result<(), AppError> {
     let paths = [
         ".anvil/checks.just",
         ".anvil/groups.just",
         ".anvil/helpers.just",
         ".anvil/setup.just",
     ];
-    plan.couple_owned_file_updates(&paths);
+    plan.couple_owned_file_updates(&paths, |path| {
+        let Some(last_rendered) = manifest.file_checksum(path) else {
+            return Ok(false);
+        };
+        let proposal = hosts.read_file(&repo_root.join(format!("{path}.anvil-proposed")))?;
+        Ok(proposal.as_deref().map(checksum_str).as_deref() == Some(last_rendered))
+    })
 }
 
 /// Reports cargo-spellcheck configuration that the Spellotron check no longer reads.
@@ -1209,9 +1215,11 @@ impl HostTextCache<'_> {
         let Some(name) = path.file_name() else {
             return Ok(false);
         };
+        let parent = parent.to_string_lossy().replace('\\', "/");
+        let resolved_parent = self.resolve_path(root, &parent)?;
         let entries = match self.io {
-            Some(io) => io.read_directory(&root.join(parent))?,
-            None => crate::io::read_repository_directory(&root.join(parent))?,
+            Some(io) => io.read_directory(&root.join(&resolved_parent))?,
+            None => crate::io::read_repository_directory(&root.join(&resolved_parent))?,
         };
         Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
     }
@@ -2260,7 +2268,7 @@ fn plan_removals_with_array_hosts(
             .iter()
             .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
             && alias != path
-            && !hosts.exact_file_entry_exists(repo_root, &resolved)?
+            && !hosts.exact_file_entry_exists(repo_root, path)?
         {
             if !previous.files.contains_key(alias) {
                 retain_case_renamed_file_checksum(previous, plan, path, alias, last);
