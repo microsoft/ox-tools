@@ -1212,6 +1212,7 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
 fn newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "import checks groups helpers\n"))
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
         .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
         .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
@@ -1219,6 +1220,7 @@ fn newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
         .unwrap();
     let new = Catalog::builder(CliMeta::new("anvil"))
         .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "import checks groups helpers setup\n"))
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
         .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
         .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
@@ -1232,8 +1234,36 @@ fn newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
     assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/anvil.just"], "import checks groups helpers\n");
+    assert_eq!(io.files[".anvil/anvil.just.anvil-proposed"], "import checks groups helpers setup\n");
     assert!(!io.files.contains_key(".anvil/setup.just"));
     assert_eq!(io.files[".anvil/setup.just.anvil-proposed"], "setup new\n");
+}
+
+#[test]
+fn customized_recipe_proposal_without_sibling_writes_adds_no_deferral_note() {
+    let recipe_catalog = |version: &str, checks: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/anvil.just", "entrypoint\n"))
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", checks))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "checks old\n");
+    let new = recipe_catalog("2.0.0", "checks new\n");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/checks.just.anvil-proposed"], "checks new\n");
+    assert!(result.notes.is_empty(), "{:?}", result.notes);
 }
 
 #[test]

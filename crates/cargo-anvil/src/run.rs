@@ -442,6 +442,7 @@ fn build_plan_with_hosts(
 fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: &mut Plan, hosts: &HostTextCache) -> Result<(), AppError> {
     // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "These paths define an unordered membership set; coupling decisions do not depend on their iteration order.")]
     let paths = [
+        ".anvil/anvil.just",
         ".anvil/checks.just",
         ".anvil/groups.just",
         ".anvil/helpers.just",
