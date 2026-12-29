@@ -1203,6 +1203,19 @@ impl HostTextCache<'_> {
         }
     }
 
+    fn exact_file_entry_exists(&self, root: &Path, path: &str) -> Result<bool, AppError> {
+        let path = Path::new(path);
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(name) = path.file_name() else {
+            return Ok(false);
+        };
+        let entries = match self.io {
+            Some(io) => io.read_directory(&root.join(parent))?,
+            None => crate::io::read_repository_directory(&root.join(parent))?,
+        };
+        Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
+    }
+
     /// The current in-memory text for `host`, reading from disk on first
     /// access. `None` means the host file does not (yet) exist on disk and
     /// no in-memory write has created it.
@@ -2246,13 +2259,13 @@ fn plan_removals_with_array_hosts(
         if let Some(alias) = live_files
             .iter()
             .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
+            && alias != path
+            && !hosts.exact_file_entry_exists(repo_root, path)?
         {
-            if alias != path {
-                if !previous.files.contains_key(alias) {
-                    retain_case_renamed_file_checksum(previous, plan, path, alias, last);
-                }
-                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+            if !previous.files.contains_key(alias) {
+                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
             }
+            plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             continue;
         }
         // A path that is no longer an owned file but *is* the host of a live

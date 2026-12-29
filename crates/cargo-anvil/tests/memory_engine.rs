@@ -1254,6 +1254,36 @@ fn retiring_case_distinct_file_does_not_replace_survivors_exact_checksum() {
 }
 
 #[test]
+fn missing_nested_case_distinct_survivor_does_not_alias_retired_file() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Jobs/ci.just", "upper\n"))
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert("jobs/keep.txt", "");
+    io.files.remove("jobs/ci.just");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(
+        !io.files.contains_key("Jobs/ci.just"),
+        "files={:?}, summary={}, mutations={:?}",
+        io.files,
+        result.summary,
+        io.mutations
+    );
+    assert_eq!(io.files["jobs/ci.just"], "lower\n");
+}
+
+#[test]
 fn case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
