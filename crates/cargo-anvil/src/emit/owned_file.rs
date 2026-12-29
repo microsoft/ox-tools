@@ -79,6 +79,33 @@ mod tests {
         assert!(item.file_has_pending_template_update);
     }
 
+    #[test]
+    fn existing_tracked_write_is_not_classified_as_missing() {
+        let mut manifest = Manifest::default();
+        manifest.set_file("a.txt", checksum_str("old\n"));
+        let item = plan_owned_file(Path::new("repo"), &manifest, "a.txt", "new\n", |_| Ok(Some("old\n".to_owned()))).unwrap();
+        let mut plan = crate::plan::Plan::default();
+        plan.push(item);
+
+        assert_eq!(plan.items()[0].decision, Decision::Write);
+        assert!(!plan.file_was_missing("a.txt"));
+    }
+
+    #[test]
+    fn missing_tracked_file_does_not_trigger_untracked_adoption_refusal() {
+        let mut manifest = Manifest::default();
+        manifest.set_file("setup", checksum_str("old\n"));
+        let missing = plan_owned_file(Path::new("repo"), &manifest, "setup", "new\n", |_| Ok(None)).unwrap();
+        let proposal = PlanItem::propose_file("checks", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, false);
+        let mut plan = crate::plan::Plan::default();
+        plan.push(proposal);
+        plan.push(missing);
+
+        plan.couple_owned_file_updates(&["checks", "setup"], |_| Ok(false))
+            .unwrap();
+        assert!(plan.recipe_set_is_held());
+    }
+
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn matching_file_in_sync() {

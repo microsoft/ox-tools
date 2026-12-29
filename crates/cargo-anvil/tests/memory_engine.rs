@@ -1341,6 +1341,7 @@ fn deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
         .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
         .with_artifact(Artifact::owned_file(".anvil/extra.just", "extra\n"))
         .with_artifact(Artifact::owned_file(".anvil/extra.txt", "extra text\n"))
+        .with_artifact(Artifact::owned_file("outside.just", "outside\n"))
         .build()
         .unwrap();
     let new = Catalog::builder(CliMeta::new("anvil"))
@@ -1363,6 +1364,7 @@ fn deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
     assert_eq!(io.files[".anvil/extra.just"], "extra\n");
     assert!(io.files[".anvil/manifest.toml"].contains("\".anvil/extra.just\""));
     assert!(!io.files.contains_key(".anvil/extra.txt"));
+    assert!(!io.files.contains_key("outside.just"));
 }
 
 #[test]
@@ -1599,6 +1601,29 @@ fn missing_case_renamed_file_transfers_checksum_to_live_path() {
 
     assert!(repeat.in_sync, "{}", repeat.summary);
     assert_eq!(io.files[".anvil/groups.just"], "groups new\n");
+}
+
+#[test]
+fn case_rename_alias_handling_continues_to_later_retirements() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file("retired.txt", "retired\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove(".anvil/Groups.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/groups.just"], "groups\n");
+    assert!(!io.files.contains_key("retired.txt"));
 }
 
 #[test]

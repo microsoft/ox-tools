@@ -1221,11 +1221,12 @@ impl HostTextCache<'_> {
 
     fn exact_file_entry_exists(&self, root: &Path, path: &str) -> Result<bool, AppError> {
         let path = Path::new(path);
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "an empty path has no file name and returns false before the fallback parent value is observed")]
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let Some(name) = path.file_name() else {
             return Ok(false);
         };
-        let parent = parent.to_string_lossy().replace('\\', "/");
+        let parent = parent.to_string_lossy();
         let resolved_parent = self.resolve_path(root, &parent)?;
         let entries = self.read_directory(&root.join(&resolved_parent))?;
         Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
@@ -1233,11 +1234,12 @@ impl HostTextCache<'_> {
 
     fn case_insensitive_file_with_checksum_exists(&self, root: &Path, path: &str, expected: &str) -> Result<bool, AppError> {
         let path = Path::new(path);
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "an empty path has no file name and returns false before the fallback parent value is observed")]
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
         let Some(name) = path.file_name() else {
             return Ok(false);
         };
-        let parent = parent.to_string_lossy().replace('\\', "/");
+        let parent = parent.to_string_lossy();
         let resolved_parent = self.resolve_path(root, &parent)?;
         let entries = self.read_directory(&root.join(&resolved_parent))?;
         let Some(entries) = entries else {
@@ -2682,6 +2684,14 @@ mod tests {
         }
     }
 
+    fn scripted_stale_read(path: &Path) -> Result<Option<String>, AppError> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("checks.just") => Ok(Some("checks\n".to_owned())),
+            Some(_) => Ok(Some("stale\n".to_owned())),
+            _ => Ok(None),
+        }
+    }
+
     #[expect(
         clippy::unnecessary_wraps,
         reason = "matches the injectable directory-reader callback used by HostTextCache"
@@ -2716,6 +2726,94 @@ mod tests {
         }
     }
 
+    struct ErrorProposalIo;
+
+    impl crate::UpdateIo for ErrorProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Err(app_err!("failed to read {}", path.display()))
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![
+                    crate::RepositoryEntry {
+                        name: "CHECKS.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                    crate::RepositoryEntry {
+                        name: "Checks.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                ])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    struct FilteredProposalIo;
+
+    impl crate::UpdateIo for FilteredProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Ok(match path.file_name().and_then(|name| name.to_str()) {
+                Some("other.just.anvil-proposed") | Some("checks.just.anvil-proposed") => Some("current\n".to_owned()),
+                Some("Checks.just.anvil-proposed") => Some("stale\n".to_owned()),
+                _ => None,
+            })
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![
+                    crate::RepositoryEntry {
+                        name: "other.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                    crate::RepositoryEntry {
+                        name: "checks.just.anvil-proposed".into(),
+                        is_directory: true,
+                    },
+                    crate::RepositoryEntry {
+                        name: "Checks.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                ])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    fn scripted_directory_error(_: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        Err(app_err!("scripted directory failure"))
+    }
+
     #[test]
     fn host_cache_file_entry_helpers_use_scripted_io() {
         let io = OrderedProposalIo;
@@ -2748,6 +2846,128 @@ mod tests {
             ..HostTextCache::default()
         };
         assert!(hosts.exact_file_entry_exists(Path::new(""), ".anvil/checks.just").unwrap());
+
+        let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read: scripted_stale_read,
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(
+                    Path::new(""),
+                    ".anvil/Checks.just.anvil-proposed",
+                    &checksum_str("current\n"),
+                )
+                .unwrap()
+        );
+
+        let io = ErrorProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        let error = hosts
+            .case_insensitive_file_with_checksum_exists(
+                Path::new(""),
+                ".anvil/checks.just.anvil-proposed",
+                &checksum_str("current\n"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("CHECKS.just.anvil-proposed"), "{error}");
+
+        let io = FilteredProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(
+                    Path::new(""),
+                    ".anvil/checks.just.anvil-proposed",
+                    &checksum_str("current\n"),
+                )
+                .unwrap()
+        );
+
+        let hosts = HostTextCache {
+            resolve: |_, _| Err(app_err!("scripted resolution failure")),
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert_eq!(
+            hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just")
+                .unwrap_err()
+                .to_string(),
+            "scripted resolution failure"
+        );
+        assert_eq!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(
+                    Path::new(""),
+                    ".anvil/checks.just.anvil-proposed",
+                    &checksum_str("current\n"),
+                )
+                .unwrap_err()
+                .to_string(),
+            "scripted resolution failure"
+        );
+
+        let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read_directory: scripted_directory_error,
+            ..HostTextCache::default()
+        };
+        assert_eq!(
+            hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just")
+                .unwrap_err()
+                .to_string(),
+            "scripted directory failure"
+        );
+        assert_eq!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(
+                    Path::new(""),
+                    ".anvil/checks.just.anvil-proposed",
+                    &checksum_str("current\n"),
+                )
+                .unwrap_err()
+                .to_string(),
+            "scripted directory failure"
+        );
+    }
+
+    #[test]
+    fn retain_case_renamed_checksum_requires_all_transfer_conditions() {
+        let mut previous = Manifest::default();
+        previous.set_file("old", "old-sum");
+
+        let mut plan = Plan::default();
+        retain_case_renamed_file_checksum(&previous, &mut plan, "old", "live", "old-sum");
+        assert!(plan.file_has_checksum_update("live"));
+
+        let initial_len = plan.items().len();
+        retain_case_renamed_file_checksum(&previous, &mut plan, "live", "live", "old-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        previous.set_file("existing", "existing-sum");
+        retain_case_renamed_file_checksum(&previous, &mut plan, "old", "existing", "old-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        retain_case_renamed_file_checksum(&previous, &mut plan, "another-old", "live", "other-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        let mut empty_previous = Manifest::default();
+        let mut empty_plan = Plan::default();
+        retain_case_renamed_file_checksum(&empty_previous, &mut empty_plan, "same", "same", "sum");
+        assert_eq!(empty_plan.items().len(), 0);
+        empty_previous.set_file("live", "existing");
+        retain_case_renamed_file_checksum(&empty_previous, &mut empty_plan, "old", "live", "sum");
+        assert_eq!(empty_plan.items().len(), 0);
     }
 
     #[test]

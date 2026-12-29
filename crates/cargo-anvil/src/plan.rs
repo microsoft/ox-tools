@@ -434,6 +434,7 @@ impl Plan {
             );
         }
         let has_proposal = self.items.iter().any(|item| is_coupled(item) && item.decision == Decision::Propose);
+        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "proposal_pending is assigned only in the coupled-item loop above, so a non-coupled item cannot carry it")]
         let has_pending_proposal = self.items.iter().any(|item| is_coupled(item) && item.proposal_pending);
         let has_customization = self
             .items
@@ -891,6 +892,7 @@ fn make_temp_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use ohno::app_err;
     use tempfile::TempDir;
 
     use super::*;
@@ -1216,6 +1218,8 @@ mod tests {
             PlanItem::noop(Target::File { path: "noop".to_owned() }, Decision::LeaveAlone),
             PlanItem::insync(Target::File { path: "sync".to_owned() }, "sync-sum".to_owned()),
             PlanItem::write_file("write", "body".to_owned(), "body-sum".to_owned()),
+            PlanItem::write_missing_file("missing-tracked", "body".to_owned(), "sum".to_owned(), true, true),
+            PlanItem::write_missing_file("missing-new", "body".to_owned(), "sum".to_owned(), false, false),
             PlanItem::patch_file("repository", "patch".to_owned()),
             PlanItem::propose_file("propose", "proposal".to_owned(), "proposal-sum".to_owned()),
             PlanItem::write_region(
@@ -1237,24 +1241,287 @@ mod tests {
                     item.rendered.as_deref(),
                     item.spliced_host.as_deref(),
                     item.rendered_checksum.as_deref(),
+                    item.file_has_pending_template_update,
+                    item.missing_file,
+                    item.proposal_pending,
                 )
             })
             .collect();
         assert_eq!(
             actual,
             [
-                (Decision::Write, None, Some("spliced"), None),
-                (Decision::LeaveAlone, None, None, None),
-                (Decision::InSync, None, None, Some("sync-sum")),
-                (Decision::Write, Some("body"), None, Some("body-sum")),
-                (Decision::Write, Some("patch"), None, None),
-                (Decision::Propose, Some("proposal"), None, Some("proposal-sum")),
-                (Decision::Write, Some("region-body"), Some("region-splice"), Some("region-sum")),
-                (Decision::Remove, None, None, None),
-                (Decision::Remove, None, Some("removed-splice"), None),
-                (Decision::OrphanedKept, None, None, None),
+                (Decision::Write, None, Some("spliced"), None, false, MissingFile::PresentTracked, false),
+                (Decision::LeaveAlone, None, None, None, false, MissingFile::PresentTracked, false),
+                (Decision::InSync, None, None, Some("sync-sum"), false, MissingFile::PresentTracked, false),
+                (Decision::Write, Some("body"), None, Some("body-sum"), true, MissingFile::PresentTracked, false),
+                (Decision::Write, Some("body"), None, Some("sum"), true, MissingFile::Tracked, false),
+                (Decision::Write, Some("body"), None, Some("sum"), false, MissingFile::Untracked, false),
+                (Decision::Write, Some("patch"), None, None, false, MissingFile::PresentTracked, false),
+                (Decision::Propose, Some("proposal"), None, Some("proposal-sum"), false, MissingFile::PresentTracked, false),
+                (
+                    Decision::Write,
+                    Some("region-body"),
+                    Some("region-splice"),
+                    Some("region-sum"),
+                    false,
+                    MissingFile::PresentTracked,
+                    false,
+                ),
+                (Decision::Remove, None, None, None, false, MissingFile::PresentTracked, false),
+                (Decision::Remove, None, Some("removed-splice"), None, false, MissingFile::PresentTracked, false),
+                (Decision::OrphanedKept, None, None, None, false, MissingFile::PresentTracked, false),
             ]
         );
+    }
+
+    #[test]
+    fn coupling_uses_only_coupled_file_state() {
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true),
+        );
+        plan.push(PlanItem::write_file(".anvil/groups.just", "groups\n".into(), "groups-sum".into()));
+        plan.push(PlanItem::write_file("outside.txt", "outside\n".into(), "outside-sum".into()));
+        let mut requested = Vec::new();
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |path| {
+            requested.push(path.to_owned());
+            Ok(path == ".anvil/checks.just")
+        })
+        .unwrap();
+
+        assert_eq!(requested, [".anvil/checks.just"]);
+        assert!(plan.recipe_set_is_held());
+        assert!(plan.items[0].proposal_pending);
+        assert_eq!(plan.items[1].decision, Decision::Propose);
+        assert_eq!(plan.items[1].rendered_checksum, None);
+        assert_eq!(plan.items[2].decision, Decision::Write);
+    }
+
+    #[test]
+    fn coupling_propagates_proposal_lookup_errors() {
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true),
+        );
+
+        let error = plan
+            .couple_owned_file_updates(&[".anvil/checks.just"], |_| Err(app_err!("proposal lookup failed")))
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "proposal lookup failed");
+    }
+
+    #[test]
+    fn coupling_rejects_only_partial_untracked_recipe_adoption() {
+        let proposal = PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into())
+            .with_owned_file_state(false, false);
+        let missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "setup-sum".into(), true, false);
+        let mut unsafe_plan = Plan::default();
+        unsafe_plan.push(proposal.clone());
+        unsafe_plan.push(missing.clone());
+        assert!(
+            unsafe_plan
+                .couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false))
+                .is_err()
+        );
+
+        let mut noncoupled_plan = Plan::default();
+        noncoupled_plan.push(proposal);
+        noncoupled_plan.push(missing);
+        noncoupled_plan
+            .couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false))
+            .unwrap();
+        assert!(noncoupled_plan.recipe_set_is_held());
+    }
+
+    #[test]
+    fn coupling_does_not_use_noncoupled_state() {
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: "outside-custom".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true),
+        );
+        plan.push(PlanItem::write_file("outside-write", "outside\n".into(), "outside-sum".into()));
+        let mut callback_called = false;
+        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| {
+            callback_called = true;
+            Err(app_err!("non-coupled lookup"))
+        })
+        .unwrap();
+        assert!(!plan.recipe_set_is_held());
+        assert!(!callback_called);
+
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true),
+        );
+        plan.push(PlanItem::noop(
+            Target::File {
+                path: ".anvil/groups.just".into(),
+            },
+            Decision::InSync,
+        ));
+        plan.push(PlanItem::write_file(".anvil/setup.just", "setup\n".into(), "setup-sum".into()));
+        plan.items[2].file_has_pending_template_update = true;
+        plan.couple_owned_file_updates(
+            &[".anvil/checks.just", ".anvil/groups.just", ".anvil/setup.just"],
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert!(plan.recipe_set_is_held());
+        assert_eq!(plan.items[2].decision, Decision::Propose);
+    }
+
+    #[test]
+    fn coupling_checks_untracked_adoption_state_per_item() {
+        let tracked_proposal =
+            PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, true);
+        let untracked_proposal =
+            PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, false);
+        let tracked_missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "sum".into(), true, true);
+        let untracked_missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "sum".into(), true, false);
+
+        for (proposal, missing, should_fail) in [
+            (tracked_proposal.clone(), untracked_missing.clone(), false),
+            (untracked_proposal.clone(), tracked_missing, false),
+            (untracked_proposal, untracked_missing, true),
+        ] {
+            let mut plan = Plan::default();
+            plan.push(proposal);
+            plan.push(missing);
+            let result = plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false));
+            assert_eq!(result.is_err(), should_fail);
+        }
+
+        let mut nonproposal = Plan::default();
+        nonproposal.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::InSync,
+            )
+            .with_owned_file_state(false, false),
+        );
+        nonproposal.push(PlanItem::write_missing_file(
+            ".anvil/setup.just",
+            "setup\n".into(),
+            "sum".into(),
+            true,
+            false,
+        ));
+        nonproposal
+            .couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false))
+            .unwrap();
+
+        let mut nonwrite = Plan::default();
+        nonwrite.push(
+            PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, false),
+        );
+        nonwrite.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/setup.just".into(),
+                },
+                Decision::InSync,
+            )
+            .with_owned_file_state(true, false),
+        );
+        nonwrite
+            .couple_owned_file_updates(&[".anvil/checks.just", ".anvil/setup.just"], |_| Ok(false))
+            .unwrap();
+    }
+
+    #[test]
+    fn coupling_ignores_noncoupled_proposals_and_pending_writes() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file("outside-proposal", "outside\n".into(), "outside-sum".into()));
+        plan.push(PlanItem::write_file("outside-write", "outside\n".into(), "outside-write-sum".into()));
+        plan.items[1].file_has_pending_template_update = true;
+        plan.push(PlanItem::noop(
+            Target::File {
+                path: ".anvil/checks.just".into(),
+            },
+            Decision::InSync,
+        ));
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false))
+            .unwrap();
+
+        assert!(!plan.recipe_set_is_held());
+        assert_eq!(plan.items[1].decision, Decision::Write);
+    }
+
+    #[test]
+    fn coupling_continues_after_noncoupled_items() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_file("outside", "outside\n".into(), "outside-sum".into()));
+        plan.push(PlanItem::propose_file(
+            ".anvil/checks.just",
+            "checks\n".into(),
+            "checks-sum".into(),
+        ));
+        plan.push(PlanItem::write_file(".anvil/groups.just", "groups\n".into(), "groups-sum".into()));
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |_| Ok(false))
+            .unwrap();
+
+        assert_eq!(plan.items[0].decision, Decision::Write);
+        assert_eq!(plan.items[2].decision, Decision::Propose);
+    }
+
+    #[test]
+    fn owned_file_planning_records_disk_and_manifest_state() {
+        let root = Path::new("repo");
+        let existing = crate::emit::owned_file::plan_owned_file(root, &Manifest::default(), "file", "template\n", |_| {
+            Ok(Some("custom\n".to_owned()))
+        })
+        .unwrap();
+        assert_eq!(existing.decision, Decision::Propose);
+        assert_eq!(existing.missing_file, MissingFile::PresentUntracked);
+
+        let mut manifest = Manifest::default();
+        manifest.set_file("file", "old-sum");
+        let missing = crate::emit::owned_file::plan_owned_file(root, &manifest, "file", "template\n", |_| Ok(None)).unwrap();
+        assert_eq!(missing.decision, Decision::Write);
+        assert_eq!(missing.missing_file, MissingFile::Tracked);
+    }
+
+    #[test]
+    fn file_was_missing_requires_missing_state_and_exact_path() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::write_missing_file("tracked", "body".into(), "sum".into(), true, true));
+        plan.push(PlanItem::write_missing_file("untracked", "body".into(), "sum".into(), true, false));
+        plan.push(PlanItem::write_file("present", "body".into(), "sum".into()));
+
+        assert!(plan.file_was_missing("tracked"));
+        assert!(plan.file_was_missing("untracked"));
+        assert!(!plan.file_was_missing("present"));
+        assert!(!plan.file_was_missing("other"));
     }
 
     #[test]
