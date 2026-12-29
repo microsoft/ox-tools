@@ -4,6 +4,10 @@
 
 ## [0.38.0] - 2026-12-29
 
+- ⚠️ Breaking
+
+  - cargo-anvil: consolidate test review rules into writing-tests skill ([#500](https://github.com/microsoft/ox-tools/pull/500))
+
 - ✨ Features
 
   - cargo-anvil: update unique target names gate
