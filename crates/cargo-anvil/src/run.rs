@@ -2311,6 +2311,16 @@ fn plan_removals_with_array_hosts(
             plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             continue;
         }
+        if plan.recipe_set_is_held() {
+            let folded = path.to_ascii_lowercase();
+            if folded.starts_with(".anvil/")
+                && Path::new(&folded)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("just"))
+            {
+                continue;
+            }
+        }
         // A path that is no longer an owned file but *is* the host of a live
         // managed region has not been retired -- it has changed ownership
         // model. Deleting it here would erase what the region writes planned

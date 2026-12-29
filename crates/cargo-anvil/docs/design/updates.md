@@ -80,7 +80,9 @@ changes to the other existing files in that set instead of updating them
 independently. The live recipe tree therefore stays on one compatible revision
 until the repository accepts the proposals together. Deferred proposals retain
 the previous tracking checksum, so deleting the customized file or accepting
-the complete proposal set releases the update on the next run. A missing live
+the complete proposal set releases the update on the next run. Retired generated
+recipe files also remain live and tracked while the set is deferred, so the old
+entry point cannot retain an import to a file removed in the same pass. A missing live
 file normally requests regeneration. When another file in the coupled set is
 customized and a catalog update is pending for that set, the missing file is
 proposed with the rest instead, because writing one new file beside deferred

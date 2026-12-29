@@ -1267,6 +1267,39 @@ fn customized_recipe_proposal_without_sibling_writes_adds_no_deferral_note() {
 }
 
 #[test]
+fn deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "import extra\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+        .with_artifact(Artifact::owned_file(".anvil/extra.just", "extra\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/anvil.just", "no extra import\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/anvil.just"], "import extra\n");
+    assert_eq!(io.files[".anvil/anvil.just.anvil-proposed"], "no extra import\n");
+    assert_eq!(io.files[".anvil/extra.just"], "extra\n");
+    assert!(io.files[".anvil/manifest.toml"].contains("\".anvil/extra.just\""));
+}
+
+#[test]
 fn missing_recipe_file_regenerates_when_no_coupled_update_is_pending() {
     let catalog = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")

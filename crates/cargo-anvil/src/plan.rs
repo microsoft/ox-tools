@@ -358,6 +358,7 @@ pub struct Plan {
     notes: Vec<String>,
     refusals: Vec<String>,
     manifest_update_required: bool,
+    recipe_set_held: bool,
 }
 
 impl Plan {
@@ -446,6 +447,7 @@ impl Plan {
         if !held {
             return Ok(());
         }
+        self.recipe_set_held = true;
 
         let mut deferred = false;
         for item in &mut self.items {
@@ -470,6 +472,10 @@ impl Plan {
             );
         }
         Ok(())
+    }
+
+    pub(crate) const fn recipe_set_is_held(&self) -> bool {
+        self.recipe_set_held
     }
 
     pub(crate) fn set_json_scanner_hosts(&mut self, hosts: BTreeSet<String>) {
