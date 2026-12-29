@@ -1,8 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-#![cfg(not(miri))]
-
 //! In-memory contract for the generated unique-target-names gate.
 
 #[path = "../examples/support/memory.rs"]
