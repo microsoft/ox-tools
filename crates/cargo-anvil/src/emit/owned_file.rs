@@ -53,6 +53,7 @@ pub fn plan_owned_file(
             rendered.to_owned(),
             template_checksum.clone(),
             last_rendered != Some(template_checksum.as_str()),
+            last_rendered.is_some(),
         ),
         UpdateDecision::Write => PlanItem::write_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),

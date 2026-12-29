@@ -2260,7 +2260,7 @@ fn plan_removals_with_array_hosts(
             .iter()
             .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
             && alias != path
-            && !hosts.exact_file_entry_exists(repo_root, path)?
+            && !hosts.exact_file_entry_exists(repo_root, &resolved)?
         {
             if !previous.files.contains_key(alias) {
                 retain_case_renamed_file_checksum(previous, plan, path, alias, last);

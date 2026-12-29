@@ -1136,6 +1136,28 @@ fn customized_recipe_files_defer_coupled_recipe_updates() {
 }
 
 #[test]
+fn first_adoption_writes_missing_recipe_files_beside_customized_recipe() {
+    let catalog = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "generated checks\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "generated groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "generated helpers\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "generated setup\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&catalog, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert_eq!(io.files[".anvil/checks.just"], "customized checks\n");
+    assert_eq!(io.files[".anvil/checks.just.anvil-proposed"], "generated checks\n");
+    assert_eq!(io.files[".anvil/groups.just"], "generated groups\n");
+    assert_eq!(io.files[".anvil/helpers.just"], "generated helpers\n");
+    assert_eq!(io.files[".anvil/setup.just"], "generated setup\n");
+}
+
+#[test]
 fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
     let recipe_catalog = |version: &str, suffix: &str| {
         let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
@@ -1281,6 +1303,38 @@ fn missing_nested_case_distinct_survivor_does_not_alias_retired_file() {
         io.mutations
     );
     assert_eq!(io.files["jobs/ci.just"], "lower\n");
+}
+
+#[test]
+fn parent_case_rename_does_not_alias_distinct_retired_file() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Area/Jobs/ci.just", "upper\n"))
+        .with_artifact(Artifact::owned_file("Area/jobs/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("Area/jobs/ci.just", "lower\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    let upper = io.files.remove("Area/Jobs/ci.just").unwrap();
+    io.insert("AREA/Jobs/ci.just", &upper);
+    io.files.remove("Area/jobs/ci.just");
+    io.insert("AREA/jobs/keep.txt", "");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(
+        !io.files.contains_key("AREA/Jobs/ci.just"),
+        "files={:?}, summary={}, mutations={:?}",
+        io.files,
+        result.summary,
+        io.mutations
+    );
+    assert_eq!(io.files["AREA/jobs/ci.just"], "lower\n");
 }
 
 #[test]

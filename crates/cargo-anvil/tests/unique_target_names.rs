@@ -13,6 +13,7 @@ use std::{env, fs};
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
 use cargo_unique_target_names::Outcome;
+use serde_json::Value;
 use serial_test::serial;
 use tempfile::TempDir;
 
@@ -49,6 +50,24 @@ fn compile_cargo_each_stub(root: &Path, bin: &Path, version: &str) -> String {
         String::from_utf8_lossy(&output.stderr)
     );
     name
+}
+
+fn host_target() -> String {
+    let output = Command::new("rustc")
+        .arg("-vV")
+        .output()
+        .expect("Rust is required to identify the host target");
+    assert!(
+        output.status.success(),
+        "querying the Rust host target failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .expect("rustc -vV must report a host target")
+        .to_owned()
 }
 
 #[test]
@@ -115,8 +134,18 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .trim()
         .trim_matches('"');
     let target = installation.path().join("target");
+    let host = host_target();
     let build = Command::new("cargo")
-        .args(["build", "--locked", "--offline", "--package", "cargo-unique-target-names"])
+        .args([
+            "build",
+            "--locked",
+            "--offline",
+            "--package",
+            "cargo-unique-target-names",
+            "--message-format=json-render-diagnostics",
+            "--target",
+            &host,
+        ])
         .arg("--manifest-path")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml"))
         .arg("--target-dir")
@@ -134,10 +163,20 @@ fn emitted_gate_checks_unchanged_workspace_members() {
     );
 
     let binary_name = format!("cargo-unique-target-names{}", env::consts::EXE_SUFFIX);
+    let built_executable = String::from_utf8(build.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|message| {
+            (message["reason"] == "compiler-artifact" && message["target"]["name"] == "cargo-unique-target-names")
+                .then(|| message["executable"].as_str().map(ToOwned::to_owned))
+                .flatten()
+        })
+        .expect("Cargo must report the fixture checker executable");
     let bin = installation.path().join("bin");
     let executable = bin.join(&binary_name);
     fs::create_dir_all(&bin).unwrap();
-    fs::copy(target.join("debug").join(&binary_name), &executable).unwrap();
+    fs::copy(built_executable, &executable).unwrap();
     let cargo_each_name = compile_cargo_each_stub(installation.path(), &bin, cargo_each_pin);
     let cargo_each_executable = bin.join(&cargo_each_name);
     let version = Command::new(&executable)
