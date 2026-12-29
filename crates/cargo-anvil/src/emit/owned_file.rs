@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_tracked_write_is_not_classified_as_missing() {
+    fn zz_existing_tracked_write_is_not_classified_as_missing() {
         let mut manifest = Manifest::default();
         manifest.set_file("a.txt", checksum_str("old\n"));
         let item = plan_owned_file(Path::new("repo"), &manifest, "a.txt", "new\n", |_| Ok(Some("old\n".to_owned()))).unwrap();
@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_tracked_file_does_not_trigger_untracked_adoption_refusal() {
+    fn zz_missing_tracked_file_does_not_trigger_untracked_adoption_refusal() {
         let mut manifest = Manifest::default();
         manifest.set_file("setup", checksum_str("old\n"));
         let missing = plan_owned_file(Path::new("repo"), &manifest, "setup", "new\n", |_| Ok(None)).unwrap();

@@ -37,7 +37,7 @@ fn repository() -> MemoryRepository {
     miri,
     ignore = "full-catalog generation and hashing are expensive to interpret; focused engine behavior is covered by Miri-enabled memory tests"
 )]
-fn emitted_unique_target_gate_is_unscoped_and_validates_registered_tools() {
+fn zz_emitted_unique_target_gate_is_unscoped_and_validates_registered_tools() {
     let mut io = MemoryRepository::default();
     io.insert(
         "Cargo.toml",
@@ -1133,7 +1133,7 @@ fn preexisting_and_customized_owned_files_are_preserved_with_real_proposals() {
 }
 
 #[test]
-fn customized_recipe_files_defer_coupled_recipe_updates() {
+fn zz_customized_recipe_files_defer_coupled_recipe_updates() {
     let recipe_catalog = |version: &str, suffix: &str| {
         let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
         for path in [
@@ -1200,7 +1200,7 @@ fn customized_recipe_files_defer_coupled_recipe_updates() {
 }
 
 #[test]
-fn first_adoption_refuses_partial_customized_recipe_set_without_writes() {
+fn zz_first_adoption_refuses_partial_customized_recipe_set_without_writes() {
     let catalog = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "generated checks\n"))
@@ -1225,7 +1225,7 @@ fn first_adoption_refuses_partial_customized_recipe_set_without_writes() {
 }
 
 #[test]
-fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
+fn zz_missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
     let recipe_catalog = |version: &str, suffix: &str| {
         let mut builder = Catalog::builder(CliMeta::new("anvil")).version(version);
         for path in [
@@ -1273,7 +1273,7 @@ fn missing_recipe_file_is_proposed_while_other_recipe_updates_are_deferred() {
 }
 
 #[test]
-fn newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
+fn zz_newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/anvil.just", "import checks groups helpers\n"))
@@ -1305,7 +1305,7 @@ fn newly_introduced_recipe_file_is_proposed_with_tracked_customized_update() {
 }
 
 #[test]
-fn customized_recipe_proposal_without_sibling_writes_adds_no_deferral_note() {
+fn zz_customized_recipe_proposal_without_sibling_writes_adds_no_deferral_note() {
     let recipe_catalog = |version: &str, checks: &str| {
         Catalog::builder(CliMeta::new("anvil"))
             .version(version)
@@ -1331,7 +1331,7 @@ fn customized_recipe_proposal_without_sibling_writes_adds_no_deferral_note() {
 }
 
 #[test]
-fn deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
+fn zz_deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/anvil.just", "import extra\n"))
@@ -1368,7 +1368,7 @@ fn deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
 }
 
 #[test]
-fn missing_recipe_file_regenerates_when_no_coupled_update_is_pending() {
+fn zz_missing_recipe_file_regenerates_when_no_coupled_update_is_pending() {
     let catalog = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks\n"))
@@ -1391,7 +1391,7 @@ fn missing_recipe_file_regenerates_when_no_coupled_update_is_pending() {
 }
 
 #[test]
-fn accepted_customized_recipe_proposal_settles_and_releases_later_regeneration() {
+fn zz_accepted_customized_recipe_proposal_settles_and_releases_later_regeneration() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
             .version(version)
@@ -1424,7 +1424,7 @@ fn accepted_customized_recipe_proposal_settles_and_releases_later_regeneration()
 }
 
 #[test]
-fn case_renamed_customized_recipe_keeps_matching_proposal_hold() {
+fn zz_case_renamed_customized_recipe_keeps_matching_proposal_hold() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
             .version(version)
@@ -1461,7 +1461,7 @@ fn case_renamed_customized_recipe_keeps_matching_proposal_hold() {
 }
 
 #[test]
-fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
+fn zz_retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/CI.just", "upper\n"))
@@ -1483,7 +1483,7 @@ fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
 }
 
 #[test]
-fn retiring_case_distinct_file_does_not_replace_survivors_exact_checksum() {
+fn zz_retiring_case_distinct_file_does_not_replace_survivors_exact_checksum() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/CI.just", "upper\n"))
@@ -1509,7 +1509,7 @@ fn retiring_case_distinct_file_does_not_replace_survivors_exact_checksum() {
 }
 
 #[test]
-fn missing_nested_case_distinct_survivor_does_not_alias_retired_file() {
+fn zz_missing_nested_case_distinct_survivor_does_not_alias_retired_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("Jobs/ci.just", "upper\n"))
@@ -1539,7 +1539,7 @@ fn missing_nested_case_distinct_survivor_does_not_alias_retired_file() {
 }
 
 #[test]
-fn parent_case_rename_does_not_alias_distinct_retired_file() {
+fn zz_parent_case_rename_does_not_alias_distinct_retired_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("Area/Jobs/ci.just", "upper\n"))
@@ -1571,7 +1571,7 @@ fn parent_case_rename_does_not_alias_distinct_retired_file() {
 }
 
 #[test]
-fn missing_case_renamed_file_transfers_checksum_to_live_path() {
+fn zz_missing_case_renamed_file_transfers_checksum_to_live_path() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
@@ -1604,7 +1604,7 @@ fn missing_case_renamed_file_transfers_checksum_to_live_path() {
 }
 
 #[test]
-fn case_rename_alias_handling_continues_to_later_retirements() {
+fn zz_case_rename_alias_handling_continues_to_later_retirements() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups\n"))
@@ -1627,7 +1627,7 @@ fn case_rename_alias_handling_continues_to_later_retirements() {
 }
 
 #[test]
-fn unrelated_missing_live_file_does_not_alias_retired_file() {
+fn zz_unrelated_missing_live_file_does_not_alias_retired_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("old.txt", "old\n"))
@@ -1649,7 +1649,7 @@ fn unrelated_missing_live_file_does_not_alias_retired_file() {
 }
 
 #[test]
-fn present_case_alias_does_not_match_missing_only_retirement_path() {
+fn zz_present_case_alias_does_not_match_missing_only_retirement_path() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))
@@ -1673,7 +1673,7 @@ fn present_case_alias_does_not_match_missing_only_retirement_path() {
 }
 
 #[test]
-fn folded_live_basename_does_not_delete_customized_file() {
+fn zz_folded_live_basename_does_not_delete_customized_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("Jobs/ci.just", "lower\n"))
@@ -1696,7 +1696,7 @@ fn folded_live_basename_does_not_delete_customized_file() {
 }
 
 #[test]
-fn case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
+fn zz_case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
             .version(version)
@@ -1733,7 +1733,7 @@ fn case_only_recipe_rename_does_not_stall_later_same_version_regeneration() {
 }
 
 #[test]
-fn held_case_only_recipe_rename_retains_checksum_until_release() {
+fn zz_held_case_only_recipe_rename_retains_checksum_until_release() {
     let recipe_catalog = |version: &str, suffix: &str| {
         Catalog::builder(CliMeta::new("anvil"))
             .version(version)
@@ -1777,7 +1777,7 @@ fn held_case_only_recipe_rename_retains_checksum_until_release() {
 }
 
 #[test]
-fn leave_alone_case_only_rename_keeps_tracking_without_reproposing() {
+fn zz_leave_alone_case_only_rename_keeps_tracking_without_reproposing() {
     let catalog = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks\n"))
@@ -2273,7 +2273,7 @@ fn root_only_io_defaults_do_not_discover_nested_packages() {
 }
 
 #[test]
-fn case_alias_exact_entry_failure_is_propagated() {
+fn zz_case_alias_exact_entry_failure_is_propagated() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
         .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))

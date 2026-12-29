@@ -1275,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_uses_only_coupled_file_state() {
+    fn zz_coupling_uses_only_coupled_file_state() {
         let mut plan = Plan::default();
         plan.push(
             PlanItem::noop(
@@ -1305,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_propagates_proposal_lookup_errors() {
+    fn zz_coupling_propagates_proposal_lookup_errors() {
         let mut plan = Plan::default();
         plan.push(
             PlanItem::noop(
@@ -1325,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_rejects_only_partial_untracked_recipe_adoption() {
+    fn zz_coupling_rejects_only_partial_untracked_recipe_adoption() {
         let proposal = PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into())
             .with_owned_file_state(false, false);
         let missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "setup-sum".into(), true, false);
@@ -1348,7 +1348,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_does_not_use_noncoupled_state() {
+    fn zz_coupling_does_not_use_noncoupled_state() {
         let mut plan = Plan::default();
         plan.push(
             PlanItem::noop(
@@ -1397,7 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_checks_untracked_adoption_state_per_item() {
+    fn zz_coupling_checks_untracked_adoption_state_per_item() {
         let tracked_proposal =
             PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, true);
         let untracked_proposal =
@@ -1472,7 +1472,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_ignores_noncoupled_proposals_and_pending_writes() {
+    fn zz_coupling_ignores_noncoupled_proposals_and_pending_writes() {
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file("outside-proposal", "outside\n".into(), "outside-sum".into()));
         plan.push(PlanItem::write_file("outside-write", "outside\n".into(), "outside-write-sum".into()));
@@ -1492,7 +1492,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_pending_update_requires_a_coupled_pending_write() {
+    fn zz_coupling_pending_update_requires_a_coupled_pending_write() {
         let customized = || {
             PlanItem::noop(
                 Target::File {
@@ -1536,7 +1536,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_continues_after_noncoupled_items() {
+    fn zz_coupling_continues_after_noncoupled_items() {
         let mut plan = Plan::default();
         plan.push(PlanItem::write_file("outside", "outside\n".into(), "outside-sum".into()));
         plan.push(PlanItem::propose_file(
@@ -1554,7 +1554,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_file_planning_records_disk_and_manifest_state() {
+    fn zz_owned_file_planning_records_disk_and_manifest_state() {
         let root = Path::new("repo");
         let existing = crate::emit::owned_file::plan_owned_file(root, &Manifest::default(), "file", "template\n", |_| {
             Ok(Some("custom\n".to_owned()))
@@ -1571,7 +1571,7 @@ mod tests {
     }
 
     #[test]
-    fn file_was_missing_requires_missing_state_and_exact_path() {
+    fn zz_file_was_missing_requires_missing_state_and_exact_path() {
         let mut plan = Plan::default();
         plan.push(PlanItem::write_missing_file("tracked", "body".into(), "sum".into(), true, true));
         plan.push(PlanItem::write_missing_file("untracked", "body".into(), "sum".into(), true, false));
@@ -1606,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn coupling_skips_non_recipe_items_without_reporting_deferral() {
+    fn zz_coupling_skips_non_recipe_items_without_reporting_deferral() {
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file(
             ".anvil/checks.just",

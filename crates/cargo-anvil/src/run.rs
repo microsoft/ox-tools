@@ -2817,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn host_cache_file_entry_helpers_use_scripted_io() {
+    fn zz_host_cache_file_entry_helpers_use_scripted_io() {
         let io = OrderedProposalIo;
         let hosts = HostTextCache {
             io: Some(&io),
@@ -2949,7 +2949,7 @@ mod tests {
     }
 
     #[test]
-    fn retain_case_renamed_checksum_requires_all_transfer_conditions() {
+    fn zz_retain_case_renamed_checksum_requires_all_transfer_conditions() {
         let mut previous = Manifest::default();
         previous.set_file("old", "old-sum");
 
