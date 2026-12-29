@@ -2536,6 +2536,9 @@ fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previ
             },
             previous_checksum.to_owned(),
         ));
+        if let Some(deferred) = previous.deferred_file(previous_path) {
+            plan.retain_deferred_file(previous_path.to_owned(), live_path.to_owned(), deferred.clone());
+        }
     }
 }
 
@@ -3013,11 +3016,35 @@ mod tests {
     #[test]
     fn zz_retain_case_renamed_checksum_requires_all_transfer_conditions() {
         let mut previous = Manifest::default();
-        previous.set_file("old", "old-sum");
+        previous.set_file("Live", "old-sum");
+        previous.deferred_files.insert(
+            "Live".into(),
+            crate::manifest::DeferredFile {
+                checksum: "deferred-sum".into(),
+                blocks_set: false,
+            },
+        );
+        previous.deferred_files.insert(
+            "other".into(),
+            crate::manifest::DeferredFile {
+                checksum: "other-deferred".into(),
+                blocks_set: true,
+            },
+        );
 
         let mut plan = Plan::default();
-        retain_case_renamed_file_checksum(&previous, &mut plan, "old", "live", "old-sum");
+        retain_case_renamed_file_checksum(&previous, &mut plan, "Live", "live", "old-sum");
         assert!(plan.file_has_checksum_update("live"));
+        let projected = plan.projected_manifest(&previous);
+        assert_eq!(
+            projected.deferred_files.get("live"),
+            Some(&crate::manifest::DeferredFile {
+                checksum: "deferred-sum".into(),
+                blocks_set: false,
+            })
+        );
+        assert!(!projected.deferred_files.contains_key("Live"));
+        assert!(projected.deferred_files.contains_key("other"));
 
         let initial_len = plan.items().len();
         retain_case_renamed_file_checksum(&previous, &mut plan, "live", "live", "old-sum");

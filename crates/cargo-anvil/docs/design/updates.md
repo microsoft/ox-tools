@@ -217,7 +217,10 @@ file is untouched. Review and merge it, replace the original, or delete the
 proposal to dismiss it. The same template is not proposed again unless the
 catalog changes. Compatibility-held recipe files remain recorded as unresolved
 after dismissal so later sibling revisions stay deferred, even though the same
-sidecar is not recreated. Proposal files are not ignored by Git.
+sidecar for the customized file is not recreated. Clean sibling proposals may
+be recreated while that blocker remains. Restoring the customized file to its
+last generated content or deleting it releases the hold. Proposal files are not
+ignored by Git.
 
 ## 7. Dry-run and summary
 

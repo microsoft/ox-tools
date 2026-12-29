@@ -377,6 +377,7 @@ impl PlanItem {
 #[derive(Debug, Default)]
 pub struct Plan {
     items: Vec<PlanItem>,
+    deferred_file_transfers: BTreeMap<String, (String, DeferredFile)>,
     json_array_paths: BTreeMap<RegionKey, Vec<String>>,
     json_scanner_hosts: BTreeSet<String>,
     json_scanner_hosts_authoritative: bool,
@@ -390,6 +391,10 @@ impl Plan {
     /// Append a new item.
     pub fn push(&mut self, item: PlanItem) {
         self.items.push(item);
+    }
+
+    pub(crate) fn retain_deferred_file(&mut self, previous_path: String, live_path: String, state: DeferredFile) {
+        self.deferred_file_transfers.insert(live_path, (previous_path, state));
     }
 
     /// Append a user-visible diagnostic that does not itself represent a
@@ -837,6 +842,11 @@ impl Plan {
                     }
                 }
             }
+        }
+
+        for (path, (previous_path, state)) in &self.deferred_file_transfers {
+            next.deferred_files.remove(previous_path);
+            next.deferred_files.insert(path.clone(), state.clone());
         }
 
         next
@@ -1958,6 +1968,31 @@ mod tests {
         assert_eq!(manifest.deferred_files.len(), 1);
         assert!(manifest.deferred_files.contains_key("deferred"));
         assert_eq!(manifest.files.get("ordinary").map(String::as_str), Some("current"));
+    }
+
+    #[test]
+    fn projected_manifest_transfers_deferred_state_to_the_case_renamed_key() {
+        let state = DeferredFile {
+            checksum: "deferred".into(),
+            blocks_set: false,
+        };
+        let mut previous = Manifest::default();
+        previous.deferred_files.insert("Groups".into(), state.clone());
+        previous.deferred_files.insert(
+            "other".into(),
+            DeferredFile {
+                checksum: "other".into(),
+                blocks_set: true,
+            },
+        );
+        let mut plan = Plan::default();
+        plan.retain_deferred_file("Groups".into(), "groups".into(), state.clone());
+
+        let manifest = plan.projected_manifest(&previous);
+
+        assert_eq!(manifest.deferred_files.get("groups"), Some(&state));
+        assert!(!manifest.deferred_files.contains_key("Groups"));
+        assert!(manifest.deferred_files.contains_key("other"));
     }
 
     #[test]

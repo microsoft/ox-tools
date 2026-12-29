@@ -1361,6 +1361,35 @@ fn zz_dismissed_customized_proposal_settles_but_keeps_later_siblings_held() {
 }
 
 #[test]
+fn zz_restoring_last_generated_content_releases_the_deferred_set() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", format!("helpers {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", format!("setup {suffix}\n")))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "checks old\n");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    for path in ["checks.just", "groups.just", "helpers.just", "setup.just"] {
+        assert!(io.files[&format!(".anvil/{path}")].contains("new"));
+    }
+    let settled = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(settled.in_sync, "{}", settled.summary);
+}
+
+#[test]
 fn zz_deferred_recipe_entry_point_keeps_retired_import_live_and_tracked() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")

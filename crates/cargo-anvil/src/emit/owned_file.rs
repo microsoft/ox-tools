@@ -38,6 +38,7 @@ pub fn plan_owned_file(
     let template_checksum = checksum_str(rendered);
     let last_rendered = manifest.file_checksum(relpath);
     if on_disk.is_some()
+        && disk_checksum.as_deref() != last_rendered
         && manifest
             .deferred_file(relpath)
             .is_some_and(|deferred| deferred.blocks_set && deferred.checksum == template_checksum)
