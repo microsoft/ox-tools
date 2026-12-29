@@ -2273,37 +2273,6 @@ fn root_only_io_defaults_do_not_discover_nested_packages() {
 }
 
 #[test]
-fn zz_case_alias_exact_entry_failure_is_propagated() {
-    let old = Catalog::builder(CliMeta::new("anvil"))
-        .version("1.0.0")
-        .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))
-        .build()
-        .unwrap();
-    let new = Catalog::builder(CliMeta::new("anvil"))
-        .version("2.0.0")
-        .with_artifact(Artifact::owned_file("jobs/ci.just", "new\n"))
-        .build()
-        .unwrap();
-    let mut repository = repository();
-    update(&old, &UpdateOptions::default(), &mut repository).unwrap();
-    repository.files.remove("Jobs/ci.just");
-    repository.insert("Jobs/keep.txt", "");
-    repository.insert("jobs/keep.txt", "");
-    repository.mutations.clear();
-    let mut io = FailingIo {
-        repository,
-        directory: Some("Jobs".to_owned()),
-        directory_skip: Cell::new(1),
-        ..FailingIo::default()
-    };
-
-    let error = update(&new, &UpdateOptions::default(), &mut io).unwrap_err();
-
-    assert_eq!(error.to_string(), "scripted directory failure");
-    assert!(io.repository.mutations.is_empty());
-}
-
-#[test]
 fn read_directory_and_late_lock_failures_stop_before_publication() {
     for (read, directory, late, expected) in [
         (Some("Cargo.toml"), None, false, "scripted read failure"),
@@ -2333,6 +2302,34 @@ fn read_directory_and_late_lock_failures_stop_before_publication() {
             io.repository.mutations
         );
     }
+
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "new\n"))
+        .build()
+        .unwrap();
+    let mut repository = repository();
+    update(&old, &UpdateOptions::default(), &mut repository).unwrap();
+    repository.files.remove("Jobs/ci.just");
+    repository.insert("Jobs/keep.txt", "");
+    repository.insert("jobs/keep.txt", "");
+    repository.mutations.clear();
+    let mut io = FailingIo {
+        repository,
+        directory: Some("Jobs".to_owned()),
+        directory_skip: Cell::new(1),
+        ..FailingIo::default()
+    };
+
+    let error = update(&new, &UpdateOptions::default(), &mut io).unwrap_err();
+
+    assert_eq!(error.to_string(), "scripted directory failure");
+    assert!(io.repository.mutations.is_empty());
 }
 
 #[test]
