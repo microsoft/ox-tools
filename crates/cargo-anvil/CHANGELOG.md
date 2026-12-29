@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: address generated recipe review
   - cargo-anvil: tolerate unreadable proposal aliases
   - cargo-anvil: select matching proposal sidecars
   - cargo-anvil: resolve proposal and compiler aliases
@@ -34,6 +35,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 fallback notes
   - cargo-anvil: update 0.38.0 sidecar notes
   - cargo-anvil: update 0.38.0 alias notes
   - cargo-anvil: update 0.38.0 proposal notes
