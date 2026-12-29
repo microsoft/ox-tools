@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.37.1"
-catalog_checksum = "sha256:16fd5759966371c5ccad77a19fbf5d0887087ab58bf2b583bb5ba2cef26fc9d3"
+tool_version = "0.38.1"
+catalog_checksum = "sha256:1063b33118a816f7aad6705dbff1a57b443553c152dd6a35cb3635b5f4d24c2f"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -61,11 +61,11 @@ checksum = "sha256:e00f1870330aef9c693e21c36bef2155ce44d1703a87dfe8e6d92d492b049
 
 [[file]]
 path = ".github/skills/code-review/SKILL.md"
-checksum = "sha256:89757a859b02397577c413369e30b9efe7481e10f9d991782d35ce0b0e61aca7"
+checksum = "sha256:9de3c777e78f7ab8ba4356aa7a0164afc11d2d6be1f1cbd4fd4ab585af81f3cb"
 
 [[file]]
-path = ".github/skills/code-review/test-review.md"
-checksum = "sha256:5ec468a4f97e3855e2c8a7175d35b42738f9e980c9b097efa554c7a7a9f1544f"
+path = ".github/skills/writing-tests/SKILL.md"
+checksum = "sha256:cc353ba2a28e8f084fec5c7a5372c0601792de8f7a6c48a9b752759631606cba"
 
 [[file]]
 path = ".github/workflows/anvil-pr-impl.yml"
