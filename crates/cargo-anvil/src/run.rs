@@ -450,7 +450,8 @@ fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: 
         let Some(last_rendered) = manifest.file_checksum(path) else {
             return Ok(false);
         };
-        let proposal = hosts.read_file(&repo_root.join(format!("{path}.anvil-proposed")))?;
+        let proposal_path = hosts.resolve_path(repo_root, &format!("{path}.anvil-proposed"))?;
+        let proposal = hosts.read_file(&repo_root.join(proposal_path))?;
         Ok(proposal.as_deref().map(checksum_str).as_deref() == Some(last_rendered))
     })
 }

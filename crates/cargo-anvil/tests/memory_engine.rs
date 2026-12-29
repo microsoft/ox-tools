@@ -1264,6 +1264,34 @@ fn accepted_customized_recipe_proposal_settles_and_releases_later_regeneration()
 }
 
 #[test]
+fn case_renamed_customized_recipe_keeps_matching_proposal_hold() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers\n"))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup\n"))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let new = recipe_catalog("2.0.0", "new");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    let checks = io.files.remove(".anvil/checks.just").unwrap();
+    io.insert(".anvil/Checks.just", &checks);
+    io.files.remove(".anvil/groups.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+}
+
+#[test]
 fn retiring_one_of_two_case_distinct_owned_files_removes_only_that_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
