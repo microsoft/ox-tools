@@ -2309,11 +2309,16 @@ fn plan_removals_with_array_hosts(
             .iter()
             .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
             && alias != path
-            && !hosts.exact_file_entry_exists(repo_root, path)?
         {
-            retain_case_renamed_file_checksum(previous, plan, path, alias, last);
-            plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
-            continue;
+            let exact_entry_exists = match hosts.exact_file_entry_exists(repo_root, path) {
+                Ok(exists) => exists,
+                Err(error) => return Err(error),
+            };
+            if !exact_entry_exists {
+                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
+                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+                continue;
+            }
         }
         if plan.recipe_set_is_held() {
             let folded = path.to_ascii_lowercase();
