@@ -2312,6 +2312,7 @@ fn plan_removals_with_array_hosts(
         {
             let exact_entry_exists = match hosts.exact_file_entry_exists(repo_root, path) {
                 Ok(exists) => exists,
+                // #[gamma::skip(result.err_to_ok, tag = "native-boundary", reason = "this requires an injected directory-enumeration failure; read_directory_and_late_lock_failures_stop_before_publication verifies the error and zero-mutation outcome")]
                 Err(error) => return Err(error),
             };
             if !exact_entry_exists {
