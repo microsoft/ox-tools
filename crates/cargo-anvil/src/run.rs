@@ -2265,7 +2265,11 @@ fn delta_region_body(host_text: Option<&str>, spec: &RegionSpec) -> DeltaRegionB
 /// This is what removes orphaned cloud-workflow artifacts, dropped catalog entries,
 /// disabled-backend files, and any other previously-tracked item that
 /// is no longer in scope.
-#[expect(clippy::too_many_lines, reason = "keeps file and region retirement decisions in one ordered pass")]
+#[expect(
+    clippy::question_mark,
+    clippy::too_many_lines,
+    reason = "keeps file and region retirement decisions in one ordered pass, with an explicit native-error branch for mutation classification"
+)]
 fn plan_removals_with_array_hosts(
     repo_root: &Path,
     previous: &Manifest,
@@ -2692,6 +2696,10 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the injectable file-reader callback used by HostTextCache"
+    )]
     fn scripted_stale_read(path: &Path) -> Result<Option<String>, AppError> {
         match path.file_name().and_then(|name| name.to_str()) {
             Some("checks.just") => Ok(Some("checks\n".to_owned())),
@@ -2777,7 +2785,7 @@ mod tests {
     impl crate::UpdateIo for FilteredProposalIo {
         fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
             Ok(match path.file_name().and_then(|name| name.to_str()) {
-                Some("other.just.anvil-proposed") | Some("checks.just.anvil-proposed") => Some("current\n".to_owned()),
+                Some("other.just.anvil-proposed" | "checks.just.anvil-proposed") => Some("current\n".to_owned()),
                 Some("Checks.just.anvil-proposed") => Some("stale\n".to_owned()),
                 _ => None,
             })
@@ -2823,6 +2831,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one table-driven fixture covers every file-entry helper branch")]
     fn zz_host_cache_file_entry_helpers_use_scripted_io() {
         let io = OrderedProposalIo;
         let hosts = HostTextCache {
@@ -2863,11 +2872,7 @@ mod tests {
         };
         assert!(
             !hosts
-                .case_insensitive_file_with_checksum_exists(
-                    Path::new(""),
-                    ".anvil/Checks.just.anvil-proposed",
-                    &checksum_str("current\n"),
-                )
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/Checks.just.anvil-proposed", &checksum_str("current\n"),)
                 .unwrap()
         );
 
@@ -2877,11 +2882,7 @@ mod tests {
             ..HostTextCache::default()
         };
         let error = hosts
-            .case_insensitive_file_with_checksum_exists(
-                Path::new(""),
-                ".anvil/checks.just.anvil-proposed",
-                &checksum_str("current\n"),
-            )
+            .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"))
             .unwrap_err();
         assert!(error.to_string().contains("CHECKS.just.anvil-proposed"), "{error}");
 
@@ -2897,11 +2898,7 @@ mod tests {
         );
         assert!(
             !hosts
-                .case_insensitive_file_with_checksum_exists(
-                    Path::new(""),
-                    ".anvil/checks.just.anvil-proposed",
-                    &checksum_str("current\n"),
-                )
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
                 .unwrap()
         );
 
@@ -2919,11 +2916,7 @@ mod tests {
         );
         assert_eq!(
             hosts
-                .case_insensitive_file_with_checksum_exists(
-                    Path::new(""),
-                    ".anvil/checks.just.anvil-proposed",
-                    &checksum_str("current\n"),
-                )
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
                 .unwrap_err()
                 .to_string(),
             "scripted resolution failure"
@@ -2943,11 +2936,7 @@ mod tests {
         );
         assert_eq!(
             hosts
-                .case_insensitive_file_with_checksum_exists(
-                    Path::new(""),
-                    ".anvil/checks.just.anvil-proposed",
-                    &checksum_str("current\n"),
-                )
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
                 .unwrap_err()
                 .to_string(),
             "scripted directory failure"

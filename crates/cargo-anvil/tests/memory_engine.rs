@@ -2344,7 +2344,7 @@ fn read_directory_and_late_lock_failures_stop_before_publication() {
     let error = update(&new, &UpdateOptions::default(), &mut io).unwrap_err();
 
     assert_eq!(error.to_string(), "scripted directory failure");
-    assert!(io.repository.mutations.is_empty());
+    assert_eq!(io.repository.mutations.len(), 0);
 }
 
 #[test]

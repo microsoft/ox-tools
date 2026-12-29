@@ -1212,6 +1212,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one table keeps every constructor's complete state contract comparable"
+    )]
     fn plan_item_constructors_set_only_their_documented_payloads() {
         let cases = [
             PlanItem::repair_region("host", "id", "spliced".to_owned()),
@@ -1250,14 +1254,62 @@ mod tests {
         assert_eq!(
             actual,
             [
-                (Decision::Write, None, Some("spliced"), None, false, MissingFile::PresentTracked, false),
+                (
+                    Decision::Write,
+                    None,
+                    Some("spliced"),
+                    None,
+                    false,
+                    MissingFile::PresentTracked,
+                    false
+                ),
                 (Decision::LeaveAlone, None, None, None, false, MissingFile::PresentTracked, false),
-                (Decision::InSync, None, None, Some("sync-sum"), false, MissingFile::PresentTracked, false),
-                (Decision::Write, Some("body"), None, Some("body-sum"), true, MissingFile::PresentTracked, false),
+                (
+                    Decision::InSync,
+                    None,
+                    None,
+                    Some("sync-sum"),
+                    false,
+                    MissingFile::PresentTracked,
+                    false
+                ),
+                (
+                    Decision::Write,
+                    Some("body"),
+                    None,
+                    Some("body-sum"),
+                    true,
+                    MissingFile::PresentTracked,
+                    false
+                ),
                 (Decision::Write, Some("body"), None, Some("sum"), true, MissingFile::Tracked, false),
-                (Decision::Write, Some("body"), None, Some("sum"), false, MissingFile::Untracked, false),
-                (Decision::Write, Some("patch"), None, None, false, MissingFile::PresentTracked, false),
-                (Decision::Propose, Some("proposal"), None, Some("proposal-sum"), false, MissingFile::PresentTracked, false),
+                (
+                    Decision::Write,
+                    Some("body"),
+                    None,
+                    Some("sum"),
+                    false,
+                    MissingFile::Untracked,
+                    false
+                ),
+                (
+                    Decision::Write,
+                    Some("patch"),
+                    None,
+                    None,
+                    false,
+                    MissingFile::PresentTracked,
+                    false
+                ),
+                (
+                    Decision::Propose,
+                    Some("proposal"),
+                    None,
+                    Some("proposal-sum"),
+                    false,
+                    MissingFile::PresentTracked,
+                    false
+                ),
                 (
                     Decision::Write,
                     Some("region-body"),
@@ -1268,7 +1320,15 @@ mod tests {
                     false,
                 ),
                 (Decision::Remove, None, None, None, false, MissingFile::PresentTracked, false),
-                (Decision::Remove, None, Some("removed-splice"), None, false, MissingFile::PresentTracked, false),
+                (
+                    Decision::Remove,
+                    None,
+                    Some("removed-splice"),
+                    None,
+                    false,
+                    MissingFile::PresentTracked,
+                    false
+                ),
                 (Decision::OrphanedKept, None, None, None, false, MissingFile::PresentTracked, false),
             ]
         );
@@ -1326,8 +1386,8 @@ mod tests {
 
     #[test]
     fn zz_coupling_rejects_only_partial_untracked_recipe_adoption() {
-        let proposal = PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into())
-            .with_owned_file_state(false, false);
+        let proposal =
+            PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, false);
         let missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "setup-sum".into(), true, false);
         let mut unsafe_plan = Plan::default();
         unsafe_plan.push(proposal.clone());
@@ -1387,11 +1447,8 @@ mod tests {
         ));
         plan.push(PlanItem::write_file(".anvil/setup.just", "setup\n".into(), "setup-sum".into()));
         plan.items[2].file_has_pending_template_update = true;
-        plan.couple_owned_file_updates(
-            &[".anvil/checks.just", ".anvil/groups.just", ".anvil/setup.just"],
-            |_| Ok(false),
-        )
-        .unwrap();
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just", ".anvil/setup.just"], |_| Ok(false))
+            .unwrap();
         assert!(plan.recipe_set_is_held());
         assert_eq!(plan.items[2].decision, Decision::Propose);
     }
@@ -1406,7 +1463,7 @@ mod tests {
         let untracked_missing = PlanItem::write_missing_file(".anvil/setup.just", "setup\n".into(), "sum".into(), true, false);
 
         for (proposal, missing, should_fail) in [
-            (tracked_proposal.clone(), untracked_missing.clone(), false),
+            (tracked_proposal, untracked_missing.clone(), false),
             (untracked_proposal.clone(), tracked_missing, false),
             (untracked_proposal, untracked_missing, true),
         ] {
@@ -1439,9 +1496,7 @@ mod tests {
             .unwrap();
 
         let mut nonwrite = Plan::default();
-        nonwrite.push(
-            PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, false),
-        );
+        nonwrite.push(PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "sum".into()).with_owned_file_state(false, false));
         nonwrite.push(
             PlanItem::noop(
                 Target::File {
@@ -1456,9 +1511,7 @@ mod tests {
             .unwrap();
 
         let mut noncoupled_proposal = Plan::default();
-        noncoupled_proposal.push(
-            PlanItem::propose_file("outside", "outside\n".into(), "sum".into()).with_owned_file_state(false, false),
-        );
+        noncoupled_proposal.push(PlanItem::propose_file("outside", "outside\n".into(), "sum".into()).with_owned_file_state(false, false));
         noncoupled_proposal.push(PlanItem::write_missing_file(
             ".anvil/setup.just",
             "setup\n".into(),
@@ -1475,7 +1528,11 @@ mod tests {
     fn zz_coupling_ignores_noncoupled_proposals_and_pending_writes() {
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file("outside-proposal", "outside\n".into(), "outside-sum".into()));
-        plan.push(PlanItem::write_file("outside-write", "outside\n".into(), "outside-write-sum".into()));
+        plan.push(PlanItem::write_file(
+            "outside-write",
+            "outside\n".into(),
+            "outside-write-sum".into(),
+        ));
         plan.items[1].file_has_pending_template_update = true;
         plan.push(PlanItem::noop(
             Target::File {
@@ -1484,8 +1541,7 @@ mod tests {
             Decision::InSync,
         ));
 
-        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false))
-            .unwrap();
+        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false)).unwrap();
 
         assert!(!plan.recipe_set_is_held());
         assert_eq!(plan.items[1].decision, Decision::Write);
@@ -1539,11 +1595,7 @@ mod tests {
     fn zz_coupling_continues_after_noncoupled_items() {
         let mut plan = Plan::default();
         plan.push(PlanItem::write_file("outside", "outside\n".into(), "outside-sum".into()));
-        plan.push(PlanItem::propose_file(
-            ".anvil/checks.just",
-            "checks\n".into(),
-            "checks-sum".into(),
-        ));
+        plan.push(PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into()));
         plan.push(PlanItem::write_file(".anvil/groups.just", "groups\n".into(), "groups-sum".into()));
 
         plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |_| Ok(false))

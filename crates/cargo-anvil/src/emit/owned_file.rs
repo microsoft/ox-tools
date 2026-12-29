@@ -103,8 +103,7 @@ mod tests {
         plan.push(proposal);
         plan.push(missing);
 
-        plan.couple_owned_file_updates(&["checks", "setup"], |_| Ok(false))
-            .unwrap();
+        plan.couple_owned_file_updates(&["checks", "setup"], |_| Ok(false)).unwrap();
         assert!(plan.recipe_set_is_held());
     }
 
