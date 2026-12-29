@@ -753,6 +753,10 @@ impl Plan {
 
     /// Calculate the manifest produced by this plan without touching disk.
     #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "projects one ordered ownership state machine, including deferred-file transfers"
+    )]
     pub(crate) fn projected_manifest(&self, previous_manifest: &Manifest) -> Manifest {
         let mut next = Manifest {
             tool: previous_manifest.tool.clone(),
@@ -801,8 +805,10 @@ impl Plan {
                     if let Some(checksum) = &item.rendered_checksum {
                         match &item.target {
                             Target::File { path } => {
-                                next.deferred_files
-                                    .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                                if !self.deferred_file_transfers.contains_key(path) {
+                                    next.deferred_files
+                                        .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                                }
                                 next.files.insert(path.clone(), checksum.clone());
                             }
                             Target::Region { host, id } => {
@@ -846,7 +852,13 @@ impl Plan {
 
         for (path, (previous_path, state)) in &self.deferred_file_transfers {
             next.deferred_files.remove(previous_path);
-            next.deferred_files.insert(path.clone(), state.clone());
+            if !next
+                .deferred_files
+                .keys()
+                .any(|deferred_path| deferred_path.eq_ignore_ascii_case(path))
+            {
+                next.deferred_files.insert(path.clone(), state.clone());
+            }
         }
 
         next
@@ -1993,6 +2005,22 @@ mod tests {
         assert_eq!(manifest.deferred_files.get("groups"), Some(&state));
         assert!(!manifest.deferred_files.contains_key("Groups"));
         assert!(manifest.deferred_files.contains_key("other"));
+
+        let mut superseded = Plan::default();
+        superseded.retain_deferred_file("Groups".into(), "groups".into(), state);
+        superseded.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh".into()));
+        superseded.items[0].proposal_tracking = ProposalTracking::DeferredSibling;
+
+        let manifest = superseded.projected_manifest(&previous);
+
+        assert_eq!(
+            manifest.deferred_files.get("groups"),
+            Some(&DeferredFile {
+                checksum: checksum_str("fresh\n"),
+                blocks_set: false,
+            })
+        );
+        assert!(!manifest.deferred_files.contains_key("Groups"));
     }
 
     #[test]
