@@ -452,7 +452,7 @@ impl Plan {
             if !is_coupled(item) {
                 continue;
             }
-            if item.decision == Decision::Write && item.missing_file != MissingFile::Untracked {
+            if item.decision == Decision::Write {
                 debug_assert!(item.rendered.is_some() && item.rendered_checksum.is_some());
                 item.decision = Decision::Propose;
                 // This is a temporary compatibility hold, not an accepted
