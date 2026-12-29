@@ -1281,8 +1281,12 @@ fn case_renamed_customized_recipe_keeps_matching_proposal_hold() {
     update(&old, &UpdateOptions::default(), &mut io).unwrap();
     io.insert(".anvil/checks.just", "customized checks\n");
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/groups.just", "groups new\n");
+    io.files.remove(".anvil/groups.just.anvil-proposed");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
     let checks = io.files.remove(".anvil/checks.just").unwrap();
     io.insert(".anvil/Checks.just", &checks);
+    io.insert(".anvil/CHECKS.just.anvil-proposed", "stale proposal\n");
     io.files.remove(".anvil/groups.just");
 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();

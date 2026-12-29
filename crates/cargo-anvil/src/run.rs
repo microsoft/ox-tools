@@ -450,9 +450,7 @@ fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: 
         let Some(last_rendered) = manifest.file_checksum(path) else {
             return Ok(false);
         };
-        let proposal_path = hosts.resolve_path(repo_root, &format!("{path}.anvil-proposed"))?;
-        let proposal = hosts.read_file(&repo_root.join(proposal_path))?;
-        Ok(proposal.as_deref().map(checksum_str).as_deref() == Some(last_rendered))
+        hosts.case_insensitive_file_with_checksum_exists(repo_root, &format!("{path}.anvil-proposed"), last_rendered)
     })
 }
 
@@ -1223,6 +1221,35 @@ impl HostTextCache<'_> {
             None => crate::io::read_repository_directory(&root.join(&resolved_parent))?,
         };
         Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
+    }
+
+    fn case_insensitive_file_with_checksum_exists(&self, root: &Path, path: &str, expected: &str) -> Result<bool, AppError> {
+        let path = Path::new(path);
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(name) = path.file_name() else {
+            return Ok(false);
+        };
+        let parent = parent.to_string_lossy().replace('\\', "/");
+        let resolved_parent = self.resolve_path(root, &parent)?;
+        let entries = match self.io {
+            Some(io) => io.read_directory(&root.join(&resolved_parent))?,
+            None => crate::io::read_repository_directory(&root.join(&resolved_parent))?,
+        };
+        let Some(entries) = entries else {
+            return Ok(false);
+        };
+        for entry in entries
+            .iter()
+            .filter(|entry| !entry.is_directory && entry.name.eq_ignore_ascii_case(name.to_string_lossy().as_ref()))
+        {
+            let Some(content) = self.read_file(&root.join(&resolved_parent).join(&entry.name))? else {
+                continue;
+            };
+            if checksum_str(&content) == expected {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The current in-memory text for `host`, reading from disk on first

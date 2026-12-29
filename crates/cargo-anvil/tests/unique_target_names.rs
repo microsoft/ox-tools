@@ -52,23 +52,37 @@ fn compile_cargo_each_stub(root: &Path, bin: &Path, version: &str) -> String {
     name
 }
 
-fn cargo_compiler_host_target() -> String {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
-    let output = Command::new(rustc)
-        .arg("-vV")
+fn cargo_compiler_host_target(manifest: &Path, target: &Path) -> String {
+    let output = Command::new("cargo")
+        .args([
+            "rustc",
+            "--locked",
+            "--offline",
+            "--package",
+            "cargo-unique-target-names",
+            "--bin",
+            "cargo-unique-target-names",
+            "--target",
+            "host-tuple",
+        ])
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--target-dir")
+        .arg(target)
+        .args(["--", "--print", "host-tuple"])
+        .env("CARGO_BUILD_TARGET", "wasm32-unknown-unknown")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env_remove("RUSTDOCFLAGS")
         .output()
-        .expect("Cargo's configured Rust compiler is required to identify its host target");
+        .expect("Cargo is required to identify its configured compiler's host target");
     assert!(
         output.status.success(),
-        "querying Cargo's configured compiler host target failed:\n{}",
+        "querying Cargo's configured compiler host target failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("host: "))
-        .expect("rustc -vV must report a host target")
-        .to_owned()
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 #[test]
@@ -136,7 +150,7 @@ fn emitted_gate_checks_unchanged_workspace_members() {
         .trim_matches('"');
     let target = installation.path().join("target");
     let checker_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cargo-unique-target-names/Cargo.toml");
-    let host = cargo_compiler_host_target();
+    let host = cargo_compiler_host_target(&checker_manifest, &target);
     let build = Command::new("cargo")
         .args([
             "build",
