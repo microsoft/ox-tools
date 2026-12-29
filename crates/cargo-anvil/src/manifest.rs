@@ -80,8 +80,8 @@ pub struct RegionKey {
 pub struct DeferredFile {
     /// Checksum of the proposed generated content.
     pub checksum: String,
-    /// Checksum of the live file when the proposal was created.
-    pub live_checksum: Option<String>,
+    /// Whether this file is the customization that holds the coupled set.
+    pub blocks_set: bool,
 }
 
 /// Reject a manifest path that would resolve outside the repository root, or
@@ -292,11 +292,8 @@ impl Manifest {
                     .and_then(Item::as_str)
                     .ok_or_else(|| app_err!("[[deferred_file]] entry '{path}' is missing `checksum`"))?
                     .to_owned();
-                let live_checksum = table.get("live_checksum").and_then(Item::as_str).map(str::to_owned);
-                if deferred_files
-                    .insert(path.clone(), DeferredFile { checksum, live_checksum })
-                    .is_some()
-                {
+                let blocks_set = table.get("blocks_set").and_then(Item::as_bool).unwrap_or(true);
+                if deferred_files.insert(path.clone(), DeferredFile { checksum, blocks_set }).is_some() {
                     bail!("duplicate [[deferred_file]] entry for '{path}'");
                 }
                 ensure_contained(&path, "[[deferred_file]] entry")?;
@@ -414,9 +411,7 @@ impl Manifest {
                 let mut table = Table::new();
                 table.insert("path", value(path.as_str()));
                 table.insert("checksum", value(deferred.checksum.as_str()));
-                if let Some(live_checksum) = &deferred.live_checksum {
-                    table.insert("live_checksum", value(live_checksum.as_str()));
-                }
+                table.insert("blocks_set", value(deferred.blocks_set));
                 deferred_file_tables.push(table);
             }
             doc.insert("deferred_file", Item::ArrayOfTables(deferred_file_tables));
@@ -495,6 +490,17 @@ impl Manifest {
                 .iter()
                 .find(|(key, _)| key.as_str().eq_ignore_ascii_case(path))
                 .map(|(_, checksum)| checksum.as_str())
+        })
+    }
+
+    /// The proposed checksum recorded for a deferred owned file, tolerating a
+    /// case-only path difference.
+    pub(crate) fn deferred_file(&self, path: &str) -> Option<&DeferredFile> {
+        self.deferred_files.get(path).or_else(|| {
+            self.deferred_files
+                .iter()
+                .find(|(key, _)| key.as_str().eq_ignore_ascii_case(path))
+                .map(|(_, state)| state)
         })
     }
 
@@ -700,7 +706,7 @@ mod tests {
             "justfiles/anvil/groups.just".to_owned(),
             DeferredFile {
                 checksum: "sha256:pending".to_owned(),
-                live_checksum: Some("sha256:live".to_owned()),
+                blocks_set: true,
             },
         );
         m.set_region("Cargo.toml", "anvil-workspace-lints", "sha256:cccc");
@@ -749,6 +755,16 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("duplicate [[deferred_file]] entry"), "{error}");
+    }
+
+    #[test]
+    fn deferred_files_without_a_role_default_to_blocking() {
+        let manifest = Manifest::parse(
+            "version = 2\n\
+             [[deferred_file]]\npath = \"inside\"\nchecksum = \"sha256:a\"\n",
+        )
+        .unwrap();
+        assert!(manifest.deferred_files["inside"].blocks_set);
     }
 
     #[test]

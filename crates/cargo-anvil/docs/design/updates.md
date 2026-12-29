@@ -81,14 +81,18 @@ one parse-time recipe set. If one of those files is customized, cargo-anvil prop
 changes to the other existing files in that set instead of updating them
 independently. The live recipe tree therefore stays on one compatible revision
 until the repository accepts the proposals together. Deferred proposals retain
-both the live and proposed checksums. Accepting a proposal advances ownership
-on the next run, while dismissing it keeps the live revision and repeats the
-proposal. Retired generated recipe files and their required container inputs
-also remain live and tracked while the set is deferred, so an imported recipe
-cannot outlive a file it requires. A missing tracked recipe whose template has
-not changed is restored during a hold. Other missing files are proposed with
-the rest, because writing one new revision beside deferred old files could
-leave the recipe tree unparseable. On first adoption, missing
+both the live and proposed checksums. Replacing the live file with the exact
+proposal advances ownership on the next run. Deleting the sidecar dismisses
+that proposal without repeating it for the same template, but the customized
+file continues to hold later sibling updates. To retain repository
+customizations while accepting a compatible set, save the customization,
+replace the live files with the exact proposals, run cargo-anvil, then reapply
+the customization. Retired generated recipe files, container inputs, and
+Dockerfile regions also remain live and tracked while the set is deferred, so
+an imported recipe cannot outlive content it requires. A missing tracked recipe
+whose template has not changed is restored during a hold. Other missing files
+are proposed with the rest, because writing one new revision beside deferred
+old files could leave the recipe tree unparseable. On first adoption, missing
 files have no older generated revision to preserve. If only part of the coupled
 set already exists with repository customizations, cargo-anvil refuses the
 unsafe adoption before writing anything; restore a complete compatible set or
@@ -211,9 +215,9 @@ generated body, empty it, or deliberately remove it before retrying.
 `<path>.anvil-proposed` contains the current template, not a merge. The live
 file is untouched. Review and merge it, replace the original, or delete the
 proposal to dismiss it. The same template is not proposed again unless the
-catalog changes. Compatibility-held recipe files are the exception: their
-proposal repeats until the coupled set is accepted together or the customized
-file is deleted. Proposal files are not ignored by Git.
+catalog changes. Compatibility-held recipe files remain recorded as unresolved
+after dismissal so later sibling revisions stay deferred, even though the same
+sidecar is not recreated. Proposal files are not ignored by Git.
 
 ## 7. Dry-run and summary
 

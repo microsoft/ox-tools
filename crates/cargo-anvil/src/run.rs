@@ -250,20 +250,10 @@ fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: 
         let resolved = crate::io::resolve_with_io(io, repo_root, &path)?;
         // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-file read failures propagate before publication")]
         let disk_checksum = io.read_file(&repo_root.join(&resolved))?.as_deref().map(checksum_str);
-        let proposal_path = format!("{path}.anvil-proposed");
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred proposal-path resolution failures propagate before publication")]
-        let resolved_proposal = crate::io::resolve_with_io(io, repo_root, &proposal_path)?;
-        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred proposal reads propagate before publication")]
-        let proposal_exists = io.read_file(&repo_root.join(resolved_proposal))?.is_some();
-        let accepted = disk_checksum.as_deref() == Some(deferred.checksum.as_str())
-            || !proposal_exists
-                && match (&deferred.live_checksum, &disk_checksum) {
-                    (Some(previous), Some(current)) => previous != current,
-                    (None, Some(_)) => true,
-                    _ => false,
-                };
-        if accepted {
+        if disk_checksum.as_deref() == Some(deferred.checksum.as_str()) {
             manifest.files.insert(resolved, deferred.checksum);
+        } else {
+            manifest.deferred_files.insert(path, deferred);
         }
     }
     Ok(())
@@ -2347,6 +2337,7 @@ fn plan_removals_with_array_hosts(
                 Err(error) => return Err(error),
             };
             if !exact_entry_exists {
+                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
                 continue;
             }
@@ -2430,6 +2421,9 @@ fn plan_removals_with_array_hosts(
         // from. Unreachable while every declared id is live; a region rename or
         // retirement is what exposes it.
         if matches!(composed.states.get(&resolved_host), Some(ComposedHostState::Unsafe(_))) {
+            continue;
+        }
+        if plan.recipe_set_is_held() && resolved_host.eq_ignore_ascii_case(".anvil/container/Dockerfile") {
             continue;
         }
         if live_regions.contains(&(resolved_host.clone(), key.id.clone())) {
@@ -2860,7 +2854,7 @@ mod tests {
             ".anvil/checks.just".into(),
             crate::manifest::DeferredFile {
                 checksum: checksum_str("checks\n"),
-                live_checksum: Some(checksum_str("old\n")),
+                blocks_set: false,
             },
         );
         promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut exact).unwrap();
@@ -2875,11 +2869,12 @@ mod tests {
             ".anvil/checks.just".into(),
             crate::manifest::DeferredFile {
                 checksum: checksum_str("current\n"),
-                live_checksum: Some(checksum_str("old\n")),
+                blocks_set: true,
             },
         );
         promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending).unwrap();
         assert!(pending.files.is_empty());
+        assert!(pending.deferred_files.contains_key(".anvil/checks.just"));
     }
 
     #[test]
@@ -2889,7 +2884,7 @@ mod tests {
             ".anvil/checks.just".into(),
             crate::manifest::DeferredFile {
                 checksum: checksum_str("current\n"),
-                live_checksum: Some(checksum_str("old\n")),
+                blocks_set: true,
             },
         );
 

@@ -37,6 +37,13 @@ pub fn plan_owned_file(
     let disk_checksum = on_disk.as_deref().map(checksum_str);
     let template_checksum = checksum_str(rendered);
     let last_rendered = manifest.file_checksum(relpath);
+    if on_disk.is_some()
+        && manifest
+            .deferred_file(relpath)
+            .is_some_and(|deferred| deferred.blocks_set && deferred.checksum == template_checksum)
+    {
+        return Ok(PlanItem::noop(Target::File { path: relpath.to_owned() }, Decision::LeaveAlone).with_deferred_proposal());
+    }
 
     let inputs = DecisionInputs {
         last_rendered,
@@ -61,9 +68,7 @@ pub fn plan_owned_file(
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),
     };
 
-    Ok(item
-        .with_owned_file_state(on_disk.is_none(), last_rendered.is_some())
-        .with_observed_file_checksum(disk_checksum))
+    Ok(item.with_owned_file_state(on_disk.is_none(), last_rendered.is_some()))
 }
 
 #[cfg(test)]

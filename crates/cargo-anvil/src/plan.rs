@@ -80,8 +80,6 @@ pub struct PlanItem {
     /// it for `Write` and `InSync` whenever it is present. `Propose` records it
     /// separately as a deferred checksum, so the live checksum remains owned.
     pub rendered_checksum: Option<String>,
-    /// Checksum observed for the live owned file while planning.
-    observed_file_checksum: Option<String>,
     /// Whether this proposal is held to preserve a compatible recipe set.
     proposal_tracking: ProposalTracking,
     /// Whether the current owned-file template differs from its tracked
@@ -110,7 +108,8 @@ enum MissingFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProposalTracking {
     Ordinary,
-    Deferred,
+    DeferredBlocking,
+    DeferredSibling,
 }
 
 impl PlanItem {
@@ -126,7 +125,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -146,7 +144,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -173,7 +170,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -192,7 +188,6 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(checksum),
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: true,
             missing_file: MissingFile::PresentTracked,
@@ -231,8 +226,8 @@ impl PlanItem {
         self
     }
 
-    pub(crate) fn with_observed_file_checksum(mut self, checksum: Option<String>) -> Self {
-        self.observed_file_checksum = checksum;
+    pub(crate) fn with_deferred_proposal(mut self) -> Self {
+        self.proposal_tracking = ProposalTracking::DeferredBlocking;
         self
     }
 
@@ -245,7 +240,6 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -271,7 +265,6 @@ impl PlanItem {
             rendered: Some(rendered),
             spliced_host: None,
             rendered_checksum: Some(template_checksum),
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -293,7 +286,6 @@ impl PlanItem {
             rendered: Some(body),
             spliced_host: Some(spliced_host),
             rendered_checksum: Some(body_checksum),
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -314,7 +306,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -338,7 +329,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: Some(spliced_host),
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -360,7 +350,6 @@ impl PlanItem {
             rendered: None,
             spliced_host: None,
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -451,6 +440,7 @@ impl Plan {
         for item in &mut self.items {
             if is_coupled(item)
                 && item.decision == Decision::LeaveAlone
+                && item.proposal_tracking == ProposalTracking::Ordinary
                 && let Target::File { path } = &item.target
             {
                 item.proposal_pending = proposal_pending(path)?;
@@ -471,7 +461,10 @@ impl Plan {
         }
         let has_proposal = self.items.iter().any(|item| is_coupled(item) && item.decision == Decision::Propose);
         // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "proposal_pending is assigned only in the coupled-item loop above, so a non-coupled item cannot carry it")]
-        let has_pending_proposal = self.items.iter().any(|item| is_coupled(item) && item.proposal_pending);
+        let has_pending_proposal = self
+            .items
+            .iter()
+            .any(|item| is_coupled(item) && (item.proposal_pending || item.proposal_tracking == ProposalTracking::DeferredBlocking));
         let has_customization = self
             .items
             .iter()
@@ -493,12 +486,12 @@ impl Plan {
             }
             // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "proposal tracking is consulted only for Propose decisions, so assigning Deferred to other coupled decisions cannot affect projection")]
             if item.decision == Decision::Propose {
-                item.proposal_tracking = ProposalTracking::Deferred;
+                item.proposal_tracking = ProposalTracking::DeferredBlocking;
             }
             if item.decision == Decision::Write && (item.file_has_pending_template_update || item.missing_file != MissingFile::Tracked) {
                 debug_assert!(item.rendered.is_some() && item.rendered_checksum.is_some());
                 item.decision = Decision::Propose;
-                item.proposal_tracking = ProposalTracking::Deferred;
+                item.proposal_tracking = ProposalTracking::DeferredSibling;
                 deferred = true;
             }
         }
@@ -761,7 +754,7 @@ impl Plan {
             tool_version: previous_manifest.tool_version.clone(),
             catalog_checksum: previous_manifest.catalog_checksum.clone(),
             files: previous_manifest.files.clone(),
-            deferred_files: BTreeMap::new(),
+            deferred_files: previous_manifest.deferred_files.clone(),
             regions: previous_manifest.regions.clone(),
             json_array_paths: previous_manifest.json_array_paths.clone(),
             json_scanner_hosts: if self.json_scanner_hosts_authoritative {
@@ -782,15 +775,19 @@ impl Plan {
             match item.decision {
                 Decision::Propose => {
                     if let (Target::File { path }, Some(rendered)) = (&item.target, &item.rendered) {
-                        if item.proposal_tracking == ProposalTracking::Deferred {
+                        if item.proposal_tracking != ProposalTracking::Ordinary {
+                            next.deferred_files
+                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
                             next.deferred_files.insert(
                                 path.clone(),
                                 DeferredFile {
                                     checksum: checksum_str(rendered),
-                                    live_checksum: item.observed_file_checksum.clone(),
+                                    blocks_set: item.proposal_tracking == ProposalTracking::DeferredBlocking,
                                 },
                             );
                         } else if let Some(checksum) = &item.rendered_checksum {
+                            next.deferred_files
+                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
                             next.files.insert(path.clone(), checksum.clone());
                         }
                     }
@@ -799,6 +796,8 @@ impl Plan {
                     if let Some(checksum) = &item.rendered_checksum {
                         match &item.target {
                             Target::File { path } => {
+                                next.deferred_files
+                                    .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
                                 next.files.insert(path.clone(), checksum.clone());
                             }
                             Target::Region { host, id } => {
@@ -816,6 +815,8 @@ impl Plan {
                 }
                 Decision::Remove | Decision::OrphanedKept => match &item.target {
                     Target::File { path } => {
+                        next.deferred_files
+                            .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
                         next.files.remove(path);
                     }
                     Target::Region { host, id } => {
@@ -827,7 +828,14 @@ impl Plan {
                         next.json_array_paths.remove(&key);
                     }
                 },
-                Decision::LeaveAlone => {}
+                Decision::LeaveAlone => {
+                    if item.proposal_tracking == ProposalTracking::Ordinary
+                        && let Target::File { path } = &item.target
+                    {
+                        next.deferred_files
+                            .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                    }
+                }
             }
         }
 
@@ -1038,7 +1046,6 @@ mod tests {
             rendered: Some("[advisories]\n".to_owned()),
             spliced_host: None,
             rendered_checksum: None,
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
@@ -1291,11 +1298,7 @@ mod tests {
             PlanItem::remove_region("host", "id", "removed-splice".to_owned()),
             PlanItem::orphaned_kept(Target::File { path: "orphan".to_owned() }),
         ];
-        assert!(
-            cases
-                .iter()
-                .all(|item| item.observed_file_checksum.is_none() && item.proposal_tracking == ProposalTracking::Ordinary)
-        );
+        assert!(cases.iter().all(|item| item.proposal_tracking == ProposalTracking::Ordinary));
         let actual: Vec<_> = cases
             .iter()
             .map(|item| {
@@ -1441,6 +1444,24 @@ mod tests {
     }
 
     #[test]
+    fn zz_persisted_blocking_proposal_holds_without_a_sidecar() {
+        let mut plan = Plan::default();
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_deferred_proposal(),
+        );
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false)).unwrap();
+
+        assert!(plan.recipe_set_is_held());
+    }
+
+    #[test]
     fn zz_held_set_defers_an_untracked_missing_file_even_when_its_template_is_not_changed() {
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, true));
@@ -1456,7 +1477,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(plan.items[1].decision, Decision::Propose);
-        assert_eq!(plan.items[1].proposal_tracking, ProposalTracking::Deferred);
+        assert_eq!(plan.items[1].proposal_tracking, ProposalTracking::DeferredSibling);
     }
 
     #[test]
@@ -1903,18 +1924,40 @@ mod tests {
     fn projected_manifest_distinguishes_ordinary_and_deferred_proposals() {
         let mut plan = Plan::default();
         plan.push(PlanItem::propose_file("ordinary", "ordinary\n".into(), "ordinary-sum".into()));
-        plan.push(
-            PlanItem::propose_file("deferred", "deferred\n".into(), "deferred-sum".into())
-                .with_observed_file_checksum(Some("live-sum".into())),
-        );
-        plan.items[1].proposal_tracking = ProposalTracking::Deferred;
+        plan.push(PlanItem::propose_file("deferred", "deferred\n".into(), "deferred-sum".into()));
+        plan.items[1].proposal_tracking = ProposalTracking::DeferredBlocking;
 
         let manifest = plan.projected_manifest(&Manifest::default());
 
         assert_eq!(manifest.files.get("ordinary").map(String::as_str), Some("ordinary-sum"));
         let deferred = manifest.deferred_files.get("deferred").unwrap();
         assert_eq!(deferred.checksum, checksum_str("deferred\n"));
-        assert_eq!(deferred.live_checksum.as_deref(), Some("live-sum"));
+    }
+
+    #[test]
+    fn projected_manifest_clears_stale_deferred_state_for_ordinary_decisions() {
+        let mut previous = Manifest::default();
+        for path in ["ORDINARY", "LEFT-ALONE", "REMOVED", "DEFERRED"] {
+            previous.deferred_files.insert(
+                path.into(),
+                DeferredFile {
+                    checksum: "stale".into(),
+                    blocks_set: true,
+                },
+            );
+        }
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file("ordinary", "body\n".into(), "current".into()));
+        plan.push(PlanItem::noop(Target::File { path: "left-alone".into() }, Decision::LeaveAlone));
+        plan.push(PlanItem::remove_file("removed"));
+        plan.push(PlanItem::propose_file("deferred", "deferred\n".into(), "deferred".into()));
+        plan.items[3].proposal_tracking = ProposalTracking::DeferredSibling;
+
+        let manifest = plan.projected_manifest(&previous);
+
+        assert_eq!(manifest.deferred_files.len(), 1);
+        assert!(manifest.deferred_files.contains_key("deferred"));
+        assert_eq!(manifest.files.get("ordinary").map(String::as_str), Some("current"));
     }
 
     #[test]
@@ -1942,7 +1985,6 @@ mod tests {
             rendered: Some("body\n".into()),
             spliced_host: None,
             rendered_checksum: Some("sum".into()),
-            observed_file_checksum: None,
             proposal_tracking: ProposalTracking::Ordinary,
             file_has_pending_template_update: false,
             missing_file: MissingFile::PresentTracked,
