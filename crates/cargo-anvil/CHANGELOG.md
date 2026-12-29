@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: retain deferred recipe retirements
   - cargo-anvil: couple the recipe entry point
   - cargo-anvil: address generated recipe review
   - cargo-anvil: tolerate unreadable proposal aliases
@@ -36,6 +37,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 entry-point notes
   - cargo-anvil: update 0.38.0 review notes
   - cargo-anvil: update 0.38.0 fallback notes
   - cargo-anvil: update 0.38.0 sidecar notes
