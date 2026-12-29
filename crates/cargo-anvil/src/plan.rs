@@ -1280,6 +1280,23 @@ mod tests {
     }
 
     #[test]
+    fn coupling_skips_non_recipe_items_without_reporting_deferral() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file(
+            ".anvil/checks.just",
+            "checks new\n".into(),
+            "checks-sum".into(),
+        ));
+        plan.push(PlanItem::write_file("outside.txt", "outside\n".into(), "outside-sum".into()));
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false)).unwrap();
+
+        assert!(plan.recipe_set_is_held());
+        assert_eq!(plan.items[1].decision, Decision::Write);
+        assert_eq!(plan.notes(), &[] as &[String]);
+    }
+
+    #[test]
     fn manifest_only_update_is_reported_as_a_change() {
         let mut plan = Plan::default();
         plan.set_manifest_update_required(true);

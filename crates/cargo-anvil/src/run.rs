@@ -449,9 +449,9 @@ fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: 
         ".anvil/setup.just",
     ];
     plan.couple_owned_file_updates(&paths, |path| {
-        let Some(last_rendered) = manifest.file_checksum(path) else {
-            return Ok(false);
-        };
+        let last_rendered = manifest
+            .file_checksum(path)
+            .expect("LeaveAlone owned files retain a manifest checksum");
         hosts.case_insensitive_file_with_checksum_exists(repo_root, &format!("{path}.anvil-proposed"), last_rendered)
     })
 }
@@ -2305,9 +2305,7 @@ fn plan_removals_with_array_hosts(
             && alias != path
             && !hosts.exact_file_entry_exists(repo_root, path)?
         {
-            if !previous.files.contains_key(alias) {
-                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
-            }
+            retain_case_renamed_file_checksum(previous, plan, path, alias, last);
             plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
             continue;
         }
@@ -2637,6 +2635,88 @@ mod tests {
     use crate::anvil::artifacts::region;
     use crate::manifest::RegionKey;
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
+
+    #[test]
+    fn host_cache_file_entry_helpers_cover_native_and_error_paths() {
+        struct OrderedProposalIo;
+
+        impl crate::UpdateIo for OrderedProposalIo {
+            fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
+                    Some(_) => Err(app_err!("scripted proposal read failure")),
+                    _ => Ok(None),
+                }
+            }
+
+            fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+                let entries = if path.as_os_str().is_empty() {
+                    vec![crate::RepositoryEntry {
+                        name: ".anvil".into(),
+                        is_directory: true,
+                    }]
+                } else if path == Path::new(".anvil") {
+                    vec![
+                        crate::RepositoryEntry {
+                            name: "CHECKS.just.anvil-proposed".into(),
+                            is_directory: false,
+                        },
+                        crate::RepositoryEntry {
+                            name: "CheckS.just.anvil-proposed".into(),
+                            is_directory: false,
+                        },
+                        crate::RepositoryEntry {
+                            name: "checks.just.anvil-proposed".into(),
+                            is_directory: false,
+                        },
+                    ]
+                } else {
+                    return Ok(None);
+                };
+                Ok(Some(entries))
+            }
+
+            fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+                unreachable!("read-only test I/O")
+            }
+
+            fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+                unreachable!("read-only test I/O")
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join(".anvil")).unwrap();
+        fs::write(tmp.path().join(".anvil/checks.just"), "checks\n").unwrap();
+        fs::write(tmp.path().join(".anvil/CHECKS.just.anvil-proposed"), "stale\n").unwrap();
+        fs::write(tmp.path().join(".anvil/checks.just.anvil-proposed"), "current\n").unwrap();
+
+        let hosts = HostTextCache::default();
+        assert!(!hosts.exact_file_entry_exists(tmp.path(), "").unwrap());
+        assert!(hosts.exact_file_entry_exists(tmp.path(), ".anvil/checks.just").unwrap());
+        assert!(!hosts.case_insensitive_file_with_checksum_exists(tmp.path(), "", "unused").unwrap());
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(tmp.path(), "missing/proposal", "unused")
+                .unwrap()
+        );
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(tmp.path(), ".anvil/checks.just.anvil-proposed", &checksum_str("different\n"),)
+                .unwrap()
+        );
+
+        let io = OrderedProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        assert!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/Checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap()
+        );
+    }
 
     #[test]
     fn array_preflight_returns_unpaired_json_marker_errors() {
