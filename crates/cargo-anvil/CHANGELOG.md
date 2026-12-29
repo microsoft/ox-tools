@@ -56,69 +56,20 @@
   - cargo-anvil: update 0.38.0 compatibility notes
   - cargo-anvil: update 0.38.0 recovery notes
 
-- Merge
-
-  - synchronize with main
-
-## [0.38.0] - 2026-12-29
+## [0.38.0] - 2026-12-28
 
 - ⚠️ Breaking
 
-  - cargo-anvil: consolidate test review rules into writing-tests skill ([#500](https://github.com/microsoft/ox-tools/pull/500))
+  - cargo-anvil: consolidate test review rules into writing-tests skill
 
 - ✨ Features
 
-  - cargo-anvil: update unique target names gate
   - cargo-anvil: install catalog tools using >= minimum versions ([#537](https://github.com/microsoft/ox-tools/pull/537))
   - cargo-anvil: honor Cargo source redirection in binstall and containers ([#526](https://github.com/microsoft/ox-tools/pull/526))
-  - cargo-anvil: reject colliding workspace target outputs
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: retain deferred recipe retirements
-  - cargo-anvil: couple the recipe entry point
-  - cargo-anvil: address generated recipe review
-  - cargo-anvil: tolerate unreadable proposal aliases
-  - cargo-anvil: select matching proposal sidecars
-  - cargo-anvil: resolve proposal and compiler aliases
-  - cargo-anvil: track unresolved recipe proposals
-  - cargo-anvil: preserve coupled recipe revisions
-  - cargo-anvil: distinguish case-sensitive retired files
-  - cargo-anvil: preserve renamed recipe tracking
-  - cargo-anvil: preserve exact recipe ownership baselines
-  - cargo-anvil: retain case-renamed recipe checksums
-  - cargo-anvil: transfer case-only recipe ownership
-  - cargo-anvil: retain pending coupled recipe holds
-  - cargo-anvil: scope coupled recipe holds to upgrades
-  - cargo-anvil: keep coupled recipe proposals compatible
-  - cargo-anvil: recover coupled recipe updates
-  - cargo-anvil: preserve coupled recipe upgrades
   - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
-  - cargo-anvil: address review of the unique-target-names gate
-  - cargo-anvil: provision the checker in recipe tests
-
-- ✔️ Tasks
-
-  - cargo-anvil: update 0.38.0 coverage notes
-  - cargo-anvil: update 0.38.0 Miri scope notes
-  - cargo-anvil: update 0.38.0 Miri notes
-  - cargo-anvil: update 0.38.0 retirement notes
-  - cargo-anvil: update 0.38.0 entry-point notes
-  - cargo-anvil: update 0.38.0 review notes
-  - cargo-anvil: update 0.38.0 fallback notes
-  - cargo-anvil: update 0.38.0 sidecar notes
-  - cargo-anvil: update 0.38.0 alias notes
-  - cargo-anvil: update 0.38.0 proposal notes
-  - cargo-anvil: update 0.38.0 coupling notes
-  - cargo-anvil: update 0.38.0 retirement notes
-  - cargo-anvil: update 0.38.0 tracking notes
-  - cargo-anvil: update 0.38.0 ownership notes
-  - cargo-anvil: update 0.38.0 checksum notes
-  - cargo-anvil: update 0.38.0 case-rename notes
-  - cargo-anvil: update 0.38.0 coupling notes
-  - cargo-anvil: update 0.38.0 upgrade notes
-  - cargo-anvil: update 0.38.0 compatibility notes
-  - cargo-anvil: update 0.38.0 recovery notes
 
 ## [0.37.0] - 2026-12-22
 
