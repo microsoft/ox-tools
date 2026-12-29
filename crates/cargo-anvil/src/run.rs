@@ -2742,6 +2742,7 @@ mod tests {
         );
 
         let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
             read: scripted_read,
             read_directory: scripted_read_directory,
             ..HostTextCache::default()
