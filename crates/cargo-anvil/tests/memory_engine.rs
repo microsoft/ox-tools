@@ -2009,6 +2009,7 @@ struct FailingIo {
     read: Option<String>,
     read_skip: Cell<usize>,
     directory: Option<String>,
+    directory_skip: Cell<usize>,
     write: Option<String>,
     remove: Option<String>,
     fail_second_lock_read: bool,
@@ -2048,7 +2049,10 @@ impl UpdateIo for FailingIo {
 
     fn read_directory(&self, path: &Path) -> Result<Option<Vec<RepositoryEntry>>, AppError> {
         if self.directory.as_deref().is_some_and(|fail| path == Path::new(fail)) {
-            return Err(app_err!("scripted directory failure"));
+            if self.directory_skip.get() == 0 {
+                return Err(app_err!("scripted directory failure"));
+            }
+            self.directory_skip.set(self.directory_skip.get() - 1);
         }
         self.repository.read_directory(path)
     }
@@ -2266,6 +2270,37 @@ fn root_only_io_defaults_do_not_discover_nested_packages() {
     assert!(result.refusals.is_empty(), "{}", result.summary);
     assert_eq!(io.0.files["rust/Cargo.toml"], CARGO);
     assert_eq!(io.0.files["owned.just"], "new recipe\n");
+}
+
+#[test]
+fn case_alias_exact_entry_failure_is_propagated() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "new\n"))
+        .build()
+        .unwrap();
+    let mut repository = repository();
+    update(&old, &UpdateOptions::default(), &mut repository).unwrap();
+    repository.files.remove("Jobs/ci.just");
+    repository.insert("Jobs/keep.txt", "");
+    repository.insert("jobs/keep.txt", "");
+    repository.mutations.clear();
+    let mut io = FailingIo {
+        repository,
+        directory: Some("Jobs".to_owned()),
+        directory_skip: Cell::new(1),
+        ..FailingIo::default()
+    };
+
+    let error = update(&new, &UpdateOptions::default(), &mut io).unwrap_err();
+
+    assert_eq!(error.to_string(), "scripted directory failure");
+    assert!(io.repository.mutations.is_empty());
 }
 
 #[test]
