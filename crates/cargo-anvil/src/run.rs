@@ -1238,18 +1238,23 @@ impl HostTextCache<'_> {
         let Some(entries) = entries else {
             return Ok(false);
         };
+        let name = name.to_string_lossy();
+        let mut read_error = None;
         for entry in entries
             .iter()
-            .filter(|entry| !entry.is_directory && entry.name.eq_ignore_ascii_case(name.to_string_lossy().as_ref()))
+            .filter(|entry| !entry.is_directory && entry.name.eq_ignore_ascii_case(name.as_ref()))
         {
-            let Some(content) = self.read_file(&root.join(&resolved_parent).join(&entry.name))? else {
-                continue;
-            };
-            if checksum_str(&content) == expected {
-                return Ok(true);
+            match self.read_file(&root.join(&resolved_parent).join(&entry.name)) {
+                Ok(Some(content)) if checksum_str(&content) == expected => return Ok(true),
+                Ok(_) => {}
+                Err(error) => {
+                    if read_error.is_none() {
+                        read_error = Some(error);
+                    }
+                }
             }
         }
-        Ok(false)
+        read_error.map_or(Ok(false), Err)
     }
 
     /// The current in-memory text for `host`, reading from disk on first

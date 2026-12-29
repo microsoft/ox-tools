@@ -1288,11 +1288,16 @@ fn case_renamed_customized_recipe_keeps_matching_proposal_hold() {
     io.insert(".anvil/Checks.just", &checks);
     io.insert(".anvil/CHECKS.just.anvil-proposed", "stale proposal\n");
     io.files.remove(".anvil/groups.just");
+    let mut io = FailingIo {
+        repository: io,
+        read: Some(".anvil/CHECKS.just.anvil-proposed".to_owned()),
+        ..FailingIo::default()
+    };
 
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
-    assert!(!io.files.contains_key(".anvil/groups.just"));
-    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+    assert!(!io.repository.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.repository.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
 }
 
 #[test]
