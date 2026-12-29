@@ -37,6 +37,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 coverage notes
   - cargo-anvil: update 0.38.0 Miri scope notes
   - cargo-anvil: update 0.38.0 Miri notes
   - cargo-anvil: update 0.38.0 retirement notes
