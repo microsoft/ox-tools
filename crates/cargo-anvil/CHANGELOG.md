@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: select matching proposal sidecars
   - cargo-anvil: resolve proposal and compiler aliases
   - cargo-anvil: track unresolved recipe proposals
   - cargo-anvil: preserve coupled recipe revisions
@@ -32,6 +33,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 alias notes
   - cargo-anvil: update 0.38.0 proposal notes
   - cargo-anvil: update 0.38.0 coupling notes
   - cargo-anvil: update 0.38.0 retirement notes
