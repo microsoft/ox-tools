@@ -167,7 +167,9 @@ that are waiting for either rate or outstanding-request capacity.
 
 The HTTP transport performs one attempt at a time. The client then applies one
 exponential retry schedule to recoverable transport failures and `408`, `429`,
-and `5xx` responses. It preserves the underlying failure when retries finish.
+and `5xx` responses. The client also treats HTTP/2 `REFUSED_STREAM` and
+`GOAWAY(NO_ERROR)` connection resets as recoverable for Fact Service `GET`
+requests. It preserves the underlying failure when retries finish.
 Numeric `Retry-After` guidance on `429` and `503` adjusts the applicable delay
 within the schedule's bounds. Other `4xx` responses, response decoding
 failures, URL construction failures, and the overall `--wait-timeout` remain

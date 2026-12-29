@@ -5,7 +5,7 @@
 
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::fmt::Write;
+use std::fmt::{Display, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -79,8 +79,8 @@ impl RequestAttemptError {
     /// Classifies an HTTP transport error using its recovery contract.
     fn transport(url: &Url, operation: &str, error: &HttpError) -> Self {
         // A non-exhaustive recovery classification only forbids retry when it explicitly says never.
-        let is_transient = error.recovery().kind().as_str() != "never" || is_refused_stream_error(&error);
-        let error = app_err!("Fact Service {operation} for '{url}': {error:#}");
+        let is_transient = error.recovery().kind().as_str() != "never" || is_retryable_http2_error(error);
+        let error = app_err!("Fact Service {operation} for '{url}': {}", format_transport_error(error));
         if is_transient {
             Self::Transient { error, retry_after: None }
         } else {
@@ -1390,10 +1390,50 @@ fn plural(count: u64, singular: &str) -> String {
     if count == 1 { singular.to_owned() } else { format!("{singular}s") }
 }
 
-/// Reports whether a formatted error chain identifies an HTTP/2 refused stream.
-fn is_refused_stream_error(error: &dyn core::fmt::Display) -> bool {
+/// Reports whether a formatted error chain identifies a retryable HTTP/2 reset.
+fn is_retryable_http2_error(error: &dyn Display) -> bool {
     let chain = format!("{error:#}").to_ascii_lowercase();
-    chain.contains("refused stream") || chain.contains("refused_stream")
+    chain.contains("refused stream")
+        || chain.contains("refused_stream")
+        || chain.contains("no_error")
+        || chain.contains("not a result of an error")
+}
+
+/// Produces concise transport text by removing repeated causes and naming HTTP/2 resets.
+fn format_transport_error(error: &dyn Display) -> String {
+    let translated = format!("{error:#}")
+        .replace(
+            "connection error received: not a result of an error",
+            "HTTP/2 connection closed by server (GOAWAY / NO_ERROR)",
+        )
+        .replace(
+            "stream error received: refused stream before processing any application logic",
+            "HTTP/2 stream refused by server (REFUSED_STREAM)",
+        )
+        .replace(
+            "refused stream before processing any application logic",
+            "HTTP/2 stream refused by server (REFUSED_STREAM)",
+        );
+
+    let mut lines = Vec::new();
+    let mut previous_cause = None;
+    for line in translated.lines() {
+        let trimmed = line.trim_start();
+        let cause = trimmed
+            .split_once(':')
+            .and_then(|(kind, message)| kind.eq_ignore_ascii_case("caused by").then(|| message.trim()));
+
+        if cause.is_some_and(|message| previous_cause == Some(message)) {
+            continue;
+        }
+        if cause.is_some() {
+            previous_cause = cause;
+        } else if !line.trim().is_empty() {
+            previous_cause = None;
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 /// Extracts a numeric `Retry-After` hint from statuses whose response time guidance is meaningful.
@@ -1437,7 +1477,7 @@ mod tests {
 
     use super::{
         BugLabelMatcher, Collector, CrateRef, PendingRequest, PendingTracker, Progress, RequestAttemptError, RequestLimiter,
-        is_refused_stream_error, monthly_downloads, repo_resource_label,
+        format_transport_error, is_retryable_http2_error, monthly_downloads, repo_resource_label,
     };
 
     type ProgressCallback = Arc<dyn Fn() -> (u64, u64, String) + Send + Sync + 'static>;
@@ -1543,14 +1583,32 @@ mod tests {
     }
 
     #[test]
-    fn refused_stream_error_matches_formatted_chains_case_insensitively() {
+    fn retryable_http2_error_matches_known_transport_resets_case_insensitively() {
         let chained = std::result::Result::<(), std::io::Error>::Err(std::io::Error::other("REFUSED_STREAM from h2"))
             .into_app_err_with(|| "requesting Fact Service URL")
             .expect_err("the fixture is an error");
 
-        assert!(is_refused_stream_error(&chained));
-        assert!(is_refused_stream_error(&ohno::app_err!("transport reported Refused Stream")));
-        assert!(!is_refused_stream_error(&ohno::app_err!("connection reset by peer")));
+        assert!(is_retryable_http2_error(&chained));
+        assert!(is_retryable_http2_error(&ohno::app_err!("transport reported Refused Stream")));
+        assert!(is_retryable_http2_error(&ohno::app_err!(
+            "connection error received: GOAWAY NO_ERROR"
+        )));
+        assert!(is_retryable_http2_error(&ohno::app_err!("http2 error: not a result of an error")));
+        assert!(!is_retryable_http2_error(&ohno::app_err!(
+            "http2 error: connection error received: GOAWAY PROTOCOL_ERROR"
+        )));
+        assert!(!is_retryable_http2_error(&ohno::app_err!("connection reset by peer")));
+    }
+
+    #[test]
+    fn transport_error_deduplicates_causes_and_translates_http2_resets() {
+        let error = "transport failed\ncaused by: client error (SendRequest)\ncaused by: client error (SendRequest)\ncaused by: connection error received: not a result of an error";
+
+        assert_eq!(
+            format_transport_error(&error),
+            "transport failed\ncaused by: client error (SendRequest)\ncaused by: HTTP/2 connection closed by server (GOAWAY / NO_ERROR)"
+        );
+        assert_eq!(format_transport_error(&"connection reset by peer"), "connection reset by peer");
     }
 
     #[tokio::test]

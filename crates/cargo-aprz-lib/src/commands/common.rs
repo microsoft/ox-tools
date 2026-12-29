@@ -267,16 +267,10 @@ impl<'a, H: super::Host> Common<'a, H> {
             .format_target(matches!(log_level, LogLevel::Debug | LogLevel::Trace))
     }
 
-    // The collector only fails as a whole if a provider gives up before it can report per-crate
-    // results, which no mocked world can produce: every provider failure is recorded against the
-    // crate it belongs to instead. The error arm stays for the day that changes.
+    /// Collects facts while leaving error rendering to the top-level CLI handler.
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub async fn process_crates(&self, crates: &[CrateRef], suggestions: bool) -> Result<Vec<CrateFacts>> {
-        self.collector
-            .collect(crates, suggestions)
-            .await
-            .inspect_err(|error| eprintln!("{error:#}"))
-            .map(Iterator::collect)
+        self.collector.collect(crates, suggestions).await.map(Iterator::collect)
     }
 
     pub fn report(&mut self, processed_crates: impl IntoIterator<Item = CrateFacts>) -> Result<()> {
