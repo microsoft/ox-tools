@@ -13,6 +13,7 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: distinguish case-sensitive retired files
   - cargo-anvil: preserve renamed recipe tracking
   - cargo-anvil: preserve exact recipe ownership baselines
   - cargo-anvil: retain case-renamed recipe checksums
@@ -28,6 +29,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 tracking notes
   - cargo-anvil: update 0.38.0 ownership notes
   - cargo-anvil: update 0.38.0 checksum notes
   - cargo-anvil: update 0.38.0 case-rename notes
