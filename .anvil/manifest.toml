@@ -1,6 +1,6 @@
 version = 2
 tool = "anvil"
-tool_version = "0.38.0"
+tool_version = "0.39.0"
 catalog_checksum = "sha256:1402d378ad05069d350b33f15ee9ce942a4e3ec90bcd58e38a5764f900bd6c74"
 
 [[file]]

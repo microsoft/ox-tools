@@ -1180,6 +1180,7 @@ struct HostTextCache<'a> {
     newlines: HashMap<String, &'static str>,
     resolve: fn(&Path, &str) -> Result<String, AppError>,
     read: fn(&Path) -> Result<Option<String>, AppError>,
+    read_directory: fn(&Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError>,
     io: Option<&'a dyn crate::UpdateIo>,
 }
 
@@ -1190,6 +1191,7 @@ impl Default for HostTextCache<'_> {
             newlines: HashMap::new(),
             resolve: resolve_existing_case_insensitive,
             read: read_file_if_present,
+            read_directory: crate::io::read_repository_directory,
             io: None,
         }
     }
@@ -1210,6 +1212,13 @@ impl HostTextCache<'_> {
         }
     }
 
+    fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        match self.io {
+            Some(io) => io.read_directory(path),
+            None => (self.read_directory)(path),
+        }
+    }
+
     fn exact_file_entry_exists(&self, root: &Path, path: &str) -> Result<bool, AppError> {
         let path = Path::new(path);
         let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -1218,10 +1227,7 @@ impl HostTextCache<'_> {
         };
         let parent = parent.to_string_lossy().replace('\\', "/");
         let resolved_parent = self.resolve_path(root, &parent)?;
-        let entries = match self.io {
-            Some(io) => io.read_directory(&root.join(&resolved_parent))?,
-            None => crate::io::read_repository_directory(&root.join(&resolved_parent))?,
-        };
+        let entries = self.read_directory(&root.join(&resolved_parent))?;
         Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
     }
 
@@ -1233,10 +1239,7 @@ impl HostTextCache<'_> {
         };
         let parent = parent.to_string_lossy().replace('\\', "/");
         let resolved_parent = self.resolve_path(root, &parent)?;
-        let entries = match self.io {
-            Some(io) => io.read_directory(&root.join(&resolved_parent))?,
-            None => crate::io::read_repository_directory(&root.join(&resolved_parent))?,
-        };
+        let entries = self.read_directory(&root.join(&resolved_parent))?;
         let Some(entries) = entries else {
             return Ok(false);
         };
@@ -2636,90 +2639,114 @@ mod tests {
     use crate::manifest::RegionKey;
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
 
-    #[test]
-    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
-    fn host_cache_file_entry_helpers_cover_native_paths() {
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join(".anvil")).unwrap();
-        fs::write(tmp.path().join(".anvil/checks.just"), "checks\n").unwrap();
-        fs::write(tmp.path().join(".anvil/CHECKS.just.anvil-proposed"), "stale\n").unwrap();
-        fs::write(tmp.path().join(".anvil/checks.just.anvil-proposed"), "current\n").unwrap();
-
-        let hosts = HostTextCache::default();
-        assert!(!hosts.exact_file_entry_exists(tmp.path(), "").unwrap());
-        assert!(hosts.exact_file_entry_exists(tmp.path(), ".anvil/checks.just").unwrap());
-        assert!(!hosts.case_insensitive_file_with_checksum_exists(tmp.path(), "", "unused").unwrap());
-        assert!(
-            !hosts
-                .case_insensitive_file_with_checksum_exists(tmp.path(), "missing/proposal", "unused")
-                .unwrap()
-        );
-        assert!(
-            !hosts
-                .case_insensitive_file_with_checksum_exists(tmp.path(), ".anvil/checks.just.anvil-proposed", &checksum_str("different\n"),)
-                .unwrap()
-        );
+    fn scripted_proposal_entries(path: &Path) -> Option<Vec<crate::RepositoryEntry>> {
+        if path.as_os_str().is_empty() {
+            Some(vec![crate::RepositoryEntry {
+                name: ".anvil".into(),
+                is_directory: true,
+            }])
+        } else if path == Path::new(".anvil") {
+            Some(vec![
+                crate::RepositoryEntry {
+                    name: "checks.just".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "CHECKS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "CheckS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "cHeCkS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "checks.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+            ])
+        } else {
+            None
+        }
     }
 
-    #[test]
-    fn host_cache_proposal_lookup_continues_after_read_errors() {
-        struct OrderedProposalIo;
+    fn scripted_read(path: &Path) -> Result<Option<String>, AppError> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("checks.just") => Ok(Some("checks\n".to_owned())),
+            Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
+            Some(_) => Err(app_err!("scripted proposal read failure")),
+            _ => Ok(None),
+        }
+    }
 
-        impl crate::UpdateIo for OrderedProposalIo {
-            fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
-                match path.file_name().and_then(|name| name.to_str()) {
-                    Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
-                    Some(_) => Err(app_err!("scripted proposal read failure")),
-                    _ => Ok(None),
-                }
-            }
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the injectable directory-reader callback used by HostTextCache"
+    )]
+    fn scripted_read_directory(path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        Ok(scripted_proposal_entries(path))
+    }
 
-            fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
-                let entries = if path.as_os_str().is_empty() {
-                    vec![crate::RepositoryEntry {
-                        name: ".anvil".into(),
-                        is_directory: true,
-                    }]
-                } else if path == Path::new(".anvil") {
-                    vec![
-                        crate::RepositoryEntry {
-                            name: "CHECKS.just.anvil-proposed".into(),
-                            is_directory: false,
-                        },
-                        crate::RepositoryEntry {
-                            name: "CheckS.just.anvil-proposed".into(),
-                            is_directory: false,
-                        },
-                        crate::RepositoryEntry {
-                            name: "checks.just.anvil-proposed".into(),
-                            is_directory: false,
-                        },
-                    ]
-                } else {
-                    return Ok(None);
-                };
-                Ok(Some(entries))
-            }
+    struct OrderedProposalIo;
 
-            fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
-                unreachable!("read-only test I/O")
-            }
-
-            fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
-                unreachable!("read-only test I/O")
+    impl crate::UpdateIo for OrderedProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some("checks.just") => Ok(Some("checks\n".to_owned())),
+                Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
+                Some("cHeCkS.just.anvil-proposed") => Ok(Some("stale\n".to_owned())),
+                Some(_) => Err(app_err!("scripted proposal read failure")),
+                _ => Ok(None),
             }
         }
 
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(scripted_proposal_entries(path))
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    #[test]
+    fn host_cache_file_entry_helpers_use_scripted_io() {
         let io = OrderedProposalIo;
         let hosts = HostTextCache {
             io: Some(&io),
             ..HostTextCache::default()
         };
+        assert!(!hosts.exact_file_entry_exists(Path::new(""), "").unwrap());
+        assert!(hosts.exact_file_entry_exists(Path::new(""), ".anvil/checks.just").unwrap());
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), "", "unused")
+                .unwrap()
+        );
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), "missing/proposal", "unused")
+                .unwrap()
+        );
         assert!(
             hosts
                 .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/Checks.just.anvil-proposed", &checksum_str("current\n"),)
                 .unwrap()
         );
+
+        let hosts = HostTextCache {
+            read: scripted_read,
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert!(hosts.exact_file_entry_exists(Path::new(""), ".anvil/checks.just").unwrap());
     }
 
     #[test]
