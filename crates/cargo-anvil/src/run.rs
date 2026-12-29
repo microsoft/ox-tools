@@ -2297,6 +2297,7 @@ fn plan_removals_with_array_hosts(
         let resolved = hosts.resolve_path(repo_root, path)?;
         if live_files.contains(&resolved) {
             if &resolved != path {
+                // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "retain_case_renamed_file_checksum repeats this exact manifest-key guard before adding a checksum transfer")]
                 if !previous.files.contains_key(&resolved) {
                     retain_case_renamed_file_checksum(previous, plan, path, &resolved, last);
                 }
@@ -2496,6 +2497,7 @@ fn plan_removals_with_array_hosts(
 }
 
 fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
+    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "both production call sites require resolved or alias paths to differ before calling this helper")]
     if previous_path != live_path && !previous.files.contains_key(live_path) && !plan.file_has_checksum_update(live_path) {
         plan.push(PlanItem::insync(
             Target::File {
@@ -2882,6 +2884,11 @@ mod tests {
             io: Some(&io),
             ..HostTextCache::default()
         };
+        assert!(
+            !hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just.anvil-proposed")
+                .unwrap()
+        );
         assert!(
             !hosts
                 .case_insensitive_file_with_checksum_exists(

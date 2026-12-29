@@ -1492,6 +1492,50 @@ mod tests {
     }
 
     #[test]
+    fn coupling_pending_update_requires_a_coupled_pending_write() {
+        let customized = || {
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true)
+        };
+
+        for item in [
+            {
+                let mut item = PlanItem::write_file("outside", "outside\n".into(), "sum".into());
+                item.file_has_pending_template_update = true;
+                item
+            },
+            {
+                let mut item = PlanItem::noop(
+                    Target::File {
+                        path: ".anvil/groups.just".into(),
+                    },
+                    Decision::InSync,
+                );
+                item.file_has_pending_template_update = true;
+                item
+            },
+            {
+                let mut item = PlanItem::write_file(".anvil/groups.just", "groups\n".into(), "sum".into());
+                item.file_has_pending_template_update = false;
+                item
+            },
+        ] {
+            let mut plan = Plan::default();
+            plan.push(customized());
+            plan.push(item);
+            plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |_| Ok(false))
+                .unwrap();
+            assert!(!plan.recipe_set_is_held());
+            assert_ne!(plan.items[1].decision, Decision::Propose);
+        }
+    }
+
+    #[test]
     fn coupling_continues_after_noncoupled_items() {
         let mut plan = Plan::default();
         plan.push(PlanItem::write_file("outside", "outside\n".into(), "outside-sum".into()));

@@ -1627,6 +1627,52 @@ fn case_rename_alias_handling_continues_to_later_retirements() {
 }
 
 #[test]
+fn unrelated_missing_live_file_does_not_alias_retired_file() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("old.txt", "old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("new.txt", "new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove("old.txt");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(result.summary.contains("Will remove: 1 item(s)"), "{}", result.summary);
+    assert_eq!(io.files["new.txt"], "new\n");
+}
+
+#[test]
+fn present_case_alias_does_not_match_missing_only_retirement_path() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file("Jobs/ci.just", "old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file("jobs/ci.just", "new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove("Jobs/ci.just");
+    io.insert("Jobs/keep.txt", "");
+    io.insert("jobs/ci.just", "new\n");
+
+    let result = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(result.summary.contains("Will remove: 1 item(s)"), "{}", result.summary);
+    assert_eq!(io.files["jobs/ci.just"], "new\n");
+}
+
+#[test]
 fn folded_live_basename_does_not_delete_customized_file() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
