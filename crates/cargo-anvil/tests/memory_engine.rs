@@ -1508,24 +1508,33 @@ fn parent_case_rename_does_not_alias_distinct_retired_file() {
 fn missing_case_renamed_file_transfers_checksum_to_live_path() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
-        .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups old\n"))
         .build()
         .unwrap();
     let new = Catalog::builder(CliMeta::new("anvil"))
         .version("2.0.0")
-        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
         .build()
         .unwrap();
     let mut io = repository();
     update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
     io.files.remove(".anvil/Groups.just");
 
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    assert!(!io.files.contains_key(".anvil/groups.just"));
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups new\n");
+    assert!(io.files[".anvil/manifest.toml"].contains("\".anvil/groups.just\""));
+    assert!(!io.files[".anvil/manifest.toml"].contains("\".anvil/Groups.just\""));
+
+    io.files.remove(".anvil/checks.just");
     update(&new, &UpdateOptions::default(), &mut io).unwrap();
     let repeat = update(&new, &UpdateOptions::default(), &mut io).unwrap();
 
     assert!(repeat.in_sync, "{}", repeat.summary);
-    assert_eq!(io.files[".anvil/groups.just"], "groups\n");
-    assert!(!io.files.contains_key(".anvil/groups.just.anvil-proposed"));
+    assert_eq!(io.files[".anvil/groups.just"], "groups new\n");
 }
 
 #[test]

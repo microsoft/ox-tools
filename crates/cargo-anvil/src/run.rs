@@ -2637,7 +2637,32 @@ mod tests {
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
 
     #[test]
-    fn host_cache_file_entry_helpers_cover_native_and_error_paths() {
+    #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
+    fn host_cache_file_entry_helpers_cover_native_paths() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join(".anvil")).unwrap();
+        fs::write(tmp.path().join(".anvil/checks.just"), "checks\n").unwrap();
+        fs::write(tmp.path().join(".anvil/CHECKS.just.anvil-proposed"), "stale\n").unwrap();
+        fs::write(tmp.path().join(".anvil/checks.just.anvil-proposed"), "current\n").unwrap();
+
+        let hosts = HostTextCache::default();
+        assert!(!hosts.exact_file_entry_exists(tmp.path(), "").unwrap());
+        assert!(hosts.exact_file_entry_exists(tmp.path(), ".anvil/checks.just").unwrap());
+        assert!(!hosts.case_insensitive_file_with_checksum_exists(tmp.path(), "", "unused").unwrap());
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(tmp.path(), "missing/proposal", "unused")
+                .unwrap()
+        );
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(tmp.path(), ".anvil/checks.just.anvil-proposed", &checksum_str("different\n"),)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn host_cache_proposal_lookup_continues_after_read_errors() {
         struct OrderedProposalIo;
 
         impl crate::UpdateIo for OrderedProposalIo {
@@ -2684,27 +2709,6 @@ mod tests {
                 unreachable!("read-only test I/O")
             }
         }
-
-        let tmp = TempDir::new().unwrap();
-        fs::create_dir(tmp.path().join(".anvil")).unwrap();
-        fs::write(tmp.path().join(".anvil/checks.just"), "checks\n").unwrap();
-        fs::write(tmp.path().join(".anvil/CHECKS.just.anvil-proposed"), "stale\n").unwrap();
-        fs::write(tmp.path().join(".anvil/checks.just.anvil-proposed"), "current\n").unwrap();
-
-        let hosts = HostTextCache::default();
-        assert!(!hosts.exact_file_entry_exists(tmp.path(), "").unwrap());
-        assert!(hosts.exact_file_entry_exists(tmp.path(), ".anvil/checks.just").unwrap());
-        assert!(!hosts.case_insensitive_file_with_checksum_exists(tmp.path(), "", "unused").unwrap());
-        assert!(
-            !hosts
-                .case_insensitive_file_with_checksum_exists(tmp.path(), "missing/proposal", "unused")
-                .unwrap()
-        );
-        assert!(
-            !hosts
-                .case_insensitive_file_with_checksum_exists(tmp.path(), ".anvil/checks.just.anvil-proposed", &checksum_str("different\n"),)
-                .unwrap()
-        );
 
         let io = OrderedProposalIo;
         let hosts = HostTextCache {
