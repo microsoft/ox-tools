@@ -37,6 +37,7 @@
 
 - ✔️ Tasks
 
+  - cargo-anvil: update 0.38.0 Miri notes
   - cargo-anvil: update 0.38.0 retirement notes
   - cargo-anvil: update 0.38.0 entry-point notes
   - cargo-anvil: update 0.38.0 review notes
