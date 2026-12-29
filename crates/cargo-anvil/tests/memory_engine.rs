@@ -2010,6 +2010,7 @@ struct FailingIo {
     read_skip: Cell<usize>,
     directory: Option<String>,
     directory_skip: Cell<usize>,
+    directory_matches: Cell<usize>,
     write: Option<String>,
     remove: Option<String>,
     fail_second_lock_read: bool,
@@ -2049,6 +2050,7 @@ impl UpdateIo for FailingIo {
 
     fn read_directory(&self, path: &Path) -> Result<Option<Vec<RepositoryEntry>>, AppError> {
         if self.directory.as_deref().is_some_and(|fail| path == Path::new(fail)) {
+            self.directory_matches.set(self.directory_matches.get() + 1);
             if self.directory_skip.get() == 0 {
                 return Err(app_err!("scripted directory failure"));
             }
@@ -2313,16 +2315,29 @@ fn read_directory_and_late_lock_failures_stop_before_publication() {
         .with_artifact(Artifact::owned_file("jobs/ci.just", "new\n"))
         .build()
         .unwrap();
-    let mut repository = repository();
-    update(&old, &UpdateOptions::default(), &mut repository).unwrap();
-    repository.files.remove("Jobs/ci.just");
-    repository.insert("Jobs/keep.txt", "");
-    repository.insert("jobs/keep.txt", "");
-    repository.mutations.clear();
-    let mut io = FailingIo {
-        repository,
+    let setup = || {
+        let mut repository = repository();
+        update(&old, &UpdateOptions::default(), &mut repository).unwrap();
+        repository.files.remove("Jobs/ci.just");
+        repository.insert("Jobs/keep.txt", "");
+        repository.insert("jobs/keep.txt", "");
+        repository.mutations.clear();
+        repository
+    };
+    let mut probe = FailingIo {
+        repository: setup(),
         directory: Some("Jobs".to_owned()),
-        directory_skip: Cell::new(1),
+        directory_skip: Cell::new(usize::MAX),
+        ..FailingIo::default()
+    };
+    update(&new, &UpdateOptions::default(), &mut probe).unwrap();
+    let exact_read = probe.directory_matches.get();
+    assert!(exact_read > 1, "expected path resolution before the exact-entry read");
+
+    let mut io = FailingIo {
+        repository: setup(),
+        directory: Some("Jobs".to_owned()),
+        directory_skip: Cell::new(exact_read - 1),
         ..FailingIo::default()
     };
 
