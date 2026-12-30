@@ -81,6 +81,9 @@ fn inventory(workspace: &Workspace, packages: &Packages<'_>, selected: &BTreeSet
                 None
             };
             let activators = if dependency.optional {
+                // `dep:name` and `name/feature` activate the dependency. A weak `name?/feature`
+                // only references it without activating it, so it is not an activator. See
+                // https://doc.rust-lang.org/cargo/reference/features.html#dependency-features
                 let direct = format!("dep:{}", declared.name);
                 let forwarding = format!("{}/", declared.name);
                 package

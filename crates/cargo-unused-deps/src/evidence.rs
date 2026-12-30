@@ -141,6 +141,8 @@ fn wrapper_with(
         environment(crate::attest::CAPTURE_VAR).into_app_err("compile-evidence wrapper was invoked without a capture directory")?;
     if let Some(rustc) = environment(INNER_COMPILER_VAR) {
         let receipt = environment(INNER_RECEIPT_VAR).into_app_err("missing workspace wrapper receipt path")?;
+        // The receipt proves only that the workspace wrapper reached this compiler entry point. It
+        // is written first so later failures here keep their own diagnostics.
         fs::File::create_new(receipt).into_app_err("cannot record workspace wrapper forwarding")?;
         let attestation = environment(INNER_ARGUMENTS_VAR).into_app_err("missing wrapper argv attestation")?;
         let attestation = fs::read(attestation).into_app_err("cannot read wrapper argv attestation")?;

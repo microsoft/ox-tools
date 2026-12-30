@@ -529,6 +529,8 @@ fn assert_extern_artifact_binding(
         by_output: index_artifacts(&split_artifacts).unwrap(),
         modes: BTreeMap::new(),
     };
+    // Both outputs stay valid for the same producer; the split changes only which artifact record
+    // holds each, so a repeated extern spanning the two records is rejected.
     for path in [rlib, rmeta] {
         assert!(extern_matches(job, &[extern_arg(path)], root, packages, &split).unwrap());
     }

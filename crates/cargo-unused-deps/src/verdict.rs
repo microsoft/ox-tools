@@ -66,6 +66,9 @@ pub(super) fn judge_ordinary(
         }
         let mut has_consumer = false;
         let mut eligible = false;
+        // Fallback activity applies only when no observed consumer admits the declaration's kind;
+        // an admitting consumer takes precedence. Build dependencies use host-platform evidence,
+        // others the platforms of non-build consumers that do not admit them.
         let mut fallback = declaration.target.is_none();
         for (phase, platforms) in phases {
             let app = Applicability {

@@ -180,6 +180,8 @@ fn complete_shim(
                 .into_app_err("cannot forward doctest compiler diagnostics")?;
         }
     }
+    // Exit 1 may be an expected compile-fail result; any other or absent status is abnormal and
+    // must leave this doctest's completion unrecorded, so the capture stays incomplete.
     if output.status.code().is_none_or(|code| !matches!(code, 0 | 1)) {
         ohno::bail!("doctest compiler terminated without a normal compile result");
     }
@@ -237,6 +239,8 @@ fn rustdoc_with(
             "-Z",
             "unstable-options",
             "--no-run",
+            // Unmerged doctests give one compiler completion per passed doctest, which the
+            // capture reader's count check relies on.
             "--merge-doctests=no",
             "--test-args=-Z unstable-options --format=json",
         ])

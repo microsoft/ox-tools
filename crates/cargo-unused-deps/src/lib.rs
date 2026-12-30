@@ -308,6 +308,8 @@ fn dispatch_with(
     shim: impl FnOnce(&[OsString], &Path) -> Result<ExitCode>,
     run: impl FnOnce() -> Result<ExitCode>,
 ) -> Result<ExitCode> {
+    // `--test-run-directory` marks a rustdoc doctest run, so it goes to the rustdoc wrapper even when
+    // the compiler-wrapper environment is also present.
     if environment(doctests::RUSTDOC_WRAPPER_VAR).is_some() && args.iter().any(|arg| arg == "--test-run-directory") {
         return rustdoc(&args[1..]);
     }

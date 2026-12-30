@@ -38,6 +38,8 @@ fn panic_options_require_supported_spelling_and_agreement() {
 
 #[test]
 fn target_probe_cfg_excludes_the_preamble_but_keeps_cfg_after_the_delimiter() {
+    // `___` plays three roles here: the Unix bin filename, the crate-name delimiter after the
+    // split debug info, and a cfg line after that delimiter, which must be retained.
     for (bin, sysroot) in [("___", "/toolchain"), ("___.exe", r"C:\toolchain")] {
         let stdout = format!("{bin}\nlib___.rlib\n{sysroot}\noff\npacked\n___\nunix\nproc_macro\n___\ntarget_os=\"linux\"\n");
         let cfg = target_probe_cfg(&["bin", "rlib"], &stdout, b"").unwrap();
@@ -590,6 +592,8 @@ fn diagnostic_stream_rejects_invalid_aliases_and_ignores_other_lints_mentioning_
 #[cfg_attr(miri, ignore = "Miri cannot spawn processes")]
 fn compiler_wrapper_reports_launch_failures_and_forwards_non_compilations() {
     let capture = tempfile::tempdir().unwrap();
+    // `command` is just a readily available child that succeeds; `args` models the separate rustc
+    // invocation that `run_compiler` classifies.
     let run = |program: &str, args: &[&str]| {
         let mut command = Command::new(program);
         command.arg("--version");
@@ -621,12 +625,17 @@ fn compiler_wrapper_reports_launch_failures_and_forwards_non_compilations() {
     assert_eq!(std::fs::read_dir(capture.path()).unwrap().count(), 0);
 }
 
+/// Outcome of attesting a simulated completed compiler child.
 struct Attested {
     result: Result<ExitCode>,
+    /// Forwarding attempts, counted even when forwarding is configured to fail.
     forwarded: usize,
+    /// The last record passed to retention, kept even when retention is configured to fail.
     retained: Option<serde_json::Value>,
 }
 
+/// A simulated completed compiler child whose environment, working directory, forwarding and
+/// retention boundaries are injected.
 #[derive(Clone, Copy)]
 struct Compiler<'a> {
     status: std::process::ExitStatus,

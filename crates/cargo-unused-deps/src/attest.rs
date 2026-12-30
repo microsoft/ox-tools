@@ -99,10 +99,13 @@ fn target_probe_cfg(crate_types: &[&str], stdout: &str, stderr: &[u8]) -> Result
     Ok(cfg)
 }
 
+/// A completed, successful rustc compilation retained by the compiler wrapper.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Invocation {
+    /// `CARGO_MANIFEST_DIR`, identifying the package being compiled.
     pub manifest_dir: PathBuf,
+    /// The compiler's working directory, the base for relative compiler arguments and outputs.
     pub cwd: PathBuf,
     pub args: Vec<String>,
     pub outputs: BTreeSet<PathBuf>,

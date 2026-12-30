@@ -211,6 +211,9 @@ impl CheckEvidence {
     }
 }
 
+/// Projects a compile profile onto the fields that both the unit graph and artifact records
+/// represent comparably. The full plan profile still distinguishes jobs; test and panic
+/// settings are checked from separate evidence.
 fn profile(info: &Value) -> Result<String> {
     let mut fields = Vec::new();
     for key in ["opt_level", "debuginfo", "debug_assertions", "overflow_checks"] {

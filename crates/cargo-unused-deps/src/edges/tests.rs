@@ -82,6 +82,8 @@ fn platforms() -> Platforms {
         tuple: tuple.into(),
         cfg: vec![cfg.parse().unwrap()],
     };
+    // Pairing `windows` with a wasm32 triple is intentional: it proves cfg matching uses the
+    // probed cfg rather than the spelling of the target triple.
     BTreeMap::from([
         (None, context("x86_64-unknown-linux-gnu", "unix")),
         (Some(TARGET.into()), context(TARGET, "windows")),

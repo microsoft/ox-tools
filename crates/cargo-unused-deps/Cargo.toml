@@ -8,7 +8,24 @@ version = "0.4.0"
 readme = "README.md"
 keywords = ["oxidizer", "cargo", "subcommand", "dependencies", "ci"]
 categories = ["command-line-utilities", "development-tools::cargo-plugins"]
-exclude = ["/tests/repository_policy.rs"]
+exclude = [
+    "/tests/repository_policy.rs",
+    # Unit-test modules declared only under `#[cfg(test)]`.
+    "/src/tests.rs",
+    "/src/in_memory_tests.rs",
+    "/src/selection_tests.rs",
+    "/src/source_campaign_tests.rs",
+    "/src/attest/tests.rs",
+    "/src/detect/tests.rs",
+    "/src/doctests/in_memory_tests.rs",
+    "/src/doctests/tests.rs",
+    "/src/edges/tests.rs",
+    "/src/evidence/campaign_collection_tests.rs",
+    "/src/evidence/tests.rs",
+    "/src/fix/tests.rs",
+    "/src/plan/tests.rs",
+    "/src/verdict/tests.rs",
+]
 
 edition.workspace = true
 rust-version.workspace = true
@@ -25,6 +42,9 @@ all-features = true
 allowed_external_types = ["ohno::app::error::AppError"]
 
 [package.metadata.coverage-gate]
+# Crate-specific 95% floor approved by the maintainer: some compiler-wrapper
+# and child-process boundaries are exercised only by end-to-end tests that
+# spawn the binary through nested Cargo builds rather than by in-process tests.
 min-lines-percent = 95.0
 
 [[bin]]

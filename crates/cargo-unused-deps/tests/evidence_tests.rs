@@ -1250,6 +1250,7 @@ fn ordinary_check_uses_cargo_cfg_and_environment_from_included_configuration() {
             .current_dir(root)
             .args(["unused-deps", "--package", "main"])
             .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .output()
             .unwrap()
     };

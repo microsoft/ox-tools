@@ -59,11 +59,14 @@ impl Target {
     }
 }
 
+/// One compilation of a target, as planned in Cargo's unit graph.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Variant {
     pub target: Target,
     pub platform: Option<String>,
+    /// The profile projection that both the unit graph and artifact records represent comparably.
     pub profile: String,
+    /// The full unit-graph profile, which distinguishes otherwise identical planned jobs.
     pub plan_profile: String,
     pub mode: String,
     pub features: BTreeSet<String>,
@@ -128,12 +131,16 @@ pub(super) struct Slot {
     pub unused: bool,
 }
 
+/// One attested compilation bound to its planned job.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Observation {
     pub id: String,
     pub phase: Phase,
     pub job: Job,
+    /// rustc ran with `--test`; such a compilation satisfies test-harness coverage.
     pub test_harness: bool,
+    /// The artifact's `profile.test` is set; this makes dev-dependencies applicable, including
+    /// for `harness = false` targets that compile without `--test`.
     pub test_compilation: bool,
     pub lint_unused: BTreeSet<String>,
     pub slots: Vec<Slot>,
