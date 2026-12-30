@@ -3,13 +3,8 @@
 
 //! Repo discovery and Cargo workspace introspection.
 //!
-//! `cargo-anvil` operates from the *workspace root*: the directory whose
-//! `Cargo.toml` contains a `[workspace]` table (or a single-crate `[package]`
-//! that is implicitly its own workspace of one). This module locates that
-//! directory by walking up from a starting path, then enumerates the
-//! workspace members so emitters can write per-crate managed regions.
-//!
-//! See the [design doc](../../docs/design/README.md) for the file layout.
+//! Generation stays at the repository root. Cargo manifest discovery separately
+//! locates the workspace whose root and member manifests receive managed regions.
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -17,9 +12,13 @@ use std::path::{Component, Path, PathBuf};
 use ohno::{AppError, IntoAppError as _, app_err, bail};
 use toml_edit::DocumentMut;
 
+use crate::io::{repository_path_string, resolve_with_io};
+
 /// A discovered Cargo workspace.
 #[derive(Debug, Clone)]
 pub struct Workspace {
+    /// Workspace manifest relative to the repository root, with forward slashes.
+    pub manifest_relpath: String,
     /// The `[workspace]` members. A multi-crate workspace has one entry per
     /// member crate; a single-crate repo (no `[workspace]` table) has **no**
     /// workspace members — its lint catalog goes into the root `Cargo.toml`
@@ -27,21 +26,154 @@ pub struct Workspace {
     pub members: Vec<WorkspaceMember>,
     /// Whether the root `Cargo.toml` carries a `[workspace]` table.
     ///
-    /// Used by the emitter (see the [design doc]): multi-crate workspaces get
+    /// Multi-crate workspaces get
     /// `[workspace.lints]` with the catalog plus `[lints] workspace = true`
     /// in each member; single-crate repos get the catalog directly in
     /// `[lints]`.
-    ///
-    /// [design doc]: ../../docs/design/README.md
     pub has_workspace_table: bool,
 }
 
 /// One workspace member.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkspaceMember {
-    /// Path to the member's `Cargo.toml`, relative to the workspace root,
+    /// Path to the member's `Cargo.toml`, relative to the repository root,
     /// with forward slashes.
     pub manifest_relpath: String,
+}
+
+impl Workspace {
+    pub(crate) fn render(&self, body: &str) -> String {
+        let directory = self.manifest_relpath.strip_suffix("/Cargo.toml").unwrap_or(".");
+        let json_directory = serde_json::Value::String(directory.to_owned()).to_string();
+        let just_setting = if directory == "." {
+            String::new()
+        } else {
+            format!("set working-directory := {json_directory}\n")
+        };
+        let ancestors: Vec<_> = std::iter::successors(Some(directory), |path| path.rsplit_once('/').map(|(parent, _)| parent))
+            .filter(|path| *path != ".")
+            .collect();
+        let glob_prefix = |directory: &str| directory.replace('[', "[[]").replace('*', "[*]").replace('?', "[?]");
+        let trip_wires: String = ancestors
+            .iter()
+            .flat_map(|directory| {
+                // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Delta trip wires are an unordered set of path patterns; reversing their emitted order does not change impact selection.")]
+                [
+                    ".cargo/**",
+                    "clippy.toml",
+                    "rust-toolchain",
+                    "rust-toolchain.toml",
+                    "rustfmt.toml",
+                    "unstable-rustfmt.toml",
+                ]
+                .map(|path| format!("\n    {},", toml_edit::Value::from(format!("{}/{path}", glob_prefix(directory)))))
+            })
+            .collect();
+        let cargo_inputs: String = ancestors
+            .iter()
+            .flat_map(|directory| {
+                // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "The hashFiles inputs form an unordered set; reversing their emitted order does not change the cache fingerprint.")]
+                [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"].map(|path| {
+                    let directory = glob_prefix(directory);
+                    format!(", './{}/{path}'", directory.replace('\'', "''"))
+                })
+            })
+            .collect();
+        let mut cargo_ancestors_ado = String::new();
+        for directory in ancestors.iter().skip(1) {
+            cargo_ancestors_ado.push_str(", (Join-Path $env:BUILD_SOURCESDIRECTORY '");
+            cargo_ancestors_ado.push_str(&directory.replace('\'', "''"));
+            cargo_ancestors_ado.push_str("')");
+        }
+        let toolchain_checks: String = ancestors
+            .iter()
+            .copied()
+            .chain(std::iter::once(""))
+            .flat_map(|directory| {
+                ["rust-toolchain.toml", "rust-toolchain"].map(move |name| {
+                    let path = if directory.is_empty() {
+                        name.to_owned()
+                    } else {
+                        format!("{directory}/{name}")
+                    };
+                    format!(
+                        "if path_exists(justfile_directory() / {}) == \"true\" {{\n        \"\"\n    }} else ",
+                        serde_json::Value::String(path)
+                    )
+                })
+            })
+            .collect();
+        let ado_directory = serde_json::Value::String(format!("$(Build.SourcesDirectory)/{directory}")).to_string();
+        let xml_directory = directory
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Recognition tokens are distinct and none prefixes another, so lookup order does not affect the selected replacement.")]
+        let replacements = [
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
+            ("@ANVIL_WORKSPACE_DIR_JUST_SETTING@", just_setting.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "outofmem", reason = "An empty recognition token consumes no input, so the rendering loop appends the JSON directory forever.")]
+            ("@ANVIL_WORKSPACE_DIR_JSON@", json_directory.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
+            ("@ANVIL_WORKSPACE_DIR_TRIP_WIRES@", trip_wires.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
+            ("@ANVIL_WORKSPACE_CARGO_INPUTS@", cargo_inputs.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
+            ("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@", cargo_ancestors_ado.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_TOOLCHAIN_FILE_CHECKS@", toolchain_checks.as_str()),
+            ("@ANVIL_WORKSPACE_DIR_ADO_JSON@", ado_directory.as_str()),
+            // #[gamma::skip(literal.str_to_empty, tag = "timeout", reason = "An empty recognition token matches without consuming input, so the rendering loop cannot advance.")]
+            ("@ANVIL_WORKSPACE_DIR_XML@", xml_directory.as_str()),
+        ];
+        let mut rendered = String::with_capacity(body.len());
+        let mut remaining = body;
+        while let Some(offset) = remaining.find("@ANVIL_WORKSPACE_") {
+            rendered.push_str(&remaining[..offset]);
+            remaining = &remaining[offset..];
+            if let Some((token, value)) = replacements.iter().find(|(token, _)| remaining.starts_with(token)) {
+                rendered.push_str(value);
+                // #[gamma::skip(stmt.delete_assign, tag = "timeout", reason = "Without consuming the recognized token, the same replacement repeats forever.")]
+                remaining = &remaining[token.len()..];
+            } else {
+                rendered.push('@');
+                // #[gamma::skip(stmt.delete_assign, tag = "outofmem", reason = "Without consuming the unrecognized marker prefix, the loop appends forever.")]
+                // #[gamma::skip(literal.int_decrement, tag = "outofmem", reason = "Advancing by zero leaves the same unrecognized marker and appends forever.")]
+                remaining = &remaining[1..];
+            }
+        }
+        rendered.push_str(remaining);
+        rendered
+    }
+}
+
+/// Find the Git root without walking the repository contents.
+///
+/// Without Git, discovery retains the existing Cargo-root behavior.
+///
+/// # Errors
+///
+/// Returns path access failures, or an error when neither a Git root nor an
+/// enclosing Cargo manifest can be found.
+pub fn find_repository_root(start: &Path) -> Result<PathBuf, AppError> {
+    find_repository_root_with(start, Path::canonicalize, Path::try_exists, find_workspace_root)
+}
+
+fn find_repository_root_with(
+    start: &Path,
+    canonicalize: impl FnOnce(&Path) -> std::io::Result<PathBuf>,
+    exists: impl Fn(&Path) -> std::io::Result<bool>,
+    workspace_root: impl FnOnce(&Path) -> Result<PathBuf, AppError>,
+) -> Result<PathBuf, AppError> {
+    let start = canonicalize(start).into_app_err_with(|| format!("cannot canonicalize start path '{}'", start.display()))?;
+    for ancestor in start.ancestors() {
+        let marker = ancestor.join(".git");
+        if exists(&marker).into_app_err_with(|| format!("failed to probe Git marker {}", marker.display()))? {
+            return Ok(ancestor.to_path_buf());
+        }
+    }
+    workspace_root(&start)
 }
 
 /// Find the workspace root by walking up from `start`.
@@ -92,24 +224,39 @@ pub fn find_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
 /// `[workspace] members` glob list can't be resolved.
 #[cfg(test)]
 pub fn load_workspace(root: &Path) -> Result<Workspace, AppError> {
-    load_workspace_with_io(&crate::io::RepositoryIo { root })
+    load_workspace_with_io(&crate::io::RepositoryIo::new(root))
 }
 
 pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
-    let root = Path::new("");
-    let text = io
-        .read_file(Path::new("Cargo.toml"))?
-        .ok_or_else(|| app_err!("no Cargo.toml at the repository root; provide a Cargo workspace"))?;
-    parse_workspace(root, &text, |doc| {
-        resolve_workspace_members_with(doc, |pattern, out| {
+    validate_workspace_paths(discover_workspace(io)?)
+}
+
+fn validate_workspace_paths(workspace: Workspace) -> Result<Workspace, AppError> {
+    crate::manifest::ensure_contained(&workspace.manifest_relpath, "workspace manifest")?;
+    for member in &workspace.members {
+        crate::manifest::ensure_contained(&member.manifest_relpath, "workspace member manifest")?;
+    }
+    Ok(workspace)
+}
+
+fn load_manifest_with_io(io: &dyn crate::UpdateIo, manifest: &Path, text: &str) -> Result<Workspace, AppError> {
+    // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "Every discovered manifest ends with Cargo.toml, so Path::parent returns Some, including the empty parent of a root manifest.")]
+    let root = manifest.parent().unwrap_or_else(|| Path::new(""));
+    parse_workspace(root, text, |doc| {
+        let exclusions = workspace_exclusions(doc, root)?;
+        let mut explicit_members = Vec::new();
+        let mut members = resolve_workspace_members_with(doc, |pattern, out| {
+            let explicit_member = workspace_path(&root.join(pattern.trim_end_matches('/')))?;
             expand_member_pattern_using(
                 root,
                 pattern,
                 out,
                 |_| true,
                 |parent| {
+                    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "The explicit pattern was normalized above, and each enumerated parent stays beneath that validated path.")]
+                    let parent = workspace_path(parent)?;
                     let mut paths = Vec::new();
-                    for entry in io.read_directory(parent)?.unwrap_or_default() {
+                    for entry in io.read_directory(&parent)?.unwrap_or_default() {
                         let path = parent.join(entry.name);
                         let manifest = path.join("Cargo.toml");
                         if entry.is_directory && io.read_directory(&manifest)?.is_none() && io.read_file(&manifest)?.is_some() {
@@ -118,10 +265,239 @@ pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspa
                     }
                     Ok(paths)
                 },
-                |path| Ok(io.read_file(path)?.is_some()),
-            )
-        })
+                // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Literal member paths were normalized as explicit_member above before expansion checks their manifests.")]
+                |path| Ok(io.read_file(&workspace_path(path)?)?.is_some()),
+            )?;
+            explicit_members.push(explicit_member);
+            Ok(())
+        })?;
+        for member in &mut members {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Expansion already validated each literal manifest or glob parent; appending a child filename cannot escape that validated repository path.")]
+            member.manifest_relpath = repository_path_string(&workspace_path(&root.join(&member.manifest_relpath))?)?;
+        }
+        if doc.get("package").is_some() {
+            members.push(WorkspaceMember {
+                manifest_relpath: repository_path_string(manifest)?,
+            });
+        }
+        members.retain(|member| !workspace_excludes(&exclusions, &explicit_members, Path::new(&member.manifest_relpath)));
+        include_path_dependency_members(io, doc, root, &exclusions, &explicit_members, &mut members)?;
+        Ok(members)
     })
+}
+
+fn workspace_exclusions(doc: &DocumentMut, root: &Path) -> Result<Vec<PathBuf>, AppError> {
+    let Some(exclude) = doc.get("workspace").and_then(|workspace| workspace.get("exclude")) else {
+        return Ok(Vec::new());
+    };
+    exclude
+        .as_array()
+        .ok_or_else(|| app_err!("[workspace] `exclude` must be an array"))?
+        .iter()
+        .map(|entry| {
+            let directory = entry.as_str().ok_or_else(|| app_err!("`exclude` entries must be strings"))?;
+            workspace_path(&root.join(directory))
+        })
+        .collect()
+}
+
+fn workspace_excludes(exclusions: &[PathBuf], explicit_members: &[PathBuf], manifest: &Path) -> bool {
+    if explicit_members.iter().any(|member| manifest.starts_with(member)) {
+        return false;
+    }
+    exclusions.iter().any(|directory| manifest.starts_with(directory))
+}
+
+fn include_path_dependency_members(
+    io: &dyn crate::UpdateIo,
+    workspace: &DocumentMut,
+    root: &Path,
+    exclusions: &[PathBuf],
+    explicit_members: &[PathBuf],
+    members: &mut Vec<WorkspaceMember>,
+) -> Result<(), AppError> {
+    let mut seen = std::collections::BTreeSet::new();
+    members.retain(|member| seen.insert(member.manifest_relpath.clone()));
+    let mut index = 0;
+    while index < members.len() {
+        let manifest = Path::new(&members[index].manifest_relpath);
+        let directory = manifest.parent().expect("member paths end with Cargo.toml");
+        let text = io
+            .read_file(manifest)?
+            .ok_or_else(|| app_err!("workspace member manifest is missing: {}", manifest.display()))?;
+        let doc = text
+            .parse::<DocumentMut>()
+            .into_app_err_with(|| format!("failed to parse {} as TOML", manifest.display()))?;
+        let dependencies = path_dependencies(&doc, workspace, directory, root)?;
+        for path in dependencies {
+            // External path dependencies remain dependencies, not manifests to edit.
+            let Some(path) = normalize_repository_path(&path.join("Cargo.toml")) else {
+                continue;
+            };
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "Dependency paths come from UTF-8 TOML strings and previously validated UTF-8 member paths; joining and normalizing cannot introduce invalid native encoding.")]
+            let relpath = repository_path_string(&path)?;
+            // #[gamma::skip(cond.always_false, tag = "timeout", reason = "Without the revisit guard, cyclic path dependencies append each other to the work queue forever.")]
+            if seen.contains(&relpath) {
+                // #[gamma::skip(loop.delete_continue, tag = "timeout", reason = "Revisited dependencies must not be appended again or a dependency cycle grows the work queue forever.")]
+                continue;
+            }
+            if workspace_excludes(exclusions, explicit_members, &path) {
+                continue;
+            }
+            let text = io
+                .read_file(&path)?
+                .ok_or_else(|| app_err!("path dependency manifest is missing: {}", path.display()))?;
+            let dependency = text
+                .parse::<DocumentMut>()
+                .into_app_err_with(|| format!("failed to parse {} as TOML", path.display()))?;
+            let directory = path.parent().expect("dependency paths end with Cargo.toml");
+            let belongs = if let Some(explicit) = dependency
+                .get("package")
+                .and_then(|package| package.get("workspace"))
+                .and_then(toml_edit::Item::as_str)
+            {
+                normalize_repository_path(&directory.join(explicit)).as_deref() == Some(root)
+            } else {
+                directory.starts_with(root) && dependency.get("workspace").is_none()
+            };
+            if belongs {
+                // #[gamma::skip(stmt.delete_call, tag = "timeout", reason = "Recording each dependency is required to stop cyclic dependencies from appending each other forever.")]
+                seen.insert(relpath.clone());
+                members.push(WorkspaceMember { manifest_relpath: relpath });
+            }
+        }
+        // #[gamma::skip(stmt.delete_assign, literal.int_decrement, tag = "timeout", reason = "Removing the cursor advance or reducing it to zero processes the same queued member forever.")]
+        index += 1;
+    }
+    Ok(())
+}
+
+fn path_dependencies(doc: &DocumentMut, workspace: &DocumentMut, directory: &Path, root: &Path) -> Result<Vec<PathBuf>, AppError> {
+    let targets = doc
+        .get("target")
+        .and_then(toml_edit::Item::as_table_like)
+        .into_iter()
+        .flat_map(|targets| targets.iter().filter_map(|(_, target)| target.as_table_like()));
+    let mut paths = Vec::new();
+    for package in std::iter::once(doc.as_table() as &dyn toml_edit::TableLike).chain(targets) {
+        // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Every dependency section contributes to the same deduplicated member set; section order changes neither membership nor generated manifest contents.")]
+        for (kind, legacy) in [
+            ("dependencies", None),
+            ("dev-dependencies", Some("dev_dependencies")),
+            ("build-dependencies", Some("build_dependencies")),
+        ] {
+            let Some(dependencies) = package
+                .get(kind)
+                .or_else(|| legacy.and_then(|legacy| package.get(legacy)))
+                .and_then(toml_edit::Item::as_table_like)
+            else {
+                continue;
+            };
+            for (name, dependency) in dependencies.iter() {
+                let (dependency, base) = if dependency.get("workspace").and_then(toml_edit::Item::as_bool) == Some(true) {
+                    let inherited = workspace
+                        .get("workspace")
+                        .and_then(|workspace| workspace.get("dependencies"))
+                        .and_then(|dependencies| dependencies.get(name))
+                        .ok_or_else(|| app_err!("inherited dependency '{name}' is missing from [workspace.dependencies]"))?;
+                    (inherited, root)
+                } else {
+                    (dependency, directory)
+                };
+                if let Some(path) = dependency.get("path").and_then(toml_edit::Item::as_str) {
+                    paths.push(base.join(path));
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+fn normalize_repository_path(path: &Path) -> Option<PathBuf> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(component) => normalized.push(component),
+            Component::CurDir => {}
+            Component::ParentDir if normalized.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(normalized)
+}
+
+fn workspace_path(path: &Path) -> Result<PathBuf, AppError> {
+    normalize_repository_path(path).ok_or_else(|| app_err!("workspace path escapes the repository: {}", path.display()))
+}
+
+fn discover_workspace(io: &dyn crate::UpdateIo) -> Result<Workspace, AppError> {
+    if let Some(text) = io.read_file(Path::new("Cargo.toml"))? {
+        return load_manifest_with_io(io, Path::new("Cargo.toml"), &text);
+    }
+    let mut manifests = io.cargo_manifests()?;
+    manifests.sort();
+    manifests.dedup();
+    let mut workspaces = Vec::new();
+    let mut packages = Vec::new();
+    for path in manifests {
+        if path.file_name() != Some(OsStr::new("Cargo.toml"))
+            || path.components().any(|component| !matches!(component, Component::Normal(_)))
+        {
+            bail!("invalid repository-relative Cargo manifest path: {}", path.display());
+        }
+        let Some(text) = io.read_file(&path)? else {
+            continue; // Git also lists tracked files deleted in the working tree.
+        };
+        let doc = text
+            .parse::<DocumentMut>()
+            .into_app_err_with(|| format!("failed to parse {} as TOML", path.display()))?;
+        if doc.get("workspace").is_some() {
+            workspaces.push((path, text));
+        } else if doc.get("package").is_some() {
+            packages.push((path, text));
+        }
+    }
+    if let [(manifest, text)] = workspaces.as_slice() {
+        let workspace = load_manifest_with_io(io, manifest, text)?;
+        packages.retain(|(path, _)| !workspace.members.iter().any(|member| Path::new(&member.manifest_relpath) == path));
+        if !packages.is_empty() {
+            let members = workspace
+                .members
+                .iter()
+                .map(|member| resolve_with_io(io, Path::new(""), &member.manifest_relpath))
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            let mut independent = Vec::new();
+            for package in packages {
+                let identity = resolve_with_io(io, Path::new(""), &repository_path_string(&package.0)?)?;
+                if !members.contains(&identity) {
+                    independent.push(package);
+                }
+            }
+            packages = independent;
+        }
+        if packages.is_empty() {
+            return Ok(workspace);
+        }
+        workspaces.extend(packages);
+    } else if workspaces.is_empty() {
+        workspaces = packages;
+    }
+    let mut candidates = workspaces;
+    if candidates.len() == 1 {
+        let (manifest, text) = candidates.remove(0);
+        return load_manifest_with_io(io, &manifest, &text);
+    }
+    if candidates.is_empty() {
+        bail!("no Cargo.toml at the repository root or in the repository's Cargo manifest inventory");
+    }
+    bail!(
+        "multiple Cargo workspaces found; refusing to choose between: {}",
+        candidates
+            .iter()
+            .map(|(path, _)| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 fn parse_workspace(
@@ -162,6 +538,7 @@ fn parse_workspace(
     };
 
     Ok(Workspace {
+        manifest_relpath: repository_path_string(&manifest_path)?,
         members,
         has_workspace_table,
     })
@@ -171,10 +548,12 @@ fn resolve_workspace_members_with(
     doc: &DocumentMut,
     mut expand: impl FnMut(&str, &mut Vec<WorkspaceMember>) -> Result<(), AppError>,
 ) -> Result<Vec<WorkspaceMember>, AppError> {
-    let members_item = doc
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .ok_or_else(|| app_err!("[workspace] is missing the `members` array"))?;
+    let Some(members_item) = doc.get("workspace").and_then(|w| w.get("members")) else {
+        if doc.get("package").is_some() {
+            return Ok(Vec::new());
+        }
+        bail!("[workspace] is missing the `members` array");
+    };
 
     let array = members_item
         .as_array()
@@ -284,10 +663,15 @@ fn member_name<'a>(name: &'a OsStr, parent_path: &Path) -> Result<&'a str, AppEr
 fn normalize_relpath(relpath: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for component in Path::new(relpath).components() {
-        if let Component::Normal(s) = component
-            && let Some(s) = s.to_str()
-        {
-            parts.push(s);
+        match component {
+            Component::Normal(s) => {
+                parts.push(
+                    s.to_str()
+                        .expect("ASCII path separators preserve the UTF-8 input's component encoding"),
+                );
+            }
+            Component::ParentDir => parts.push(".."),
+            _ => {}
         }
     }
     parts.join("/")
@@ -306,6 +690,395 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    struct ManifestInventory<'a> {
+        entries: &'a [(&'a str, Option<&'a str>)],
+    }
+
+    #[test]
+    fn portable_workspace_paths_return_manifest_specific_errors_on_every_platform() {
+        let invalid = "rust\\literal/Cargo.toml";
+        for invalid_member in [false, true] {
+            let workspace = Workspace {
+                manifest_relpath: if invalid_member { "Cargo.toml" } else { invalid }.to_owned(),
+                members: if invalid_member {
+                    vec![WorkspaceMember {
+                        manifest_relpath: invalid.to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                },
+                has_workspace_table: invalid_member,
+            };
+            let error = validate_workspace_paths(workspace).unwrap_err();
+            let context = if invalid_member {
+                "workspace member manifest"
+            } else {
+                "workspace manifest"
+            };
+            assert_eq!(
+                error.message(),
+                format!("{context} '{invalid}' must be a relative path inside the repository")
+            );
+        }
+    }
+
+    #[test]
+    fn exact_inventory_members_do_not_require_directory_enumeration() {
+        let io = ManifestInventory {
+            entries: &[
+                ("rust/Cargo.toml", Some("[workspace]\nmembers = ['app', 'util']\n")),
+                ("rust/app/Cargo.toml", Some("[package]\nname = 'app'\n")),
+                ("rust/util/Cargo.toml", Some("[package]\nname = 'util'\n")),
+            ],
+        };
+        let workspace = load_workspace_with_io(&io).unwrap();
+        assert_eq!(
+            workspace.members,
+            vec![
+                WorkspaceMember {
+                    manifest_relpath: "rust/app/Cargo.toml".to_owned(),
+                },
+                WorkspaceMember {
+                    manifest_relpath: "rust/util/Cargo.toml".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn workspace_rendering_escapes_literal_glob_metacharacters() {
+        let workspace = Workspace {
+            manifest_relpath: "rust*?/Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        let delta = workspace.render("trip-wires = [@ANVIL_WORKSPACE_DIR_TRIP_WIRES@\n]");
+        let document = delta.parse::<DocumentMut>().unwrap();
+        let patterns = document["trip-wires"].as_array().unwrap();
+        assert!(patterns.iter().all(|pattern| pattern.as_str().unwrap().starts_with("rust[*][?]/")));
+        assert!(
+            workspace
+                .render("@ANVIL_WORKSPACE_CARGO_INPUTS@")
+                .contains("'./rust[*][?]/.cargo/config.toml'")
+        );
+    }
+
+    #[test]
+    fn nested_workspace_rendering_escapes_downstream_xml_attributes() {
+        let workspace = Workspace {
+            manifest_relpath: "sources/Rust & <tool> \"quoted\" 'single'/Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        assert_eq!(
+            workspace.render("<Workspace path=\"@ANVIL_WORKSPACE_DIR_XML@\" />"),
+            "<Workspace path=\"sources/Rust &amp; &lt;tool&gt; &quot;quoted&quot; &apos;single&apos;\" />"
+        );
+    }
+
+    #[test]
+    fn workspace_rendering_does_not_interpret_tokens_in_path_data() {
+        let workspace = Workspace {
+            manifest_relpath: "tools/@ANVIL_WORKSPACE_DIR_XML@/Cargo.toml".to_owned(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        assert_eq!(
+            workspace.render("@ANVIL_WORKSPACE_DIR_JSON@\n@ANVIL_WORKSPACE_DIR_JUST_SETTING@@ANVIL_WORKSPACE_UNKNOWN@"),
+            "\"tools/@ANVIL_WORKSPACE_DIR_XML@\"\nset working-directory := \"tools/@ANVIL_WORKSPACE_DIR_XML@\"\n@ANVIL_WORKSPACE_UNKNOWN@"
+        );
+    }
+
+    #[test]
+    fn repository_discovery_prefers_git_markers_and_preserves_metadata_errors() {
+        let root = Path::new("repository");
+        let start = root.join("rust/src");
+        let canonicalize = |path: &Path| {
+            assert_eq!(path, start);
+            Ok(start.clone())
+        };
+        assert_eq!(
+            find_repository_root_with(
+                &start,
+                canonicalize,
+                |path| {
+                    assert!([start.join(".git"), root.join("rust/.git"), root.join(".git")].contains(&path.to_path_buf()));
+                    Ok(path == root.join(".git"))
+                },
+                |_| panic!("Git discovery must not consult Cargo"),
+            )
+            .unwrap(),
+            root
+        );
+        assert_eq!(
+            find_repository_root_with(
+                &start,
+                canonicalize,
+                |path| {
+                    assert!(start.ancestors().any(|ancestor| ancestor.join(".git") == path));
+                    Ok(false)
+                },
+                |path| {
+                    assert_eq!(path, start);
+                    Ok(root.join("rust"))
+                },
+            )
+            .unwrap(),
+            root.join("rust")
+        );
+        let error = find_repository_root_with(
+            &start,
+            canonicalize,
+            |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+            |_| panic!("metadata errors must not fall through to Cargo"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.find_source::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let error = find_repository_root_with(
+            &start,
+            |_| Err(std::io::ErrorKind::NotFound.into()),
+            |_| panic!("canonicalization must precede metadata queries"),
+            |_| panic!("canonicalization errors must not fall through to Cargo"),
+        )
+        .unwrap_err();
+        assert_eq!(error.find_source::<std::io::Error>().unwrap().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn member_loading_normalizes_and_deduplicates_workspace_paths() {
+        let io = ManifestInventory {
+            entries: &[("rust/app/Cargo.toml", Some("[package]\nname = 'app'\n"))],
+        };
+        let workspace = load_manifest_with_io(&io, Path::new("rust/Cargo.toml"), "[workspace]\nmembers = ['app', './app']\n").unwrap();
+        assert_eq!(
+            workspace.members,
+            [WorkspaceMember {
+                manifest_relpath: "rust/app/Cargo.toml".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn implicit_workspace_package_paths_are_normalized_for_native_inventory_paths() {
+        let text = "[package]\nname = 'root'\n[workspace]\nmembers = []\n";
+        for (directory, expected) in [("", "Cargo.toml"), ("rust", "rust/Cargo.toml")] {
+            let manifest = Path::new(directory).join("Cargo.toml");
+            let io = ManifestInventory {
+                entries: &[(manifest.to_str().unwrap(), Some(text))],
+            };
+            let workspace = load_workspace_with_io(&io).unwrap();
+            assert_eq!(workspace.manifest_relpath, expected);
+            assert_eq!(
+                workspace.members,
+                [WorkspaceMember {
+                    manifest_relpath: expected.to_owned()
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn glob_and_exclusion_paths_cannot_escape_the_repository() {
+        let io = ManifestInventory { entries: &[] };
+        for manifest in [
+            "[workspace]\nmembers = ['../../outside/*']\n",
+            "[workspace]\nmembers = []\nexclude = ['../../outside']\n",
+        ] {
+            let error = load_manifest_with_io(&io, Path::new("rust/Cargo.toml"), manifest).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .replace('\\', "/")
+                    .starts_with("workspace path escapes the repository: rust/../../outside"),
+                "{error}"
+            );
+        }
+        let error = load_manifest_with_io(&io, Path::new("rust/Cargo.toml"), "[workspace]\nmembers = ['/*']\n").unwrap_err();
+        assert!(error.message().starts_with("workspace path escapes the repository:"), "{error}");
+    }
+
+    #[test]
+    fn workspace_exclusions_preserve_case_component_and_hidden_directory_semantics() {
+        for (exclude, manifest, excluded) in [
+            ("vendor/tool", "vendor/TOOL/Cargo.toml", false),
+            ("vendor/*/tool", "vendor/a/b/tool/Cargo.toml", false),
+            ("vendor/*", "vendor/.hidden/Cargo.toml", false),
+            ("vendor", "vendor/.hidden/Cargo.toml", true),
+            ("vendor/[tool]", "vendor/[tool]/Cargo.toml", true),
+            ("vendor/[tool]", "vendor/t/Cargo.toml", false),
+            ("vendor/excluded", "vendor/excluded/Cargo.toml", true),
+        ] {
+            let doc = format!("[workspace]\nexclude = ['{exclude}']\n").parse::<DocumentMut>().unwrap();
+            let exclusions = workspace_exclusions(&doc, Path::new("")).unwrap();
+            assert_eq!(
+                workspace_excludes(&exclusions, &[], Path::new(manifest)),
+                excluded,
+                "{exclude}: {manifest}"
+            );
+        }
+    }
+
+    #[test]
+    fn dependency_traversal_continues_after_cycles_exclusions_and_independent_workspaces() {
+        let workspace = "[workspace]\nmembers = ['app']\nexclude = ['vendor']\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        let io = ManifestInventory {
+            entries: &[
+                (
+                    "rust/app/Cargo.toml",
+                    Some(
+                        "[package]\nname = 'app'\n[dependencies]\ncycle = {path = '.'}\nescaped = {path = '../../../outside'}\nexcluded = {path = '../vendor/drop'}\nexternal = {path = '../../other'}\nseparate = {path = '../separate'}\nutil = {path = '../util'}\n",
+                    ),
+                ),
+                ("other/Cargo.toml", Some("[package]\nname = 'other'\n")),
+                (
+                    "rust/separate/Cargo.toml",
+                    Some("[workspace]\nmembers = []\n[package]\nname = 'separate'\n"),
+                ),
+                ("rust/util/Cargo.toml", Some("[package]\nname = 'util'\n")),
+            ],
+        };
+        let exclusions = workspace_exclusions(&workspace, Path::new("rust")).unwrap();
+        let mut members = vec![
+            WorkspaceMember {
+                manifest_relpath: "rust/app/Cargo.toml".to_owned(),
+            },
+            WorkspaceMember {
+                manifest_relpath: "rust/app/Cargo.toml".to_owned(),
+            },
+        ];
+        include_path_dependency_members(&io, &workspace, Path::new("rust"), &exclusions, &[], &mut members).unwrap();
+        assert_eq!(
+            members,
+            [
+                WorkspaceMember {
+                    manifest_relpath: "rust/app/Cargo.toml".to_owned()
+                },
+                WorkspaceMember {
+                    manifest_relpath: "rust/util/Cargo.toml".to_owned()
+                },
+            ]
+        );
+    }
+
+    impl crate::UpdateIo for ManifestInventory<'_> {
+        fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
+            Ok(self.entries.iter().map(|(path, _)| PathBuf::from(path)).collect())
+        }
+
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            let entry = self.entries.iter().find(|(name, _)| Path::new(name) == path);
+            if path == Path::new("Cargo.toml") && entry.is_none() {
+                return Ok(None);
+            }
+            let (_, text) = entry.expect("all non-root reads are scripted");
+            Ok(text.map(str::to_owned))
+        }
+
+        fn read_directory(&self, _: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            panic!("manifest parsing does not enumerate directories");
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            panic!("manifest parsing must not mutate files");
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            panic!("manifest parsing must not remove files");
+        }
+    }
+
+    #[test]
+    fn manifest_inventory_rejects_invalid_entries_and_ignores_deleted_or_unrelated_manifests() {
+        for (path, text, expected) in [
+            (
+                "nested/not-a-manifest",
+                None,
+                "invalid repository-relative Cargo manifest path: nested/not-a-manifest",
+            ),
+            (
+                "../Cargo.toml",
+                None,
+                "invalid repository-relative Cargo manifest path: ../Cargo.toml",
+            ),
+            (
+                "deleted/Cargo.toml",
+                None,
+                "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory",
+            ),
+            (
+                "unrelated/Cargo.toml",
+                Some("[metadata]\nvalue = 1\n"),
+                "no Cargo.toml at the repository root or in the repository's Cargo manifest inventory",
+            ),
+        ] {
+            let io = ManifestInventory { entries: &[(path, text)] };
+            let error = discover_workspace(&io).unwrap_err();
+            assert_eq!(error.message().replace('\\', "/"), expected);
+        }
+        let invalid = "not = [valid TOML";
+        let io = ManifestInventory {
+            entries: &[("broken/Cargo.toml", Some(invalid))],
+        };
+        let error = discover_workspace(&io).unwrap_err();
+        assert_eq!(
+            error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+            invalid.parse::<DocumentMut>().unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn dependency_member_loading_reports_missing_or_invalid_member_manifests() {
+        let workspace = "[workspace]\nmembers = [\"member\"]\n".parse::<DocumentMut>().unwrap();
+        for (text, expected) in [
+            (None, Some("workspace member manifest is missing: rust/member/Cargo.toml")),
+            (Some("not = [valid TOML"), None),
+        ] {
+            let io = ManifestInventory {
+                entries: &[("rust/member/Cargo.toml", text)],
+            };
+            let mut members = vec![WorkspaceMember {
+                manifest_relpath: "rust/member/Cargo.toml".to_owned(),
+            }];
+            let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &[], &mut members).unwrap_err();
+            if let Some(expected) = expected {
+                assert_eq!(error.message().replace('\\', "/"), expected);
+            } else {
+                assert_eq!(
+                    error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+                    text.unwrap().parse::<DocumentMut>().unwrap_err().to_string()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_member_loading_preserves_invalid_dependency_errors() {
+        let invalid = "not = [valid TOML";
+        let workspace = "[workspace]\nmembers = [\"member\"]\n".parse::<DocumentMut>().unwrap();
+        let io = ManifestInventory {
+            entries: &[
+                (
+                    "rust/member/Cargo.toml",
+                    Some("[package]\nname = \"member\"\n[dependencies]\nutil = { path = \"../util\" }\n"),
+                ),
+                ("rust/util/Cargo.toml", Some(invalid)),
+            ],
+        };
+        let mut members = vec![WorkspaceMember {
+            manifest_relpath: "rust/member/Cargo.toml".to_owned(),
+        }];
+        let error = include_path_dependency_members(&io, &workspace, Path::new("rust"), &[], &[], &mut members).unwrap_err();
+        assert_eq!(
+            error.find_source::<toml_edit::TomlError>().unwrap().to_string(),
+            invalid.parse::<DocumentMut>().unwrap_err().to_string()
+        );
+    }
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -483,6 +1256,10 @@ members = ["cra*tes"]
             ("[workspace]\n", "missing the `members` array"),
             ("[workspace]\nmembers = \"alpha\"\n", "`members` must be an array"),
             ("[workspace]\nmembers = [1]\n", "`members` entries must be strings"),
+            (
+                "[package]\nname = 'root'\n[workspace]\nmembers = 'alpha'\n",
+                "`members` must be an array",
+            ),
         ] {
             let tmp = TempDir::new().unwrap();
             write(&tmp.path().join("Cargo.toml"), manifest);
@@ -549,6 +1326,7 @@ members = ["cra*tes"]
 
     #[test]
     fn normalize_relpath_uses_forward_slashes() {
+        assert_eq!(normalize_relpath("../shared/Cargo.toml"), "../shared/Cargo.toml");
         assert_eq!(normalize_relpath("a/b/c"), "a/b/c");
         assert_eq!(normalize_relpath("a\\b\\c"), if cfg!(windows) { "a/b/c" } else { "a\\b\\c" });
         assert_eq!(normalize_relpath("./crates/example/Cargo.toml"), "crates/example/Cargo.toml");

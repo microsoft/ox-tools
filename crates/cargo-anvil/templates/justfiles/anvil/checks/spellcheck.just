@@ -6,4 +6,4 @@
 
 # Check spelling in source comments and documentation.
 anvil-spellcheck: anvil-spellcheck-validate-prereqs
-    cargo spellotron --no-user-config check .
+    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}

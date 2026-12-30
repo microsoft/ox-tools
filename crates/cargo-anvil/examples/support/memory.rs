@@ -45,6 +45,15 @@ impl MemoryRepository {
 }
 
 impl UpdateIo for MemoryRepository {
+    fn cargo_manifests(&self) -> Result<Vec<PathBuf>, AppError> {
+        Ok(self
+            .files
+            .keys()
+            .filter(|path| Path::new(path).file_name().is_some_and(|name| name == "Cargo.toml"))
+            .map(PathBuf::from)
+            .collect())
+    }
+
     fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
         Ok(self.files.get(&self.file_key(path)?).cloned())
     }

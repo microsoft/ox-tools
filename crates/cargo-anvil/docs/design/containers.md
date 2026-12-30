@@ -1,7 +1,8 @@
 # Containerized execution
 
-Run commands in a Linux image built from the repository's toolchain and tool
-pins:
+Run commands in a Linux image built from the repository's selected toolchain,
+pinned Rust nightlies, minimum-versioned Cargo catalog tools, and pinned
+bootstrap binaries:
 
 ```console
 just anvil-container just anvil-pr
@@ -119,10 +120,12 @@ Use `anvil-container-tag` to obtain the reference rather than duplicating the
 hashing algorithm.
 
 **The tag identifies build inputs, not verified image contents or a
-bit-for-bit reproducible build.** System packages are not version-pinned, so
-clean builds can differ as distribution archives change. Keep base overrides
-digest-pinned. Fetched images require a trusted publisher; use immutable
-registry tags and restricted push access.
+bit-for-bit reproducible build.** System packages and minimum-versioned Cargo
+catalog tools are not exact-pinned, so clean builds with the same tag can
+differ as distribution archives or crates.io releases change. Set
+`ANVIL_CONTAINER_NO_CACHE=1` to force a fresh build when refreshing tools or
+packages. Keep base overrides digest-pinned. Fetched images require a trusted
+publisher; use immutable registry tags and restricted push access.
 
 ## 5. Runtime, mounts, and environment
 
@@ -136,10 +139,24 @@ run from inside the repository. Its working directory is mapped beneath
 | Common Git directory, for supported redirected checkouts | `/anvil/gitdir` |
 | `anvil-<repo>-cargo-registry` volume | `/usr/local/cargo/registry` |
 | `anvil-<repo>-cargo-git` volume | `/usr/local/cargo/git` |
+| Host Cargo `config.toml` or legacy `config`, read-only | `/usr/local/cargo/config.toml` |
 
 The `/workspace` parent is writable. cargo-delta creates temporary baseline
 worktrees beside the Git root, so this layout keeps those worktrees inside the
 container without granting write access to `/`.
+
+Anvil reads the host Cargo configuration from `$CARGO_HOME`, or `~/.cargo`
+when `CARGO_HOME` is unset. As Cargo does, Anvil gives the legacy `config`
+filename precedence over `config.toml` when both exist. Mounting this file at
+`/usr/local/cargo/config.toml` (`$CARGO_HOME/config.toml`) preserves Cargo's
+normal hierarchical merging with a repository's `.cargo/config.toml`
+(repository scalars override host values; arrays append). The host file is also
+supplied ephemerally to `anvil-setup binstall` during image creation, then
+removed before the layer is committed. This build-time input is never baked
+into image layers and never participates in the image tag. When `cargo-binstall`
+fails during `anvil-setup binstall` (for example, when direct `crates.io` access
+is blocked), setup falls back to `cargo install`, which applies
+`[source.crates-io]` replacement from this forwarded host Cargo configuration.
 
 Linked worktrees and separate-Git-directory clones are supported when their
 Git directory lies within the common directory. Redirected checkouts with
@@ -242,6 +259,9 @@ RUN --mount=type=secret,id=feed_token,required=true \
     TOKEN="$(cat /run/secrets/feed_token)" your-installer
 ```
 
+The ID `anvil_cargo_config` is reserved for automatic host Cargo configuration
+forwarding and cannot be returned by `Anvil-BuildSecrets`.
+
 Secret values and run-environment values are passed to the engine by name,
 not embedded in process arguments. Build secret mounts do not become image
 layers, but files written using them do: remove credential files in the same
@@ -304,14 +324,20 @@ an old image and require an explicit no-cache rebuild.
 
 - Build and run target `linux/amd64` only. ARM64 hosts require emulation and
   can be substantially slower; this does not validate native ARM behavior.
-- A cold build installs the pinned tool catalog and can take several minutes.
-  Recipe edits can require rebuilding.
+- A cold build installs minimum-versioned Cargo catalog tools and pinned
+  bootstrap binaries and can take several minutes. Recipe edits can require
+  rebuilding.
 - Command arguments containing whitespace are unsupported.
-- Podman build secrets on Windows are unsupported; use Docker when build-time
+- Native Windows Podman cannot use build secrets. Anvil skips build-time host
+  Cargo configuration forwarding and all build-secret hooks fail; the run-time
+  read-only Cargo configuration mount still applies. Use Docker when build-time
   credentials are required.
+- Cargo source replacement does not redirect `cargo-aprz` database dumps.
+  Forward `APRZ_DUMP_URL` through `Anvil-RunEnv` when a check needs the dump.
 - Rootless Podman does not receive `--userns keep-id`; bind-mount ownership
   may not map to the host user.
 - The repository bind mount shares build output with native runs. The image
   does not isolate those artifacts or reproduce every CI-agent condition.
-- Input-derived tags do not guarantee reproducible system packages or
-  authenticate registry images.
+- Input-derived tags do not guarantee reproducible system packages or Cargo
+  catalog tool versions, or authenticate registry images; use
+  `ANVIL_CONTAINER_NO_CACHE=1` to force a fresh build.

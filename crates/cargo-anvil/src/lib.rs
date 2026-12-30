@@ -33,7 +33,7 @@
 //!
 //! - commands for individual checks, groups of related checks, and complete
 //!   pull-request or scheduled validation tiers;
-//! - pinned Rust nightly and Cargo tool versions;
+//! - pinned Rust nightly toolchains and minimum-versioned Cargo tools;
 //! - impact analysis that limits pull-request work to affected crates while
 //!   retaining full-workspace scheduled validation;
 //! - GitHub Actions workflows, Azure DevOps pipelines, or both;
@@ -55,10 +55,13 @@
 //! Supported adopter toolchains are **Rust and Cargo 1.95 or newer**, including
 //! the repository's declared MSRV. Building this release of cargo-anvil from
 //! source requires **Rust 1.97 or newer**. Generated recipes require
-//! **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is needed
-//! for container commands and as the recipe interpreter on Windows.
-//! They target one Cargo workspace or single-crate package at the repository root.
+//! **Just 1.53.0 or newer**, Git, and rustup. PowerShell 7 (`pwsh`) is
+//! needed for container commands and as the recipe interpreter on Windows.
+//! They target one Cargo workspace or single-crate package, at the repository
+//! root or in a nested directory. Generated files stay at the Git root.
 //! Older adopter toolchains and multi-workspace orchestration are unsupported.
+//! Container bootstrap requires a repository-root `Cargo.toml`; nested
+//! workspaces use the native generated checks.
 //!
 //! Install the generator:
 //!
@@ -113,6 +116,13 @@
 //! [`just`](https://github.com/casey/just), a cross-platform command runner.
 //! A repository's `Justfile` imports the `.anvil/anvil.just` hub, which loads
 //! generated checks, groups, helpers, setup, and container recipe files.
+//!
+//! For a nested workspace, Anvil sets Just's global working directory to that
+//! workspace. Remove any repository-owned `set working-directory` declaration:
+//! Just rejects duplicate settings even when their values match. Recipes that
+//! need the repository root can use `[working-directory: justfile_directory()]`.
+//! A relative `"."` still resolves under the global workspace directory.
+//! Root workspaces do not add a global setting.
 //!
 //! Run the complete pull-request tier locally:
 //!
@@ -181,13 +191,17 @@
 //! Ordinary checks select Rust deterministically, in this order:
 //!
 //! 1. a caller-provided `RUSTUP_TOOLCHAIN`;
-//! 2. a root `rust-toolchain` or `rust-toolchain.toml`;
-//! 3. the root package or workspace `rust-version`.
+//! 2. a `rust-toolchain` or `rust-toolchain.toml` discovered from the Cargo
+//!    workspace directory through its ancestors;
+//! 3. the selected package or workspace `rust-version`.
 //!
 //! Repositories with none of these fail instead of silently using a runner's
 //! ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 //! separately installs and tests the minimum version declared by the
 //! repository.
+//! Cargo catalog tools use inclusive minimum versions: setup installs the
+//! latest available release at or above each minimum, while validation accepts
+//! any installed version at or above it.
 //!
 //! Tool installation is explicit:
 //!
@@ -443,7 +457,8 @@
 //! Only use credentials with reviewed, trusted code: recipes and hooks run on
 //! the host, and opt-in prevents accidental exposure, not malicious code.
 //!
-//! The image contains the same tool versions used by the generated checks.
+//! The image installs pinned Rust toolchains and minimum-versioned Cargo catalog
+//! tools through `just anvil-setup binstall`.
 //! Its tag is derived from the Dockerfile and its ignore file, the generated
 //! recipe tree, the declared root MSRV, and a root `rust-toolchain` file where
 //! the repository owns one, so changes to those inputs select a different

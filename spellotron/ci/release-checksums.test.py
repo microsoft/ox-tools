@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -73,9 +74,15 @@ class ReleaseChecksums(unittest.TestCase):
     def test_the_pypi_package_embeds_a_module_with_exactly_these_digests(self):
         checksums = {"version": "1.2.3", "archives": self.archives}
         sources = load_script("package-pypi").package_sources(checksums)
-        namespace: dict = {}
-        exec(sources["spellotron/_checksums.py"], namespace)
-        self.assertEqual(namespace["CHECKSUMS"], checksums)
+        tree = ast.parse(sources["spellotron/_checksums.py"])
+        assignments = {
+            node.targets[0].id: ast.literal_eval(node.value)
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        }
+        self.assertEqual(assignments["CHECKSUMS"], checksums)
         self.assertNotIn("spellotron/_checksums.py", load_script("package-pypi").package_sources(None))
 
 

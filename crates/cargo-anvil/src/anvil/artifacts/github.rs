@@ -40,15 +40,19 @@ const SCHEDULED_ROOT_WORKFLOW: &str = include_str!("../../../templates/github/sc
 const CODECOV_CONFIG: &str = include_str!("../../../templates/github/codecov.yml");
 
 /// Review guidance consumed by GitHub Copilot code review as an agent skill.
-const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/github/code-review-skill.md");
+const CODE_REVIEW_SKILL: &str = include_str!("../../../templates/skills/code-review/SKILL.md");
 
-/// Test review rules linked from the code review skill.
-const TEST_REVIEW_RULES: &str = include_str!("../../../templates/github/test-review.md");
+/// Test-writing guidance linked from the code review skill.
+const WRITING_TESTS_SKILL: &str = include_str!("../../../templates/skills/writing-tests/SKILL.md");
 
 /// `.anvil/github/actions/setup/action.yml`.
 #[inline]
 #[must_use]
 pub fn setup_action() -> Artifact {
+    super::root_artifact(setup_action_template())
+}
+
+pub(super) fn setup_action_template() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".anvil/github/actions/setup/action.yml", SETUP_ACTION)
 }
 
@@ -127,10 +131,10 @@ pub fn code_review_skill() -> Artifact {
     Artifact::backend_file(Backend::GitHub, ".github/skills/code-review/SKILL.md", CODE_REVIEW_SKILL)
 }
 
-/// `.github/skills/code-review/test-review.md` — test review guidance linked from the skill.
+/// `.github/skills/writing-tests/SKILL.md` — test-writing guidance for reviewers.
 #[must_use]
-pub fn test_review_rules() -> Artifact {
-    Artifact::backend_file(Backend::GitHub, ".github/skills/code-review/test-review.md", TEST_REVIEW_RULES)
+pub fn writing_tests_skill() -> Artifact {
+    Artifact::backend_file(Backend::GitHub, ".github/skills/writing-tests/SKILL.md", WRITING_TESTS_SKILL)
 }
 
 /// All GitHub backend artifacts in emission order.
@@ -148,7 +152,7 @@ pub(crate) fn all() -> Vec<Artifact> {
         scheduled_root_workflow(),
         codecov_config(),
         code_review_skill(),
-        test_review_rules(),
+        writing_tests_skill(),
     ]
 }
 
@@ -190,7 +194,7 @@ mod tests {
                 ".github/workflows/anvil-scheduled.yml",
                 "codecov.yml",
                 ".github/skills/code-review/SKILL.md",
-                ".github/skills/code-review/test-review.md",
+                ".github/skills/writing-tests/SKILL.md",
             ]
         );
     }

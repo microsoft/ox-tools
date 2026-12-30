@@ -88,7 +88,7 @@ pub struct RegionKey {
 /// Returns an error naming `context` and the offending path when it is
 /// absolute, carries a drive or network-share prefix or a backslash, contains
 /// a `..` component, or names no file at all.
-fn ensure_contained(path: &str, context: &str) -> Result<(), AppError> {
+pub(crate) fn ensure_contained(path: &str, context: &str) -> Result<(), AppError> {
     ensure_contained_with(path, context, contained_path_shape)
 }
 

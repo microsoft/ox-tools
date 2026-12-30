@@ -33,6 +33,17 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    /// Expand unchanged built-ins for this update's planning only.
+    pub(crate) fn for_workspace(&self, workspace: &crate::workspace::Workspace) -> Self {
+        let mut catalog = self.clone();
+        for (default, template) in crate::anvil::artifacts::workspace_templates() {
+            if let Some(artifact) = catalog.artifacts.iter_mut().find(|artifact| **artifact == default) {
+                *artifact = template.clone().with_body(workspace.render(template.body()));
+            }
+        }
+        catalog
+    }
+
     /// Assemble a catalog from its parts. The base-catalog constructor
     /// ([`Catalog::anvil`], defined in the `anvil` module) and the builder go
     /// through this so the fields stay private to the reusable engine.
@@ -128,6 +139,11 @@ impl Catalog {
                 canonical_repr(artifact, ordinal)
             })
             .collect();
+        entries.extend(
+            crate::anvil::artifacts::workspace_templates()
+                .filter(|(default, _)| self.artifacts.contains(default))
+                .map(|(_, template)| format!("workspace-template{SEP}{}", canonical_repr(&template, Some(0)))),
+        );
         entries.extend(
             self.json_array_paths
                 .iter()
@@ -1017,6 +1033,18 @@ mod tests {
         assert_eq!(
             catalog.checksum(),
             "sha256:6edb93e9f95756f0ee2f6ff9430f0eab2beb642d58234622ae6acee34fd9eb68"
+        );
+    }
+
+    #[test]
+    fn checksum_records_private_templates_in_addition_to_public_default_bodies() {
+        let catalog = Catalog::builder(CliMeta::new("t"))
+            .with_artifact(crate::anvil::artifacts::region::delta())
+            .build()
+            .unwrap();
+        assert_eq!(
+            catalog.checksum(),
+            "sha256:f5de9d9a08209a8053a2cef06fdc1aa9a28a2c99f0f0c5ae569260ca8b11ced5"
         );
     }
 

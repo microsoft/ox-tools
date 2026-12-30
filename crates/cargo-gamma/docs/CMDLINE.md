@@ -93,6 +93,12 @@ To establish the complete current population, use an unfiltered run or
 `list mutants --json-report`.
 That complete population lets merge withdraw retired mutants.
 
+`run --mutant <ID>` selects an exact current mutant; repeat the option for more IDs.
+Suppressed mutants cannot be requested, even though `list mutants --json` includes
+them with `"outcome": "Ignored"`. Invalid selections report suppressed IDs
+separately from IDs absent under the current source and filters. Re-listing
+advice applies only to absent IDs, not to suppressed ones.
+
 ## Exact-first adaptive scheduling
 
 Every campaign uses exact-first adaptive scheduling:
@@ -515,6 +521,15 @@ Run mutation testing
 cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 ```
 
+**Cache**
+
+| Option | Value | What it does |
+| --- | --- | --- |
+| `--hints-file` | `<PATH>` | Read hints files in order; later files override earlier files. Repeat for multiple inputs. |
+| `--hints-output` | `<PATH>` | Destination for --update-hints, relative to the workspace root. |
+| `--cache-dir` | `<PATH>` | Put cargo-gamma's reusable workspace and Cargo artifacts in this directory. |
+| `--copy-ignored` |  | Copy files version control ignores into the cached workspace as well. |
+
 **Run control**
 
 | Option | Value | What it does |
@@ -535,6 +550,7 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 
 | Option | Value | What it does |
 | --- | --- | --- |
+| `--shard-weights` | `<WEIGHTS>` | Relative capacity of each shard, as positive comma-separated integers. |
 | `-d`, `--dir` | `<PATH>` | Path to the workspace or package to analyze. Defaults to `.`. |
 | `--mutators` | `<SELECTORS>` | Mutators to apply, as a comma-separated selector list. |
 | `--file` | `<GLOB>` | Only mutate files matching these glob patterns. |
@@ -604,13 +620,6 @@ cargo gamma run [OPTIONS] [-- <TEST_ARGS>...]
 | `--build-timeout-multiplier` | `<FACTOR>` | Multiple of the first compiler round's duration that a later round is allowed. |
 | `--rollback-rounds` | `<ROUNDS>` | How many compiler rounds may withdraw mutants that do not compile. Defaults to `256`. |
 
-**Cache**
-
-| Option | Value | What it does |
-| --- | --- | --- |
-| `--cache-dir` | `<PATH>` | Put cargo-gamma's reusable workspace and Cargo artifacts in this directory. |
-| `--copy-ignored` |  | Copy files version control ignores into the cached workspace as well. |
-
 **Arguments**
 
 | Option | Value | What it does |
@@ -648,6 +657,7 @@ cargo gamma list mutants [OPTIONS]
 
 | Option | Value | What it does |
 | --- | --- | --- |
+| `--shard-weights` | `<WEIGHTS>` | Relative capacity of each shard, as positive comma-separated integers. |
 | `-d`, `--dir` | `<PATH>` | Path to the workspace or package to analyze. Defaults to `.`. |
 | `--mutators` | `<SELECTORS>` | Mutators to apply, as a comma-separated selector list. |
 | `--file` | `<GLOB>` | Only mutate files matching these glob patterns. |
@@ -694,6 +704,7 @@ cargo gamma list files [OPTIONS]
 
 | Option | Value | What it does |
 | --- | --- | --- |
+| `--shard-weights` | `<WEIGHTS>` | Relative capacity of each shard, as positive comma-separated integers. |
 | `-d`, `--dir` | `<PATH>` | Path to the workspace or package to analyze. Defaults to `.`. |
 | `--mutators` | `<SELECTORS>` | Mutators to apply, as a comma-separated selector list. |
 | `--file` | `<GLOB>` | Only mutate files matching these glob patterns. |
@@ -861,6 +872,7 @@ cargo gamma unsuppress [OPTIONS]
 
 | Option | Value | What it does |
 | --- | --- | --- |
+| `--shard-weights` | `<WEIGHTS>` | Relative capacity of each shard, as positive comma-separated integers. |
 | `-d`, `--dir` | `<PATH>` | Path to the workspace or package to analyze. Defaults to `.`. |
 | `--mutators` | `<SELECTORS>` | Mutators to apply, as a comma-separated selector list. |
 | `--file` | `<GLOB>` | Only mutate files matching these glob patterns. |
@@ -937,6 +949,15 @@ Promote what a run learned about speed into a file the workspace can check in
 cargo gamma hints [OPTIONS]
 ```
 
+**Run control**
+
+| Option | Value | What it does |
+| --- | --- | --- |
+| `--cleanup` |  | Remove stale hints using current source, without requiring a campaign record. |
+| `--output` | `<PATH>` | Write or clean this hints file, relative to the workspace root. |
+| `--dry-run` |  | Report what would be promoted without writing anything. |
+| `--replace` |  | Replace the complete hints artifact instead of merging the recorded campaign into it. |
+
 **Options**
 
 | Option | Value | What it does |
@@ -948,13 +969,6 @@ cargo gamma hints [OPTIONS]
 | Option | Value | What it does |
 | --- | --- | --- |
 | `--cache-dir` | `<PATH>` | Read the run record from this cache directory instead of cargo-gamma's default. |
-
-**Run control**
-
-| Option | Value | What it does |
-| --- | --- | --- |
-| `--dry-run` |  | Report what would be promoted without writing anything. |
-| `--replace` |  | Replace the complete hints artifact instead of merging the recorded campaign into it. |
 
 ### `gamma clean`
 

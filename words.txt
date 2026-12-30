@@ -36,6 +36,7 @@ ALM
 Amdahl
 Ani
 another's
+antipattern
 api
 API's
 APIs
@@ -399,6 +400,7 @@ gitdir
 Gitea
 github
 gitignore
+gitignored
 GitLab
 Gitpod
 glibc
@@ -651,6 +653,7 @@ nonboundary
 noncontained
 noncopy
 nondeterministic
+nonemptiness
 nonexpanding
 nonfinal
 nonfinite
@@ -674,6 +677,7 @@ nonrepository
 nonshrinking
 nonstring
 nonterminating
+nontermination
 nontransforming
 nontrivia
 nonunit
@@ -720,6 +724,7 @@ outofmem
 outofmemory
 outsized
 overapproximation
+overconstrained
 overcount
 overridable
 oversized
@@ -801,6 +806,7 @@ profiler
 profraw
 proleptic
 promotable
+protobuf
 PRs
 pts
 PullRequest

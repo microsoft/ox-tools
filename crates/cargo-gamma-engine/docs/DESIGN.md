@@ -66,6 +66,11 @@ population even when the file bytes are unchanged.
    identity positions when a semantic rule withholds a candidate.
 5. Emit mutation metadata for the coordinator to select and compile.
 
+Ordinary discovery deduplicates identical edits across mutators. Persisted-hint
+identity discovery uses `collect_identities` to retain the identities that
+narrower selections can emit for those edits. It still deduplicates identical
+edits within each mutator. This mode does not change campaign scoring.
+
 Discovery excludes code disabled by the supplied configuration and test-only
 code. Runtime guards are not inserted into const contexts or patterns.
 Evaluated match guards remain ordinary mutation sites.

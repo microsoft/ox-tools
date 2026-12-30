@@ -7,10 +7,12 @@
 //! End-to-end contracts for the generated recipe surface.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use cargo_anvil::Catalog;
 use cargo_anvil::test_support::{Cli, run_update};
+use serial_test::serial;
 use tempfile::TempDir;
 
 fn write(path: &Path, contents: &str) {
@@ -78,6 +80,199 @@ fn generated_with_catalog(catalog: &Catalog) -> Generated {
 
 fn generated() -> Generated {
     generated_with_catalog(&Catalog::anvil())
+}
+
+/// Removes terminal control sequences that obscure diagnostic text in assertions.
+fn strip_ansi_csi_sequences(input: &str) -> String {
+    let mut stripped = String::with_capacity(input.len());
+    let mut characters = input.chars().peekable();
+    let mut in_sequence = false;
+    while let Some(character) = characters.next() {
+        if in_sequence {
+            in_sequence = !('\x40'..='\x7e').contains(&character);
+        } else if character == '\x1b' && characters.next_if_eq(&'[').is_some() {
+            in_sequence = true;
+        } else {
+            stripped.push(character);
+        }
+    }
+    stripped
+}
+
+/// Runs an emitted recipe contract in the generated workspace.
+fn run_recipe(root: &Path, recipe: &str, environment: &[(&str, PathBuf)]) -> Output {
+    let mut command = Command::new("just");
+    command
+        .args(["--justfile", "Justfile", "--color", "never", recipe])
+        .current_dir(root);
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+/// Runs a Just expression with a synthetic Cargo installation inventory.
+fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> Output {
+    Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            inventory,
+        ])
+        .args(arguments)
+        .current_dir(root)
+        .output()
+        .unwrap()
+}
+
+/// Runs binstall installation with executable stand-ins and returns installer invocations.
+fn run_binstall_install(root: &Path, binstall_succeeds: bool) -> (Output, String, String) {
+    let tools = TempDir::new().unwrap();
+    // The typographic apostrophe catches accidental interpolation into
+    // PowerShell source, where the character can delimit a string.
+    let tools_dir = tools.path().join("binstall’s tools");
+    std::fs::create_dir(&tools_dir).unwrap();
+    let binstall_log = tools_dir.join("binstall-install.log");
+    let cargo_log = tools_dir.join("cargo-install.log");
+
+    #[cfg(windows)]
+    let (binstall, cargo) = {
+        let binstall = tools_dir.join("cargo-binstall-test.ps1");
+        let failure = if binstall_succeeds {
+            String::new()
+        } else {
+            "exit 1\r\n".to_owned()
+        };
+        write(
+            &binstall,
+            &format!("Add-Content -LiteralPath $env:ANVIL_TEST_BINSTALL_LOG -Value ($args -join ' ')\r\n{failure}"),
+        );
+
+        let cargo = tools_dir.join("cargo.ps1");
+        write(
+            &cargo,
+            "if ($args[0] -eq 'install') { Add-Content -LiteralPath $env:ANVIL_TEST_CARGO_LOG -Value ($args -join ' ') }\r\n",
+        );
+        (binstall, cargo)
+    };
+
+    #[cfg(not(windows))]
+    let (binstall, cargo) = {
+        use std::os::unix::fs::PermissionsExt;
+
+        let binstall = tools_dir.join("cargo-binstall-test");
+        let exit_code = i32::from(!binstall_succeeds);
+        write(
+            &binstall,
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ANVIL_TEST_BINSTALL_LOG\"\nexit {exit_code}\n"),
+        );
+        std::fs::set_permissions(&binstall, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cargo = tools_dir.join("cargo");
+        write(
+            &cargo,
+            "#!/bin/sh\nif [ \"$1\" = install ]; then printf '%s\\n' \"$*\" >> \"$ANVIL_TEST_CARGO_LOG\"; fi\nexit 0\n",
+        );
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (binstall, cargo)
+    };
+
+    let path = std::env::join_paths(
+        std::iter::once(cargo.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            "",
+            "_install-tool",
+            "anvil-fallback-contract",
+            "9.8.7",
+            "binstall",
+        ])
+        .current_dir(root)
+        .env("ANVIL_CARGO_BINSTALL", binstall)
+        .env("ANVIL_TEST_BINSTALL_LOG", &binstall_log)
+        .env("ANVIL_TEST_CARGO_LOG", &cargo_log)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let binstall_invocations = std::fs::read_to_string(binstall_log).unwrap_or_default();
+    let cargo_invocations = std::fs::read_to_string(cargo_log).unwrap_or_default();
+    (output, binstall_invocations, cargo_invocations)
+}
+
+/// Reports whether the external interpreters needed by recipe contract tests exist.
+fn recipe_tools_available() -> bool {
+    ["git", "just", "pwsh"]
+        .iter()
+        .all(|tool| Command::new(tool).arg("--version").output().is_ok())
+}
+
+/// Creates a selectable engine executable that no test is expected to reach.
+fn write_failing_engine(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("docker.cmd");
+        write(&path, "@echo off\r\nexit /b 1\r\n");
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("docker");
+        write(&path, "#!/bin/sh\nexit 1\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+}
+
+/// Creates an engine that records a build argument vector without running Docker.
+fn write_recording_engine(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = directory.join("docker.cmd");
+        write(
+            &directory.join("record-engine.ps1"),
+            "$ErrorActionPreference = 'Stop'\r\n\
+             $PSNativeCommandUseErrorActionPreference = $true\r\n\
+             Set-Content -LiteralPath $env:ANVIL_TEST_ENGINE_LOG -Value @($args)\r\n",
+        );
+        write(
+            &path,
+            "@echo off\r\n\
+             if \"%~1\"==\"--version\" exit /b 0\r\n\
+             if not \"%~1\"==\"build\" exit /b 1\r\n\
+             pwsh -NoProfile -File \"%~dp0record-engine.ps1\" %*\r\n\
+             exit /b %ERRORLEVEL%\r\n",
+        );
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = directory.join("docker");
+        write(
+            &path,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"build\" ]; then printf '%s\\n' \"$@\" > \"$ANVIL_TEST_ENGINE_LOG\"; exit 0; fi\n\
+             exit 1\n",
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
 }
 
 #[test]
@@ -293,7 +488,7 @@ fn lightweight_workspace_checks_do_not_require_impact() {
         ),
         (
             include_str!("../templates/justfiles/anvil/checks/license-headers.just"),
-            "cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather",
+            r#"cargo each --workspace --once -- cargo {{ anvil_stable_toolchain_arg }} heather {{ if path_exists(justfile_directory() / ".cargo-heather.toml") == "true" { "--project-dir " + quote(justfile_directory()) } else { "" } }}"#,
         ),
     ] {
         assert!(recipe.lines().any(|line| line.trim() == command));
@@ -321,7 +516,7 @@ fn coverage_is_one_domain_tool_invocation() {
     assert!(recipes.contains("cargo +{{ rust_nightly }} each {{ anvil_affected_selection }} --once --"));
     assert!(recipes.contains("{{ anvil_coverage_gate_command }} {{ anvil_explicit_package_args }} run"));
     assert!(recipes.contains("--configuration all-features --configuration no-default-features"));
-    assert!(recipes.contains("--coverage-dir target/coverage"));
+    assert!(recipes.contains(r#"--coverage-dir {{ quote(anvil_target_directory / "coverage") }}"#));
     assert!(recipes.contains("--no-coverage-target aarch64-pc-windows-msvc"));
     assert!(!recipes.contains("Invoke-AnvilLcovReport"));
     assert!(!recipes.contains("llvm-cov.rsp"));
@@ -332,7 +527,9 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     let spellcheck = include_str!("../templates/justfiles/anvil/checks/spellcheck.just");
     let setup = include_str!("../templates/justfiles/anvil/setup/checks/spellcheck.just");
     let tools = include_str!("../templates/justfiles/anvil/setup/tools.just");
-    assert!(spellcheck.contains("anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check .\n"));
+    assert!(spellcheck.contains(
+        "anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}\n"
+    ));
     assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
@@ -340,18 +537,23 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     ));
 }
 #[test]
-fn setup_uses_lazy_inventory_and_exact_install_policy() {
+fn setup_uses_lazy_inventory_and_minimum_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
         "installed_cargo_tools := `cargo install --list`",
         "semver_matches(installed, \">=\" + minimum)",
-        "cargo install --locked --version =",
-        "cargo_binstall_command + \" --no-confirm --locked --version =",
+        r#"source_command=("cargo install --locked --version \">=" + minimum + "\" " + name)"#,
+        r#"binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name)"#,
+        r#"binary_command + " || " + source_command"#,
         r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
     }
+    assert!(!recipes.contains("cargo install --locked --version ="));
+    assert!(!recipes.contains("--no-confirm --locked --version ="));
+    assert!(!recipes.contains("_install-tool-binstall"));
+    assert!(!recipes.contains("Read-CargoConfig"));
     assert!(!recipes.contains("_install-bootstrap-tool"));
     assert!(!recipes.contains(r#"anvil-tool-cargo-delta-install installer="install": (anvil-toolchain-stable-install installer)"#));
     assert!(!recipes.contains(r#"source_command=(if name == "cargo-each""#));
@@ -363,6 +565,140 @@ fn setup_uses_lazy_inventory_and_exact_install_policy() {
 }
 
 #[test]
+#[serial]
+fn check_tool_accepts_registry_annotated_inventory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\r\n    cargo-each\r\n";
+    let output = run_just_with_inventory(generated.temp.path(), inventory, &["_check-tool", "cargo-each", "0.9.0"]);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
+}
+
+#[test]
+#[serial]
+fn install_tool_skips_registry_annotated_satisfied_version() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n";
+    let output = run_just_with_inventory(
+        generated.temp.path(),
+        inventory,
+        &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "install"],
+    );
+    let output_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(output.status.success(), "{output_text}");
+    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
+    assert!(!output_text.contains("cargo install"));
+}
+
+#[test]
+#[serial]
+fn cargo_binstall_found_accepts_registry_annotated_inventory() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let inventory = "cargo-binstall v1.26.2 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-binstall\n";
+    let output = Command::new("just")
+        .args([
+            "--justfile",
+            "Justfile",
+            "--color",
+            "never",
+            "--set",
+            "installed_cargo_tools",
+            inventory,
+            "--evaluate",
+            "cargo_binstall_found",
+        ])
+        .env_remove("ANVIL_CARGO_BINSTALL")
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "true");
+}
+
+#[test]
+#[serial]
+fn binstall_failure_falls_back_to_cargo_install() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let (output, binstall_invocations, cargo_invocations) = run_binstall_install(generated.temp.path(), false);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        binstall_invocations.trim(),
+        "--no-confirm --locked --version >=9.8.7 anvil-fallback-contract"
+    );
+    assert_eq!(
+        cargo_invocations.trim(),
+        "install --locked --version >=9.8.7 anvil-fallback-contract"
+    );
+}
+
+#[test]
+#[serial]
+fn binstall_success_does_not_invoke_cargo_install() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let (output, binstall_invocations, cargo_invocations) = run_binstall_install(generated.temp.path(), true);
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        binstall_invocations.trim(),
+        "--no-confirm --locked --version >=9.8.7 anvil-fallback-contract"
+    );
+    assert!(cargo_invocations.is_empty(), "unexpected cargo invocations: {cargo_invocations}");
+}
+
+#[test]
 fn released_domain_tool_versions_are_pinned() {
     let generated = generated();
     let recipes = &generated.setup;
@@ -371,7 +707,7 @@ fn released_domain_tool_versions_are_pinned() {
         "cargo_coverage_gate_version := \"0.7.6\"",
         "cargo_delta_version := \"0.5.1\"",
         "cargo_each_version := \"0.9.0\"",
-        "cargo_gamma_version := \"0.9.2\"",
+        "cargo_gamma_version := \"0.9.3\"",
         "cargo_unused_deps_version := \"0.3.4\"",
     ] {
         assert!(recipes.contains(pin), "missing released tool pin: {pin}");
@@ -450,7 +786,7 @@ fn impact_delegates_snapshot_management_to_delta_without_a_shell_script() {
     assert!(check.contains(r#"[env("GIT_LFS_SKIP_SMUDGE", "1")]"#));
     assert!(helper.contains(r#"shell("rustc " + anvil_stable_toolchain_arg + " --print sysroot")"#));
     assert!(helper.contains("cloud impact computation requires a clean working tree"));
-    assert!(helper.contains(r#""target/anvil/impact-invocations/" + ANVIL_IMPACT_INVOCATION_ID"#));
+    assert!(helper.contains(r#"anvil_target_directory / "anvil/impact-invocations" / ANVIL_IMPACT_INVOCATION_ID"#));
     assert!(helper.contains(r#"if read(file) == """#));
     assert!(helper.contains("download a complete impact artifact or correct ANVIL_IMPACT_INPUT_DIR"));
     for recipes in [check, helper] {
@@ -537,8 +873,253 @@ fn container_context_and_setup_use_all_generated_recipe_files() {
         assert!(generated.container.contains(&format!("'.anvil/{path}'")));
     }
     assert!(generated.container.contains(r#"anvil_container_workdir := "/workspace/repo""#));
+    assert!(dockerfile.contains("CARGO_INSTALL_ROOT=/usr/local/cargo"));
     assert!(dockerfile.contains("RUN mkdir -p /workspace/repo && chmod 1777 /workspace"));
     assert!(dockerfile.contains("WORKDIR /workspace/repo"));
+}
+
+#[test]
+#[serial]
+fn container_path_preserves_punctuation_and_spaces() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let tools = TempDir::new().unwrap();
+    let engine = write_recording_engine(tools.path());
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let host_path = "/home/Dev’s 'tools'/.cargo";
+    let output = Command::new("just")
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-path", host_path])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), host_path);
+}
+
+#[test]
+#[serial]
+fn cargo_config_prefers_legacy_spelling_over_toml() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(&cargo_home.path().join("config.toml"), "[net]\noffline = true\n");
+    write(&cargo_home.path().join("config"), "[net]\noffline = false\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        cargo_home.path().join("config").display().to_string()
+    );
+}
+
+#[test]
+#[serial]
+fn cargo_config_uses_toml_when_legacy_spelling_is_absent() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+    write(&cargo_home.path().join("config.toml"), "[net]\noffline = true\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        cargo_home.path().join("config.toml").display().to_string()
+    );
+}
+
+#[test]
+#[serial]
+fn cargo_config_resolves_relative_cargo_home_to_an_absolute_path() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = generated.temp.path().join("cargo-home");
+    let config = cargo_home.join("config");
+    write(&config, "[net]\noffline = true\n");
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", PathBuf::from("cargo-home"))],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let actual = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    assert!(actual.is_absolute());
+    assert_eq!(std::fs::canonicalize(&actual).unwrap(), std::fs::canonicalize(&config).unwrap());
+}
+
+#[test]
+#[serial]
+fn cargo_config_outputs_nothing_when_absent() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let cargo_home = TempDir::new().unwrap();
+
+    let output = run_recipe(
+        generated.temp.path(),
+        "_anvil-cargo-config",
+        &[("CARGO_HOME", cargo_home.path().to_path_buf())],
+    );
+
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+}
+
+#[test]
+#[serial]
+fn build_secret_stages_cargo_config_paths_containing_commas() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+
+    let cargo_home = generated.temp.path().join("cargo, home");
+    write(&cargo_home.join("config"), "[net]\noffline = true\n");
+    let tools = TempDir::new().unwrap();
+    let engine = write_recording_engine(tools.path());
+    let engine_log = generated.temp.path().join("engine-arguments.txt");
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new("just")
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("ANVIL_TEST_ENGINE_LOG", &engine_log)
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env_remove("ANVIL_CONTAINER_NO_REBUILD")
+        .env("CARGO_HOME", &cargo_home)
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let arguments = std::fs::read_to_string(&engine_log).unwrap();
+    let staged = arguments
+        .lines()
+        .find_map(|argument| argument.strip_prefix("id=anvil_cargo_config,src="))
+        .map_or_else(|| panic!("missing staged Cargo config secret path: {arguments}"), PathBuf::from);
+    assert!(!staged.to_string_lossy().contains(','));
+    assert!(
+        staged.file_name().unwrap().to_string_lossy().starts_with("anvil-cargo-config-"),
+        "{staged:?}"
+    );
+    assert!(!staged.exists(), "the staged Cargo config must be removed: {staged:?}");
+}
+
+#[test]
+#[serial]
+fn build_secrets_reject_reserved_host_cargo_config_id() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_init.status.success());
+    let git_add = Command::new("git")
+        .args(["add", ".anvil"])
+        .current_dir(generated.temp.path())
+        .output()
+        .unwrap();
+    assert!(git_add.status.success());
+    let tools = TempDir::new().unwrap();
+    let engine = write_failing_engine(tools.path());
+    let cargo_home = TempDir::new().unwrap();
+    write(
+        &generated.temp.path().join(".anvil/container/hooks.ps1"),
+        "function Anvil-BuildSecrets {\n    @{ Secrets = @{ anvil_cargo_config = 'reserved' } }\n}\n",
+    );
+    let path = std::env::join_paths(
+        std::iter::once(engine.parent().unwrap().to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let mut command = Command::new("just");
+    command
+        .args(["--justfile", "Justfile", "--color", "never", "_anvil-container-image"])
+        .current_dir(generated.temp.path())
+        .env("PATH", path)
+        .env("NO_COLOR", "1")
+        .env("ANVIL_CONTAINER_ENGINE", "docker")
+        .env("ANVIL_CONTAINER_NO_CACHE", "1")
+        .env_remove("ANVIL_CONTAINER_NO_REBUILD")
+        .env("CARGO_HOME", cargo_home.path());
+    let output = command.output().unwrap();
+
+    assert!(!output.status.success());
+    let stderr = strip_ansi_csi_sequences(&String::from_utf8_lossy(&output.stderr));
+    let stderr = stderr
+        .lines()
+        .map(|line| line.trim().strip_prefix('|').unwrap_or(line).trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        stderr.contains("anvil-container: build secret id 'anvil_cargo_config' is reserved for host Cargo configuration"),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

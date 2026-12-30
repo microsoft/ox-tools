@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-17
+
+- ✨ Features
+
+  - gamma: add opt-in nightly libtest fail-fast ([#478](https://github.com/microsoft/ox-tools/pull/478))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: preserve cfg context in macro shadowing ([#510](https://github.com/microsoft/ox-tools/pull/510))
+  - cargo-gamma: bound schemas and resolve deferred regressions ([#507](https://github.com/microsoft/ox-tools/pull/507))
+  - cargo-gamma: honor NEXTEST_PROFILE in nextest test runs ([#505](https://github.com/microsoft/ox-tools/pull/505))
+
+- ⚡ Performance
+
+  - cargo-gamma: reduce repeated work in mutation test runs ([#476](https://github.com/microsoft/ox-tools/pull/476))
+
 ## [0.9.2] - 2026-12-14
 
 - 🐛 Bug Fixes

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-17
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: preserve cfg context in macro shadowing ([#510](https://github.com/microsoft/ox-tools/pull/510))
+  - cargo-gamma: bound schemas and resolve deferred regressions ([#507](https://github.com/microsoft/ox-tools/pull/507))
+
+- ⚡ Performance
+
+  - cargo-gamma: reduce repeated work in mutation test runs ([#476](https://github.com/microsoft/ox-tools/pull/476))
+
 ## [0.9.1] - 2026-12-10
 
 - ✨ Features

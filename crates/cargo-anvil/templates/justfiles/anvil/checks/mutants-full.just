@@ -6,4 +6,4 @@
 
 # Run exhaustive mutation testing across the workspace.
 anvil-mutants-full: anvil-mutants-full-validate-prereqs
-    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir target/cargo-gamma" } else { "" } }}
+    cargo {{ anvil_stable_toolchain_arg }} gamma run --workspace --min-score 100 --max-flaky 0 --update-hints {{ if env("GITHUB_ACTIONS", "") == "true" { "--artifact-dir " + quote(anvil_target_directory / "cargo-gamma") } else { "" } }}

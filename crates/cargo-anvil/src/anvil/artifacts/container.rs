@@ -17,9 +17,9 @@
 //! here: anvil preserves the edit and writes its own version to
 //! `.anvil-proposed`, with no three-way merge and no recorded ancestor, so a
 //! repository that edits it once keeps building on the base digest and the four
-//! tool pins frozen at that moment — while `anvil-container-tag` keeps
-//! resolving, because the tag hashes *their* file. The identity scheme works
-//! perfectly and still names a stale image.
+//! bootstrap-download pins frozen at that moment — while
+//! `anvil-container-tag` keeps resolving, because the tag hashes *their* file.
+//! The identity scheme works perfectly and still names a stale image.
 //!
 //! Splitting anvil's content into regions does not make it read-only: the same
 //! ownership rules apply to a region body as to a file, and anvil never
@@ -37,7 +37,7 @@
 //! The base image is the case that most needed a gap of its own: it is the
 //! setting a repository is likeliest to want, and leaving it inside a region
 //! would have made overriding it mean editing anvil's content — freezing every
-//! pin in the file to buy one substitution.
+//! bootstrap pin in the file to buy one substitution.
 //!
 //! A downstream catalog customizes by replacing individual regions, and
 //! inherits the rest:
@@ -183,7 +183,8 @@ pub fn dockerfile_tools() -> Artifact {
 }
 
 /// The catalog install: copies the generated recipe tree and runs
-/// `just anvil-setup`, so the image installs exactly what the checks pin.
+/// `just anvil-setup`, installing the catalog tools and pinned toolchains
+/// declared by the generated setup recipes.
 ///
 /// Rarely replaced. Installing by running the same recipe the checks use is
 /// what makes "the image has the right tools" true by construction; a

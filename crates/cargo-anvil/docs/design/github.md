@@ -56,17 +56,17 @@ names and line commands to stderr without adding script-body dumps. Keep
 secrets in the shell environment rather than interpolating them into Just
 command text. Local Just runs are unchanged.
 
-The GitHub backend also emits a code-review skill and linked test-review rules
-under `.github/skills/code-review/`. The rules flag added or changed Cargo
-crate build script steps when only test code consumes the output or setting. Steps
-needed by production builds are outside this rule, even when tests also use
-their output. The rules prefer per-test mutable resources. When the behavior
-under test requires sharing a mutable resource, every reader and writer must
-use the same `serial_test` lock from setup through cleanup. Use `serial` within
-one process; for a resource shared across test processes, every accessing
-process must use `file_serial` with the same lock file. Custom locks and
-workarounds for serializing tests are forbidden; production synchronization
-being tested is outside this restriction.
+The GitHub backend emits the `code-review` skill
+(`.github/skills/code-review/SKILL.md`) and the `writing-tests` skill
+(`.github/skills/writing-tests/SKILL.md`). The code-review skill links to and
+enforces the test-writing expectations alongside findings from development and
+build tooling, including changes to test-only inputs or settings supplied by
+Cargo crate build scripts. The writing-tests skill prioritizes contractual,
+deterministic integration tests; controlled fakes and clocks; fast and isolated
+execution; private test helpers; production-equivalent code; focused assertions;
+and explicit handling of synchronization, Miri, mutation testing, and flaky
+tests. It rejects test-only build-script steps while allowing standard
+production code-generation patterns to supply test inputs.
 
 These are agent guidance, not CI jobs.
 The adoption skill and repository-wide Anvil instructions under `.github/`
@@ -141,8 +141,14 @@ silently degrades later checks.
 ## Caching
 
 Cargo binaries, install ledgers, and registry downloads are cached by OS,
-architecture, Cargo configuration, repository toolchain files, catalog
-versions, and job. Jobs can restore other jobs' installs within the same cache
+architecture, Cargo configuration and toolchain files at both the repository
+and selected workspace roots, the catalog minimums hashed from
+`.anvil/setup.just`, and job. The key does not include resolved tool versions,
+so warm caches preserve earlier-installed binaries. Cold or evicted caches,
+and separate OS or architecture matrix legs on the same commit, can resolve
+newer releases matching the `>=` minimum. Deleting the Actions cache forces
+fresh resolution. Both legacy and TOML configuration filenames participate
+when present. Jobs can restore other jobs' installs within the same cache
 generation. `Cargo.lock` changes do not invalidate installed tools. Build
 outputs and impact artifacts are not part of this cache.
 

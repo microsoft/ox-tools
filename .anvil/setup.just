@@ -9,9 +9,14 @@ set lazy
 # Cargo's inventory is captured once, and only when a setup or validation
 # recipe actually references it.
 installed_cargo_tools := `cargo install --list`
-cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^:\r\n]+):\r?$.*\z', '$1')
+# Cargo prints a tool header as "<name> v<version>:" for a default crates.io
+# install. Redirected or alternative registries, git URLs, and local paths can
+# add a parenthesized source annotation containing spaces or colons. Capture
+# only the version token and ignore that annotation; if no cargo-binstall header
+# matches, keep the full inventory unchanged so callers can detect that the
+# tool is not installed.
+cargo_binstall_version := replace_regex(installed_cargo_tools, '(?ms)\A.*^cargo-binstall v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z', '$1')
 cargo_binstall_path := env("ANVIL_CARGO_BINSTALL", "")
-cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& '" + replace(cargo_binstall_path, "'", "''") + "'" } else { quote(cargo_binstall_path) }
 cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
     "true"
 } else if cargo_binstall_path == "" {
@@ -21,6 +26,7 @@ cargo_binstall_found := if cargo_binstall_version != installed_cargo_tools {
 } else {
     "false"
 }
+cargo_binstall_command := if cargo_binstall_path == "" { "cargo binstall" } else if os() == "windows" { "& $env:ANVIL_CARGO_BINSTALL" } else { quote(cargo_binstall_path) }
 anvil_cargo_install_toolchain := env("ANVIL_CARGO_INSTALL_TOOLCHAIN", env("RUSTUP_TOOLCHAIN", ""))
 bolero_command_prefix := if os() == "linux" { "" } else { "# " }
 anvil_nightly_sysroot := shell("rustup run " + rust_nightly + " rustc --print sysroot")
@@ -28,20 +34,29 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
-# Install exactly the catalog version when the installed version is too old.
-# A newer local version is accepted. `binstall` prefers a prebuilt binary and
-# lets cargo-binstall compile when no binary strategy succeeds; installer mode
-# is caller policy.
+# cargo-binstall does not currently honor Cargo's [source.crates-io] replace-with redirection,
+# so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
+# fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
+# updates its pinned cargo-binstall version to that release.
+# Skip installation when the installed version already satisfies `>= minimum`,
+# preserving newer local tools across repositories. When a tool is missing or
+# below the minimum, install `>= minimum` so fresh or outdated environments pick
+# up the latest matching release without a cargo-anvil update. Already-satisfied
+# local tools can be upgraded directly with Cargo, or CI/container caches can be
+# reset. `binstall` prefers a prebuilt binary and lets cargo-binstall compile
+# when no binary strategy succeeds; installer mode is caller policy.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version =" + minimum + " " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version =" + minimum + " " + name):
+_install-tool name minimum installer="install" extracted=(replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1')) found=(if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name):
     {{ if satisfied == "true" { "# cargo-binstall not needed" } else if installer == "binstall" { if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } } else { "# cargo-binstall not needed" } }}
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command } }}
-
+    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
 # Fail before a check starts when a required Cargo tool is missing or too old.
+# The version extraction follows the cargo_binstall_version header convention,
+# so source annotations are ignored and an unchanged inventory means that the
+# tool is not installed.
 [private]
-_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^:\r\n]+):\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
+_check-tool name minimum enabled="true" extracted=(if enabled == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if enabled != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }):
     {{ if enabled != "true" { "# " + name + " is not needed in this mode" } else if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else { error(name + " >= " + minimum + " is required; run its setup recipe") } }}
 
 # Install cargo-each with the Cargo available to the setup caller.
@@ -160,11 +175,11 @@ anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-install installer="install":
-    {{ bolero_command_prefix }}{{ just_executable() }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
-    {{ bolero_command_prefix }}{{ just_executable() }} _check-tool cargo-bolero {{ cargo_bolero_version }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _check-tool cargo-bolero {{ cargo_bolero_version }}
 
 [group("anvil-setup")]
 [private]
@@ -293,9 +308,9 @@ anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
-# Setup installs exact catalog pins; validation accepts equal or newer tools.
-# Change pins in cargo-anvil's catalog and regenerate rather than editing this
-# generated file.
+# Catalog values are inclusive minimum versions for setup and validation.
+# Change catalog minimums and nightly pins in cargo-anvil's catalog and
+# regenerate rather than editing this generated file.
 
 # General nightly for formatting, coverage, udeps, Miri, Careful, and Bolero.
 rust_nightly := "nightly-2026-10-31"
@@ -319,7 +334,7 @@ cargo_ensure_no_default_features_version := "1.1.1"
 cargo_ensure_no_test_features_version := "0.1.0"
 cargo_hack_version := "0.6.45"
 cargo_heather_version := "0.3.0"
-cargo_gamma_version := "0.9.2"
+cargo_gamma_version := "0.9.3"
 cargo_llvm_cov_version := "0.9.1"
 cargo_nextest_version := "0.9.150"
 cargo_sort_version := "2.1.4"
@@ -815,12 +830,12 @@ anvil-pr-test-validate-prereqs: \
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
 anvil-pr-fuzzing-setup installer="install":
-    {{ bolero_command_prefix }}{{ just_executable() }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
 
 # Validate prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
 anvil-pr-fuzzing-validate-prereqs:
-    {{ bolero_command_prefix }}{{ just_executable() }} anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs
 
 # Install prerequisites for the `anvil-pr-mutants` recipe.
 [private]

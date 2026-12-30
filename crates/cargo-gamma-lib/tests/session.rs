@@ -1739,6 +1739,371 @@ fn a_run_through_nextest_reaches_the_same_verdicts_as_one_through_the_binaries()
 }
 
 #[test]
+fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repeated_runs() {
+    step_aside_if_nested!();
+    let dir = workspace("");
+    let cache = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[workspace]\nmembers=['with','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+    )
+    .unwrap();
+    for package in ["with", "without"] {
+        write_fixture(
+            &dir.path().join(package),
+            &[
+                (
+                    "Cargo.toml",
+                    &format!("[package]\nname='{package}'\nversion='0.0.0'\nedition='2024'\n[lints]\nworkspace=true\n"),
+                ),
+                (
+                    "src/lib.rs",
+                    if package == "with" {
+                        "pub fn double(x: u32) -> u32 { x * 2 }\n#[cfg(test)] mod tests { #[test] fn doubles() { assert_eq!(super::double(3), 6); } }\n"
+                    } else {
+                        "pub const LIMIT: u32 = 3;\n#[cfg(test)] mod tests { #[test] fn limit() { assert_eq!(super::LIMIT, 3); } }\n"
+                    },
+                ),
+            ],
+        );
+    }
+    for runner in [Vec::new(), vec!["--nextest"], vec!["--nextest", "--test-workspace"]] {
+        if !runner.is_empty() {
+            step_aside_without_nextest!();
+        }
+        let mut args = vec![
+            "--mutators",
+            "arith",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ];
+        args.extend(runner);
+        let (code, output) = session(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{output}");
+        assert!(
+            !fs::read_to_string(cache.path().join("workspace/without/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+        assert!(
+            fs::read_to_string(cache.path().join("workspace/with/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+        assert!(!fs::read_to_string(dir.path().join("with/Cargo.toml")).unwrap().contains("gamma_rt"));
+    }
+}
+
+fn shared_guard_workspace() -> TempDir {
+    let dir = workspace("");
+    write_fixture(
+        dir.path(),
+        &[(
+            "Cargo.toml",
+            "[workspace]\nmembers=['a','b','both','included','alias','conditional','local','include_context','block_alias','custom_root','embed','bytes','without']\nresolver='3'\n[workspace.lints.cargo]\nunused_dependencies='deny'\n",
+        )],
+    );
+    for (package, source) in [
+        ("a", "mod shared; pub use shared::double;"),
+        ("b", "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double;"),
+        (
+            "both",
+            "#[path=\"../../a/src/shared.rs\"] mod shared; pub use shared::double; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "included",
+            "include!(\"../../a/src/shared.rs\"); pub const SOURCE: &[u8] = include_bytes!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "alias",
+            "use core::include as include_str; include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "conditional",
+            "#[cfg_attr(all(), path=\"../../a/src/shared.rs\")] mod shared; pub use shared::double; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "local",
+            "pub fn double(x: u32) -> u32 { #[path=\"../../a/src/shared.rs\"] mod shared; shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "include_context",
+            "include!(\"../../a/src/parts.rs\"); pub fn double(x: u32) -> u32 { shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "block_alias",
+            "pub fn double(x: u32) -> u32 { mod included { use core::include as include_str; include_str!(\"../../a/src/shared.rs\"); } included::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+        ),
+        (
+            "embed",
+            "#[cfg(any())] #[path=\"../../a/src/shared.rs\"] mod shared; #[cfg(any())] mod std {} #[cfg(any())] mod outer { #[cfg_attr(all(), path=\"alternate.rs\")] mod shared; } use core::marker::PhantomData; #[cfg_attr(all(), doc = std::include_str!(\"../../a/src/shared.rs\"))] macro_rules! noop { () => {} } pub fn double(x: u32) -> u32 { noop!(); let _ = PhantomData::<u32>; x }",
+        ),
+        (
+            "bytes",
+            "pub const SOURCE: &[u8] = core::include_bytes!(\"../../a/src/shared.rs\"); pub fn double(x: u32) -> u32 { x }",
+        ),
+        ("without", "pub fn double(x: u32) -> u32 { x }"),
+    ] {
+        let manifest = format!("[package]\nname='{package}'\nversion='0.0.0'\nedition='2024'\n[lints]\nworkspace=true\n");
+        let source = format!("#![deny(unused_crate_dependencies)]\n{source}");
+        write_fixture(&dir.path().join(package), &[("Cargo.toml", &manifest), ("src/lib.rs", &source)]);
+    }
+    write_fixture(
+        &dir.path().join("a"),
+        &[
+            (
+                "src/shared.rs",
+                "pub fn double(x: u32) -> u32 { x * 2 }\n#[cfg(test)] mod tests { #[test] fn doubles() { assert_eq!(super::double(3), 6); } }\n",
+            ),
+            ("src/parts.rs", "mod shared;"),
+            ("src/parts/shared.rs", "pub fn different() {}"),
+        ],
+    );
+    write_fixture(
+        &dir.path().join("custom_root"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='custom_root'\nversion='0.0.0'\nedition='2024'\n[lib]\npath='src/entry.rs'\n[lints]\nworkspace=true\n",
+            ),
+            (
+                "src/entry.rs",
+                "#![deny(unused_crate_dependencies)]\nmod shared; pub fn double(x: u32) -> u32 { shared::double(x) } pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+            ),
+            ("src/shared.rs", "include!(\"../../a/src/shared.rs\");"),
+            ("src/entry/shared.rs", "pub fn unrelated() {}"),
+        ],
+    );
+    dir
+}
+
+#[test]
+fn nextest_workspace_keeps_runtime_for_every_package_compiling_shared_guarded_source() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = shared_guard_workspace();
+    let cache = TempDir::new().unwrap();
+    for filter in [Vec::new(), vec!["--file", "a/src/shared.rs"]] {
+        let mut args = vec![
+            "--mutators",
+            "arith",
+            "--nextest",
+            "--test-workspace",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ];
+        args.extend(filter);
+        let (code, output) = session(&dir, &args);
+        assert_eq!(code, EXIT_OK, "{output}");
+        for package in [
+            "a",
+            "b",
+            "both",
+            "included",
+            "alias",
+            "conditional",
+            "local",
+            "include_context",
+            "block_alias",
+            "custom_root",
+            "embed",
+            "bytes",
+            "without",
+        ] {
+            assert_eq!(
+                fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
+                    .unwrap()
+                    .contains("gamma_rt"),
+                !matches!(package, "embed" | "bytes" | "without"),
+                "{package}"
+            );
+            assert!(
+                !fs::read_to_string(dir.path().join(format!("{package}/Cargo.toml")))
+                    .unwrap()
+                    .contains("gamma_rt")
+            );
+        }
+    }
+}
+
+#[test]
+fn nextest_workspace_keeps_runtime_through_nonroot_conventional_module_filenames() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    for name in ["lib", "main"] {
+        let dir = shared_guard_workspace();
+        let source = format!(
+            "#![deny(unused_crate_dependencies)]\n#![allow(special_module_name)]\nmod {name}; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");"
+        );
+        write_fixture(
+            &dir.path().join("custom_root"),
+            &[
+                ("src/entry.rs", &source),
+                (&format!("src/{name}.rs"), "mod shared;"),
+                (&format!("src/{name}/shared.rs"), "include!(\"../../../a/src/shared.rs\");"),
+                ("src/shared.rs", "pub fn unrelated() {}"),
+            ],
+        );
+        let cache = TempDir::new().unwrap();
+        let (code, output) = session(
+            &dir,
+            &[
+                "--mutators",
+                "arith",
+                "--nextest",
+                "--test-workspace",
+                "--incremental",
+                "no",
+                "--leak-dirs",
+                "--cache-dir",
+                cache.path().to_str().unwrap(),
+                "--file",
+                "a/src/shared.rs",
+            ],
+        );
+        assert_eq!(code, EXIT_OK, "{name}: {output}");
+        assert!(
+            fs::read_to_string(cache.path().join("workspace/custom_root/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt"),
+            "{name}"
+        );
+        assert!(
+            !fs::read_to_string(dir.path().join("custom_root/Cargo.toml"))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn nextest_workspace_keeps_runtime_through_logical_module_symlinks() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = shared_guard_workspace();
+    let package = dir.path().join("custom_root");
+    write_fixture(
+        &package,
+        &[
+            (
+                "src/entry.rs",
+                "#![deny(unused_crate_dependencies)]\nmod alias; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
+            ),
+            ("src/actual.rs", "pub mod shared;"),
+            ("src/alias/shared.rs", "include!(\"../../../a/src/shared.rs\");"),
+            ("src/actual/shared.rs", "pub fn unrelated() {}"),
+        ],
+    );
+    std::os::unix::fs::symlink("actual.rs", package.join("src/alias.rs")).unwrap();
+    let cache = TempDir::new().unwrap();
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "arith",
+            "--nextest",
+            "--test-workspace",
+            "--file",
+            "a/src/shared.rs",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{output}");
+    assert!(
+        fs::read_to_string(cache.path().join("workspace/custom_root/Cargo.toml"))
+            .unwrap()
+            .contains("gamma_rt")
+    );
+    assert!(!fs::read_to_string(package.join("Cargo.toml")).unwrap().contains("gamma_rt"));
+}
+
+#[test]
+fn nextest_workspace_drops_runtime_for_a_data_only_reporting_package() {
+    step_aside_if_nested!();
+    step_aside_without_nextest!();
+    let dir = shared_guard_workspace();
+    fs::write(
+        dir.path().join("a/src/lib.rs"),
+        "#![deny(unused_crate_dependencies)]\npub const SOURCE: &str = include_str!(\"shared.rs\");",
+    )
+    .unwrap();
+    let cache = TempDir::new().unwrap();
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "arith",
+            "--nextest",
+            "--test-workspace",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+            "--file",
+            "a/src/shared.rs",
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{output}");
+    for (package, retained) in [("a", false), ("b", true)] {
+        assert_eq!(
+            fs::read_to_string(cache.path().join(format!("workspace/{package}/Cargo.toml")))
+                .unwrap()
+                .contains("gamma_rt"),
+            retained,
+            "{package}"
+        );
+        assert!(
+            !fs::read_to_string(dir.path().join(format!("{package}/Cargo.toml")))
+                .unwrap()
+                .contains("gamma_rt")
+        );
+    }
+}
+
+#[test]
+fn data_only_guarded_source_drops_runtime_without_a_compiling_peer() {
+    step_aside_if_nested!();
+    let dir = workspace(
+        "#![deny(unused_crate_dependencies)]\npub const DATA: &str = include_str!(\"data.rs\");\n#[cfg(test)] mod tests { #[test] fn embeds() { assert!(super::DATA.contains(\"double\")); } }",
+    );
+    write_fixture(dir.path(), &[("src/data.rs", "pub fn double(x: u32) -> u32 { x * 2 }")]);
+    let cache = TempDir::new().unwrap();
+    let (code, output) = session(
+        &dir,
+        &[
+            "--mutators",
+            "arith",
+            "--file",
+            "src/data.rs",
+            "--incremental",
+            "no",
+            "--leak-dirs",
+            "--cache-dir",
+            cache.path().to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{output}");
+    assert!(
+        !fs::read_to_string(cache.path().join("workspace/Cargo.toml"))
+            .unwrap()
+            .contains("gamma_rt")
+    );
+    assert!(!fs::read_to_string(dir.path().join("Cargo.toml")).unwrap().contains("gamma_rt"));
+}
+
+#[test]
 fn nextest_enumeration_failure_caused_only_by_a_mutant_kills_it() {
     step_aside_if_nested!();
     step_aside_without_nextest!();

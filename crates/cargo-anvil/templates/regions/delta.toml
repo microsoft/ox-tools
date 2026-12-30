@@ -15,8 +15,9 @@ trip_wire_patterns = [
     "codecov.yml",
     "deny.toml",
     "justfile",
+    "rust-toolchain",
     "rust-toolchain.toml",
     "rustfmt.toml",
     "scripts/**",
-    "unstable-rustfmt.toml",
+    "unstable-rustfmt.toml",@ANVIL_WORKSPACE_DIR_TRIP_WIRES@
 ]

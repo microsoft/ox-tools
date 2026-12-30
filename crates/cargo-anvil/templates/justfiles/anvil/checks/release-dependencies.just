@@ -7,4 +7,4 @@
 # Build and test the packaged release candidates for crates.io.
 [group("anvil")]
 anvil-release-dependencies: _anvil-release-candidates-file
-    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ anvil_release_candidates_file }} --registry crates-io
+    cargo {{ anvil_stable_toolchain_arg }} ark release-dependencies --candidates {{ quote(anvil_release_candidates_file) }} --registry crates-io
