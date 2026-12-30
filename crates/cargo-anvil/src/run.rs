@@ -251,9 +251,13 @@ fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: 
         // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-file read failures propagate before publication")]
         let disk_checksum = io.read_file(&repo_root.join(&resolved))?.as_deref().map(checksum_str);
         if disk_checksum.as_deref() == Some(deferred.checksum.as_str()) {
-            manifest.files.insert(resolved, deferred.checksum);
+            if path == resolved {
+                manifest.files.insert(resolved, deferred.checksum);
+            } else {
+                manifest.files.entry(resolved).or_insert(deferred.checksum);
+            }
         } else {
-            manifest.deferred_files.insert(path, deferred);
+            manifest.deferred_files.insert(resolved, deferred);
         }
     }
     Ok(())
@@ -2871,6 +2875,21 @@ mod tests {
             Some(checks_checksum.as_str())
         );
 
+        let mut accepted_alias = Manifest::default();
+        accepted_alias.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                blocks_set: false,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut accepted_alias).unwrap();
+        assert_eq!(
+            accepted_alias.files.get(".anvil/checks.just").map(String::as_str),
+            Some(checks_checksum.as_str())
+        );
+        assert!(accepted_alias.deferred_files.is_empty());
+
         let mut pending = Manifest::default();
         pending.deferred_files.insert(
             ".anvil/checks.just".into(),
@@ -2882,6 +2901,31 @@ mod tests {
         promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending).unwrap();
         assert!(pending.files.is_empty());
         assert!(pending.deferred_files.contains_key(".anvil/checks.just"));
+
+        let mut aliased = Manifest::default();
+        aliased.files.insert(".anvil/checks.just".into(), "owned-lowercase".into());
+        aliased.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut aliased).unwrap();
+        assert_eq!(aliased.files.get(".anvil/checks.just").map(String::as_str), Some("owned-lowercase"));
+        assert!(aliased.deferred_files.is_empty());
+
+        let mut pending_alias = Manifest::default();
+        pending_alias.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending_alias).unwrap();
+        assert!(pending_alias.deferred_files.contains_key(".anvil/checks.just"));
+        assert!(!pending_alias.deferred_files.contains_key(".anvil/Checks.just"));
     }
 
     #[test]

@@ -2034,6 +2034,46 @@ fn zz_case_distinct_customized_recipe_proposals_settle_independently() {
 }
 
 #[test]
+fn zz_deferred_only_case_rename_retires_the_old_spelling() {
+    let first = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks one\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers one\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup one\n"))
+        .build()
+        .unwrap();
+    let proposed = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks two\n"))
+        .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups two\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers two\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup two\n"))
+        .build()
+        .unwrap();
+    let renamed = Catalog::builder(CliMeta::new("anvil"))
+        .version("3.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks three\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups three\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers three\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup three\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&first, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    update(&proposed, &UpdateOptions::default(), &mut io).unwrap();
+    let proposal = io.files.remove(".anvil/Groups.just.anvil-proposed").unwrap();
+    io.insert(".anvil/groups.just", &format!("{proposal}repository customization\n"));
+
+    update(&renamed, &UpdateOptions::default(), &mut io).unwrap();
+
+    let manifest = &io.files[".anvil/manifest.toml"];
+    assert!(manifest.contains("path = \".anvil/groups.just\""), "{manifest}");
+    assert!(!manifest.contains("path = \".anvil/Groups.just\""), "{manifest}");
+    assert_eq!(io.files[".anvil/groups.just.anvil-proposed"], "groups three\n");
+}
+
+#[test]
 fn zz_retiring_missing_old_casing_preserves_live_customized_proposal_state() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
