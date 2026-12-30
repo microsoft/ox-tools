@@ -344,6 +344,7 @@ extens
 Extensibility
 extensionless
 extern
+externs
 extractable
 extremum
 F2
@@ -419,6 +420,7 @@ handoff
 hardcoded
 hardcodes
 hardcoding
+hardlink
 Harrold
 hasher
 hashers
