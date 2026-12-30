@@ -377,7 +377,8 @@ impl PlanItem {
 #[derive(Debug, Default)]
 pub struct Plan {
     items: Vec<PlanItem>,
-    deferred_file_transfers: BTreeMap<String, (String, Option<DeferredFile>)>,
+    deferred_file_transfers: BTreeMap<String, Option<DeferredFile>>,
+    deferred_checksum_transfer_paths: BTreeSet<String>,
     json_array_paths: BTreeMap<RegionKey, Vec<String>>,
     json_scanner_hosts: BTreeSet<String>,
     json_scanner_hosts_authoritative: bool,
@@ -393,8 +394,13 @@ impl Plan {
         self.items.push(item);
     }
 
-    pub(crate) fn retain_deferred_file(&mut self, previous_path: String, live_path: String, state: Option<DeferredFile>) {
-        self.deferred_file_transfers.insert(live_path, (previous_path, state));
+    pub(crate) fn retain_deferred_file(&mut self, live_path: String, state: Option<DeferredFile>) {
+        self.deferred_file_transfers.insert(live_path, state);
+    }
+
+    pub(crate) fn push_case_renamed_checksum_transfer(&mut self, path: String, checksum: String) {
+        self.deferred_checksum_transfer_paths.insert(path.clone());
+        self.push(PlanItem::insync(Target::File { path }, checksum));
     }
 
     /// Append a user-visible diagnostic that does not itself represent a
@@ -751,10 +757,6 @@ impl Plan {
 
     /// Calculate the manifest produced by this plan without touching disk.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "projects one ordered ownership state machine, including deferred-file transfers"
-    )]
     pub(crate) fn projected_manifest(&self, previous_manifest: &Manifest) -> Manifest {
         let mut next = Manifest {
             tool: previous_manifest.tool.clone(),
@@ -783,8 +785,6 @@ impl Plan {
                 Decision::Propose => {
                     if let (Target::File { path }, Some(rendered)) = (&item.target, &item.rendered) {
                         if item.proposal_tracking != ProposalTracking::Ordinary {
-                            next.deferred_files
-                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
                             next.deferred_files.insert(
                                 path.clone(),
                                 DeferredFile {
@@ -793,8 +793,7 @@ impl Plan {
                                 },
                             );
                         } else if let Some(checksum) = &item.rendered_checksum {
-                            next.deferred_files
-                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                            next.deferred_files.remove(path);
                             next.files.insert(path.clone(), checksum.clone());
                         }
                     }
@@ -803,9 +802,9 @@ impl Plan {
                     if let Some(checksum) = &item.rendered_checksum {
                         match &item.target {
                             Target::File { path } => {
-                                if !self.deferred_file_transfers.contains_key(path) {
-                                    next.deferred_files
-                                        .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                                let checksum_transfer = self.deferred_checksum_transfer_paths.contains(path);
+                                if !checksum_transfer {
+                                    next.deferred_files.remove(path);
                                 }
                                 next.files.insert(path.clone(), checksum.clone());
                             }
@@ -839,20 +838,15 @@ impl Plan {
                     if item.proposal_tracking == ProposalTracking::Ordinary
                         && let Target::File { path } = &item.target
                     {
-                        next.deferred_files
-                            .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                        next.deferred_files.remove(path);
                     }
                 }
             }
         }
 
-        for (path, (previous_path, state)) in &self.deferred_file_transfers {
-            next.deferred_files.remove(previous_path);
+        for (path, state) in &self.deferred_file_transfers {
             if let Some(state) = state
-                && !next
-                    .deferred_files
-                    .keys()
-                    .any(|deferred_path| deferred_path.eq_ignore_ascii_case(path))
+                && !next.deferred_files.contains_key(path)
             {
                 next.deferred_files.insert(path.clone(), state.clone());
             }
@@ -866,23 +860,16 @@ impl Plan {
 
 fn should_keep_deferred_file(path: &str, items: &[PlanItem], recipe_set_held: bool) -> bool {
     let retired = items.iter().any(|item| {
-        matches!(
-            (&item.decision, &item.target),
-            (Decision::Remove, Target::File { path: retired })
-                if retired.eq_ignore_ascii_case(path)
-        ) || matches!(
-            (&item.decision, &item.target),
-            (Decision::OrphanedKept, Target::File { path: retired })
-                if retired == path
-        )
+        matches!(item.decision, Decision::Remove | Decision::OrphanedKept)
+            && matches!(&item.target, Target::File { path: retired } if retired == path)
     });
     if retired {
         return false;
     }
-    items.iter().any(|item| {
-        !matches!(item.decision, Decision::Remove | Decision::OrphanedKept)
-            && matches!(&item.target, Target::File { path: live } if live.eq_ignore_ascii_case(path))
-    }) || recipe_set_held && is_held_recipe_path(path)
+    items
+        .iter()
+        .any(|item| matches!(&item.target, Target::File { path: live } if live == path))
+        || recipe_set_held && is_held_recipe_path(path)
 }
 
 fn is_held_recipe_path(path: &str) -> bool {
@@ -2067,8 +2054,9 @@ mod tests {
             },
         );
         let mut plan = Plan::default();
-        plan.retain_deferred_file("Groups".into(), "groups".into(), Some(state.clone()));
-        plan.push(PlanItem::insync(Target::File { path: "groups".into() }, "live".into()));
+        plan.retain_deferred_file("groups".into(), Some(state.clone()));
+        plan.push_case_renamed_checksum_transfer("groups".into(), "live".into());
+        plan.push(PlanItem::orphaned_kept(Target::File { path: "Groups".into() }));
 
         let manifest = plan.projected_manifest(&previous);
 
@@ -2077,9 +2065,8 @@ mod tests {
         assert!(!manifest.deferred_files.contains_key("other"));
 
         let mut superseded = Plan::default();
-        superseded.retain_deferred_file("Groups".into(), "groups".into(), Some(state));
+        superseded.retain_deferred_file("groups".into(), Some(state));
         superseded.retain_deferred_file(
-            "OtherOld".into(),
             "other-new".into(),
             Some(DeferredFile {
                 checksum: "other-transfer".into(),
@@ -2089,7 +2076,7 @@ mod tests {
         superseded.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh".into()));
         superseded.items[0].proposal_tracking = ProposalTracking::DeferredSibling;
         superseded.push(PlanItem::orphaned_kept(Target::File { path: "Groups".into() }));
-        superseded.push(PlanItem::insync(Target::File { path: "other-new".into() }, "other-live".into()));
+        superseded.push_case_renamed_checksum_transfer("other-new".into(), "other-live".into());
 
         let manifest = superseded.projected_manifest(&previous);
 
@@ -2104,12 +2091,87 @@ mod tests {
     }
 
     #[test]
+    fn projected_manifest_preserves_deferred_only_for_marked_checksum_transfers() {
+        let previous = || {
+            let mut manifest = Manifest::default();
+            manifest.deferred_files.insert(
+                "file".into(),
+                DeferredFile {
+                    checksum: "deferred".into(),
+                    blocks_set: false,
+                },
+            );
+            manifest
+        };
+
+        let mut write = Plan::default();
+        write.deferred_file_transfers.insert("file".into(), None);
+        write.push(PlanItem::write_file("file", "new".into(), "new".into()));
+        assert!(write.projected_manifest(&previous()).deferred_files.is_empty());
+
+        let mut ordinary_insync = Plan::default();
+        ordinary_insync.deferred_file_transfers.insert("file".into(), None);
+        ordinary_insync.push(PlanItem::insync(Target::File { path: "file".into() }, "live".into()));
+        assert!(ordinary_insync.projected_manifest(&previous()).deferred_files.is_empty());
+
+        let mut transfer = Plan::default();
+        transfer.deferred_file_transfers.insert("file".into(), None);
+        transfer.push_case_renamed_checksum_transfer("file".into(), "live".into());
+        assert!(transfer.projected_manifest(&previous()).deferred_files.contains_key("file"));
+    }
+
+    #[test]
+    fn ordinary_proposal_clears_same_path_deferred_state() {
+        let mut previous = Manifest::default();
+        previous.deferred_files.insert(
+            "file".into(),
+            DeferredFile {
+                checksum: "stale".into(),
+                blocks_set: true,
+            },
+        );
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file("file", "fresh".into(), "fresh".into()));
+
+        assert!(plan.projected_manifest(&previous).deferred_files.is_empty());
+    }
+
+    #[test]
+    fn normal_write_clears_deferred_state_on_a_registered_rename() {
+        let mut previous = Manifest::default();
+        previous.deferred_files.insert(
+            "file".into(),
+            DeferredFile {
+                checksum: "stale".into(),
+                blocks_set: true,
+            },
+        );
+        let mut plan = Plan::default();
+        plan.deferred_file_transfers.insert("file".into(), None);
+        plan.push(PlanItem::write_file("file", "fresh".into(), "fresh".into()));
+
+        assert!(plan.projected_manifest(&previous).deferred_files.is_empty());
+    }
+
+    #[test]
+    fn retired_item_is_not_live_deferred_ownership() {
+        let orphan = PlanItem::orphaned_kept(Target::File { path: "file".into() });
+        assert!(!should_keep_deferred_file("file", &[orphan], false));
+    }
+
+    #[test]
+    fn retired_recipe_is_not_preserved_by_the_hold_fallback() {
+        let remove = PlanItem::remove_file(".anvil/retired.just");
+        assert!(!should_keep_deferred_file(".anvil/retired.just", &[remove], true));
+    }
+
+    #[test]
     fn projected_manifest_retires_deferred_only_files_unless_the_recipe_set_is_held() {
         let mut previous = Manifest::default();
         for (path, checksum) in [
             (".anvil/extra.just", "extra"),
             (".anvil/orphan.just", "orphan-recipe"),
-            (".ANVIL/REMOVED.JUST", "removed-recipe"),
+            (".anvil/removed.just", "removed-recipe"),
             ("unrelated.txt", "unrelated"),
             ("live.txt", "live"),
             ("REMOVED.TXT", "removed"),
@@ -2151,7 +2213,7 @@ mod tests {
         let projected = held.projected_manifest(&previous);
         assert!(projected.deferred_files.contains_key(".anvil/extra.just"));
         assert!(!projected.deferred_files.contains_key(".anvil/orphan.just"));
-        assert!(!projected.deferred_files.contains_key(".ANVIL/REMOVED.JUST"));
+        assert!(!projected.deferred_files.contains_key(".anvil/removed.just"));
         assert!(projected.deferred_files.contains_key("live.txt"));
         assert!(!projected.deferred_files.contains_key("unrelated.txt"));
     }
@@ -2206,7 +2268,7 @@ mod tests {
             Decision::LeaveAlone,
         );
         let unrelated = PlanItem::noop(Target::File { path: "unrelated".into() }, Decision::LeaveAlone);
-        let remove = PlanItem::remove_file(".ANVIL/REMOVED.JUST");
+        let remove = PlanItem::remove_file(".anvil/removed.just");
         let orphan = PlanItem::orphaned_kept(Target::File {
             path: ".anvil/orphan.just".into(),
         });
@@ -2214,10 +2276,15 @@ mod tests {
             path: ".anvil/ORPHAN.just".into(),
         });
 
-        assert!(should_keep_deferred_file(".ANVIL/LIVE.JUST", &[unrelated.clone(), live], false));
+        assert!(should_keep_deferred_file(".anvil/live.just", &[unrelated.clone(), live], false));
         assert!(!should_keep_deferred_file(
             ".anvil/removed.just",
             &[unrelated.clone(), remove],
+            true
+        ));
+        assert!(should_keep_deferred_file(
+            ".anvil/removed.just",
+            &[PlanItem::remove_file(".ANVIL/REMOVED.JUST")],
             true
         ));
         assert!(!should_keep_deferred_file(".anvil/orphan.just", &[unrelated.clone(), orphan], true));

@@ -1992,6 +1992,48 @@ fn zz_case_rename_alias_handling_continues_to_later_retirements() {
 }
 
 #[test]
+fn zz_case_distinct_customized_recipe_proposals_settle_independently() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/Checks.just", "upper old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "lower old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/Checks.just", "upper new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "lower new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/helpers.just", "helpers new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/setup.just", "setup new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/Checks.just", "customized upper\n");
+    io.insert(".anvil/checks.just", "customized lower\n");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.files.remove(".anvil/Checks.just.anvil-proposed");
+    io.files.remove(".anvil/checks.just.anvil-proposed");
+    for path in ["groups.just", "helpers.just", "setup.just"] {
+        let proposal = io.files.remove(&format!(".anvil/{path}.anvil-proposed")).unwrap();
+        io.insert(&format!(".anvil/{path}"), &proposal);
+    }
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    let settled = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(settled.in_sync, "{}", settled.summary);
+    assert_eq!(io.files[".anvil/Checks.just"], "customized upper\n");
+    assert_eq!(io.files[".anvil/checks.just"], "customized lower\n");
+    assert!(!io.files.contains_key(".anvil/Checks.just.anvil-proposed"));
+    assert!(!io.files.contains_key(".anvil/checks.just.anvil-proposed"));
+}
+
+#[test]
 fn zz_retiring_missing_old_casing_preserves_live_customized_proposal_state() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
