@@ -27,6 +27,103 @@ fn candidates(source: &str, ops: &str) -> Vec<Candidate> {
     collect_with(&file, &selection, &CfgSet::unconditional(), &defaults)
 }
 
+fn default_population(file: &SourceFile) -> usize {
+    let defaults = Defaults::of(&file.ast);
+
+    collect_with(file, &Selection::default_preset(), &CfgSet::unconditional(), &defaults).len()
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_explicit_self_tuples() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub trait B { fn b(self: &Self) -> u8; }
+        impl B for dyn A + '_ {
+            fn b(self: &Self) -> u8 {
+                let pair = (self, 1u8);
+                pair.1 + self.a()
+            }
+        }";
+    let control = source.replace("impl B for dyn A + '_", "impl B for (dyn A + '_)");
+
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_alias_tuples() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub type Obj = dyn A + Send;
+        pub fn f(x: &Obj) -> u8 {
+            let pair = (x, 1u8);
+            pair.1 + x.a()
+        }";
+    let control = source.replace("x: &Obj", "x: &(dyn A + Send)");
+
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
+}
+
+#[test]
+fn bounded_trait_object_substitutions_in_alias_iterators() {
+    let source = "
+        pub trait A { fn a(&self) -> u8; }
+        pub type Obj = dyn A + Send;
+        pub fn g(items: &[&Obj]) -> u8 {
+            let mut total = 0;
+            for item in items.iter() {
+                total += item.a();
+            }
+            total
+        }";
+    let control = source.replace("items: &[&Obj]", "items: &[&(dyn A + Send)]");
+
+    let populations = [source, &control].map(|source| {
+        let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+        default_population(&file)
+    });
+
+    assert_eq!(populations, [8, 8]);
+}
+
+#[test]
+fn bounded_trait_object_substitutions_preserve_callable_iterator_rendering() {
+    let source = "
+        type Callback = dyn core::ops::Fn() -> char + Send;
+        fn passthrough(cb: &Callback) -> &Callback { cb }
+        pub fn f(input: &Callback) -> String {
+            let cb = passthrough(input);
+            cb().to_uppercase().collect()
+        }";
+    let file = SourceFile::parse("test.rs", source.to_owned()).unwrap();
+    let found = candidates(source, "string.upper_to_lower");
+
+    assert_eq!(found.iter().map(|candidate| candidate.shape).collect::<Vec<_>>(), [Shape::IterExpr]);
+
+    let definitions = into_definitions(&file, found);
+    let assigned = definitions
+        .iter()
+        .map(|definition| AssignedMutant::new(Ordinal::new(1), definition))
+        .collect::<Vec<_>>();
+    let rendered = instrument(source, &assigned).unwrap();
+
+    assert!(
+        rendered.contains(
+            "(if ::gamma_rt::a(1u32) { ::gamma_rt::Either::L(cb().to_lowercase()) } else { ::gamma_rt::Either::R(cb().to_uppercase()) })"
+        ),
+        "{rendered}"
+    );
+}
+
 #[test]
 fn doc_heavy_attributes_preserve_the_collected_population() {
     let plain = "fn f(value: u8) -> u8 { value + 7 }";
