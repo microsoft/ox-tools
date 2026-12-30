@@ -41,6 +41,15 @@ The process layer injects the resulting registration refusal and checks that
 the actual child is killed and reaped; it never fills a native-effect registry
 with invented group identifiers.
 
+The unsealed Linux fallback has module-private `linux_descendants::tests`.
+Its per-test process table scripts cancellation and failure effects, uses frozen
+time, and checks validated partial discoveries, descendant-before-parent effects,
+exit confirmation and resumption. It does not create procfs inputs or subprocesses.
+This is distinct from the delegated-containment fixtures above. The bounded
+private worker/EOF/sentinel probe reported in
+[PR #495 validation](https://github.com/microsoft/ox-tools/pull/495)
+is revision-specific native evidence, not a recurring repository test target.
+
 ## Mutation scope
 
 Linux native preparation and Unix child observation retain acceptance coverage,

@@ -1638,7 +1638,13 @@ impl ProcessTree {
 
         // Signalling the group has to come first: killing the leader on its own leaves the group
         // without one, and the descendants are then reparented and unreachable.
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
+        let killed = match (self.cgroup.is_none(), self.group) {
+            (true, Some(group)) => crate::linux_descendants::sweep(group, || sweep_group(Some(group), leader_exited)),
+            _ => sweep_group(self.group, leader_exited),
+        };
+
+        #[cfg(all(unix, not(target_os = "linux")))]
         let killed = sweep_group(self.group, leader_exited);
 
         #[cfg(windows)]

@@ -15,6 +15,12 @@ fn concurrency_models() {
 mod interrupt {
     use cargo_gamma_unsafe::loom_models;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cleanup_window_never_strands_a_stopped_process() {
+        loom_models::a_cleanup_window_never_strands_a_stopped_process();
+    }
+
     #[test]
     fn extracted_kills_finish_before_release_reap_and_reuse() {
         loom_models::extracted_kills_finish_before_release_reap_and_reuse();

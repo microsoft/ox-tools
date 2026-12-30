@@ -48,6 +48,16 @@
 //! not a hostile same-credential sandbox: code with writable cgroup interfaces can deliberately
 //! migrate out of the leaf.
 //!
+//! Without a cgroup, normal Linux cleanup freezes the owned group and follows retained procfs
+//! parentage to stop and end descendants in separate groups, including nextest tests. It confirms
+//! thread exit before returning capacity. This requires readable procfs and Linux 5.1+
+//! `pidfd_send_signal`; discovery, suspension, signalling and exit-confirmation failures are
+//! cleanup errors. It remains best effort, not sealed containment: ancestry lost before or during
+//! discovery can hide descendants, and the terminal-signal handler only signals the original group.
+//! While cleanup has suspended retained descendants, a separate interrupt owner defers terminal
+//! termination until their kill/resume effects finish. Cancellation stops new discovery and
+//! observation waits; an in-flight kernel operation can still delay termination.
+//!
 //! Kernel boundaries are in force from the child's first instruction. On Linux the child moves itself
 //! into the cgroup between fork and exec; on Windows it normally starts suspended, enters the
 //! dedicated job, and only then runs. A child that cannot enter a job already created for it is
@@ -93,6 +103,8 @@ pub use process_tree::{
 
 #[cfg(target_os = "macos")]
 mod descendants;
+#[cfg(target_os = "linux")]
+mod linux_descendants;
 mod memory_request;
 mod memory_usage;
 mod process_tree;

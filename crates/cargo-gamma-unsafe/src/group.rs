@@ -73,16 +73,18 @@ pub fn kill(group: i32) -> io::Result<()> {
     signal(group, libc::SIGKILL)
 }
 
-/// Stops every process in a group without ending it.
+/// Requests suspension of every process in a group without ending it.
 ///
-/// A stopped process can neither start a child nor reap one that has exited, so the ids of its
-/// children stay reserved while the caller signals them. `SIGKILL` still ends a stopped process.
+/// Success means the kernel accepted the signal request, not that every member is already
+/// stopped. Callers must observe suspension separately before relying on a frozen group.
+/// A stopped process can neither start a child nor reap one that has exited.
+/// `SIGKILL` still ends a stopped process.
 /// A group that has already exited is treated as successfully gone.
 ///
 /// # Errors
 ///
 /// As for [`kill`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn stop(group: i32) -> io::Result<()> {
     signal(group, libc::SIGSTOP)
 }
@@ -92,7 +94,7 @@ pub fn stop(group: i32) -> io::Result<()> {
 /// # Errors
 ///
 /// As for [`kill`].
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn resume(group: i32) -> io::Result<()> {
     signal(group, libc::SIGCONT)
 }
