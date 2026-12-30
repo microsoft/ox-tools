@@ -37,8 +37,22 @@ A changed `catalog_checksum` with an unchanged `tool_version` in
 may be missing. Keep the crate version, `Cargo.lock`, and generated manifest
 metadata synchronized; do not hand-edit `.anvil/manifest.toml` to fix this.
 
-When publishing a new version of an `ox-tools` tool that `cargo-anvil` uses,
-update its minimum version in
+Do not ship an `ox-tools` tool update and a `cargo-anvil` update that references
+the new tool version in the same PR. Any tool version referenced by
+`cargo-anvil` must already be published and available on `crates.io` before
+merging the `cargo-anvil` change that introduces or requires it, because
+`cargo-anvil` validation installs those tool versions from `crates.io` to
+validate the new version.
+
+Publishing a new version of a tool does not require publishing a new
+`cargo-anvil`. `cargo-anvil` declares minimum required tool versions in
+`crates/cargo-anvil/templates/justfiles/anvil/setup/versions.just` and installs
+newer versions when available; users only need to run `just anvil-setup` to
+install the latest version. If `cargo-anvil` itself does not need to change (for
+example, to use new features of the tool), do not touch `cargo-anvil`.
+
+When `cargo-anvil` does need to raise a minimum tool version, wait until that
+tool version is published on `crates.io`, then update its minimum version in
 `crates/cargo-anvil/templates/justfiles/anvil/setup/versions.just`, bump
 `cargo-anvil` with
 `.\scripts\release-crate.ps1 cargo-anvil -Version <new-version>`, and
