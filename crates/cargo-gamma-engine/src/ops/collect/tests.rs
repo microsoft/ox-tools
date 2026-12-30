@@ -877,6 +877,20 @@ fn impl_identities_survive_reordering_across_qualified_instantiated_and_referenc
 }
 
 #[test]
+fn reference_receivers_of_bounded_trait_object_impls_are_collected() {
+    // `&dyn Marker + '_` is not a type, so the receiver type of these methods needs parentheses.
+    let source = "trait Marker {}
+        trait Subject { fn f(&self) -> i32; fn g(&mut self) -> i32; }
+        impl Subject for dyn Marker + '_ {
+            fn f(&self) -> i32 { 1 + 1 }
+            fn g(&mut self) -> i32 { 2 + 2 }
+        }
+        impl dyn Marker + Send { fn h(&self) -> i32 { 3 + 3 } }";
+
+    assert_eq!(mutators(source, "arith.add_to_sub"), vec!["arith.add_to_sub"; 3]);
+}
+
+#[test]
 fn impl_identities_preserve_word_boundaries_when_blocks_are_reordered() {
     let first = "trait Marker {}
         trait Subject { fn f(&self) -> i32; }

@@ -123,6 +123,12 @@ fn lifetime_only_arguments(arguments: &PathArguments) -> bool {
 fn impl_receiver_type(receiver: &syn::Receiver, ty: Type) -> Option<Type> {
     with_receiver_type(receiver, |receiver| match receiver {
         ReceiverType::Reference { mutability, .. } => {
+            // `&` binds tighter than `+`: `&dyn Trait + 'a` is not a type, `&(dyn Trait + 'a)` is.
+            let ty = match ty {
+                Type::TraitObject(object) if object.bounds.len() > 1 => syn::parse_quote!((#object)),
+                ty => ty,
+            };
+
             if mutability.is_some() {
                 syn::parse_quote!(&mut #ty)
             } else {
