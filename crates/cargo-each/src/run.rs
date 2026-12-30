@@ -46,10 +46,21 @@ const WORKSPACE_RUST_VERSION_CONTEXT: &str = "failed to resolve workspace Rust v
 const PLAN_BUILD_CONTEXT: &str = "failed to build command plan";
 
 pub(crate) fn run(args: &EachArgs) -> Result<ExitCode, AppError> {
+    run_to(args, Workspace::load, execute, &mut io::stdout(), &mut io::stderr())
+}
+
+/// Dispatch one parsed invocation with controlled workspace discovery, execution, and console output.
+fn run_to(
+    args: &EachArgs,
+    load_workspace: impl FnOnce(Option<&Path>) -> Result<Workspace, EachError>,
+    execute_plan: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
+) -> Result<ExitCode, AppError> {
     if json_mode_requested(args) {
-        return run_json(args);
+        return run_json_to(args, execute_plan, stdout, stderr);
     }
-    run_workspace_with(args, build_selection, Workspace::load, execute)
+    run_workspace_to(args, build_selection, load_workspace, execute_plan, stdout, stderr)
 }
 
 #[cfg(test)]
@@ -61,12 +72,24 @@ fn run_cargo_with(
     run_workspace_with(args, build_selection, load_workspace, execute_plan)
 }
 
-/// Share workspace orchestration between production and tests, with controlled input, discovery, and execution.
+#[cfg(test)]
 fn run_workspace_with(
     args: &EachArgs,
     load_selection: impl FnOnce(&EachArgs, &Workspace) -> Result<Selection, EachError>,
     load_workspace: impl FnOnce(Option<&Path>) -> Result<Workspace, EachError>,
     execute_plan: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+) -> Result<ExitCode, AppError> {
+    run_workspace_to(args, load_selection, load_workspace, execute_plan, &mut io::sink(), &mut io::sink())
+}
+
+/// Share workspace orchestration between production and tests, with controlled input, discovery, execution, and output.
+fn run_workspace_to(
+    args: &EachArgs,
+    load_selection: impl FnOnce(&EachArgs, &Workspace) -> Result<Selection, EachError>,
+    load_workspace: impl FnOnce(Option<&Path>) -> Result<Workspace, EachError>,
+    execute_plan: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
 ) -> Result<ExitCode, AppError> {
     let command_uses_workspace_rust_version = uses_workspace_rust_version(&args.command);
 
@@ -107,7 +130,8 @@ fn run_workspace_with(
         workspace_rust_version: None,
     };
     if Plan::is_empty(&members, &args.command, build_options).into_app_err(PLAN_BUILD_CONTEXT)? {
-        eprintln!("cargo each: selection resolved to no work; nothing to do");
+        writeln!(stderr, "cargo each: selection resolved to no work; nothing to do")
+            .expect("failed printing to stderr, as eprintln! would");
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -125,7 +149,7 @@ fn run_workspace_with(
 
     if args.dry_run {
         for inv in &plan.invocations {
-            println!("{}", display_invocation(inv));
+            writeln!(stdout, "{}", display_invocation(inv)).expect("failed printing to stdout, as println! would");
         }
 
         return Ok(ExitCode::SUCCESS);
@@ -134,13 +158,19 @@ fn run_workspace_with(
     execute_plan(&plan, args.keep_going, args.jobs, args.timeout)
 }
 
-fn run_json(args: &EachArgs) -> Result<ExitCode, AppError> {
-    run_json_with(args, execute)
-}
-
+#[cfg(test)]
 fn run_json_with(
     args: &EachArgs,
     execute_plan: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+) -> Result<ExitCode, AppError> {
+    run_json_to(args, execute_plan, &mut io::sink(), &mut io::sink())
+}
+
+fn run_json_to(
+    args: &EachArgs,
+    execute_plan: impl FnOnce(&Plan, bool, NonZeroUsize, Option<Duration>) -> Result<ExitCode, AppError>,
+    stdout: &mut dyn io::Write,
+    stderr: &mut dyn io::Write,
 ) -> Result<ExitCode, AppError> {
     validate_json_mode(args)?;
     let filters = parse_json_predicates(&args.json_filters)?;
@@ -155,12 +185,13 @@ fn run_json_with(
     let plan = Plan::build_json(&records, &args.command, work_dir).into_app_err(PLAN_BUILD_CONTEXT)?;
     drop(records);
     if plan.invocations.is_empty() {
-        eprintln!("cargo each: JSON input resolved to no work; nothing to do");
+        writeln!(stderr, "cargo each: JSON input resolved to no work; nothing to do")
+            .expect("failed printing to stderr, as eprintln! would");
         return Ok(ExitCode::SUCCESS);
     }
     if args.dry_run {
         for invocation in &plan.invocations {
-            println!("{}", display_invocation(invocation));
+            writeln!(stdout, "{}", display_invocation(invocation)).expect("failed printing to stdout, as println! would");
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1080,6 +1111,9 @@ fn exit_byte(raw: Option<i32>) -> u8 {
 
 #[cfg(test)]
 mod package_identity_tests;
+
+#[cfg(test)]
+mod cli_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
