@@ -1939,6 +1939,36 @@ fn zz_missing_case_renamed_file_transfers_checksum_to_live_path() {
 }
 
 #[test]
+fn zz_restored_missing_case_renamed_recipe_releases_the_hold() {
+    let old = Catalog::builder(CliMeta::new("anvil"))
+        .version("1.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks old\n"))
+        .with_artifact(Artifact::owned_file(".anvil/Groups.just", "groups old\n"))
+        .build()
+        .unwrap();
+    let new = Catalog::builder(CliMeta::new("anvil"))
+        .version("2.0.0")
+        .with_artifact(Artifact::owned_file(".anvil/checks.just", "checks new\n"))
+        .with_artifact(Artifact::owned_file(".anvil/groups.just", "groups new\n"))
+        .build()
+        .unwrap();
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/checks.just", "customized checks\n");
+    io.files.remove(".anvil/Groups.just");
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    io.insert(".anvil/groups.just", "groups old\n");
+    io.files.remove(".anvil/checks.just");
+
+    update(&new, &UpdateOptions::default(), &mut io).unwrap();
+    let settled = update(&new, &UpdateOptions::default(), &mut io).unwrap();
+
+    assert!(settled.in_sync, "{}", settled.summary);
+    assert_eq!(io.files[".anvil/checks.just"], "checks new\n");
+    assert_eq!(io.files[".anvil/groups.just"], "groups new\n");
+}
+
+#[test]
 fn zz_case_rename_alias_handling_continues_to_later_retirements() {
     let old = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")

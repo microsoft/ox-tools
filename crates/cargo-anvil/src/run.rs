@@ -2334,6 +2334,7 @@ fn plan_removals_with_array_hosts(
                 Err(error) => return Err(error),
             };
             if !exact_entry_exists {
+                retain_missing_case_renamed_file_checksum(previous, plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
                 continue;
             }
@@ -2542,6 +2543,24 @@ fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previ
                 previous_checksum.to_owned(),
             ));
         }
+    }
+}
+
+fn retain_missing_case_renamed_file_checksum(
+    previous: &Manifest,
+    plan: &mut Plan,
+    previous_path: &str,
+    live_path: &str,
+    previous_checksum: &str,
+) {
+    plan.retain_deferred_file(previous_path.to_owned(), live_path.to_owned(), None);
+    if !previous.files.contains_key(live_path) && !plan.file_has_checksum_update(live_path) {
+        plan.push(PlanItem::insync(
+            Target::File {
+                path: live_path.to_owned(),
+            },
+            previous_checksum.to_owned(),
+        ));
     }
 }
 
@@ -3067,6 +3086,37 @@ mod tests {
         empty_previous.set_file("live", "existing");
         retain_case_renamed_file_checksum(&empty_previous, &mut empty_plan, "old", "live", "sum");
         assert_eq!(empty_plan.items().len(), 0);
+    }
+
+    #[test]
+    fn zz_retain_missing_case_renamed_checksum_requires_missing_unupdated_live_path() {
+        let mut previous = Manifest::default();
+        previous.set_file("Groups", "old-sum");
+        let mut held = Plan::default();
+        held.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh-sum".into()));
+        held.couple_owned_file_updates(&["groups"], |_| Ok(false)).unwrap();
+
+        retain_missing_case_renamed_file_checksum(&previous, &mut held, "Groups", "groups", "old-sum");
+
+        let projected = held.projected_manifest(&previous);
+        assert_eq!(projected.files.get("groups").map(String::as_str), Some("old-sum"));
+        let fresh_checksum = checksum_str("fresh\n");
+        assert_eq!(
+            projected.deferred_files.get("groups").map(|state| state.checksum.as_str()),
+            Some(fresh_checksum.as_str())
+        );
+        assert!(!projected.deferred_files.contains_key("Groups"));
+
+        let mut already_owned = previous.clone();
+        already_owned.set_file("groups", "live-sum");
+        let mut no_write = Plan::default();
+        retain_missing_case_renamed_file_checksum(&already_owned, &mut no_write, "Groups", "groups", "old-sum");
+        assert!(no_write.items().is_empty());
+
+        let mut normal_write = Plan::default();
+        normal_write.push(PlanItem::write_file("groups", "new\n".into(), "new-sum".into()));
+        retain_missing_case_renamed_file_checksum(&previous, &mut normal_write, "Groups", "groups", "old-sum");
+        assert_eq!(normal_write.items().len(), 1);
     }
 
     #[test]
