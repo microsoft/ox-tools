@@ -259,7 +259,7 @@ fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: 
         } else {
             if path == resolved {
                 manifest.deferred_files.insert(resolved, deferred);
-            } else {
+            } else if !manifest.files.contains_key(&resolved) {
                 manifest.deferred_files.entry(resolved).or_insert(deferred);
             }
         }
@@ -2985,6 +2985,22 @@ mod tests {
         promote_accepted_files(&CaseDistinctProposalIo, Path::new(""), &mut case_distinct).unwrap();
         assert_eq!(case_distinct.deferred_files.get(".anvil/Checks.just"), Some(&upper_state));
         assert_eq!(case_distinct.deferred_files.len(), 1);
+
+        let mut tracked_destination = Manifest::default();
+        tracked_destination.files.insert(".anvil/Checks.just".into(), "owned-upper".into());
+        tracked_destination.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("lower proposal\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&CaseDistinctProposalIo, Path::new(""), &mut tracked_destination).unwrap();
+        assert_eq!(
+            tracked_destination.files.get(".anvil/Checks.just").map(String::as_str),
+            Some("owned-upper")
+        );
+        assert!(tracked_destination.deferred_files.is_empty());
 
         let exact_state = crate::manifest::DeferredFile {
             checksum: checksum_str("exact proposal\n"),
