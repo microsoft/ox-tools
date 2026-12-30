@@ -2,7 +2,11 @@
 
 ## [Unreleased]
 
-## [0.39.0] - 2026-12-29
+## [0.39.0] - 2026-12-30
+
+- ⚠️ Breaking
+
+  - cargo-anvil: document schema 3 migration
 
 - ✨ Features
 
@@ -11,6 +15,23 @@
 
 - 🐛 Bug Fixes
 
+  - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks ([#538](https://github.com/microsoft/ox-tools/pull/538))
+  - cargo-anvil: drop stale deferred aliases
+  - cargo-anvil: isolate deferred case aliases
+  - cargo-anvil: preserve deferred alias ownership
+  - cargo-anvil: preserve case-distinct deferred state
+  - cargo-anvil: preserve missing alias checksums
+  - cargo-anvil: version deferred ownership schema
+  - cargo-anvil: retire deferred recipe state safely
+  - cargo-anvil: track case renames across held upgrades
+  - cargo-anvil: retain fresh case-renamed proposals
+  - cargo-anvil: preserve fresh deferred recipe state
+  - cargo-anvil: release restored recipe blockers
+  - cargo-anvil: distinguish deferred recipe blockers
+  - cargo-anvil: preserve deferred recipe ownership
+  - cargo-anvil: return retirement lookup errors explicitly
+  - cargo-anvil: preserve tagged 0.38.0 notes
+  - cargo-anvil: finalize 0.39.0 review updates
   - cargo-anvil: preserve merged release notes
   - cargo-anvil: retain deferred recipe retirements
   - cargo-anvil: couple the recipe entry point
@@ -55,6 +76,10 @@
   - cargo-anvil: update 0.38.0 upgrade notes
   - cargo-anvil: update 0.38.0 compatibility notes
   - cargo-anvil: update 0.38.0 recovery notes
+
+- Merge
+
+  - synchronize with main
 
 ## [0.38.1] - 2026-12-30
 
