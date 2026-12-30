@@ -27,7 +27,10 @@ credentials, runner pools, and additional checks.
   and non-ignored untracked manifest inventory and requires one workspace
   or standalone package.
   Workspace and member manifest paths must fit the portable ownership format:
-  repository-relative UTF-8 paths, without literal backslashes or drive prefixes.
+  repository-relative UTF-8 paths, without literal backslashes, drive prefixes,
+  control characters, or Unicode line and paragraph separators. The workspace
+  manifest path also rejects CI-expression and YAML delimiters that would be
+  reinterpreted in generated GitHub Actions or ADO files.
   Incompatible paths are rejected before generation writes any files, including
   literal backslash components that Unix permits.
   Multiple independent workspaces, including standalone packages outside the

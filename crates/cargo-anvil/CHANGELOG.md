@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.38.2] - 2026-12-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: escape PowerShell typographic quotes and reject unsafe workspace paths
+
+- ✔️ Tasks
+
+  - cargo-anvil: merge main and bump to 0.38.1
+  - cargo-anvil: release v0.37.1
+
 ## [0.38.1] - 2026-12-30
 
 - 🐛 Bug Fixes

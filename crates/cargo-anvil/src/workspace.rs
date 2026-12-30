@@ -14,6 +14,24 @@ use toml_edit::DocumentMut;
 
 use crate::io::{repository_path_string, resolve_with_io};
 
+// PowerShell accepts these five characters as single-quote delimiters. Quoting
+// only ASCII apostrophes would therefore leave typographic delimiters able to
+// terminate a generated literal.
+fn is_powershell_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+fn push_powershell_single_quoted(out: &mut String, value: &str) {
+    out.push('\'');
+    for ch in value.chars() {
+        out.push(ch);
+        if is_powershell_single_quote(ch) {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+}
+
 /// A discovered Cargo workspace.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -81,9 +99,9 @@ impl Workspace {
             .collect();
         let mut cargo_ancestors_ado = String::new();
         for directory in ancestors.iter().skip(1) {
-            cargo_ancestors_ado.push_str(", (Join-Path $env:BUILD_SOURCESDIRECTORY '");
-            cargo_ancestors_ado.push_str(&directory.replace('\'', "''"));
-            cargo_ancestors_ado.push_str("')");
+            cargo_ancestors_ado.push_str(", (Join-Path $env:BUILD_SOURCESDIRECTORY ");
+            push_powershell_single_quoted(&mut cargo_ancestors_ado, directory);
+            cargo_ancestors_ado.push(')');
         }
         let toolchain_checks: String = ancestors
             .iter()
@@ -233,6 +251,20 @@ pub(crate) fn load_workspace_with_io(io: &dyn crate::UpdateIo) -> Result<Workspa
 
 fn validate_workspace_paths(workspace: Workspace) -> Result<Workspace, AppError> {
     crate::manifest::ensure_contained(&workspace.manifest_relpath, "workspace manifest")?;
+    // These sequences escape into the expression languages or YAML syntax used
+    // by generated infrastructure: `${{`/`}}` break GitHub Actions and ADO
+    // expressions, `$(` triggers ADO macro expansion in `pwsh: |` and
+    // `workingDirectory:`, and `: ` or ` #` break the unquoted YAML plain scalar
+    // in `setup-action.yml`.
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "Forbidden path sequences are checked as an unordered set; reversing the check order rejects the same paths.")]
+    for sequence in ["${{", "}}", "$(", ": ", " #"] {
+        if workspace.manifest_relpath.contains(sequence) {
+            bail!(
+                "workspace manifest '{}' must not contain unsafe sequence '{sequence}'",
+                workspace.manifest_relpath.escape_debug()
+            );
+        }
+    }
     for member in &workspace.members {
         crate::manifest::ensure_contained(&member.manifest_relpath, "workspace member manifest")?;
     }
@@ -724,6 +756,70 @@ mod tests {
     }
 
     #[test]
+    fn workspace_paths_reject_controls_and_unicode_line_breaks() {
+        for character in ['\r', '\n', '\0', '\u{2028}', '\u{2029}'] {
+            for invalid_member in [false, true] {
+                let path = format!("unsafe{character}Cargo.toml");
+                let workspace = Workspace {
+                    manifest_relpath: if invalid_member { "Cargo.toml" } else { &path }.to_owned(),
+                    members: if invalid_member {
+                        vec![WorkspaceMember {
+                            manifest_relpath: path.clone(),
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                    has_workspace_table: invalid_member,
+                };
+                let error = validate_workspace_paths(workspace).unwrap_err();
+                let context = if invalid_member {
+                    "workspace member manifest"
+                } else {
+                    "workspace manifest"
+                };
+                assert_eq!(
+                    error.message(),
+                    format!(
+                        "{context} '{}' must not contain control characters or line breaks",
+                        path.escape_debug()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_manifest_rejects_ci_and_yaml_delimiters() {
+        for sequence in ["${{", "}}", "$(", ": ", " #"] {
+            let path = format!("nested/{sequence}/Cargo.toml");
+            let workspace = Workspace {
+                manifest_relpath: path.clone(),
+                members: Vec::new(),
+                has_workspace_table: false,
+            };
+            let error = validate_workspace_paths(workspace).unwrap_err();
+            assert_eq!(
+                error.message(),
+                format!(
+                    "workspace manifest '{}' must not contain unsafe sequence '{sequence}'",
+                    path.escape_debug()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_manifest_accepts_benign_expression_and_yaml_characters() {
+        let path = "nested/$:{#}'‘’‚‛{}/Cargo.toml".to_owned();
+        let workspace = Workspace {
+            manifest_relpath: path.clone(),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        assert_eq!(validate_workspace_paths(workspace).unwrap().manifest_relpath, path);
+    }
+
+    #[test]
     fn exact_inventory_members_do_not_require_directory_enumeration() {
         let io = ManifestInventory {
             entries: &[
@@ -761,6 +857,20 @@ mod tests {
             workspace
                 .render("@ANVIL_WORKSPACE_CARGO_INPUTS@")
                 .contains("'./rust[*][?]/.cargo/config.toml'")
+        );
+    }
+
+    #[test]
+    fn workspace_rendering_escapes_powershell_single_quote_delimiters() {
+        let directory = "team'‘’‚‛s/rust";
+        let workspace = Workspace {
+            manifest_relpath: format!("{directory}/Cargo.toml"),
+            members: Vec::new(),
+            has_workspace_table: false,
+        };
+        assert_eq!(
+            workspace.render("@ANVIL_WORKSPACE_DIR_CARGO_ANCESTORS_ADO@"),
+            ", (Join-Path $env:BUILD_SOURCESDIRECTORY 'team''‘‘’’‚‚‛‛s')"
         );
     }
 
