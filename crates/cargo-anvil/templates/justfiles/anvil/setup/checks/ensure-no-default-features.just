@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-ensure-no-default-features` recipe.
 [group("anvil-setup")]
 [private]
-anvil-ensure-no-default-features-setup installer="install": (anvil-tool-cargo-ensure-no-default-features-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-ensure-no-default-features-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-default-features-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-ensure-no-default-features` recipe.
 [group("anvil-setup")]

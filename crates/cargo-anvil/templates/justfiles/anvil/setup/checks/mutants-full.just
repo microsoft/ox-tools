@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]
 [private]
-anvil-mutants-full-setup installer="install": (anvil-tool-cargo-gamma-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-mutants-full-setup installer="install" no_upgrade="false": (anvil-tool-cargo-gamma-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]

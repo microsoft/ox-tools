@@ -6,23 +6,24 @@
 
 # Install prerequisites for the `anvil-pr-fast` recipe.
 [private]
-anvil-pr-fast-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-fmt-setup installer) \
-    (anvil-clippy-setup installer) \
-    (anvil-cargo-sort-setup installer) \
-    (anvil-license-headers-setup installer) \
-    (anvil-ensure-no-cyclic-deps-setup installer) \
-    (anvil-ensure-no-default-features-setup installer) \
-    (anvil-deny-test-features-setup installer) \
-    (anvil-doc-build-setup installer) \
-    (anvil-readme-check-setup installer) \
-    (anvil-spellcheck-setup installer) \
-    (anvil-pr-title-setup installer) \
-    (anvil-deny-setup installer) \
-    (anvil-unused-deps-setup installer) \
-    (anvil-udeps-setup installer) \
-    (anvil-external-types-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-pr-fast-setup installer="install" no_upgrade="false": \
+    (anvil-tool-cargo-delta-install installer no_upgrade) \
+    (anvil-fmt-setup installer no_upgrade) \
+    (anvil-clippy-setup installer no_upgrade) \
+    (anvil-cargo-sort-setup installer no_upgrade) \
+    (anvil-license-headers-setup installer no_upgrade) \
+    (anvil-ensure-no-cyclic-deps-setup installer no_upgrade) \
+    (anvil-ensure-no-default-features-setup installer no_upgrade) \
+    (anvil-deny-test-features-setup installer no_upgrade) \
+    (anvil-doc-build-setup installer no_upgrade) \
+    (anvil-readme-check-setup installer no_upgrade) \
+    (anvil-spellcheck-setup installer no_upgrade) \
+    (anvil-pr-title-setup installer no_upgrade) \
+    (anvil-deny-setup installer no_upgrade) \
+    (anvil-unused-deps-setup installer no_upgrade) \
+    (anvil-udeps-setup installer no_upgrade) \
+    (anvil-external-types-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-pr-fast` recipe.
 [private]

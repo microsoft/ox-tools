@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-miri-race-coverage` recipe.
 [group("anvil-setup")]
 [private]
-anvil-miri-race-coverage-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-miri-race-coverage-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-miri-race-coverage` recipe.
 [group("anvil-setup")]

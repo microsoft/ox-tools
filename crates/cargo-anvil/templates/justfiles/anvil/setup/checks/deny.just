@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-deny` recipe.
 [group("anvil-setup")]
 [private]
-anvil-deny-setup installer="install": (anvil-tool-cargo-deny-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-deny-setup installer="install" no_upgrade="false": (anvil-tool-cargo-deny-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-deny` recipe.
 [group("anvil-setup")]

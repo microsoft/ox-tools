@@ -6,12 +6,13 @@
 
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
-anvil-scheduled-test-setup installer="install": \
-    (anvil-check-all-targets-setup installer) \
-    (anvil-llvm-cov-setup installer) \
-    (anvil-doc-test-setup installer) \
-    (anvil-examples-setup installer) \
-    (anvil-bolero-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-scheduled-test-setup installer="install" no_upgrade="false": \
+    (anvil-check-all-targets-setup installer no_upgrade) \
+    (anvil-llvm-cov-setup installer no_upgrade) \
+    (anvil-doc-test-setup installer no_upgrade) \
+    (anvil-examples-setup installer no_upgrade) \
+    (anvil-bolero-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-scheduled-test` recipe.
 [private]

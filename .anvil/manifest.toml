@@ -1,7 +1,7 @@
 version = 2
 tool = "anvil"
-tool_version = "0.38.1"
-catalog_checksum = "sha256:158ca1e83f7b604b2500c78f3e65750012b5f582866809f2d7f33a5cb087b71b"
+tool_version = "0.39.0"
+catalog_checksum = "sha256:cf09373aa005cff10b1fc59ff130fa91f8941b2adc3a9c2a87a1d97d067c4e76"
 
 [[file]]
 path = ".anvil/anvil.just"
@@ -21,7 +21,7 @@ checksum = "sha256:7db532041052116c3f1227e98ffc1bfbb0ffd043e414189beabc78779abff
 
 [[file]]
 path = ".anvil/github/actions/impact/action.yml"
-checksum = "sha256:4ce7b347887f15dc7e76db39d1020badb178e3e7f553624cf777b70168b27672"
+checksum = "sha256:66f072ee045996e9e5a4350ed95c8d455af7c8be514af61841bf2b64ec69a2be"
 
 [[file]]
 path = ".anvil/github/actions/report-status/action.yml"
@@ -33,7 +33,7 @@ checksum = "sha256:02d0a45fa88225ede0a7cd00a4002aa7e6f8ef95339dc1d80d13592c4af3f
 
 [[file]]
 path = ".anvil/github/actions/setup/action.yml"
-checksum = "sha256:e13e9c12e805edfe5b8344e6fb13c948805f4c90faa083253ec3fb2ddccd0a72"
+checksum = "sha256:5db9052f84b35267411ea275f499d9b7cedfbda40987429544a28ce8b26840e6"
 
 [[file]]
 path = ".anvil/github/actions/setup/just-problem-matcher.json"
@@ -49,7 +49,7 @@ checksum = "sha256:d3ba8fb74427465e5e4e236a6bfc71b95d7b3b533993baa9fbfa601bd4d67
 
 [[file]]
 path = ".anvil/setup.just"
-checksum = "sha256:78ab8422ce6918dfbc58701672cf657b3e2ce24e75af3b969b7a99cd667c2da3"
+checksum = "sha256:d8f4bb4dabda648929352322963236b79539b58aa874b516b73869bb699d315a"
 
 [[file]]
 path = ".github/instructions/cargo-anvil.instructions.md"

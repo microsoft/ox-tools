@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-external-types` recipe.
 [group("anvil-setup")]
 [private]
-anvil-external-types-setup installer="install": anvil-toolchain-nightly-external-types-install (anvil-tool-cargo-check-external-types-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-external-types-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-external-types-install (anvil-tool-cargo-check-external-types-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-external-types` recipe.
 [group("anvil-setup")]

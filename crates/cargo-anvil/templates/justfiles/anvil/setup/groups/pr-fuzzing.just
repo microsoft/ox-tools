@@ -6,8 +6,9 @@
 
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
-anvil-pr-fuzzing-setup installer="install":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-pr-fuzzing-setup installer="install" no_upgrade="false":
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }} anvil-bolero-setup {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }}
 
 # Validate prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]

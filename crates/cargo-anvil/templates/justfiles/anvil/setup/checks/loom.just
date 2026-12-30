@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-loom` recipe.
 [group("anvil-setup")]
 [private]
-anvil-loom-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-nextest-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-loom-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (anvil-tool-cargo-nextest-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-loom` recipe.
 [group("anvil-setup")]

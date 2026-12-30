@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks ([#538](https://github.com/microsoft/ox-tools/pull/538))
+
 ## [0.38.1] - 2026-12-30
 
 - 🐛 Bug Fixes

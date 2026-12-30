@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-llvm-cov` recipe.
 [group("anvil-setup")]
 [private]
-anvil-llvm-cov-setup installer="install": anvil-component-nightly-llvm-tools-install (anvil-tool-cargo-llvm-cov-install installer) (anvil-tool-cargo-nextest-install installer) (anvil-tool-cargo-coverage-gate-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-llvm-cov-setup installer="install" no_upgrade="false": anvil-component-nightly-llvm-tools-install (anvil-tool-cargo-llvm-cov-install installer no_upgrade) (anvil-tool-cargo-nextest-install installer no_upgrade) (anvil-tool-cargo-coverage-gate-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-llvm-cov` recipe.
 [group("anvil-setup")]

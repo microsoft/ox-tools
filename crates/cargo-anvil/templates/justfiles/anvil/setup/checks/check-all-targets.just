@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-check-all-targets` recipe.
 [group("anvil-setup")]
 [private]
-anvil-check-all-targets-setup installer="install": (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-check-all-targets-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-check-all-targets` recipe.
 [group("anvil-setup")]

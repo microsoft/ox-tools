@@ -90,12 +90,12 @@ steps:
       - pwsh: 'Write-Host "anvil-setup: group=none, skipping tool install"'
         displayName: anvil setup (group=none -- skip tool install)
   - ${{ elseif eq(parameters.group, '') }}:
-      - pwsh: just anvil-setup
+      - pwsh: just anvil-setup --no-upgrade
         displayName: anvil setup (install full catalog)
         env:
           JUST_VERBOSE: "1"
   - ${{ else }}:
-      - pwsh: just anvil-${{ parameters.group }}-setup
+      - pwsh: just anvil-${{ parameters.group }}-setup --no-upgrade
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
         env:
           JUST_VERBOSE: "1"

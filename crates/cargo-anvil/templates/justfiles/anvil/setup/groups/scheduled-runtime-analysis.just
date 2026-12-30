@@ -6,13 +6,14 @@
 
 # Install prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
-anvil-scheduled-runtime-analysis-setup installer="install": \
-    (anvil-miri-setup installer) \
-    (anvil-miri-tree-borrows-setup installer) \
-    (anvil-miri-strict-provenance-setup installer) \
-    (anvil-miri-race-coverage-setup installer) \
-    (anvil-careful-setup installer) \
-    (anvil-loom-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-scheduled-runtime-analysis-setup installer="install" no_upgrade="false": \
+    (anvil-miri-setup installer no_upgrade) \
+    (anvil-miri-tree-borrows-setup installer no_upgrade) \
+    (anvil-miri-strict-provenance-setup installer no_upgrade) \
+    (anvil-miri-race-coverage-setup installer no_upgrade) \
+    (anvil-careful-setup installer no_upgrade) \
+    (anvil-loom-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]

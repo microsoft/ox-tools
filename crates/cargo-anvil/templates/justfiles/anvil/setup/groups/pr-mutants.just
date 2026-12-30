@@ -6,9 +6,10 @@
 
 # Install prerequisites for the `anvil-pr-mutants` recipe.
 [private]
-anvil-pr-mutants-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-mutants-diff-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-pr-mutants-setup installer="install" no_upgrade="false": \
+    (anvil-tool-cargo-delta-install installer no_upgrade) \
+    (anvil-mutants-diff-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-pr-mutants` recipe.
 [private]

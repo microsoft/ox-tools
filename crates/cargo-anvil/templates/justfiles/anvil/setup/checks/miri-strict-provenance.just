@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-miri-strict-provenance` recipe.
 [group("anvil-setup")]
 [private]
-anvil-miri-strict-provenance-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-miri-strict-provenance-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-miri-strict-provenance` recipe.
 [group("anvil-setup")]

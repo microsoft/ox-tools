@@ -6,7 +6,8 @@
 
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
-anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-miri-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
     cargo +{{ rust_nightly }} miri setup
 
 # Validate prerequisites for the `anvil-miri` recipe.

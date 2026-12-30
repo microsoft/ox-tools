@@ -6,10 +6,11 @@
 
 # Install prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]
-anvil-scheduled-exhaustive-setup installer="install": \
-    (anvil-mutants-full-setup installer) \
-    (anvil-cargo-hack-setup installer) \
-    (anvil-bench-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-scheduled-exhaustive-setup installer="install" no_upgrade="false": \
+    (anvil-mutants-full-setup installer no_upgrade) \
+    (anvil-cargo-hack-setup installer no_upgrade) \
+    (anvil-bench-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]

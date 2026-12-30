@@ -12,8 +12,8 @@ steps:
     parameters:
       group: none
   - pwsh: |
-      just anvil-tool-cargo-each-install install
-      just anvil-tool-cargo-delta-install install
+      just anvil-tool-cargo-each-install install --no-upgrade
+      just anvil-tool-cargo-delta-install install --no-upgrade
     displayName: anvil impact (install tools)
     env:
       JUST_VERBOSE: "1"

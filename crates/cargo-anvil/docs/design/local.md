@@ -92,6 +92,8 @@ just anvil-container just anvil-pr
 ```console
 just anvil-setup
 just anvil-setup binstall
+just anvil-setup --no-upgrade
+just anvil-setup binstall --no-upgrade
 just anvil-validate-prereqs
 ```
 
@@ -100,16 +102,21 @@ Setup can target a check, group, tier, or the whole catalog. The default
 and falls back to source builds. Setup bootstraps cargo-binstall if needed.
 GitHub setup uses `binstall`; ADO uses source installation.
 
-Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). Setup accepts
-an already-installed version at or above the minimum as a no-op: it neither
-downgrades nor automatically upgrades that tool. When a tool is missing or
-below the minimum, setup installs the latest release matching `>=X.Y.Z`, so
-fresh or outdated environments can adopt newer tools without waiting for a
-`cargo-anvil` release. This policy assumes catalog Cargo tools generally remain
-backward-compatible, except where a tool is coupled to a pinned nightly's
-unstable schema (see [Nightly pinning](#nightly-pinning)). `cargo install` does
-not filter candidates by `rust-version`, so a source install using an older
-workspace toolchain can fail if a newer tool release raises its MSRV.
+Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). By default,
+setup runs `cargo install` or `cargo binstall` with `--locked --version
+">=X.Y.Z"` even when an installed version satisfies that minimum. This
+upgrades local tools to the latest matching crates.io release; Cargo and
+cargo-binstall skip reinstalling when the latest release is already installed.
+Pass `--no-upgrade` to skip installation when an installed version already
+satisfies the minimum. That mode avoids registry lookups and upgrades for warm
+CI caches and offline runs. When a tool is missing or below the minimum, both
+modes install the latest release matching `>=X.Y.Z`, so fresh or outdated
+environments can adopt newer tools without waiting for a `cargo-anvil` release.
+This policy assumes catalog Cargo tools generally remain backward-compatible,
+except where a tool is coupled to a pinned nightly's unstable schema (see
+[Nightly pinning](#nightly-pinning)). `cargo install` does not filter candidates
+by `rust-version`, so a source install using an older workspace toolchain can
+fail if a newer tool release raises its MSRV.
 
 Minimum versions are recorded in `.anvil/setup.just`. Unlike SHA-pinned actions
 and bootstrap binaries and date-pinned nightlies, `>=` resolution installs the
@@ -134,9 +141,10 @@ MSRV group still installs and tests the declared minimum separately.
 
 ### System prerequisites
 
-Spellcheck setup installs cargo-spellotron when the installed version is below
-the catalog minimum. A source build needs a C compiler, the same one ordinary
-Rust linking uses.
+Spellcheck setup installs or upgrades cargo-spellotron to the latest release at
+or above the catalog minimum; `--no-upgrade` preserves an already-satisfied
+installation. A source build needs a C compiler, the same one ordinary Rust
+linking uses.
 
 Repository-specific native libraries and services must be provisioned by the
 repository's own setup; local and self-hosted environments remain responsible

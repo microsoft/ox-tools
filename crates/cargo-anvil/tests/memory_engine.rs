@@ -77,6 +77,67 @@ fn public_builtin_bodies_are_usable_without_workspace_rendering() {
 }
 
 #[test]
+fn rendered_ci_and_container_setup_pass_no_upgrade() {
+    let mut repository = MemoryRepository::default();
+    repository.insert(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crate\"]\n\
+         [workspace.package]\nrust-version = \"1.95\"\n",
+    );
+    repository.insert(
+        "crate/Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         rust-version = \"1.95\"\n",
+    );
+    repository.insert("crate/src/lib.rs", "pub fn value() -> u8 { 1 }\n");
+
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub, Backend::Ado];
+    update(&Catalog::anvil(), &options, &mut repository).unwrap();
+
+    let contracts = [
+        (
+            ".anvil/github/actions/setup/action.yml",
+            [
+                "just anvil-setup binstall --no-upgrade",
+                "just \"anvil-$ANVIL_GROUP-setup\" binstall --no-upgrade",
+            ],
+        ),
+        (
+            ".anvil/ado/steps/setup.yml",
+            [
+                "just anvil-setup --no-upgrade",
+                "just anvil-${{ parameters.group }}-setup --no-upgrade",
+            ],
+        ),
+        (
+            ".anvil/github/actions/impact/action.yml",
+            [
+                "just anvil-tool-cargo-each-install binstall --no-upgrade",
+                "just anvil-tool-cargo-delta-install binstall --no-upgrade",
+            ],
+        ),
+        (
+            ".anvil/ado/steps/impact.yml",
+            [
+                "just anvil-tool-cargo-each-install install --no-upgrade",
+                "just anvil-tool-cargo-delta-install install --no-upgrade",
+            ],
+        ),
+    ];
+    for (path, expected) in contracts {
+        let rendered = &repository.files[path];
+        for command in expected {
+            assert!(rendered.contains(command), "missing rendered CI contract in {path}: {command}");
+        }
+    }
+
+    let container = &repository.files[".anvil/container/Dockerfile"];
+    assert!(container.contains("just anvil-setup binstall"));
+    assert!(!container.contains("just anvil-setup binstall --no-upgrade"));
+}
+
+#[test]
 fn caller_bodies_preserve_literal_workspace_markers() {
     let literal = "@ANVIL_WORKSPACE_DIR_JSON@ @ANVIL_WORKSPACE_DIR_XML@ @ANVIL_WORKSPACE_CARGO_INPUTS@\n";
     let replacement = format!("trip-wires = ['{}']\n", literal.trim());
@@ -486,10 +547,10 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         );
     }
     assert!(just.contains("cargo install --locked"), "{just}");
-    assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
+    assert!(tools.contains("pwsh: just anvil-setup --no-upgrade"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
-        "anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
+        r#"anvil-tool-cargo-delta-install {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }} anvil-bolero-setup"#,
         "anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs",
         "_install-tool cargo-bolero",
         "_check-tool cargo-bolero",

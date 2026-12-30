@@ -6,9 +6,10 @@
 
 # Install prerequisites for the `anvil-pr-miri` recipe.
 [private]
-anvil-pr-miri-setup installer="install": \
-    (anvil-tool-cargo-delta-install installer) \
-    (anvil-miri-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-pr-miri-setup installer="install" no_upgrade="false": \
+    (anvil-tool-cargo-delta-install installer no_upgrade) \
+    (anvil-miri-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-pr-miri` recipe.
 [private]

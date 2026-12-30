@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-clippy` recipe.
 [group("anvil-setup")]
 [private]
-anvil-clippy-setup installer="install": (anvil-component-default-clippy-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-clippy-setup installer="install" no_upgrade="false": (anvil-component-default-clippy-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-clippy` recipe.
 [group("anvil-setup")]

@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-bench` recipe.
 [group("anvil-setup")]
 [private]
-anvil-bench-setup installer="install": (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-bench-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-bench` recipe.
 [group("anvil-setup")]

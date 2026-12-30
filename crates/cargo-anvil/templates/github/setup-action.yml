@@ -183,8 +183,8 @@ runs:
 
         case "$ANVIL_GROUP" in
           none) echo "anvil-setup: group=none, skipping tool install" ;;
-          "")   just anvil-setup binstall ;;
-          *)    just "anvil-$ANVIL_GROUP-setup" binstall ;;
+          "")   just anvil-setup binstall --no-upgrade ;;
+          *)    just "anvil-$ANVIL_GROUP-setup" binstall --no-upgrade ;;
         esac
 
     # Save partial installs even when setup fails so later runs do not repeat

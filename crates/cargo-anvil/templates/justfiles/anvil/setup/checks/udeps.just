@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]
 [private]
-anvil-udeps-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-udeps-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-udeps-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-udeps-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]

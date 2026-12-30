@@ -6,10 +6,11 @@
 
 # Install prerequisites for the `anvil-scheduled-advisories` recipe.
 [private]
-anvil-scheduled-advisories-setup installer="install": \
-    (anvil-deny-setup installer) \
-    (anvil-aprz-setup installer) \
-    (anvil-clippy-setup installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-scheduled-advisories-setup installer="install" no_upgrade="false": \
+    (anvil-deny-setup installer no_upgrade) \
+    (anvil-aprz-setup installer no_upgrade) \
+    (anvil-clippy-setup installer no_upgrade)
 
 # Validate prerequisites for the `anvil-scheduled-advisories` recipe.
 [private]

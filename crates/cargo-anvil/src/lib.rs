@@ -199,9 +199,11 @@
 //! ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 //! separately installs and tests the minimum version declared by the
 //! repository.
-//! Cargo catalog tools use inclusive minimum versions: setup installs the
-//! latest available release at or above each minimum, while validation accepts
-//! any installed version at or above it.
+//! Cargo catalog tools use inclusive minimum versions. `just anvil-setup`
+//! installs or upgrades tools to the latest available release at or above each
+//! minimum. `--no-upgrade` skips tools that already satisfy the minimum;
+//! generated CI workflows use that mode to preserve warm caches. Validation
+//! accepts any installed version at or above the minimum.
 //!
 //! Tool installation is explicit:
 //!

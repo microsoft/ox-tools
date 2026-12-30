@@ -7,7 +7,8 @@
 # Install prerequisites for the `anvil-readme-check` recipe.
 [group("anvil-setup")]
 [private]
-anvil-readme-check-setup installer="install": (anvil-tool-cargo-doc2readme-install installer) (anvil-tool-cargo-each-install installer)
+[arg("no_upgrade", long="no-upgrade", value="true")]
+anvil-readme-check-setup installer="install" no_upgrade="false": (anvil-tool-cargo-doc2readme-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
 
 # Validate prerequisites for the `anvil-readme-check` recipe.
 [group("anvil-setup")]

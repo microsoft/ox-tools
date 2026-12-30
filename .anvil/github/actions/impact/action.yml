@@ -36,8 +36,8 @@ runs:
       env:
         JUST_VERBOSE: "1"
       run: |
-        just anvil-tool-cargo-each-install binstall
-        just anvil-tool-cargo-delta-install binstall
+        just anvil-tool-cargo-each-install binstall --no-upgrade
+        just anvil-tool-cargo-delta-install binstall --no-upgrade
     - name: Compute impact
       id: compute
       shell: bash
