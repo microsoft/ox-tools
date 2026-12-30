@@ -274,6 +274,7 @@ impl Dashboard {
         self.phase = Phase::Testing;
         self.status = status;
         self.testing_started = Some(now);
+        self.completions.clear();
         self.jobs = jobs;
         self.dirty = true;
         self.tick_at(host, now);
@@ -1965,6 +1966,25 @@ mod tests {
         assert_eq!(dashboard.jobs, 13);
         assert!(dashboard.testing_started.is_some());
         assert_eq!(dashboard.status, "immediate");
+    }
+
+    #[test]
+    fn restarting_testing_clears_prior_completions_for_recent_throughput() {
+        let clock = tick::ClockControl::new().to_simple_clock();
+        let start = clock.instant();
+        let mut dashboard = Dashboard::new(true, None, Styler::new(false), clock);
+        let mut host = Sink::default();
+        dashboard.start_testing_at(&mut host, 4, "Testing mutants".to_owned(), start);
+        let killed = ci_fixture::mutant("src/lib.rs", 1, "x", Outcome::Killed);
+        for second in 1..=60 {
+            dashboard.record_at(&killed, start + Duration::from_secs(second));
+        }
+        let recheck_start = start + Duration::from_secs(60);
+        dashboard.start_testing_at(&mut host, 4, "Rechecking timeouts".to_owned(), recheck_start);
+
+        let throughput = dashboard.recent_throughput_at(recheck_start + Duration::from_secs(1));
+
+        assert!(throughput.abs() < f64::EPSILON, "expected 0.0, got {throughput}");
     }
 
     #[test]

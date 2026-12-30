@@ -384,6 +384,10 @@ those that should not judge mutants. Nothing is excluded automatically.
 cargo gamma run --jobs 8                      # mutants tested in parallel
 cargo gamma run --test-timeout-multiplier 2.0 # multiple of each test binary's baseline duration
 cargo gamma run --minimum-test-timeout 5      # floor under the computed budget
+cargo gamma run --maximum-test-timeout 60     # cap each binary's first-attempt budget
+cargo gamma run --max-confirmations 0         # cap timeout confirmations per mutant (0 disables)
+cargo gamma run --stop-on-timeout             # stop probing a mutant on its first timeout or stall
+cargo gamma run --recheck-timeouts 120        # recheck Timeout mutants after the sweep at 120s
 cargo gamma run --build-timeout 600           # bound each compiler invocation
 cargo gamma run --min-score 80                # fail the run below a score
 cargo gamma run --max-flaky 0                 # reject flaky nextest enumeration-control outcomes
@@ -399,7 +403,11 @@ cargo gamma run --incremental no              # no incremental reuse; compiler e
 ```
 
 A run computes each mutant’s budget from the unmutated suite, so a fast suite gets a tight one.
-`--minimum-test-timeout` stops a loaded machine from reporting scheduling noise as a hang.
+`--minimum-test-timeout` stops a loaded machine from reporting scheduling noise as a hang, while
+`--maximum-test-timeout` caps each binary’s first-attempt budget (a timeout confirmation still
+gets 3x this). `--max-confirmations` bounds confirmation launches per mutant and `--stop-on-timeout`
+stops probing on the first confirmed timeout or stall; both can report mutants as `timeout`
+(undetected) that a default run would kill unless `--recheck-timeouts` rechecks them afterward.
 Compiler work consists of convergence checks, bounded proof checks when attribution needs them,
 and one final code-generating build. `--build-timeout` and `--build-timeout-multiplier` bound
 each invocation, and an invocation that outstays its budget is stopped with its Cargo stage named.

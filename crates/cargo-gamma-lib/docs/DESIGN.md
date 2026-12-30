@@ -7,6 +7,7 @@ This is the crate's top-level design document.
 
 The provisioned real-toolchain acceptance boundary is specified in
 [System tests](design/system-tests.md).
+Timeout controls are specified in [Timeout controls](design/timeout-controls.md).
 
 ## Purpose
 

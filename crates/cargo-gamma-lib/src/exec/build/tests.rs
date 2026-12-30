@@ -3647,6 +3647,7 @@ fn mutant() -> Mutant {
         killed_by: None,
         killer: None,
         note: None,
+        timeout_recheck: None,
     }
 }
 

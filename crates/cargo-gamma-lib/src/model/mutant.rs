@@ -149,6 +149,22 @@ pub struct Mutant {
     /// Separate from `killed_by` because that field means one specific thing — the test whose
     /// failure detected the mutant, and the report publishes it under that name.
     pub note: Option<String>,
+
+    /// Outcome of rechecking a timed-out mutant under `--recheck-timeouts`, if run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_recheck: Option<TimeoutRecheck>,
+}
+
+/// Classification of a mutant rechecked after an initial `Timeout` outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutRecheck {
+    /// Recheck killed the mutant.
+    Killed,
+    /// Recheck timed out again, indicating a hang.
+    Hang,
+    /// Recheck passed all tests, indicating the mutant only slowed execution.
+    Slow,
 }
 
 impl Mutant {
@@ -178,6 +194,7 @@ impl Mutant {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 

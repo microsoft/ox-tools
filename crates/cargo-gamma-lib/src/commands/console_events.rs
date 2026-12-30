@@ -264,6 +264,9 @@ impl<H: Host> crate::exec::Events for ConsoleEvents<'_, H> {
     }
 
     fn sweep_planning(&mut self, plan: &crate::discover::Plan, binaries: usize, jobs: usize) {
+        if !plan.mutants.is_empty() {
+            self.progress.restore_outcomes(plan.mutants.iter().map(|mutant| mutant.outcome));
+        }
         if self.dashboard.enabled() {
             self.progress.finish(self.host);
             self.dashboard.start_planning(self.host, plan, binaries, jobs);
@@ -311,6 +314,13 @@ pub(super) fn mutant_detail(mutant: &crate::model::Mutant) -> String {
             .map_or_else(|| mutant.describe(), |note| format!("{}: {note}", mutant.describe())),
         _ => mutant.describe(),
     };
+
+    match mutant.timeout_recheck {
+        Some(crate::model::TimeoutRecheck::Slow) => detail.push_str(" (slow)"),
+        Some(crate::model::TimeoutRecheck::Hang) => detail.push_str(" (hang)"),
+        Some(crate::model::TimeoutRecheck::Killed) => detail.push_str(" (recheck)"),
+        None => {}
+    }
 
     // A timeout that does not say how long it was given cannot be acted on: a genuine hang and a
     // budget calibrated too tightly print identically, and they call for opposite responses.
@@ -1497,6 +1507,67 @@ mod tests {
             events.host.err().contains("0/1 mutants across 1 test binary using 3 jobs"),
             "{}",
             events.host.err()
+        );
+    }
+
+    #[test]
+    fn recheck_sweep_planning_reinitializes_live_counts_without_double_counting() {
+        let clock = tick::ClockControl::new();
+        for dashboard in [false, true] {
+            let mut host = Sink::default().terminal(160);
+            let mut events = console(&mut host, dashboard, &clock);
+            let mut plan = empty_plan();
+            plan.mutants = vec![mutant(Outcome::Pending, None), mutant(Outcome::Pending, None)];
+            events.sweep_planning(&plan, 1, 1);
+            let work = [crate::estimate::MutationWork::new(crate::estimate::WorkKind::Whole, Duration::ZERO); 2];
+            events.sweep_planned(&work, 1);
+            events.mutant(&mutant(Outcome::Killed, None));
+            events.mutant(&mutant(Outcome::Timeout, None));
+
+            // Recheck keeps settled mutants and resets the timed-out mutant back to Pending.
+            plan.mutants[0].outcome = Outcome::Killed;
+            plan.mutants[1].outcome = Outcome::Pending;
+            events.sweep_planning(&plan, 1, 1);
+            events.sweep_planned(
+                &[crate::estimate::MutationWork::new(crate::estimate::WorkKind::Whole, Duration::ZERO)],
+                1,
+            );
+            let mut rechecked = mutant(Outcome::Killed, None);
+            rechecked.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+            events.mutant(&rechecked);
+
+            assert!(
+                events.progress.render().contains("2/2 mutants evaluated"),
+                "dashboard={dashboard}: {}",
+                events.progress.render()
+            );
+            if dashboard {
+                assert_eq!(events.dashboard.testing_status_for_test(), events.progress.render());
+            }
+        }
+    }
+
+    #[test]
+    fn mutant_detail_renders_timeout_recheck_tags() {
+        let mut slow = mutant(Outcome::Survived, None);
+        slow.timeout_recheck = Some(crate::model::TimeoutRecheck::Slow);
+        assert_eq!(
+            mutant_detail(&slow),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le] (slow)"
+        );
+
+        let mut hang = timed(Outcome::Timeout, Some("test_hang"), 30_000);
+        hang.timeout_recheck = Some(crate::model::TimeoutRecheck::Hang);
+        assert_eq!(
+            mutant_detail(&hang),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le]: test_hang (hang) (after 30.0s)"
+        );
+
+        let mut killed = mutant(Outcome::Killed, None);
+        killed.timeout_recheck = Some(crate::model::TimeoutRecheck::Killed);
+        assert_eq!(
+            mutant_detail(&killed),
+            "src/lib.rs:3:4: replace a < b with a <= b [relational.lt_to_le] (recheck)"
         );
     }
 }

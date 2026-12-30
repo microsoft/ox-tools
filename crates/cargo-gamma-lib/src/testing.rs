@@ -726,6 +726,7 @@ pub fn test_binary(path: &str) -> crate::exec::TestBinary {
         libtest: Some(true),
         baseline: Duration::ZERO,
         budget: None,
+        uncapped_budget: None,
         tests: None,
         peak: None,
         memory: None,
@@ -1625,6 +1626,7 @@ pub mod ci_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 
@@ -1670,6 +1672,7 @@ pub mod advise_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 
@@ -1696,6 +1699,7 @@ pub mod advise_fixture {
             baseline: Duration::from_secs(baseline),
             tests,
             budget: None,
+            uncapped_budget: None,
             peak: None,
             memory: None,
         }
@@ -1741,6 +1745,7 @@ pub mod discover_fixture {
             killed_by: None,
             killer: None,
             note: None,
+            timeout_recheck: None,
         }
     }
 }

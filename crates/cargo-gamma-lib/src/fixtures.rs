@@ -81,6 +81,7 @@ pub(crate) fn mutant() -> Mutant {
         killed_by: None,
         killer: None,
         note: None,
+        timeout_recheck: None,
     }
 }
 
@@ -110,6 +111,7 @@ pub(crate) fn mutant_result() -> MutantResult {
         status_reason: None,
         duration: None,
         killed_by: None,
+        timeout_recheck: None,
     }
 }
 
