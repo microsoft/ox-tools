@@ -4531,18 +4531,11 @@ mod tests {
         let declarations = vec![
             (
                 root.clone(),
-                vec![
-                    modules::Declaration {
-                        target: Some(included.clone()),
-                        kind: modules::DeclarationKind::Inclusion,
-                        excluded: false,
-                    },
-                    modules::Declaration {
-                        target: None,
-                        kind: modules::DeclarationKind::MacroInvocation,
-                        excluded: false,
-                    },
-                ],
+                vec![modules::Declaration {
+                    target: Some(included.clone()),
+                    kind: modules::DeclarationKind::Inclusion,
+                    excluded: false,
+                }],
             ),
             (
                 included,
