@@ -6,6 +6,8 @@
 
 - ⚠️ Breaking
 
+  - cargo-anvil: note 0.38 refusal of schema 3 manifests
+  - cargo-anvil: require deferred_files and schema-2 restore migration
   - cargo-anvil: document schema 3 migration
 
 - ✨ Features
@@ -55,6 +57,7 @@
 
 - 📚 Documentation
 
+  - cargo-anvil: use the 0.38.1 release boundary
   - cargo-anvil: regenerate 0.39 release notes
 
 - ✔️ Tasks
