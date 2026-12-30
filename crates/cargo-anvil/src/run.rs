@@ -2966,7 +2966,10 @@ mod tests {
         promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending_alias).unwrap();
         assert!(pending_alias.deferred_files.contains_key(".anvil/checks.just"));
         assert!(!pending_alias.deferred_files.contains_key(".anvil/Checks.just"));
+    }
 
+    #[test]
+    fn pending_alias_promotion_preserves_exact_and_tracked_destinations() {
         let upper_state = crate::manifest::DeferredFile {
             checksum: checksum_str("upper proposal\n"),
             blocks_set: true,

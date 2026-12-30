@@ -114,15 +114,12 @@ fn run_info_at(args: &RunArgs, tests: Option<usize>, dropped: &[String], now: Sy
         population_complete: args.select.in_diff.is_none()
             && args.select.mutators.is_none()
             && args.select.shard_count.is_none()
+            && args.select.shard_weights.is_empty()
             && args.select.name_patterns.is_empty()
             && args.mutants.is_empty()
             && !args.only_survivors,
         name_filtered: !args.select.name_patterns.is_empty(),
-        shard: args
-            .select
-            .shard_count
-            .zip(args.select.shard_index)
-            .map(|(count, index)| crate::elements::ShardInfo { index, count }),
+        shard: args.select.shard_info().ok().flatten(),
         // Filled in by `build` from the plan it is given, so that it cannot disagree with the
         // mutants in the same report.
         not_built: None,
@@ -915,6 +912,7 @@ fn validate_requested_mutants(requested: &crate::HashSet<super::CanonicalMutantI
 /// Settles everything the measured run needs from the command line.
 pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
     exec::Config {
+        hints_files: args.hints_files.clone(),
         jobs: exec::resolve_jobs(args.measure.jobs),
         test_timeout_multiplier: args.measure.test_timeout_multiplier.unwrap_or(DEFAULT_TEST_TIMEOUT_MULTIPLIER),
         baseline: !args.no_baseline,
@@ -1768,6 +1766,7 @@ fn resumed_reporting_args(
     if let Some(shard) = shard {
         reporting.select.shard_count = Some(shard.count);
         reporting.select.shard_index = Some(shard.index);
+        reporting.select.shard_weights.clone_from(&shard.weights);
     }
     reporting
 }
@@ -2192,12 +2191,17 @@ mod miri_tests {
         live.select.mutators = Some("invalid-live-selection".to_owned());
         live.select.shard_count = Some(0);
         live.select.shard_index = Some(99);
-        let shard = crate::elements::ShardInfo { count: 3, index: 1 };
+        let shard = crate::elements::ShardInfo {
+            count: 3,
+            index: 1,
+            weights: vec![3, 2, 1],
+        };
         let frozen = resumed_reporting_args(&live, 7, Some("relational.lt_to_le"), &[], Some(&shard), Some("gamma"));
         assert_eq!(frozen.measure.jobs, Some(7));
         assert_eq!(frozen.measure.profile.as_deref(), Some("gamma"));
         assert_eq!(frozen.select.selection().unwrap().sorted(), ["relational.lt_to_le"]);
         assert_eq!(frozen.select.shard().unwrap(), Some((3, 1)));
+        assert_eq!(frozen.select.shard_weights, [3, 2, 1]);
         assert_eq!(frozen.artifact_dir, live.artifact_dir);
         assert!(frozen.diag);
         assert!(matches!(frozen.diag_names, crate::diag::Redaction::Names));
@@ -2324,6 +2328,11 @@ mod miri_tests {
         args.select.shard_index = Some(0);
         assert!(!run_info(&args, None, &[]).population_complete);
         args.select.shard_count = None;
+        args.select.shard_index = None;
+        args.select.shard_weights = vec![3, 1];
+        args.select.shard_index = Some(0);
+        assert!(!run_info(&args, None, &[]).population_complete);
+        args.select.shard_weights.clear();
         args.select.shard_index = None;
         args.select.files.push("src/*.rs".into());
         args.select.exclude_files.push("src/generated.rs".into());
@@ -5567,7 +5576,11 @@ mod tests {
         };
         live.measure.jobs = Some(99);
         live.measure.profile = Some("test".to_owned());
-        let shard = crate::elements::ShardInfo { count: 3, index: 1 };
+        let shard = crate::elements::ShardInfo {
+            count: 3,
+            index: 1,
+            weights: Vec::new(),
+        };
         let frozen = resumed_reporting_args(&live, 7, Some("relational.lt_to_le"), &[], Some(&shard), Some("gamma"));
         let plan = plan();
         let mut measured = session();

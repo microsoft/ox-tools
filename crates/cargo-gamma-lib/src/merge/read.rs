@@ -156,7 +156,8 @@ fn read_limited_with_io(
         }
     }
 
-    if let Some(shard) = report.config.as_ref().and_then(|config| config.shard) {
+    if let Some(shard) = report.config.as_ref().and_then(|config| config.shard.as_ref()) {
+        crate::discover::validate_shard_weights(shard.count, &shard.weights).map_err(|cause| error!("{shown_path}: {cause}").usage())?;
         if shard.count > MAX_SHARDS {
             return Err(error!(
                 "{shown_path} claims a rotation of {} shards, more than the {MAX_SHARDS} a merge will account for",
@@ -294,6 +295,16 @@ mod stream_tests {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[test]
+    fn weighted_shard_reports_reject_invalid_weights_at_the_input_boundary() {
+        for weights in ["[0,1,1,1]", "[1]", "[4294967295,1,1,1]"] {
+            let text = COMPLETE.replace("\"count\": 4", &format!("\"count\": 4, \"weights\": {weights}"));
+            assert!(read_text(&text).unwrap_err().is_usage(), "{weights}");
+        }
+        let text = COMPLETE.replace("\"count\": 4", "\"count\": 4, \"weights\": [3,1,1,1]");
+        assert_eq!(read_text(&text).unwrap().config.unwrap().shard.unwrap().weights, [3, 1, 1, 1]);
+    }
+
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt as _;
 

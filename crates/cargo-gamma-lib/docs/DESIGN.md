@@ -363,8 +363,50 @@ Scores from different profiles are not directly comparable.
 
 A campaign validates its pristine scratch workspace once and freezes the package,
 target, feature, profile, and compiler context for all subsequent exclusion work.
-Runtime dependency links are installed before this validation, not between
-validation and instrumented compilation.
+Gamma installs runtime dependency links for mutable packages before this validation.
+Cargo's dependency files from successful validation identify every package that
+compiles each physical source file. Additional compiling packages receive links
+after validation, including packages with no files in the mutation selection.
+Source declarations distinguish compiled modules and `include!` inputs from
+literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
+retain runtime links, while a file that is both compiled and embedded still does.
+Data macros in item attributes, including macro definitions, follow that same rule.
+Unresolved or shadowed inclusion evidence retains the compiler's ownership.
+Conditional module paths and block-local file modules also retain that ownership.
+Modules inside included files retain ownership because their paths depend on the
+include context. This applies even when the file is also an ordinary module.
+Crate-root modules resolve beside the root file, regardless of its filename.
+Ordinary module files continue to resolve their children under their own stems.
+This includes ordinary files named `lib.rs` or `main.rs`. Only Cargo's target
+source establishes crate-root context for ownership analysis.
+Proven-inactive module declarations do not establish compilation ownership.
+Ownership analysis removes them before path checks and namespace inventories,
+including inactive modules inside inline modules and function blocks.
+Module resolution preserves logical paths through symlinks. Physical identities
+serve only ownership comparisons. Different logical paths to the same source
+retain ownership conservatively because their child modules can differ.
+Data macros inside proven-active conditional attributes count as embedded inputs.
+Unknown attribute conditions do not establish data-only ownership.
+The existing configuration evaluator proves constant conditions while preserving
+unknown features, target predicates, and test contexts.
+Calls through block-local aliases of data macro names retain ownership before
+macro rewriting. Qualified built-in calls and unrelated scopes remain distinct.
+Passive import inventories alone do not prevent data-only filtering. Existing
+scope resolution preserves unresolved source edges across modules and includes.
+Source analysis applies the existing nesting precheck before recursive parsing.
+Files past that limit retain compiler ownership instead of entering the parser.
+Each schema or isolation proof then restores the prepared manifest of every
+package that compiles no guarded file. Compiler ownership determines retention
+for each guarded file. A file with no compiler ownership falls back to its
+reporting packages. A reporting package with unavailable dependency information
+also retains its link, even when another package provides compiler ownership.
+Available information that establishes data-only use suppresses that fallback.
+Proven data-only inputs retain empty ownership entries. Without a compiling peer,
+these entries still suppress fallback when the reporting package has complete
+compiler evidence.
+Data-only use of a guarded file does not retain a dependency
+in its reporting package. This removes only Gamma's injection, preserves
+dependencies declared by the project, and also applies after compiler withdrawals.
 Checks and isolation proofs use that same metadata-check invocation; the final
 build adds code generation without narrowing the target or package selection.
 Before baseline execution, resource discovery, and runner setup, emitted test
@@ -618,6 +660,10 @@ population can retire the last obsolete identity.
 Unanalyzed files do not acquire this authority. Merged `notBuilt` counts reflect
 the retained, deduplicated outcomes after supersession, not the sum of input
 report observations.
+
+Merge warnings and incomplete-gate errors identify incompatible shard counts
+or weights. Equal physical counts do not make different weighted partitions
+a complete rotation.
 
 Runtime startup failures are infrastructure failures, not mutant kills. This
 includes both failure to acquire the startup environment and a guard reached
@@ -911,7 +957,45 @@ incremental records are read under a 256 MiB bound. An oversized diff is a
 usage error, while oversized optimization artifacts are ignored under the same
 fail-open contract as corrupt or foreign-version artifacts.
 
-Checked-in hints use grouped YAML schema version 4. `cargo gamma hints` reads
+Runs load `hints-files` in order, or the default `gamma-hints.yaml` when unset.
+CLI input lists replace configured lists. Relative paths start at the workspace root.
+Later inputs replace matching exact and generalized hints. Local records retain precedence.
+`hints-output` selects only the destination for automatic promotion.
+Testing resume applies the current output destination without reloading hints inputs.
+`hints --output` selects the destination for explicit promotion or cleanup.
+Inputs never implicitly select an output.
+
+`hints --cleanup` does not require a campaign record.
+It scans current source with all mutators and configured error replacements.
+Cleanup reads configuration from the directory selected by `--dir`, including a
+workspace member. Source identities and output paths remain workspace-relative.
+It removes obsolete identities and deleted paths, then compacts generalized test sets.
+Conditionally compiled files other than ordinary test modules and unparseable
+files retain their entries. Their absence from one discovery cannot prove staleness.
+Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
+locking and compare-before-publication safeguards.
+Nonstandard type annotations, inferred constructor types, trait bounds, and shadowed standard names preserve
+their files' entries. File-local declaration
+evidence is incomplete for return and assignment mutations.
+This includes nonstandard qualified value paths and calls, and `self` imports
+that can bind a standard-looking prefix. Local unit-struct declarations also
+retain entries because another file can implement `Default` for a bare constructor.
+Standard-rooted paths and calls remain
+cleanable when the file has no other uncertainty.
+Cleanup unions separately converted stated-value and fallback mutation passes.
+These passes retain distinct mutator identities for identical edits, including
+identities emitted by narrower campaign selections.
+Structural test-set compaction is published even when logical record counts are unchanged.
+
+Explicit and automatic hints publication also hold a lock keyed by the physical
+destination filename through verification and rollback. The lock lives under
+`target/cargo-gamma/hints/<destination-identity>` beside the physical output file.
+Its location does not depend on cache-home settings or `--cache-dir`, so independent
+workspaces sharing an output cannot overwrite each other's unfinished publication.
+Contention fails without waiting.
+Publication resolves the physical filename once and preserves output symlinks.
+
+Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads
 the persisted campaign record directly: after resolving and validating the
 current workspace identity, it performs no source walk, parse, or mutation
 discovery, and therefore accepts no mutant selection flags: it promotes the
@@ -1026,12 +1110,12 @@ oracle, test arguments, budgets, resource declarations, launch environment,
 and learned reach evidence remain frozen. Live checkout edits, including
 promoted hints and suppression edits, do not change the resumed campaign.
 Reporting flags and score gates apply to the resumed result. Live `gamma.toml`
-is loaded only for `min-score` and `max-flaky`, with command-line gates taking
-precedence; execution settings remain frozen. Repeated interrupts and resumes
+is loaded for `min-score`, `max-flaky`, and the `hints-output` publication destination.
+Command-line values take precedence. Execution settings remain frozen. Repeated interrupts and resumes
 are supported.
 The reporting-only configuration schema recognizes the same top-level keys as
 a fresh run but ignores the values of known execution settings, even when they
-would be invalid for a fresh run. Unknown keys, reporting gates and TOML syntax
+would be invalid for a fresh run. Unknown keys, reporting gates, hints output paths, and TOML syntax
 still require valid input.
 Resume announces `Planning` and completes with `Planned` for the remaining
 mutants before testing starts; it does not print an unlabeled population count.

@@ -19,6 +19,8 @@ use super::resources::ResourceLimit;
 )]
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Ordered hints inputs, relative to the workspace root; empty uses the default artifact.
+    pub hints_files: Vec<Utf8PathBuf>,
     /// How many mutants to test at once.
     pub jobs: usize,
 
@@ -135,6 +137,7 @@ impl Default for Config {
 impl Config {
     fn default_with_parallelism(available: impl FnOnce() -> usize) -> Self {
         Self {
+            hints_files: Vec::new(),
             jobs: resolve_jobs_with(None, available, watchable()),
             test_timeout_multiplier: 1.5,
             timeout_floor: Duration::from_secs(20),
