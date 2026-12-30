@@ -281237,7 +281237,7 @@ generalized:
     test: plan::tests::apply_writes_owned_file
   - package: cargo-anvil
     target: cargo_anvil
-    test: plan::tests::apply_writes_proposed_file_sibling_and_bumps_manifest
+    test: plan::tests::apply_writes_ordinary_proposed_file_sibling_and_bumps_manifest
   - package: cargo-anvil
     target: cargo_anvil
     test: plan::tests::empty_plan_is_in_sync
