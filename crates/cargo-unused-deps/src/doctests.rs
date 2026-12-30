@@ -21,7 +21,8 @@ use crate::edges::{Applicability, Job, Observation};
 
 type Result<T> = std::result::Result<T, AppError>;
 
-/// Environment variable naming the file the shim appends its findings to.
+/// Environment variable naming the directory the shim records its start and
+/// result files in.
 ///
 /// Its presence is also what puts this binary into shim mode, since rustdoc
 /// invokes a test builder as a bare rustc and passes no flag of our own.
@@ -41,8 +42,8 @@ const INNER_RUSTDOC_VAR: &str = "CARGO_UNUSED_DEPS_INNER_RUSTDOC";
 ///
 /// # Errors
 ///
-/// Returns an error when rustc cannot be launched or the capture file cannot be
-/// written.
+/// Returns an error when rustc cannot be launched or the capture directory cannot
+/// be written.
 pub fn shim(args: &[OsString], capture: &Path) -> Result<ExitCode> {
     attest_shim(args, capture)
 }
@@ -111,6 +112,8 @@ fn attest_shim_with(
     stdout: &mut impl std::io::Write,
     stderr: &mut impl std::io::Write,
 ) -> Result<ExitCode> {
+    // The start file must outlive this process: the capture reader pairs it with the
+    // `done-` record, and an unpaired start marks the capture incomplete.
     let start = tempfile::Builder::new()
         .prefix("start-")
         .disable_cleanup(true)
@@ -484,7 +487,7 @@ fn collect_with(
 ) -> Result<(Vec<Coverage>, std::collections::BTreeSet<usize>)> {
     let mut coverage = Vec::new();
     let mut active = std::collections::BTreeSet::new();
-    for package in packages.metadata.workspace_packages() {
+    for (position, package) in packages.metadata.workspace_packages().into_iter().enumerate() {
         let package_id = &packages.ids[&package.id.repr];
         if !selected.contains(package_id) || !package.targets.iter().any(|target| target.doctest) {
             continue;
@@ -495,12 +498,11 @@ fn collect_with(
             .find(|owner| owner.manifest_path == package.manifest_path.as_std_path())
             .ok_or_else(|| ohno::app_err!("missing doctest package selector"))?;
         let spec = owner.cargo_spec();
+        // The position keeps directories distinct for package names that differ
+        // only in case, which share a directory on case-insensitive filesystems.
         // #[gamma::skip(collection.reverse_array, reason = "str::replace with a char array replaces every char in the set, so the order of '[' and ']' cannot change the result", tag = "equivalent")]
-        let target = workspace
-            .evidence_target_dir
-            .path()
-            .join("doctests")
-            .join(spec.replace(['[', ']'], "_"));
+        let directory = format!("{position}-{}", spec.replace(['[', ']'], "_"));
+        let target = workspace.evidence_target_dir.path().join("doctests").join(directory);
         let capture = target.join("captures");
         std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
         let command = steps.command(&spec, &target, &capture)?;

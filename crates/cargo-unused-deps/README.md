@@ -27,9 +27,11 @@ a gap:
 
 The last two are answered by rustc itself, through the
 `unused_crate_dependencies` lint. The checker joins each successful compiler
-job and its effective externs to Cargo’s plan. A shared extern can cover more
-than one applicable manifest row, but cannot prove those rows are individually
-needed. The plain build is the only production witness. Doctests are compiled,
+job and the dependencies it received through rustc’s `--extern` arguments to
+Cargo’s plan. A shared extern can cover more than one applicable manifest row,
+but cannot prove those rows are individually needed. Only use by an ordinary
+target in the `cargo check` pass without `--all-targets` counts as production
+use. Doctests are compiled,
 not run, and ignored or expected-failure snippets do not establish use.
 
 ## Requirements

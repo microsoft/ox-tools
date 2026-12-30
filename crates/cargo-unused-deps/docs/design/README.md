@@ -10,8 +10,12 @@
 ## Compiler-edge evidence
 
 The source check joins successful rustc processes to the selected jobs in Cargo's
-unit graph and to the compiler artifacts that supply each extern. It compares
-the number of jobs in each equivalent plan bucket and identifies development
+unit graph and to the compiler artifacts that supply each extern. A job is the
+complete consumer configuration (target, platform, profile, mode and features)
+together with its sorted linkable dependency edges; for each such job, the number
+of matched compiler invocations must equal the number Cargo planned. Compilations
+of the same target with different features are therefore separate jobs. The check
+identifies development
 compilations from the bound artifact's `profile.test` and Cargo target kinds.
 For check and build jobs that otherwise look alike, the compiler's recorded
 emissions distinguish metadata-only checks from linking builds. An extern's
@@ -251,8 +255,8 @@ outside this one, and an environment-selected workspace wrapper is invoked behin
 The workspace wrapper must invoke the supplied compiler with the supplied arguments
 unchanged. A driver that compiles in-process, such as `clippy-driver`, cannot be
 attested through this chain. Unset the workspace wrapper for this check.
-The expected arguments travel to the inner end of the chain as a file in a private
-handshake directory, not as an environment value, so long compiler command lines are
+The expected arguments travel to the inner end of the chain as a file in a fresh
+per-invocation handshake directory under the capture directory, not as an environment value, so long compiler command lines are
 not bounded by per-variable environment limits such as Linux's 128 KiB.
 If Cargo requests `unused-externs` or `unused-externs-silent` JSON output, the wrapper
 removes those options. The wrapper handles both `--json=...` and `--json ...`.
@@ -418,12 +422,13 @@ names it. A bare feature member names an implicit optional-dependency feature on
 no explicit feature shadows that name. These declarations are excluded from source
 findings before compiler evidence is judged.
 
-Rustc identifies an extern name, not the manifest declaration that introduced it. Normal
-and development declarations share one runtime extern in development units, so the tool
-suppresses source findings when that extern appears more than once across their target or
-dependency tables. Build declarations belong to a separate build-script target and remain
-independently attributable: a key repeated once at runtime and once for the build script is
-still judged in both domains. The catalog check remains unaffected.
+Rustc identifies an extern name, not the manifest declaration that introduced it. Where
+normal and development declarations share one runtime extern, the shared slot counts as
+evidence for each applicable declaration, and the independent plain build supplies the
+normal declaration's production witness, as described under
+[Compiler-edge evidence](#compiler-edge-evidence); repeated externs are not suppressed.
+Build declarations belong to a separate build-script target and remain independently
+attributable. The catalog check remains unaffected.
 
 ### Also evaluated, and not used
 

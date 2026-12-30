@@ -1045,7 +1045,7 @@ fn doctest_collection_compiles_only_packages_whose_doctests_can_show_a_pending_d
         assert_eq!(steps.calls, expected, "{pending:?}");
         let [(spec, target, capture)] = steps.launches.first_chunk::<1>().unwrap().clone();
         assert_eq!(spec, "[a]pp");
-        assert_eq!(target, workspace.evidence_target_dir.path().join("doctests").join("_a_pp"));
+        assert_eq!(target, workspace.evidence_target_dir.path().join("doctests").join("1-_a_pp"));
         assert_eq!(capture, target.join("captures"));
         assert!(capture.is_dir());
         assert!(steps.launches.iter().all(|launch| launch.0 == "[a]pp"));
@@ -1083,6 +1083,12 @@ fn doctest_collection_binds_successful_compilations_in_canonical_order() {
         assert_eq!(observed, [("0", 0), ("1", 1)]);
     }
     assert_eq!(steps.calls.iter().filter(|call| *call == "bind").count(), 4);
+    // Each package directory is prefixed with its position, so names that differ
+    // only in case stay apart on a case-insensitive filesystem.
+    let doctests = workspace.evidence_target_dir.path().join("doctests");
+    let mut targets: Vec<_> = steps.launches.iter().map(|launch| launch.1.clone()).collect();
+    targets.dedup();
+    assert_eq!(targets, [doctests.join("0-_z_ed"), doctests.join("1-_a_pp")]);
 }
 
 #[test]

@@ -1,7 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-//! Judging: folding compile evidence into one verdict per declaration.
+//! Judging: folding compile evidence into verdicts for each declaration and each
+//! producer it resolved to.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -202,7 +203,7 @@ fn findings(
             let verdict = match declaration.kind {
                 Kind::Normal if use_.contains(&Use::Plain) => None,
                 Kind::Normal if use_.contains(&Use::OrdinaryDevConfig) => {
-                    println!("{label} ({producer}): used only in the all-targets ordinary configuration; no plain production witness.");
+                    println!("{label} ({producer}): ordinary use was observed only under --all-targets; no plain production witness.");
                     None
                 }
                 Kind::Normal if use_.contains(&Use::Development) => Some(Verdict::Misplaced),

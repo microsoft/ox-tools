@@ -222,6 +222,8 @@ fn workspace_resolution_returns_canonicalization_errors_after_reading_a_valid_pa
         error.to_string().contains(&format!("failed to resolve {}", manifest.display())),
         "{error}"
     );
+    // Checks today's immediate source only to prove the injected I/O error is preserved;
+    // its type and position in the chain are not part of the caller contract.
     let cause = error
         .source()
         .and_then(|source| source.downcast_ref::<std::io::Error>())

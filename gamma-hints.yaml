@@ -1,8 +1,8 @@
 version: 4
-tool: cargo-gamma 0.9.0
+tool: cargo-gamma 0.9.3
 context:
-  repo_sha: 13d6a88d83ed9a80abe34fe34fe623c90c4fd714
-  generated_on: 2026-12-18
+  repo_sha: c8ab7a213582adbee71f2561c9a7748989c89d2c
+  generated_on: 2026-12-30
 files:
 - path: crates/cargo-anvil/src/anvil/artifacts/ado.rs
   killers:
@@ -276025,6 +276025,8 @@ files:
     killer: 4
   - id: 376c05b1c84b
     killer: 31
+  - id: 37d3f8572d38
+    killer: 15
   - id: 384dda7cdd34
     killer: 1
   - id: 386c9400e8ca
@@ -276263,6 +276265,8 @@ files:
     killer: 17
   - id: 6f152a4c906d
     killer: 19
+  - id: 6fd78e8078c8
+    killer: 15
   - id: 705e06172440
     killer: 5
   - id: 71152dd13be8
@@ -549467,10 +549471,10 @@ generalized:
       order: 1609
     - candidate: 13614
       seeds: 1
-      hits: 75
+      hits: 77
       misses: 12
-      measuredMs: 18865
-      samples: 87
+      measuredMs: 23086
+      samples: 89
       order: 1659
     - candidate: 13618
       seeds: 1
@@ -549481,10 +549485,10 @@ generalized:
       order: 1662
     - candidate: 13613
       seeds: 1
-      hits: 4
+      hits: 6
       misses: 0
-      measuredMs: 1440
-      samples: 4
+      measuredMs: 6186
+      samples: 6
       order: 1720
   - file: crates/cargo-unused-deps/src/doctests.rs
     item: compile_doctests
