@@ -257,7 +257,11 @@ fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: 
                 manifest.files.entry(resolved).or_insert(deferred.checksum);
             }
         } else {
-            manifest.deferred_files.insert(resolved, deferred);
+            if path == resolved {
+                manifest.deferred_files.insert(resolved, deferred);
+            } else {
+                manifest.deferred_files.entry(resolved).or_insert(deferred);
+            }
         }
     }
     Ok(())
@@ -2532,9 +2536,10 @@ fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previ
     // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "both production call sites require resolved or alias paths to differ before calling this helper")]
     if previous_path != live_path {
         let has_checksum_update = plan.file_has_checksum_update(live_path);
+        let ordinary_leave_alone = plan.file_is_ordinary_leave_alone(live_path);
         plan.retain_deferred_file(
             live_path.to_owned(),
-            (!has_checksum_update)
+            (!has_checksum_update && !ordinary_leave_alone)
                 .then(|| previous.deferred_file(previous_path).cloned())
                 .flatten(),
         );
@@ -2774,6 +2779,41 @@ mod tests {
         }
     }
 
+    struct CaseDistinctProposalIo;
+
+    impl crate::UpdateIo for CaseDistinctProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Ok(match path.file_name().and_then(|name| name.to_str()) {
+                Some("Checks.just") => Some("customized\n".to_owned()),
+                _ => None,
+            })
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![crate::RepositoryEntry {
+                    name: "Checks.just".into(),
+                    is_directory: false,
+                }])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
     struct ErrorProposalIo;
 
     impl crate::UpdateIo for ErrorProposalIo {
@@ -2926,6 +2966,42 @@ mod tests {
         promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending_alias).unwrap();
         assert!(pending_alias.deferred_files.contains_key(".anvil/checks.just"));
         assert!(!pending_alias.deferred_files.contains_key(".anvil/Checks.just"));
+
+        let upper_state = crate::manifest::DeferredFile {
+            checksum: checksum_str("upper proposal\n"),
+            blocks_set: true,
+        };
+        let mut case_distinct = Manifest::default();
+        case_distinct
+            .deferred_files
+            .insert(".anvil/Checks.just".into(), upper_state.clone());
+        case_distinct.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("lower proposal\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&CaseDistinctProposalIo, Path::new(""), &mut case_distinct).unwrap();
+        assert_eq!(case_distinct.deferred_files.get(".anvil/Checks.just"), Some(&upper_state));
+        assert_eq!(case_distinct.deferred_files.len(), 1);
+
+        let exact_state = crate::manifest::DeferredFile {
+            checksum: checksum_str("exact proposal\n"),
+            blocks_set: true,
+        };
+        let mut exact_wins = Manifest::default();
+        exact_wins.deferred_files.insert(
+            ".anvil/CHECKS.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("alias proposal\n"),
+                blocks_set: true,
+            },
+        );
+        exact_wins.deferred_files.insert(".anvil/checks.just".into(), exact_state.clone());
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut exact_wins).unwrap();
+        assert_eq!(exact_wins.deferred_files.get(".anvil/checks.just"), Some(&exact_state));
+        assert_eq!(exact_wins.deferred_files.len(), 1);
     }
 
     #[test]
@@ -3093,6 +3169,14 @@ mod tests {
         );
         assert!(!projected.deferred_files.contains_key("Live"));
         assert!(!projected.deferred_files.contains_key("other"));
+
+        let mut reverted = Plan::default();
+        reverted.push(PlanItem::noop(Target::File { path: "live".into() }, Decision::LeaveAlone));
+        retain_case_renamed_file_checksum(&previous, &mut reverted, "Live", "live", "old-sum");
+        reverted.push(PlanItem::orphaned_kept(Target::File { path: "Live".into() }));
+        let projected = reverted.projected_manifest(&previous);
+        assert_eq!(projected.files.get("live").map(String::as_str), Some("old-sum"));
+        assert!(projected.deferred_files.is_empty());
 
         let initial_len = plan.items().len();
         retain_case_renamed_file_checksum(&previous, &mut plan, "live", "live", "old-sum");

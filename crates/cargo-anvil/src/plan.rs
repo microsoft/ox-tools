@@ -547,6 +547,14 @@ impl Plan {
         })
     }
 
+    pub(crate) fn file_is_ordinary_leave_alone(&self, path: &str) -> bool {
+        self.items.iter().any(|item| {
+            item.decision == Decision::LeaveAlone
+                && item.proposal_tracking == ProposalTracking::Ordinary
+                && matches!(&item.target, Target::File { path: item_path } if item_path == path)
+        })
+    }
+
     pub(crate) fn region_tracking_removed(&self, host: &str, id: &str) -> bool {
         self.items.iter().any(|item| {
             matches!(item.decision, Decision::Remove | Decision::OrphanedKept)
@@ -2118,6 +2126,19 @@ mod tests {
         transfer.deferred_file_transfers.insert("file".into(), None);
         transfer.push_case_renamed_checksum_transfer("file".into(), "live".into());
         assert!(transfer.projected_manifest(&previous()).deferred_files.contains_key("file"));
+    }
+
+    #[test]
+    fn ordinary_leave_alone_lookup_requires_all_item_properties() {
+        let mut plan = Plan::default();
+        plan.push(PlanItem::noop(Target::File { path: "match".into() }, Decision::LeaveAlone));
+        plan.push(PlanItem::noop(Target::File { path: "deferred".into() }, Decision::LeaveAlone).with_deferred_proposal());
+        plan.push(PlanItem::insync(Target::File { path: "insync".into() }, "sum".into()));
+
+        assert!(plan.file_is_ordinary_leave_alone("match"));
+        assert!(!plan.file_is_ordinary_leave_alone("other"));
+        assert!(!plan.file_is_ordinary_leave_alone("deferred"));
+        assert!(!plan.file_is_ordinary_leave_alone("insync"));
     }
 
     #[test]

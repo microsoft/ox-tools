@@ -148,6 +148,26 @@ mod tests {
         assert_eq!(item.decision, Decision::LeaveAlone);
     }
 
+    #[test]
+    fn case_distinct_file_does_not_inherit_another_files_deferred_proposal() {
+        let mut manifest = Manifest::default();
+        manifest.set_file(".anvil/Checks.just", checksum_str("upper old\n"));
+        manifest.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("upper new\n"),
+                blocks_set: true,
+            },
+        );
+
+        let item = plan_owned_file(Path::new("repo"), &manifest, ".anvil/Checks.just", "upper new\n", |_| {
+            Ok(Some("customized upper\n".to_owned()))
+        })
+        .unwrap();
+
+        assert_eq!(item.decision, Decision::Propose);
+    }
+
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
     #[test]
     fn empty_file_opts_out_when_template_unchanged() {

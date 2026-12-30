@@ -493,15 +493,13 @@ impl Manifest {
         })
     }
 
-    /// The proposed checksum recorded for a deferred owned file, tolerating a
-    /// case-only path difference.
+    /// The proposed checksum recorded for this exact deferred owned file.
+    ///
+    /// Deferred aliases are normalized to their live path before planning.
+    /// Falling back case-insensitively here would let one case-distinct file
+    /// inherit another file's blocking proposal.
     pub(crate) fn deferred_file(&self, path: &str) -> Option<&DeferredFile> {
-        self.deferred_files.get(path).or_else(|| {
-            self.deferred_files
-                .iter()
-                .find(|(key, _)| key.as_str().eq_ignore_ascii_case(path))
-                .map(|(_, state)| state)
-        })
+        self.deferred_files.get(path)
     }
 
     /// Whether the lock records any managed region hosted by `path`, comparing
