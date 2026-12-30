@@ -4,6 +4,10 @@
 
 ## [0.39.0] - 2026-12-30
 
+- ✨ Features
+
+  - cargo-anvil: upgrade tools by default in anvil-setup and add --no-upgrade
+
 - 🐛 Bug Fixes
 
   - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks ([#538](https://github.com/microsoft/ox-tools/pull/538))
