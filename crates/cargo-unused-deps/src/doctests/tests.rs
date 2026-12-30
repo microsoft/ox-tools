@@ -1098,7 +1098,7 @@ fn doctest_collection_reports_each_failing_step_with_its_package() {
     let workspace = members.workspace(&["app"]);
     for (fail, expected) in [
         (Some(("command", 0)), "injected command failure"),
-        (Some(("plan", 0)), "injected plan failure"),
+        (Some(("plan", 0)), "failed while planning doctests for app"),
         (Some(("command", 1)), "injected command failure"),
         (Some(("compile", 0)), "failed while collecting doctest evidence for app"),
         (Some(("bind", 0)), "injected bind failure"),

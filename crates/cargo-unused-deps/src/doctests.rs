@@ -506,7 +506,9 @@ fn collect_with(
         let capture = target.join("captures");
         std::fs::create_dir_all(&capture).into_app_err("cannot create doctest capture directory")?;
         let command = steps.command(&spec, &target, &capture)?;
-        let (job, platforms) = steps.plan(command, &capture, packages, package_id)?;
+        let (job, platforms) = steps
+            .plan(command, &capture, packages, package_id)
+            .into_app_err(format!("failed while planning doctests for {}", package.name))?;
         let app = Applicability {
             platforms: Some(&platforms),
             ..*app

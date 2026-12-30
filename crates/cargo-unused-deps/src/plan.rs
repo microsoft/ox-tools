@@ -517,7 +517,7 @@ impl CompilerArtifacts<'_> {
 }
 
 fn normalized(path: &Path) -> Result<PathBuf> {
-    dunce::canonicalize(path).into_app_err("cannot resolve compiler artifact path")
+    dunce::canonicalize(path).into_app_err(format!("cannot resolve path {}", path.display()))
 }
 
 fn job_matches(

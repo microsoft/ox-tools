@@ -1667,14 +1667,14 @@ fn extern_producers_must_resolve_to_the_planned_artifact() {
             }),
         ),
         (
-            "cannot resolve compiler artifact path",
+            "cannot resolve path",
             Box::new(|fixture: &mut BindFixture| {
                 fixture.compiled[1].target.src_path = fixture.ws.root.join("moved.rs");
                 dep(fixture)
             }),
         ),
         (
-            "cannot resolve compiler artifact path",
+            "cannot resolve path",
             Box::new(|_: &mut BindFixture| "--extern=dep=missing.rlib".to_owned()),
         ),
     ];
@@ -1750,11 +1750,13 @@ fn package_targets_resolve_sources_relative_to_their_package_or_workspace() {
     assert_eq!(resolved(foreign.clone()).unwrap(), foreign.to_str().unwrap());
     for (id, path, expected) in [
         ("ghost", foreign.clone(), "package absent from resolved metadata"),
-        ("dep", ws.root.join("moved.rs"), "cannot resolve compiler artifact path"),
+        ("dep", ws.root.join("moved.rs"), "cannot resolve path"),
     ] {
         let error = packages.target(id, &target(path)).err().unwrap();
         assert!(error.to_string().contains(expected), "{expected}: {error}");
     }
+    let error = packages.target("dep", &target(ws.root.join("moved.rs"))).err().unwrap();
+    assert!(error.to_string().contains("moved.rs"), "the failing path is named: {error}");
     let error = portable_path(&ws.root, &foreign).err().unwrap();
     assert!(error.to_string().contains("escapes its declared source root"), "{error}");
 
@@ -1995,7 +1997,7 @@ fn plan_units_resolve_against_metadata_profiles_and_manifests() {
     let error = parse(&moved, &[moved.unit("app", LIB, "check", false, &[])], Phase::Plain)
         .err()
         .unwrap();
-    assert!(error.to_string().contains("cannot resolve compiler artifact path"), "{error}");
+    assert!(error.to_string().contains("cannot resolve path"), "{error}");
 
     write_file(&ws.root.join("Cargo.toml"), "[package");
     let error = parse(&ws, &[ws.unit("app", LIB, "check", true, &[])], Phase::AllTargets)
@@ -2268,7 +2270,7 @@ fn compiler_captures_bind_once_to_indexed_artifacts() {
     assert!(error.to_string().contains("more than once"), "{error}");
     duplicate.compiled[1].filenames = vec![root.join("missing.rmeta")];
     let error = compiler_records(&duplicate.compiled, &captures).err().unwrap();
-    assert!(error.to_string().contains("cannot resolve compiler artifact path"), "{error}");
+    assert!(error.to_string().contains("cannot resolve path"), "{error}");
 }
 
 #[test]
@@ -2313,10 +2315,7 @@ fn doctest_captures_bind_to_the_planned_platform_and_externs() {
     let missing = format!("--extern=dep={}", fixture.ws.root.join("missing.rmeta").display());
     for (args, expected) in [
         (vec!["--target".to_owned()], "compiler option --target has no value"),
-        (
-            vec!["--target".to_owned(), NATIVE.to_owned(), missing],
-            "cannot resolve compiler artifact path",
-        ),
+        (vec!["--target".to_owned(), NATIVE.to_owned(), missing], "cannot resolve path"),
     ] {
         let error = fixture
             .with_app(&[], |app| bind_doctest(&job, doctest(&args), &fixture.compiled, &packages, app))
