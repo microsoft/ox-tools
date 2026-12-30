@@ -98,6 +98,7 @@ fn retain_blamed(blamed: &mut HashMap<u32, CompilerReason>, plan: &Plan, package
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod final_survivor_tests {
+    use std::fs;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt as _;
     #[cfg(windows)]
@@ -106,6 +107,7 @@ mod final_survivor_tests {
     use serde_json::{Value, from_str, from_value, json};
 
     use super::*;
+    use crate::exec::workspace::CompilationOwnershipEvidence;
 
     #[derive(Default)]
     struct RecordedConvergence {
@@ -769,7 +771,7 @@ mod final_survivor_tests {
 
     #[test]
     fn successful_preflight_remembers_physical_source_compilation_owners() {
-        let directory = tempfile::tempdir_in(".").unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         let target = root.join("target");
         std::fs::create_dir(&target).unwrap();
@@ -777,12 +779,21 @@ mod final_survivor_tests {
         let mut plan = crate::fixtures::plan(Vec::new());
         plan.root = root.clone();
         let mut artifacts = Vec::new();
-        for (package, hash) in [("a", "aaaaaaaaaaaaaaaa"), ("b", "bbbbbbbbbbbbbbbb")] {
+        // Both a and b intentionally name the same physical source. The third
+        // package compiles, but does not own the selected file.
+        for (package, hash) in [("a", "aaaaaaaaaaaaaaaa"), ("b", "bbbbbbbbbbbbbbbb"), ("other", "cccccccccccccccc")] {
             std::fs::create_dir_all(root.join(package).join("src")).unwrap();
             std::fs::write(root.join(package).join("src/lib.rs"), "mod shared;").unwrap();
             plan.specs.insert(package.into(), (package.into(), "0.0.0".into()));
             let artifact = target.join(format!("lib{package}-{hash}.rmeta"));
-            let source = root.join("a/src/shared.rs").as_str().replace(' ', "\\ ");
+            let source = root
+                .join(if package == "other" {
+                    "other/src/lib.rs"
+                } else {
+                    "a/src/shared.rs"
+                })
+                .as_str()
+                .replace(' ', "\\ ");
             std::fs::write(target.join(format!("{package}-{hash}.d")), format!("{artifact}: {source}\n")).unwrap();
             artifacts.push(
                 json!({
@@ -810,12 +821,28 @@ mod final_survivor_tests {
             },
         )
         .unwrap();
-        assert_eq!(work.compilation_packages(), HashSet::from_iter(["a".to_owned(), "b".to_owned()]));
+        assert_eq!(
+            work.compilation_packages(std::iter::once(Utf8Path::new("a/src/shared.rs")))
+                .unwrap(),
+            HashSet::from_iter(["a".to_owned(), "b".to_owned()])
+        );
+    }
+
+    // Renaming avoids reusing a name pending deletion and restores the exact prior bytes for retry.
+    fn refuse_update(manifest: &Utf8Path, update: impl FnOnce() -> crate::error::Error) {
+        let backup = manifest.with_extension("backup");
+        let obstacle = manifest.with_extension("directory");
+        fs::rename(manifest, &backup).unwrap();
+        fs::rename(&obstacle, manifest).unwrap();
+        let error = update();
+        assert!(error.message().contains("could not update"), "{error}");
+        fs::rename(manifest, &obstacle).unwrap();
+        fs::rename(backup, manifest).unwrap();
     }
 
     #[test]
     fn runtime_links_follow_emitted_guards_through_withdrawal_and_isolation() {
-        let directory = tempfile::tempdir_in(".").unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         let work = Workspace::adopt(root.clone(), root.join("target"));
         let mut plan = crate::fixtures::plan(Vec::new());
@@ -845,11 +872,15 @@ mod final_survivor_tests {
             }
         }
         let owners = HashSet::from_iter(["with".to_owned(), "shared".to_owned()]);
-        work.remember_compilation_owners((
-            HashMap::from_iter([(Utf8PathBuf::from("shared/../with/lib.rs"), owners.clone())]),
-            HashSet::default(),
-        ));
-        assert_eq!(work.compilation_packages(), owners);
+        work.remember_compilation_owners(CompilationOwnershipEvidence {
+            owners_by_file: HashMap::from_iter([(Utf8PathBuf::from("shared/../with/lib.rs"), owners.clone())]),
+            ..CompilationOwnershipEvidence::default()
+        })
+        .unwrap();
+        assert_eq!(
+            work.compilation_packages(std::iter::once(Utf8Path::new("with/lib.rs"))).unwrap(),
+            owners
+        );
         for package in ["with", "without", "shared"] {
             work.link_runtime(package, &plan.files).unwrap();
             assert!(
@@ -880,7 +911,8 @@ mod final_survivor_tests {
             assert_eq!(std::fs::read_to_string(root.join(package).join("Cargo.toml")).unwrap(), original);
             assert_eq!(std::fs::read_to_string(root.join(package).join("lib.rs")).unwrap(), "fn f(){1;}\n");
         }
-        let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        // An old mtime exposes a rewrite of identical bytes without sleeps or clock granularity assumptions.
+        let unchanged = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
         for package in ["with", "without"] {
             std::fs::File::options()
                 .write(true)
@@ -900,21 +932,17 @@ mod final_survivor_tests {
             );
         }
         let manifest = root.join("without/Cargo.toml");
-        std::fs::remove_file(&manifest).unwrap();
-        std::fs::create_dir(&manifest).unwrap();
-        let error = work.retain_runtime_links(&HashSet::from_iter(["without"])).unwrap_err();
-        assert!(error.message().contains("could not update"), "{error}");
-        std::fs::remove_dir(&manifest).unwrap();
-        std::fs::write(&manifest, original).unwrap();
+        fs::create_dir(manifest.with_extension("directory")).unwrap();
+        refuse_update(&manifest, || {
+            work.retain_runtime_links(&HashSet::from_iter(["without"])).unwrap_err()
+        });
         work.retain_runtime_links(&HashSet::from_iter(["without"])).unwrap();
-        assert!(std::fs::read_to_string(&manifest).unwrap().contains("gamma_rt"));
-        std::fs::remove_file(&manifest).unwrap();
-        std::fs::create_dir(&manifest).unwrap();
-        let error = converger.instrument_schema(&work, &plan, &HashSet::from_iter([1, 2])).unwrap_err();
-        assert!(error.message().contains("could not update"), "{error}");
-        std::fs::remove_dir(&manifest).unwrap();
-        std::fs::write(&manifest, original).unwrap();
+        assert!(fs::read_to_string(&manifest).unwrap().contains("gamma_rt"));
+        refuse_update(&manifest, || {
+            converger.instrument_schema(&work, &plan, &HashSet::from_iter([1, 2])).unwrap_err()
+        });
         work.retain_runtime_links(&HashSet::default()).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
     }
 
     #[test]
@@ -2010,15 +2038,14 @@ impl Converger {
 
     /// Checks that the copied tree compiles before a single mutant is applied to it.
     ///
-    /// This is what makes every later compiler error attributable. The instrumented build compiles
-    /// this same tree with guards written into it, so once this passes, an error that appears
-    /// afterwards was introduced by a mutant and nothing else. Without it, gamma cannot tell a
-    /// broken mutant from code that never compiled, and reports the second as though it were the
-    /// first — which sends the reader hunting through their own source for a fault that was there
-    /// before the tool arrived.
+    /// The pristine check distinguishes existing source errors from failures
+    /// after runtime preparation and instrumentation.
     ///
     /// Preflight always compiles the same test-target scope as the verdict oracle. The ordinary
-    /// path uses `cargo check --tests`: no codegen or linking, and nothing it produces is kept.
+    /// path uses `cargo check --tests`: it skips code generation and linking
+    /// and produces no test binaries. Before discarding stdout, a successful
+    /// check records available compiler ownership for guard runtime selection.
+    /// When evidence is incomplete, Gamma keeps the reporting package's link.
     /// Library-only mode instead uses `cargo test --no-run --lib`, preserving the narrower
     /// library-harness-only contract. Neither path proves link-time or post-monomorphization
     /// behavior, so later builds still report failures they cannot attribute to a mutant.
@@ -2063,7 +2090,7 @@ impl Converger {
                 .iter()
                 .map(|(package, (directory, _))| (work.root.join(directory).join("Cargo.toml"), package.as_str()))
                 .collect();
-            work.remember_compilation_owners(messages::compilation_owners(&stdout, &work.root, &packages));
+            work.remember_compilation_owners(messages::compilation_owners(&stdout, &work.root, &packages))?;
             return Ok(stdout);
         }
 

@@ -1,13 +1,111 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Promote or clean hints under the workspace lock. Only an explicit command-line
+//! destination can authorize publication outside that workspace.
+
 use std::io::Write;
+
+use camino::{Utf8Path, Utf8PathBuf};
 
 use super::cli::HintsArgs;
 use super::dispatch::EXIT_OK;
 use super::host::Host;
-use crate::discover::{Hints, RunRecord, hints_path};
-use crate::report::{Styler, quantity};
+use crate::commands::{FeatureArgs, RunArgs};
+use crate::config::Config;
+use crate::discover::{Hints, Promotion, RunRecord, hints_path, load_metadata};
+use crate::report::{Styler, encode_controls, quantity};
+
+fn destination(root: &Utf8Path, output: Option<&Utf8Path>, explicit: bool) -> crate::Result<Utf8PathBuf> {
+    let path = output.map_or_else(|| hints_path(root), |path| root.join(path));
+    if explicit {
+        return Ok(path);
+    }
+    crate::paths::require_within(&path, root, "the hints output").map_err(crate::error::Error::usage)
+}
+
+/// Refuse repository redirects before the campaign takes its first lock.
+/// Promotion resolves the destination again after the campaign finishes.
+pub(super) fn validate_automatic_output(args: &RunArgs) -> crate::Result<()> {
+    let root = if args.resume_testing {
+        crate::exec::locate_testing_state(&args.select.dir, args.measure.cache_dir.as_deref())?.0
+    } else {
+        load_metadata(&args.select.dir, &args.select.features)?.workspace_root
+    };
+    destination(&root, args.hints_output.as_deref(), false)?;
+    Ok(())
+}
+
+fn cleanup<H: Host>(host: &mut H, args: &HintsArgs, selected: &Utf8Path, styler: Styler) -> crate::Result<i32> {
+    let metadata = load_metadata(selected, &FeatureArgs::default())?;
+    let root = crate::paths::physical(&metadata.workspace_root)?;
+    let config = Config::load(selected)?;
+    let path = destination(
+        &root,
+        args.output.as_deref().or(config.hints_output.as_deref()),
+        args.output.is_some(),
+    )?;
+    let _lock = crate::exec::claim_workspace(&root)?;
+    let Some((existing, generation)) = Hints::load_for_cleanup(&path)? else {
+        writeln!(
+            host.error(),
+            "{} nothing to clean: `{}` does not exist",
+            styler.verb("Finished"),
+            encode_controls(path.as_str())
+        )?;
+        return Ok(EXIT_OK);
+    };
+
+    // Hints have no configuration provenance. A replacement from any member can
+    // still be live even when the member running cleanup does not select it.
+    let mut directories = metadata
+        .workspace_packages()
+        .into_iter()
+        .filter_map(|package| package.manifest_path.parent())
+        .collect::<Vec<_>>();
+    directories.push(root.as_path());
+    // #[gamma::skip(iter.remove_sort, tag = "non-contract", reason = "Directory order affects only duplicate reads and which invalid configuration is reported first. Cleanup combines all valid lists without directory precedence.")]
+    directories.sort_unstable();
+    // #[gamma::skip(iter.remove_dedup, tag = "performance-only", reason = "Reading the same configuration again adds only a duplicate errors list, removed by the policy deduplication below.")]
+    directories.dedup();
+    let mut policies = vec![config.errors];
+    for dir in directories.into_iter().filter(|dir| *dir != selected) {
+        let errors = Config::load(dir)?.errors;
+        // #[gamma::skip(cond.always_true, tag = "performance-only", reason = "An empty policy emits no configured Err payloads. Even if sorted first, every nonempty list still gets its own scan and contributes the same identities.")]
+        if !errors.is_empty() {
+            policies.push(errors);
+        }
+    }
+    // #[gamma::skip(iter.remove_sort, tag = "performance-only", reason = "Only order within a payload list contributes to identity. The all scan and the additional Err scans union their results in sets, so unsorted lists can only repeat work.")]
+    policies.sort_unstable();
+    // #[gamma::skip(iter.remove_dedup, tag = "performance-only", reason = "Scanning a duplicate payload list produces the same identities, which cleanup unions in sets.")]
+    policies.dedup();
+    let (mut cleaned, uncertain) = existing.cleaned(&root, &policies)?;
+    if cleaned != existing {
+        cleaned = Hints::merged(&existing, cleaned, true, &root)?;
+    }
+    let code = finish_promotion(
+        host,
+        args,
+        PreparedPromotion {
+            path: &path,
+            base: None,
+            existing: &existing,
+            generation: Some(&generation),
+            merged: &cleaned,
+            omitted: 0,
+        },
+        styler,
+    )?;
+    if uncertain > 0 {
+        writeln!(
+            host.error(),
+            "Cleanup kept all hints for {} because it could not determine which hints were stale.",
+            quantity(uncertain, "file")
+        )?;
+    }
+    Ok(code)
+}
 
 /// Implements `hints`.
 ///
@@ -29,38 +127,35 @@ use crate::report::{Styler, quantity};
 /// generation it cannot understand, while `--replace` is the explicit permission to discard one.
 /// Publication compares against the exact bytes used for the merge so concurrent writers cannot
 /// silently replace one another.
-/// Implements `hints` with the configuration generation dispatch already resolved.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> crate::Result<i32> {
     let selected = crate::paths::physical(&args.dir)?;
-    let (root, base, _lock) = crate::exec::claim_campaign_state(&selected, args.cache_dir.as_deref())?;
-    let path = args.output.as_ref().map_or_else(|| hints_path(&root), |path| root.join(path));
-    let (existing, generation) = Hints::load_for_promotion_at(&path, args.replace)?;
     if args.cleanup {
-        let config = crate::config::Config::resolve(&super::cli::SelectArgs {
-            dir: selected,
-            ..super::cli::SelectArgs::default()
-        })?;
-        let cleaned = existing.cleaned(&root, &config.errors)?;
-        let cleaned = if cleaned == existing {
-            existing.clone()
-        } else {
-            Hints::merged(&existing, cleaned, true, &root)?
-        };
-        return finish_promotion(
-            host,
-            args,
-            PreparedPromotion {
-                root: &root,
-                base: &base,
-                existing: &existing,
-                generation: generation.as_deref(),
-                merged: &cleaned,
-                omitted: 0,
-            },
-            styler,
-        );
+        return cleanup(host, args, &selected, styler);
     }
+    let config = Config::load(&selected)?;
+    let output = args.output.as_deref().or(config.hints_output.as_deref());
+    promote_at(host, args, &selected, styler, |root| {
+        destination(root, output, args.output.is_some())
+    })
+}
+
+pub(super) fn promote<H: Host>(host: &mut H, args: &HintsArgs, explicit_output: bool, styler: Styler) -> crate::Result<i32> {
+    let selected = crate::paths::physical(&args.dir)?;
+    promote_at(host, args, &selected, styler, |root| {
+        destination(root, args.output.as_deref(), explicit_output)
+    })
+}
+
+fn promote_at<H: Host>(
+    host: &mut H,
+    args: &HintsArgs,
+    selected: &Utf8Path,
+    styler: Styler,
+    resolve: impl Fn(&Utf8Path) -> crate::Result<Utf8PathBuf>,
+) -> crate::Result<i32> {
+    let (root, base, _lock, path) = crate::exec::claim_campaign_state_for(selected, args.cache_dir.as_deref(), resolve)?;
+    let (existing, generation) = Hints::load_for_promotion_at(&path, args.replace)?;
     let record = promotion_record(
         args.replace,
         || crate::exec::partial_testing_record(&base),
@@ -82,8 +177,8 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
         host,
         args,
         PreparedPromotion {
-            root: &root,
-            base: &base,
+            path: &path,
+            base: Some(&base),
             existing: &existing,
             generation: generation.as_deref(),
             merged: &merged,
@@ -97,8 +192,8 @@ pub(super) fn hints<H: Host>(host: &mut H, args: &HintsArgs, styler: Styler) -> 
 /// `generation` identifies the loaded `existing` artifact from which `merged` was derived.
 #[derive(Clone, Copy)]
 struct PreparedPromotion<'a> {
-    root: &'a camino::Utf8Path,
-    base: &'a camino::Utf8Path,
+    path: &'a Utf8Path,
+    base: Option<&'a Utf8Path>,
     existing: &'a Hints,
     generation: Option<&'a str>,
     merged: &'a Hints,
@@ -106,8 +201,18 @@ struct PreparedPromotion<'a> {
 }
 
 fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: PreparedPromotion<'_>, styler: Styler) -> crate::Result<i32> {
+    finish_promotion_with(host, args, promotion, styler, Hints::write_from_locked)
+}
+
+fn finish_promotion_with<H: Host>(
+    host: &mut H,
+    args: &HintsArgs,
+    promotion: PreparedPromotion<'_>,
+    styler: Styler,
+    publish: impl FnOnce(&Hints, &Utf8Path, Option<&str>) -> crate::Result<Promotion>,
+) -> crate::Result<i32> {
     let PreparedPromotion {
-        root,
+        path,
         base,
         existing,
         generation,
@@ -125,7 +230,12 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         )?;
     }
 
-    if merged.is_empty() && existing.is_empty() && generation.is_none() && !args.replace {
+    if let Some(base) = base
+        && merged.is_empty()
+        && existing.is_empty()
+        && generation.is_none()
+        && !args.replace
+    {
         writeln!(
             host.error(),
             "{} nothing to promote: no run under `{base}` has recorded a killing test, build-order hint, or generalized test-order hint for the current population",
@@ -135,40 +245,30 @@ fn finish_promotion<H: Host>(host: &mut H, args: &HintsArgs, promotion: Prepared
         return Ok(EXIT_OK);
     }
 
-    let path = args.output.as_ref().map_or_else(|| hints_path(root), |path| root.join(path));
-
-    if args.dry_run {
-        writeln!(
-            host.error(),
-            "{} `{path}`: {}, {}, {}, and {}",
-            styler.verb("Preview"),
-            format_args!("{} added", quantity(changes.added, "record")),
-            format_args!("{} updated", quantity(changes.updated, "record")),
-            format_args!("{} removed", quantity(changes.removed, "record")),
-            format_args!("{} preserved", quantity(changes.preserved, "record"))
-        )?;
-
-        return Ok(EXIT_OK);
-    }
-
-    let unchanged = changes.is_empty() && (!args.cleanup || merged == existing);
-    let promotion = if !args.replace && generation.is_some() && unchanged {
-        merged.counts()
+    let compaction_only = changes.is_empty() && args.cleanup && merged != existing;
+    let verb = if args.dry_run {
+        "Preview"
+    } else if !args.replace && generation.is_some() && changes.is_empty() && !compaction_only {
+        "Unchanged"
+    } else if publish(merged, path, generation)?.changed {
+        "Wrote"
     } else {
-        merged.write_from_locked(&path, generation)?
+        "Unchanged"
     };
-
-    let verb = if promotion.changed { "Wrote" } else { "Unchanged" };
 
     writeln!(
         host.error(),
-        "{} `{path}`: {}, {}, {}, and {}",
+        "{} `{}`: {}, {}, {}, and {}",
         styler.verb(verb),
+        encode_controls(path.as_str()),
         format_args!("{} added", quantity(changes.added, "record")),
         format_args!("{} updated", quantity(changes.updated, "record")),
         format_args!("{} removed", quantity(changes.removed, "record")),
         format_args!("{} preserved", quantity(changes.preserved, "record"))
     )?;
+    if args.dry_run && compaction_only {
+        writeln!(host.error(), "Cleanup would compact unused test sets.")?;
+    }
 
     Ok(EXIT_OK)
 }
@@ -190,10 +290,26 @@ fn promotion_record(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use std::fs;
+
     use serde_json::{from_value, json, to_value};
 
     use super::*;
     use crate::error::error;
+    use crate::testing::{Sink, workdir};
+
+    const EMPTY_HINTS: &str = concat!(
+        "version: 4\ntool: cargo-gamma fixture\ncontext:\n",
+        "  repo_sha: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n  generated_on: '2026-09-16'\nfiles: []\n"
+    );
+
+    fn with_workspace_metadata<T>(root: &Utf8Path, operation: impl FnOnce() -> T) -> T {
+        let metadata = json!({
+            "packages": [], "workspace_members": [], "workspace_root": root,
+            "target_directory": root.join("target"), "version": 1
+        });
+        crate::discover::with_metadata_reader(Box::new(move |_| Ok(from_value(metadata.clone()).unwrap())), operation)
+    }
 
     fn recovered_nonempty_hints() -> Hints {
         let mutant = crate::model::Mutant {
@@ -229,8 +345,8 @@ mod tests {
                 ..HintsArgs::default()
             },
             PreparedPromotion {
-                root,
-                base: root,
+                path: &hints_path(root),
+                base: Some(root),
                 existing: &existing,
                 generation: None,
                 merged: &merged,
@@ -251,6 +367,158 @@ mod tests {
     }
 
     #[test]
+    fn fresh_output_validation_and_cleanup_preserve_metadata_errors() {
+        crate::discover::with_metadata_reader(
+            Box::new(|_| Err(cargo_metadata::Error::Io(std::io::Error::other("metadata unavailable")))),
+            || {
+                let error = validate_automatic_output(&RunArgs::default()).unwrap_err();
+                assert!(error.to_string().contains("metadata unavailable"), "{error}");
+                let error = cleanup(&mut Sink::default(), &HintsArgs::default(), Utf8Path::new("."), Styler::new(false)).unwrap_err();
+                assert!(error.to_string().contains("metadata unavailable"), "{error}");
+            },
+        );
+    }
+
+    #[test]
+    fn resumed_output_validation_requires_an_owned_campaign_even_with_live_metadata() {
+        let dir = workdir("hints-resume-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let mut args = RunArgs {
+            resume_testing: true,
+            ..RunArgs::default()
+        };
+        args.select.dir = root.to_owned();
+        args.measure.cache_dir = Some(root.join("unowned"));
+        let error = with_workspace_metadata(root, || validate_automatic_output(&args)).unwrap_err();
+        assert!(error.message().contains("campaign owner"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_returns_path_errors_for_the_selection_and_workspace_root() {
+        let dir = workdir("cleanup-path-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let invalid = root.join("invalid\0path");
+        for (selected, workspace) in [(invalid.as_path(), root), (root, invalid.as_path())] {
+            let args = HintsArgs {
+                dir: selected.to_owned(),
+                cleanup: true,
+                ..HintsArgs::default()
+            };
+            let error = with_workspace_metadata(workspace, || hints(&mut Sink::default(), &args, Styler::new(false))).unwrap_err();
+            assert!(error.message().contains("could not resolve"), "{error}");
+        }
+    }
+
+    #[test]
+    fn cleanup_reports_uncertain_files_once_in_previews_and_publication() {
+        let dir = workdir("cleanup-uncertain-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let selected = root.join("member");
+        fs::create_dir(&selected).unwrap();
+        fs::write(selected.join("gamma.toml"), "hints-output = 'shared.yaml'").unwrap();
+        let path = root.join("shared.yaml");
+        let original = EMPTY_HINTS.replace(
+            "files: []",
+            "files:\n- path: lib.rs\n  killers: []\n  mutants:\n  - id: deadbeefcafe\n    unviable: true\n  - id: deadbeefabcd\n    unviable: true",
+        );
+        fs::write(&path, &original).unwrap();
+        fs::write(root.join("lib.rs"), "fn f() { helper(); }").unwrap();
+        with_workspace_metadata(root, || {
+            let mut args = HintsArgs {
+                cleanup: true,
+                dir: selected,
+                ..HintsArgs::default()
+            };
+            for dry_run in [true, false] {
+                args.dry_run = dry_run;
+                let mut host = Sink::default();
+                hints(&mut host, &args, Styler::new(false)).unwrap();
+                assert!(host.err().contains("2 records preserved"), "{}", host.err());
+                assert!(host.err().contains("kept all hints for 1 file because"), "{}", host.err());
+                assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            }
+            crate::testing::fails_at_every_line(2, |host| hints(host, &args, Styler::new(false)).map(|_| ()));
+            fs::write(root.join("lib.rs"), [0xff]).unwrap();
+            let failure = hints(&mut Sink::default(), &args, Styler::new(false)).unwrap_err();
+            assert!(failure.message().contains("lib.rs"), "{failure}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+            fs::write(&path, EMPTY_HINTS).unwrap();
+            let mut host = Sink::default();
+            hints(&mut host, &args, Styler::new(false)).unwrap();
+            assert!(!host.err().contains("kept all hints"), "{}", host.err());
+        });
+    }
+
+    #[test]
+    fn promotion_propagates_invalid_directory_and_configuration_errors() {
+        let dir = workdir("hints-invalid-config-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let mut args = HintsArgs {
+            dir: root.join("invalid\0path"),
+            ..HintsArgs::default()
+        };
+        let failure = hints(&mut Sink::default(), &args, Styler::new(false)).unwrap_err();
+        assert!(failure.message().contains("could not resolve"), "{failure}");
+        let failure = promote(&mut Sink::default(), &args, false, Styler::new(false)).unwrap_err();
+        assert!(failure.message().contains("could not resolve"), "{failure}");
+        args.dir = root.to_owned();
+        fs::write(root.join("gamma.toml"), "hints-output = '../outside.yaml'").unwrap();
+        let failure = hints(&mut Sink::default(), &args, Styler::new(false)).unwrap_err();
+        assert!(failure.is_usage() && failure.message().contains("hints-output"), "{failure}");
+    }
+
+    #[test]
+    fn cleanup_requires_the_workspace_lock_even_without_a_campaign() {
+        let dir = workdir("cleanup-lock-");
+        let root = crate::paths::physical(Utf8Path::from_path(dir.path()).unwrap()).unwrap();
+        let _lock = crate::exec::claim_workspace(&root).unwrap();
+        let error = with_workspace_metadata(&root, || {
+            cleanup(&mut Sink::default(), &HintsArgs::default(), &root, Styler::new(false))
+        })
+        .unwrap_err();
+        assert!(error.is_usage() && error.message().contains("already using"), "{error}");
+    }
+
+    #[test]
+    fn cleanup_checks_root_and_selected_configuration_for_an_explicit_shared_output() {
+        let dir = workdir("cleanup-config-");
+        let base = Utf8Path::from_path(dir.path()).unwrap();
+        let root = base.join("workspace");
+        let selected = root.join("nested");
+        fs::create_dir_all(&selected).unwrap();
+        let output = base.join("shared.yaml");
+        fs::write(&output, EMPTY_HINTS).unwrap();
+        let args = HintsArgs {
+            cleanup: true,
+            dir: selected.clone(),
+            output: Some(output.clone()),
+            ..HintsArgs::default()
+        };
+        with_workspace_metadata(&root, || {
+            for directory in [&root, &selected] {
+                let config = directory.join("gamma.toml");
+                fs::write(&config, "errors = [").unwrap();
+                let error = hints(&mut Sink::default(), &args, Styler::new(false)).unwrap_err();
+                assert!(error.is_usage() && error.message().contains("gamma.toml"), "{error}");
+                assert_eq!(fs::read_to_string(&output).unwrap(), EMPTY_HINTS);
+                fs::remove_file(config).unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn missing_cleanup_input_propagates_a_diagnostic_write_failure() {
+        let dir = crate::testing::workdir("missing-cleanup-input-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let failure = with_workspace_metadata(root, || {
+            cleanup(&mut crate::testing::BrokenHost, &HintsArgs::default(), root, Styler::new(false))
+        })
+        .unwrap_err();
+        assert!(failure.to_string().contains("broken pipe"), "{failure}");
+        assert!(!hints_path(root).exists());
+    }
+
+    #[test]
     fn recovered_nothing_to_promote_returns_its_diagnostic_writer_error_without_touching_a_hint_file() {
         let root = camino::Utf8Path::new("never-read-promotion-root");
         let empty = Hints::default();
@@ -264,8 +532,8 @@ mod tests {
                 ..HintsArgs::default()
             },
             PreparedPromotion {
-                root,
-                base: root,
+                path: &hints_path(root),
+                base: Some(root),
                 existing: &empty,
                 generation: None,
                 merged: &empty,
@@ -296,8 +564,8 @@ mod tests {
                 ..HintsArgs::default()
             },
             PreparedPromotion {
-                root,
-                base: root,
+                path: &hints_path(root),
+                base: Some(root),
                 existing: &existing,
                 generation: None,
                 merged: &merged,
@@ -311,48 +579,127 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(miri))]
+    fn cleanup_previews_only_compaction_without_logical_changes() {
+        let original = EMPTY_HINTS.to_owned()
+            + "generalized:\n  version: 3\n  items: []\n  binaries: []\n  reach: []\n"
+            + "  testSets:\n  - - package: subject\n      target: lib\n      test: unused\n";
+        let existing = Hints::parse(&original).unwrap();
+        let path = Utf8Path::new("shared.yaml");
+        let (merged, _) = existing.cleaned(Utf8Path::new("workspace"), &[]).unwrap();
+        let promotion = PreparedPromotion {
+            path,
+            base: None,
+            existing: &existing,
+            generation: Some(&original),
+            merged: &merged,
+            omitted: 0,
+        };
+        let mut args = HintsArgs {
+            cleanup: true,
+            dry_run: true,
+            ..HintsArgs::default()
+        };
+        let styler = Styler::new(false);
+        let refuse_publication =
+            |_: &Hints, _: &Utf8Path, _: Option<&str>| -> crate::Result<Promotion> { panic!("previews cannot publish") };
+        let mut preview = Sink::default();
+        finish_promotion_with(&mut preview, &args, promotion, styler, refuse_publication).unwrap();
+        assert!(preview.err().contains("compact unused test sets"), "{}", preview.err());
+        crate::testing::fails_at_every_line(2, |host| {
+            finish_promotion_with(host, &args, promotion, styler, refuse_publication).map(|_| ())
+        });
+
+        let mut removed = Sink::default();
+        let with_records = recovered_nonempty_hints();
+        finish_promotion_with(
+            &mut removed,
+            &args,
+            PreparedPromotion {
+                existing: &with_records,
+                ..promotion
+            },
+            styler,
+            refuse_publication,
+        )
+        .unwrap();
+        assert!(removed.err().contains("1 record removed"), "{}", removed.err());
+        assert!(!removed.err().contains("compact unused test sets"), "{}", removed.err());
+
+        args.dry_run = false;
+        let mut published = Sink::default();
+        finish_promotion_with(&mut published, &args, promotion, styler, |_, _, _| {
+            Ok(Promotion {
+                changed: true,
+                ..Promotion::default()
+            })
+        })
+        .unwrap();
+        assert!(published.err().contains("Wrote"), "{}", published.err());
+        assert!(!published.err().contains("would compact"), "{}", published.err());
+    }
+
+    #[test]
+    fn replacement_reports_unchanged_when_publication_keeps_the_same_bytes() {
+        let existing = Hints::parse(EMPTY_HINTS).unwrap();
+        let mut host = Sink::default();
+        finish_promotion_with(
+            &mut host,
+            &HintsArgs {
+                replace: true,
+                ..HintsArgs::default()
+            },
+            PreparedPromotion {
+                path: Utf8Path::new("shared.yaml"),
+                base: Some(Utf8Path::new("campaign")),
+                existing: &existing,
+                generation: Some(EMPTY_HINTS),
+                merged: &existing,
+                omitted: 0,
+            },
+            Styler::new(false),
+            |_, _, _| Ok(Promotion::default()),
+        )
+        .unwrap();
+        assert!(host.err().contains("Unchanged"), "{}", host.err());
+    }
+
+    #[test]
     fn ordinary_unchanged_promotion_preserves_the_loaded_generation_despite_refreshed_context() {
-        let directory = crate::testing::workdir("hints-unchanged-context-");
-        let root = camino::Utf8Path::from_path(directory.path()).unwrap();
-        let path = hints_path(root);
+        let root = Utf8Path::new("unused");
         let original = format!(
             "# retained formatting\nversion: 4\ntool: cargo-gamma fixture\ncontext:\n  repo_sha: '{}'\n  generated_on: '2026-09-16'\nfiles:\n- path: src/lib.rs\n  killers: []\n  mutants:\n  - id: deadbeefcafe\n    unviable: true\n",
             "a".repeat(40)
         );
-        std::fs::write(&path, &original).unwrap();
-        let (existing, generation) = Hints::load_for_promotion(root, false).unwrap();
-        std::fs::write(&path, original.replace(&"a".repeat(40), &"b".repeat(40))).unwrap();
-        let (merged, _) = Hints::load_for_promotion(root, false).unwrap();
-        std::fs::write(&path, &original).unwrap();
+        let existing = Hints::parse(&original).unwrap();
+        let merged = Hints::parse(&original.replace(&"a".repeat(40), &"b".repeat(40))).unwrap();
         assert!(merged.changes_from(&existing).is_empty());
         assert_ne!(merged, existing);
         let mut host = crate::testing::Sink::default();
         assert_eq!(
-            finish_promotion(
+            finish_promotion_with(
                 &mut host,
                 &HintsArgs::default(),
                 PreparedPromotion {
-                    root,
-                    base: root,
+                    path: &hints_path(root),
+                    base: Some(root),
                     existing: &existing,
-                    generation: generation.as_deref(),
+                    generation: Some(&original),
                     merged: &merged,
                     omitted: 0,
                 },
                 Styler::new(false),
+                |_, _, _| panic!("refreshing provenance alone must not publish"),
             )
             .unwrap(),
             EXIT_OK
         );
         assert!(host.err().contains("Unchanged"), "{}", host.err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
     #[cfg(all(feature = "system-tests", not(miri)))]
     mod native_acceptance {
         use super::*;
-        use crate::testing::{Sink, fails_at_every_line};
+        use crate::testing::fails_at_every_line;
 
         fn promotion_args(root: &camino::Utf8Path, replace: bool, dry_run: bool) -> HintsArgs {
             HintsArgs {
@@ -425,6 +772,35 @@ mod tests {
                 ..HintsArgs::default()
             };
             (directory, args, id)
+        }
+
+        #[test]
+        #[cfg(any(unix, windows))]
+        fn promotion_requires_explicit_permission_for_a_redirected_output() {
+            let (_directory, mut args, _) = survivor_campaign(None);
+            let outside = workdir("shared-hints-");
+            let target = Utf8Path::from_path(outside.path()).unwrap();
+            let link = args.dir.join("linked");
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            #[cfg(windows)]
+            crate::exec::junction_for_test(&link, target);
+            fs::write(args.dir.join("gamma.toml"), "hints-output = 'linked/shared.yaml'").unwrap();
+            let styler = Styler::new(false);
+            let failure = hints(&mut Sink::default(), &args, styler).unwrap_err();
+            assert!(
+                failure.is_usage() && failure.message().contains("outside its permitted root"),
+                "{failure}"
+            );
+            args.output = Some("linked/shared.yaml".into());
+            let failure = promote(&mut Sink::default(), &args, false, styler).unwrap_err();
+            assert!(
+                failure.is_usage() && failure.message().contains("outside its permitted root"),
+                "{failure}"
+            );
+            let mut host = Sink::default();
+            promote(&mut host, &args, true, styler).unwrap();
+            assert!(host.err().contains("nothing to promote"), "{}", host.err());
         }
 
         #[test]
@@ -525,8 +901,8 @@ mod tests {
                         &mut host,
                         &promotion_args(root, replace, dry_run),
                         PreparedPromotion {
-                            root,
-                            base: root,
+                            path: &hints_path(root),
+                            base: Some(root),
                             existing: &absent,
                             generation: None,
                             merged: &empty,
@@ -548,8 +924,8 @@ mod tests {
                 &mut host,
                 &promotion_args(root, false, true),
                 PreparedPromotion {
-                    root,
-                    base: root,
+                    path: &hints_path(root),
+                    base: Some(root),
                     existing: &absent,
                     generation: None,
                     merged: &merged,
@@ -592,8 +968,8 @@ mod tests {
                     &mut host,
                     &promotion_args(root, replace, false),
                     PreparedPromotion {
-                        root,
-                        base: root,
+                        path: &hints_path(root),
+                        base: Some(root),
                         existing: previous,
                         generation,
                         merged,
@@ -643,8 +1019,8 @@ mod tests {
                         host,
                         &promotion_args(root, false, dry_run),
                         PreparedPromotion {
-                            root,
-                            base: root,
+                            path: &hints_path(root),
+                            base: Some(root),
                             existing: &existing,
                             generation: None,
                             merged: &merged,
@@ -663,8 +1039,8 @@ mod tests {
                 &mut Sink::default(),
                 &promotion_args(root, false, false),
                 PreparedPromotion {
-                    root,
-                    base: root,
+                    path: &hints_path(root),
+                    base: Some(root),
                     existing: &existing,
                     generation: None,
                     merged: &merged,

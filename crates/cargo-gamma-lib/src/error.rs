@@ -32,6 +32,7 @@ struct Artifacts {
 pub struct Error {
     message: String,
     cause: Option<Box<dyn StdError + Send + Sync>>,
+    cause_is_diagnostic: bool,
     usage: bool,
     skippable: bool,
     artifacts: Option<Box<Artifacts>>,
@@ -52,6 +53,8 @@ impl Error {
         Self {
             message: message.into(),
             cause: None,
+            // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "With no cause both display branches print only the message. Every operation that installs a cause also sets this flag.")]
+            cause_is_diagnostic: false,
             usage: false,
             skippable: false,
             artifacts: None,
@@ -156,7 +159,18 @@ impl Error {
     #[must_use]
     pub fn caused_by(mut self, cause: impl StdError + Send + Sync + 'static) -> Self {
         self.cause = Some(Box::new(cause));
+        self.cause_is_diagnostic = false;
         self
+    }
+
+    /// Keeps a typed diagnostic in the error chain. `message` already describes it, so display
+    /// only its underlying cause after the message.
+    pub(crate) fn from_diagnostic(message: String, diagnostic: impl StdError + Send + Sync + 'static) -> Self {
+        Self {
+            cause: Some(Box::new(diagnostic)),
+            cause_is_diagnostic: true,
+            ..Self::new(message)
+        }
     }
 
     /// Returns the message, without the cause chain.
@@ -181,7 +195,12 @@ impl Display for Error {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.message)?;
 
-        if let Some(cause) = &self.cause {
+        let cause = self.source();
+        if let Some(cause) = if self.cause_is_diagnostic {
+            cause.and_then(StdError::source)
+        } else {
+            cause
+        } {
             write!(formatter, ": {cause}")?;
         }
 
@@ -217,6 +236,7 @@ impl From<EngineError> for Error {
         Self {
             message,
             cause,
+            cause_is_diagnostic: false,
             usage,
             skippable,
             artifacts: None,
@@ -289,6 +309,12 @@ mod tests {
         let error = Error::new("could not read the manifest").caused_by(cause);
 
         assert_eq!(error.to_string(), "could not read the manifest: no such file");
+    }
+
+    #[test]
+    fn replacing_a_diagnostic_displays_the_new_cause() {
+        let error = Error::from_diagnostic("reading hints".into(), io::Error::other("original")).caused_by(io::Error::other("replacement"));
+        assert!(error.to_string().contains("replacement"));
     }
 
     #[test]

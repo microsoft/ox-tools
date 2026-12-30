@@ -77,7 +77,9 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
         .len();
 
     out.shard_count = rotation(&compatible);
-    let weights = compatible
+    // Effective weights break equal-count ties deterministically. This reference only names
+    // mismatches. It does not establish which partition was correct.
+    let reference = compatible
         .iter()
         .filter_map(|(_, report)| report.config.as_ref()?.shard.as_ref())
         .map(|shard| (shard.count, shard.effective_weights()))
@@ -89,10 +91,7 @@ pub fn merge(reports: &[(String, Report)], now: u64, window: Option<u64>) -> Mer
         if let Some(shard) = report.config.as_ref().and_then(|config| config.shard.as_ref()) {
             let _ = out.shards_seen.insert(shard.index);
 
-            if weights
-                .as_ref()
-                .is_some_and(|(count, weights)| *count != shard.count || *weights != shard.effective_weights())
-            {
+            if reference.is_some_and(|partition| partition != (shard.count, shard.effective_weights())) {
                 out.inconsistent.push(name.clone());
             }
         }
@@ -848,18 +847,30 @@ fn rebuild(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use serde_json::{Value, from_str, from_value, to_value, to_vec};
+
+    use super::*;
+    use crate::elements::{Location, Position};
+    use crate::fixtures;
+    use crate::fixtures::{mutant_result_at as mutant, report_with as report};
+
+    fn weighted(index: u32, weights: Vec<u32>) -> Report {
+        let mut input = report(Some((index, 2)), 1, Vec::new());
+        input.config.as_mut().unwrap().shard.as_mut().unwrap().weights = weights;
+        input
+    }
+
     #[test]
     fn weighted_rotation_mismatch_is_not_hidden_by_matching_physical_counts() {
-        let weighted = |index, weights| {
-            let mut input = report(Some((index, 2)), 1, Vec::new());
-            input.config.as_mut().unwrap().shard.as_mut().unwrap().weights = weights;
-            input
-        };
         let inputs = vec![("a".into(), weighted(0, vec![3, 1])), ("b".into(), weighted(1, vec![1, 3]))];
         let forward = merge(&inputs, 1, None);
         let backward = merge(&inputs.into_iter().rev().collect::<Vec<_>>(), 1, None);
         assert_eq!(forward.inconsistent, ["b"]);
         assert_eq!(forward.inconsistent, backward.inconsistent);
+    }
+
+    #[test]
+    fn all_one_weights_match_the_legacy_count_only_rotation() {
         let equal = merge(
             &[("a".into(), weighted(0, vec![1, 1])), ("b".into(), weighted(1, Vec::new()))],
             1,
@@ -868,13 +879,6 @@ mod tests {
         assert_eq!(equal.inconsistent, [] as [String; 0]);
         assert_eq!(equal.shards_seen.len(), 2);
     }
-
-    use serde_json::{Value, from_str, from_value, to_value, to_vec};
-
-    use super::*;
-    use crate::elements::{Location, Position};
-    use crate::fixtures;
-    use crate::fixtures::{mutant_result_at as mutant, report_with as report};
 
     /// One day, in seconds.
     const DAY: u64 = 86_400;

@@ -1,6 +1,9 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+//! Manage scratch workspaces and cache claims. Verify ownership before reuse
+//! and restrict edits to the copied tree.
+
 use core::error::Error as StdError;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,9 +43,24 @@ use crate::discover::TargetFile;
 use crate::error::error;
 use crate::{HashMap, HashSet, Result, cfg};
 
+mod hints_lock;
+mod ownership;
+#[cfg(test)]
+use hints_lock::HINTS_LOCK_DIR;
+pub(crate) use hints_lock::claim_hints_destination;
+
 type CaptureWrapper = (Utf8PathBuf, Option<OsString>);
 type CaptureWrapperResolution = core::result::Result<CaptureWrapper, ()>;
-type CompilationOwners = (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>);
+
+/// Evidence from Cargo's dependency files for runtime selection.
+#[derive(Debug, Default)]
+pub(super) struct CompilationOwnershipEvidence {
+    /// An absent path has no evidence. An empty set proves data-only use.
+    pub(super) owners_by_file: HashMap<Utf8PathBuf, HashSet<String>>,
+    /// A package can have both known owners and artifacts without usable dep-info.
+    /// Its reporting links remain necessary even when a peer supplies evidence.
+    pub(super) packages_with_missing_dep_info: HashSet<String>,
+}
 
 /// The workspace and optional redirected-cache locks claimed as one handoff unit.
 pub(crate) struct CacheLocks {
@@ -113,8 +131,11 @@ pub struct Workspace {
 
     /// Where the vendored guard runtime lives.
     runtime: Utf8PathBuf,
-    runtime_links: Mutex<crate::HashMap<String, (Manifest, bool)>>,
-    compilation_owners: Mutex<CompilationOwners>,
+    /// Setup finishes registration before reconciliation. Hold this lock across
+    /// manifest writes and linked-flag updates. When both locks are necessary,
+    /// acquire `compilation_owners` before `runtime_links`.
+    runtime_links: Mutex<HashMap<String, (Manifest, bool)>>,
+    compilation_owners: Mutex<CompilationOwnershipEvidence>,
 
     /// Compiler invocations retained across every Cargo command in one build sequence.
     rustc_captures: Option<Utf8PathBuf>,
@@ -515,7 +536,7 @@ impl Workspace {
 
     /// Adds the guard runtime as a dependency of one package.
     ///
-    /// Links are validated with pristine sources, then retained only where guards are emitted.
+    /// Registration is a one-time setup operation. Reconciliation handles later link changes.
     pub(super) fn link_runtime(&self, package: &str, files: &[TargetFile]) -> Result<()> {
         self.link_runtime_with_save(package, files, Manifest::save)
     }
@@ -528,77 +549,35 @@ impl Workspace {
     }
 
     pub(super) fn link_runtime_at(&self, package: &str, path: &Utf8Path) -> Result<()> {
-        crate::paths::require_within(path, &self.root, "a runtime manifest")?;
         self.link_runtime_at_with_save(package, path, Manifest::save)
     }
 
     fn link_runtime_at_with_save(&self, package: &str, path: &Utf8Path, save: impl FnOnce(&Manifest) -> Result<()>) -> Result<()> {
+        let mut links = self
+            .runtime_links
+            .lock()
+            .map_err(|_poisoned| error!("runtime manifest update was interrupted"))?;
+        if links.contains_key(package) {
+            return Err(error!("runtime manifest for `{package}` is already registered"));
+        }
+        crate::paths::require_within(path, &self.root, "a runtime manifest")?;
         let mut manifest = Manifest::read(path)?;
         let original = manifest.clone();
         manifest.link_runtime(&self.runtime)?;
         save(&manifest)?;
-        self.runtime_links
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(package.to_owned())
-            .or_insert((original, true));
+        links.insert(package.to_owned(), (original, true));
         Ok(())
     }
 
-    pub(super) fn remember_compilation_owners(&self, (found, unavailable): CompilationOwners) {
-        let mut owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (path, packages) in found {
-            owners.0.entry(physical(&self.root.join(path))).or_default().extend(packages);
-        }
-        owners.1 = unavailable;
-    }
-
-    pub(super) fn compilation_packages(&self) -> crate::HashSet<String> {
-        self.compilation_owners
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .values()
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    pub(super) fn retain_guard_runtime_links<'a>(&self, guards: impl Iterator<Item = (&'a Utf8Path, &'a str)>) -> Result<()> {
-        let owners = self.compilation_owners.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let packages = Self::guard_runtime_packages(&owners.0, &owners.1, guards, |path| physical(&self.root.join(path)));
-        self.retain_runtime_links(&packages)
-    }
-
-    fn guard_runtime_packages<'a, 'b: 'a>(
-        owners: &'a crate::HashMap<Utf8PathBuf, crate::HashSet<String>>,
-        unavailable: &crate::HashSet<String>,
-        guards: impl Iterator<Item = (&'b Utf8Path, &'b str)>,
-        mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
-    ) -> crate::HashSet<&'a str> {
-        let mut packages = crate::HashSet::default();
-        let mut seen = crate::HashMap::default();
-        for (path, reporting) in guards {
-            let known = *seen.entry(path).or_insert_with(|| {
-                if let Some(compiled) = owners.get(&identify(path)) {
-                    packages.extend(compiled.iter().map(String::as_str));
-                    true
-                } else {
-                    false
-                }
-            });
-            if !known || unavailable.contains(reporting) {
-                packages.insert(reporting);
-            }
-        }
-        packages
-    }
-
     pub(super) fn retain_runtime_links(&self, packages: &crate::HashSet<&str>) -> Result<()> {
-        let mut links = self.runtime_links.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut links = self
+            .runtime_links
+            .lock()
+            .map_err(|_poisoned| error!("runtime manifest update was interrupted"))?;
         for (package, (original, linked)) in links.iter_mut() {
             let needed = packages.contains(package.as_str());
             if needed != *linked {
+                crate::paths::require_within(original.path(), &self.root, "a runtime manifest")?;
                 if needed {
                     let mut manifest = original.clone();
                     manifest
@@ -1816,15 +1795,27 @@ fn validate_campaign_state_owner(root: &Utf8Path, base: &Utf8Path) -> Result<()>
 /// campaign's locator or the same state as the first resolution, never the stale locator that led
 /// this command to the lock.
 pub(crate) fn claim_campaign_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
-    claim_campaign_state_with(selected, cache, campaign_state_from)
+    let (root, base, lock, ()) = claim_campaign_state_for(selected, cache, |_| Ok(()))?;
+    Ok((root, base, lock))
 }
 
-fn claim_campaign_state_with(
+/// Validate the intended output before creating lock state, then use the locked resolution.
+pub(crate) fn claim_campaign_state_for<T>(
+    selected: &Utf8Path,
+    cache: Option<&Utf8Path>,
+    prepare: impl Fn(&Utf8Path) -> Result<T>,
+) -> Result<(Utf8PathBuf, Utf8PathBuf, File, T)> {
+    claim_campaign_state_with(selected, cache, campaign_state_from, prepare)
+}
+
+fn claim_campaign_state_with<T>(
     selected: &Utf8Path,
     cache: Option<&Utf8Path>,
     mut resolve: impl FnMut(&Utf8Path, Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)>,
-) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
+    prepare: impl Fn(&Utf8Path) -> Result<T>,
+) -> Result<(Utf8PathBuf, Utf8PathBuf, File, T)> {
     let (root, _base) = resolve(selected, cache)?;
+    prepare(&root)?;
     let lock = claim_workspace(&root)?;
     let (locked_root, base) = resolve(selected, cache)?;
 
@@ -1834,7 +1825,8 @@ fn claim_campaign_state_with(
         ));
     }
 
-    Ok((root, base, lock))
+    let prepared = prepare(&root)?;
+    Ok((root, base, lock, prepared))
 }
 
 pub(crate) fn claim_testing_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf, File)> {
@@ -1857,7 +1849,7 @@ fn claim_testing_state_with(
     Ok((root, base, lock))
 }
 
-fn locate_testing_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
+pub(crate) fn locate_testing_state(selected: &Utf8Path, cache: Option<&Utf8Path>) -> Result<(Utf8PathBuf, Utf8PathBuf)> {
     let selected = physical(selected);
     if let Some(cache) = cache {
         let base = absolute(cache);
@@ -2643,10 +2635,41 @@ fn reject_foreign_writers(base: &Utf8Path) -> Result<()> {
         let metadata = fs::symlink_metadata(directory.as_std_path())
             .map_err(|cause| error!("could not inspect `{directory}` on the way to the redirected cache").caused_by(cause))?;
 
-        check_cache_directory_access(base, directory, user, metadata.uid(), metadata.mode(), index == 0)?;
+        let owner = metadata.uid();
+        #[cfg(target_os = "linux")]
+        let owner = if index != 0 && owner != user && owner != 0 {
+            namespace_ancestor_owner(directory, owner, || fs::read_to_string("/proc/self/uid_map"))
+        } else {
+            owner
+        };
+        check_cache_directory_access(base, directory, user, owner, metadata.mode(), index == 0)?;
     }
 
     Ok(())
+}
+
+/// A sandbox can map only the invoking user. Trust its filesystem root, not
+/// other directories that happen to report the same overflow UID.
+#[cfg(any(target_os = "linux", test))]
+fn namespace_ancestor_owner(directory: &Utf8Path, owner: u32, read_map: impl FnOnce() -> io::Result<String>) -> u32 {
+    if directory == "/" && read_map().is_ok_and(|map| unmapped_uid(owner, &map)) {
+        0
+    } else {
+        owner
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn unmapped_uid(uid: u32, map: &str) -> bool {
+    !map.is_empty()
+        && map.lines().all(|line| {
+            let mut fields = line.split_ascii_whitespace().map(str::parse::<u32>);
+            let (Some(Ok(first)), Some(Ok(outside)), Some(Ok(count)), None) = (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                return false;
+            };
+            count != 0 && first.checked_add(count).is_some_and(|end| uid < first || uid >= end) && outside.checked_add(count).is_some()
+        })
 }
 
 #[cfg(any(unix, test))]
@@ -2708,6 +2731,9 @@ enum CacheKind {
 
     /// A directory the user named with `--cache-dir`.
     Redirected,
+
+    /// The publication lock directory travels with its parent, unlike a campaign cache.
+    Hints,
 }
 
 impl CacheKind {
@@ -2718,6 +2744,7 @@ impl CacheKind {
             // rather than a choice the user made — the only thing they can do is stop sharing it.
             Self::Default => "Pass --cache-dir to give one of the two workspaces a cache of its own.",
             Self::Redirected => "Choose a different directory for --cache-dir.",
+            Self::Hints => "The publication lock directory is reserved for hints.",
         }
     }
 }
@@ -2771,7 +2798,10 @@ fn validate_cache_owner_using(
     open: impl FnOnce(&Utf8Path) -> io::Result<File>,
 ) -> Result<()> {
     let owner = base.join(CACHE_OWNER);
-    let source = physical(source);
+    let source = match kind {
+        CacheKind::Hints => Utf8PathBuf::from(".."),
+        CacheKind::Default | CacheKind::Redirected => physical(source),
+    };
 
     match open(&owner) {
         Ok(mut marker) => {
@@ -2973,20 +3003,6 @@ pub(crate) fn claim_workspace(root: &Utf8Path) -> Result<File> {
     let base = gamma_base(root, None);
 
     claim_workspace_at(root, &base)
-}
-
-/// Claims a physical hints filename in a separate, nonblocking publication lock domain.
-#[cfg_attr(coverage_nightly, coverage(off))]
-pub(crate) fn claim_hints_destination(destination: &Utf8Path) -> Result<File> {
-    let parent = destination.parent().unwrap_or(destination);
-    let base = parent.join("target/cargo-gamma/hints").join(workspace_identity(destination));
-    create_private_dir_all(&base).map_err(|cause| error!("could not create the hints publication cache at `{base}`").caused_by(cause))?;
-    reject_linked_cache(&base)?;
-    #[cfg(unix)]
-    reject_foreign_writers(&base)?;
-    let lock = claim(&base)?;
-    validate_cache_owner(destination, &base, CacheKind::Default)?;
-    Ok(lock)
 }
 
 /// Claims an already-derived default base after checking its production shape.
@@ -4252,6 +4268,7 @@ pub(super) mod tests {
         }
     }
 
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt as _;
@@ -4263,11 +4280,45 @@ pub(super) mod tests {
     use std::os::windows::fs::OpenOptionsExt as _;
     #[cfg(windows)]
     use std::os::windows::fs::symlink_dir;
+    use std::rc::Rc;
 
     use serde_json::{Value, from_slice, from_str, from_value, json, to_string, to_value};
 
     use super::*;
     use crate::testing::private_system_tempdir;
+
+    #[test]
+    fn only_an_unmapped_filesystem_root_gets_the_namespace_exception() {
+        let root = Utf8Path::new("/");
+        let user_map = || Ok("1000 1000 1\n".to_owned());
+        let owner = namespace_ancestor_owner(root, 65534, user_map);
+        let base = Utf8Path::new("/build/cache");
+        check_cache_directory_access(base, root, 1000, owner, 0o755, false).unwrap();
+        assert!(check_cache_directory_access(base, root, 1000, owner, 0o777, false).is_err());
+        assert_eq!(namespace_ancestor_owner(root, 1000, user_map), 1000);
+        assert_eq!(namespace_ancestor_owner(Utf8Path::new("/home"), 65534, user_map), 65534);
+        assert_eq!(namespace_ancestor_owner(root, 65534, || Err(io::ErrorKind::NotFound.into())), 65534);
+    }
+
+    #[test]
+    fn namespace_root_requires_a_complete_map_without_the_reported_uid() {
+        let map = "  0 1000 1\n 65530 2000 4\n";
+        assert!(unmapped_uid(65534, map));
+        assert!(unmapped_uid(65529, map));
+        assert!(!unmapped_uid(65533, map));
+        assert!(!unmapped_uid(65530, map));
+        for map in [
+            "0 0 4294967295\n",
+            "",
+            "0 1000 1\nbad",
+            "0 x 1",
+            "0 0 0",
+            "1 0 4294967295",
+            "0 4294967295 1",
+        ] {
+            assert!(!unmapped_uid(65534, map), "{map:?}");
+        }
+    }
 
     #[test]
     fn cache_directory_access_preserves_ownership_and_sticky_ancestor_rules() {
@@ -4715,6 +4766,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn campaign_claims_propagate_output_refusals_before_and_after_locking() {
+        for after_lock in [false, true] {
+            let directory = crate::testing::workdir("campaign-output-refusal-");
+            let root = Utf8Path::from_path(directory.path()).unwrap();
+            crate::testing::with_cache_home_at(root.join("cache"), || {
+                let prepared = std::cell::Cell::new(false);
+                let failure = claim_campaign_state_with(
+                    root,
+                    None,
+                    |_, _| Ok((root.to_owned(), root.join("campaign"))),
+                    |_| {
+                        if prepared.replace(true) == after_lock {
+                            return Err(error!("output refused").usage());
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap_err();
+                assert!(failure.is_usage() && failure.message().contains("output refused"), "{failure}");
+                if after_lock {
+                    drop(claim_workspace(root).expect("a refused output must release the workspace lock"));
+                } else {
+                    assert!(!gamma_base(root, None).exists());
+                }
+            });
+        }
+    }
+
+    #[test]
     fn campaign_claims_return_postlock_resolution_errors_and_reject_a_changed_workspace() {
         for changed in [false, true] {
             let directory = crate::testing::workdir("workspace-parent-rechecking-");
@@ -4724,16 +4804,21 @@ pub(super) mod tests {
             fs::create_dir(&first).unwrap();
             fs::create_dir(&second).unwrap();
             let mut calls = 0;
-            let failure = claim_campaign_state_with(&first, None, |_, _| {
-                calls += 1;
-                if calls == 1 {
-                    Ok((first.clone(), first.join("campaign")))
-                } else if changed {
-                    Ok((second.clone(), second.join("campaign")))
-                } else {
-                    Err(error!("the campaign disappeared after acquiring its lock"))
-                }
-            })
+            let failure = claim_campaign_state_with(
+                &first,
+                None,
+                |_, _| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok((first.clone(), first.join("campaign")))
+                    } else if changed {
+                        Ok((second.clone(), second.join("campaign")))
+                    } else {
+                        Err(error!("the campaign disappeared after acquiring its lock"))
+                    }
+                },
+                |_| Ok(()),
+            )
             .expect_err("a postlock failure or root change cannot return a successfully claimed campaign");
             assert_eq!(calls, 2);
             if changed {
@@ -5069,9 +5154,7 @@ pub(super) mod tests {
 
     #[test]
     fn selected_nextest_runner_preserves_built_package_and_library_selection() {
-        use std::cell::RefCell;
         use std::ffi::OsString;
-        use std::rc::Rc;
 
         use super::super::measure::arm_selected_runner_for_test;
         use super::super::rustc_replay::snapshot_io::{self, Script};
@@ -5323,35 +5406,174 @@ pub(super) mod tests {
             || claim_hints_destination(&destination).unwrap_err(),
         );
         assert!(!failure.is_usage(), "{failure}");
+        assert!(
+            failure.message().contains("could not prepare") && failure.message().contains(destination.as_str()),
+            "{failure}"
+        );
         assert!(failure.to_string().contains("scripted hints cache inspection refusal"), "{failure}");
         assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
         drop(claim_hints_destination(&destination).unwrap());
     }
 
     #[test]
-    fn hints_destination_claim_respects_an_existing_protocol_lock_and_owner_marker() {
-        for held in [true, false] {
-            let directory = crate::testing::workdir("hints-existing-claim-");
+    fn hints_publication_refuses_a_lock_directory_replaced_by_a_file_during_inspection() {
+        let directory = crate::testing::workdir("hints-lock-inspection-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let destination = root.join("shared.yaml");
+        fs::write(&destination, "original").unwrap();
+        let file = fs::metadata(&destination).unwrap();
+        let failure =
+            native_test_util::with_cache_metadata(move |_| Ok(file.clone()), || claim_hints_destination(&destination).unwrap_err());
+        assert!(failure.is_usage() && failure.message().contains(destination.as_str()), "{failure}");
+        assert!(failure.message().contains("not a private directory"), "{failure}");
+        assert!(!root.join(HINTS_LOCK_DIR).join("lock").exists());
+    }
+
+    #[test]
+    fn hints_publication_requires_a_destination_with_a_parent() {
+        assert!(claim_hints_destination(Utf8Path::new("")).unwrap_err().is_usage());
+    }
+
+    #[test]
+    fn hints_lock_and_owner_io_failures_are_not_contention_or_usage_errors() {
+        let directory = crate::testing::workdir("hints-publication-io-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let destination = root.join("shared.yaml");
+        let base = root.join(HINTS_LOCK_DIR);
+        create_private_dir_all(&base).unwrap();
+        fs::create_dir(base.join("lock")).unwrap();
+        let failure = claim_hints_destination(&destination).unwrap_err();
+        assert!(!failure.is_usage() && failure.message().contains(destination.as_str()), "{failure}");
+        assert!(failure.message().contains("could not lock"), "{failure}");
+        fs::remove_dir(base.join("lock")).unwrap();
+        fs::write(base.join(CACHE_OWNER), [0xff]).unwrap();
+        let failure = claim_hints_destination(&destination).unwrap_err();
+        assert!(!failure.is_usage() && failure.message().contains(destination.as_str()), "{failure}");
+        assert!(failure.message().contains("could not establish ownership"), "{failure}");
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn hints_destination_claim_rejects_a_mismatched_owner_marker() {
+        let directory = crate::testing::workdir("hints-existing-claim-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let destination = root.join("shared.yaml");
+        let base = root.join(HINTS_LOCK_DIR);
+        create_private_dir_all(&base).unwrap();
+        fs::write(base.join(CACHE_OWNER), "another workspace\n").unwrap();
+        let failure = claim_hints_destination(&destination).unwrap_err();
+        assert!(failure.is_usage(), "{failure}");
+        assert!(failure.message().contains("owner marker") && failure.message().contains(destination.as_str()));
+        assert!(!failure.message().contains("--cache-dir"));
+        assert!(!destination.exists());
+        fs::remove_file(base.join(CACHE_OWNER)).unwrap();
+        drop(claim_hints_destination(&destination).unwrap());
+        let owner = fs::read_to_string(base.join(CACHE_OWNER)).unwrap();
+        assert!(Utf8Path::new(&owner).is_relative());
+        assert_eq!(crate::paths::physical(&base.join(owner)).unwrap(), root);
+    }
+
+    #[test]
+    fn hints_publication_ignores_lock_files_without_overwriting_existing_rules() {
+        let directory = crate::testing::workdir("hints-ignore-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let destination = root.join("shared.yaml");
+        let ignore = root.join(HINTS_LOCK_DIR).join(".gitignore");
+        drop(claim_hints_destination(&destination).unwrap());
+        assert_eq!(fs::read_to_string(&ignore).unwrap().trim(), "*");
+        fs::write(&ignore, "# existing rules\n*\n").unwrap();
+        drop(claim_hints_destination(&destination).unwrap());
+        assert_eq!(fs::read_to_string(ignore).unwrap(), "# existing rules\n*\n");
+    }
+
+    #[test]
+    fn absent_hints_case_aliases_share_a_lock_across_cache_homes() {
+        let directory = crate::testing::workdir("hints-case-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let first = root.join("Hints.yaml");
+        let second = root.join("hints.yaml");
+        let _lock = crate::testing::with_cache_home_at(root.join("one"), || claim_hints_destination(&first)).unwrap();
+        let failure = crate::testing::with_cache_home_at(root.join("two"), || claim_hints_destination(&second)).unwrap_err();
+        assert!(failure.is_usage() && failure.message().contains(second.as_str()), "{failure}");
+        assert!(!first.exists() && !second.exists());
+    }
+
+    #[test]
+    fn reserved_hints_output_is_refused_before_creating_the_lock_directory() {
+        let directory = crate::testing::workdir("hints-overlap-");
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let reserved = root.join(HINTS_LOCK_DIR);
+        for destination in [
+            &reserved,
+            &reserved.join("lock"),
+            &root.join(".CARGO-GAMMA-HINTS"),
+            &root.join(".Cargo-Gamma-Hints/out.yaml"),
+        ] {
+            assert!(claim_hints_destination(destination).unwrap_err().is_usage());
+            assert!(!reserved.exists());
+            assert!(!destination.exists());
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn hints_publication_reports_unresolvable_lock_paths() {
+        for at_directory in [true, false] {
+            let directory = crate::testing::workdir("hints-unresolvable-lock-");
             let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
             let destination = root.join("shared.yaml");
-            fs::write(&destination, "original").unwrap();
-            let base = root.join("target/cargo-gamma/hints").join(workspace_identity(&destination));
-            create_private_dir_all(&base).unwrap();
-            let prior_lock = if held {
-                Some(claim(&base).unwrap())
+            let base = root.join(HINTS_LOCK_DIR);
+            let link = if at_directory {
+                base
             } else {
-                fs::write(base.join(CACHE_OWNER), "another workspace\n").unwrap();
-                None
+                create_private_dir_all(&base).unwrap();
+                base.join("lock")
             };
+            #[cfg(unix)]
+            symlink(&link, &link).unwrap();
+            #[cfg(windows)]
+            super::super::sync::junction_for_test(&link, &link);
             let failure = claim_hints_destination(&destination).unwrap_err();
-            assert!(failure.is_usage(), "{failure}");
-            assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
-            drop(prior_lock);
-            if !held {
-                fs::remove_file(base.join(CACHE_OWNER)).unwrap();
-            }
-            drop(claim_hints_destination(&destination).unwrap());
+            assert!(!failure.is_usage() && failure.message().contains(destination.as_str()), "{failure}");
+            assert!(!destination.exists());
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn hints_publication_refuses_junctions_at_the_lock_directory_or_lock_file() {
+        for redirect_directory in [true, false] {
+            let directory = crate::testing::workdir("hints-lock-junction-");
+            let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+            let backing = root.join("backing");
+            fs::create_dir(&backing).unwrap();
+            let base = root.join(HINTS_LOCK_DIR);
+            let link = if redirect_directory {
+                base
+            } else {
+                fs::create_dir(&base).unwrap();
+                base.join("lock")
+            };
+            super::super::sync::junction_for_test(&link, &backing);
+            let failure = claim_hints_destination(&root.join("shared.yaml")).unwrap_err();
+            assert!(failure.is_usage() && failure.message().contains("is a link"), "{failure}");
+            assert!(fs::read_dir(backing).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn hints_publication_refuses_a_link_at_the_lock_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
+        let base = root.join(HINTS_LOCK_DIR);
+        create_private_dir_all(&base).unwrap();
+        let external = tempfile::NamedTempFile::new().unwrap();
+        fs::write(external.path(), "untouched").unwrap();
+        std::os::unix::fs::symlink(external.path(), base.join("lock")).unwrap();
+        let failure = claim_hints_destination(&root.join("shared.yaml")).unwrap_err();
+        assert!(failure.is_usage() && failure.message().contains("is a link"), "{failure}");
+        assert_eq!(fs::read_to_string(external.path()).unwrap(), "untouched");
     }
 
     #[test]
@@ -5364,8 +5586,7 @@ pub(super) mod tests {
             let root = crate::paths::physical(Utf8Path::from_path(directory.path()).unwrap()).unwrap();
             let destination = root.join("shared.yaml");
             fs::write(&destination, "original").unwrap();
-            let base = root.join("target/cargo-gamma/hints").join(workspace_identity(&destination));
-            create_private_dir_all(base.parent().unwrap()).unwrap();
+            let base = root.join(HINTS_LOCK_DIR);
             if linked {
                 let other = root.join("other");
                 create_private_dir_all(&other).unwrap();
@@ -5376,6 +5597,7 @@ pub(super) mod tests {
             }
             let failure = claim_hints_destination(&destination).unwrap_err();
             assert!(failure.is_usage(), "{failure}");
+            assert!(fs::read_dir(&base).unwrap().next().is_none());
             assert_eq!(fs::read_to_string(&destination).unwrap(), "original");
         }
     }
@@ -5418,33 +5640,65 @@ pub(super) mod tests {
 
     #[test]
     fn guard_ownership_resolves_each_distinct_path_once() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        let work = Workspace::adopt("workspace".into(), "target".into());
-        work.compilation_owners
-            .lock()
-            .unwrap()
-            .0
-            .insert(work.root.join("one.rs"), crate::HashSet::from_iter(["compiled".to_owned()]));
-        let calls = Rc::new(RefCell::new(Vec::new()));
-        let observed = Rc::clone(&calls);
-        let previous = WORKSPACE_RESOLVER.with_borrow_mut(|provider| {
-            provider.replace(Box::new(move |path| {
-                observed.borrow_mut().push(path.to_owned());
-                path.to_owned()
-            }))
-        });
-        let result = work.retain_guard_runtime_links(
+        let mut calls = Vec::new();
+        let mut evidence = CompilationOwnershipEvidence::default();
+        evidence
+            .owners_by_file
+            .insert("one.rs".into(), HashSet::from_iter(["compiled".to_owned()]));
+        let packages = Workspace::guard_runtime_packages(
+            &evidence,
             ["one.rs", "one.rs", "two.rs", "one.rs"]
                 .into_iter()
                 .map(|path| (Utf8Path::new(path), "reporting")),
+            |path| {
+                calls.push(path.to_owned());
+                path.to_owned()
+            },
         );
-        WORKSPACE_RESOLVER.with_borrow_mut(|provider| *provider = previous);
-        result.unwrap();
-        let mut calls = calls.borrow().clone();
+        assert_eq!(packages, HashSet::from_iter(["compiled", "reporting"]));
         calls.sort();
-        assert_eq!(calls, [work.root.join("one.rs"), work.root.join("two.rs")]);
+        assert_eq!(calls, [Utf8Path::new("one.rs"), Utf8Path::new("two.rs")]);
+    }
+
+    #[test]
+    fn interrupted_updates_prevent_reuse_of_partial_ownership_or_runtime_links() {
+        let work = Workspace::adopt("workspace".into(), "target".into());
+        native_test_util::interrupt_workspace_updates(&work);
+        let failure = work.compilation_packages(core::iter::empty()).unwrap_err();
+        assert!(failure.message().contains("interrupted"), "{failure}");
+        let failure = work.retain_guard_runtime_links(core::iter::empty()).unwrap_err();
+        assert!(failure.message().contains("ownership"), "{failure}");
+        let failure = work.retain_runtime_links(&HashSet::default()).unwrap_err();
+        assert!(failure.message().contains("interrupted"), "{failure}");
+        let failure = work.link_runtime_at("subject", Utf8Path::new("workspace/Cargo.toml")).unwrap_err();
+        assert!(failure.message().contains("interrupted"), "{failure}");
+    }
+
+    #[test]
+    fn interrupted_path_resolution_cannot_publish_partial_ownership() {
+        let work = Workspace::adopt("workspace".into(), "target".into());
+        let evidence = CompilationOwnershipEvidence {
+            owners_by_file: ["one.rs", "two.rs"]
+                .into_iter()
+                .map(|path| (path.into(), HashSet::from_iter(["peer".to_owned()])))
+                .collect(),
+            packages_with_missing_dep_info: HashSet::from_iter(["reporting".to_owned()]),
+        };
+        let mut first = true;
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            native_test_util::with_workspace_resolver(
+                move |path| {
+                    assert!(first, "scripted second lookup failure");
+                    first = false;
+                    path.to_owned()
+                },
+                || work.remember_compilation_owners(evidence),
+            )
+        }));
+        let _panic = interrupted.unwrap_err();
+        let retained = work.compilation_evidence().unwrap();
+        assert!(retained.owners_by_file.is_empty());
+        assert!(retained.packages_with_missing_dep_info.is_empty());
     }
 
     #[test]
@@ -5472,9 +5726,12 @@ pub(super) mod tests {
             (vec![("missing.rs", "a"), ("missing.rs", "other")], vec![], vec!["a", "other"]),
             (Vec::new(), vec!["a"], Vec::new()),
         ] {
+            let evidence = CompilationOwnershipEvidence {
+                owners_by_file: owners.clone(),
+                packages_with_missing_dep_info: unavailable.into_iter().map(str::to_owned).collect(),
+            };
             let packages = Workspace::guard_runtime_packages(
-                &owners,
-                &unavailable.into_iter().map(str::to_owned).collect(),
+                &evidence,
                 guards.into_iter().map(|(path, package)| (Utf8Path::new(path), package)),
                 Utf8Path::to_owned,
             );
@@ -5494,7 +5751,11 @@ pub(super) mod tests {
             work.link_runtime_at(package, &manifest).unwrap();
         }
         let known = crate::HashMap::from_iter([(Utf8PathBuf::from("shared.rs"), crate::HashSet::from_iter(["b".to_owned()]))]);
-        work.remember_compilation_owners((known.clone(), crate::HashSet::from_iter(["a".to_owned()])));
+        work.remember_compilation_owners(CompilationOwnershipEvidence {
+            owners_by_file: known,
+            packages_with_missing_dep_info: HashSet::from_iter(["a".to_owned()]),
+        })
+        .unwrap();
         work.retain_guard_runtime_links(std::iter::once((Utf8Path::new("shared.rs"), "a")))
             .unwrap();
         for package in ["a", "b"] {
@@ -5505,7 +5766,7 @@ pub(super) mod tests {
                 "{package}"
             );
         }
-        work.remember_compilation_owners((known, crate::HashSet::default()));
+        work.remember_compilation_owners(CompilationOwnershipEvidence::default()).unwrap();
         work.retain_guard_runtime_links(std::iter::once((Utf8Path::new("shared.rs"), "a")))
             .unwrap();
         assert!(!fs::read_to_string(root.join("a/Cargo.toml")).unwrap().contains("gamma_rt"));
@@ -5534,6 +5795,47 @@ pub(super) mod tests {
         assert!(fs::read_to_string(&owned).unwrap().contains("gamma_rt"));
         work.retain_runtime_links(&crate::HashSet::default()).unwrap();
         assert_eq!(fs::read_to_string(&owned).unwrap(), original);
+        assert!(work.link_runtime_at("subject", &owned).is_err());
+        assert_eq!(fs::read_to_string(&owned).unwrap(), original);
+        work.retain_runtime_links(&HashSet::default()).unwrap();
+        assert_eq!(fs::read_to_string(&owned).unwrap(), original);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn runtime_reconciliation_rechecks_the_manifest_destination_before_each_write() {
+        for relink in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let base = Utf8Path::from_path(directory.path()).unwrap();
+            let root = base.join("scratch");
+            fs::create_dir(&root).unwrap();
+            let member = root.join("member");
+            let outside = base.join("outside");
+            fs::create_dir(&member).unwrap();
+            fs::create_dir(&outside).unwrap();
+            let manifest = member.join("Cargo.toml");
+            let foreign = outside.join("Cargo.toml");
+            fs::write(&foreign, "external").unwrap();
+            fs::write(&manifest, "[package]\nname='subject'\nversion='0.0.0'\n").unwrap();
+            let work = Workspace::adopt(root.clone(), root.join("target"));
+            work.link_runtime_at("subject", &manifest).unwrap();
+            let mut needed = HashSet::default();
+            if relink {
+                work.retain_runtime_links(&needed).unwrap();
+                needed.insert("subject");
+            }
+            fs::rename(&manifest, root.join("prepared.toml")).unwrap();
+            #[cfg(unix)]
+            symlink(&foreign, &manifest).unwrap();
+            #[cfg(windows)]
+            {
+                fs::remove_dir(&member).unwrap();
+                super::super::sync::junction_for_test(&member, &outside);
+            }
+            let failure = work.retain_runtime_links(&needed).unwrap_err();
+            assert!(failure.message().contains("a runtime manifest"), "{failure}");
+            assert_eq!(fs::read_to_string(&foreign).unwrap(), "external");
+        }
     }
 
     #[test]
@@ -8961,8 +9263,6 @@ pub(super) mod tests {
 
     #[test]
     fn preparation_returns_profile_collisions_before_copying_source_files() {
-        use std::cell::RefCell;
-
         let directory = crate::testing::workdir("profile-collision-order-");
         let source = absolute(Utf8Path::from_path(directory.path()).unwrap());
         let config = Config {

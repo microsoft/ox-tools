@@ -1,8 +1,15 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::io::Error as IoError;
+
+use crate::cfg::CfgSet;
+use crate::ops::Selection;
+use crate::ops::collect::{Defaults, collect, collect_with, into_mutants};
+use crate::parse::SourceFile;
+
 #[cfg_attr(test, test)]
-fn cleanup_preserves_cross_file_default_and_selection_dependent_return_identities() {
+pub fn cleanup_preserves_cross_file_default_identities() {
     let unit = "#[derive(Default)] pub struct Widget;\n";
     let fields = "#[derive(Default)] pub struct Widget { pub value: u8 }\n";
     assert_cleanup_preserves_package_identities(&[
@@ -55,36 +62,55 @@ fn cleanup_preserves_cross_file_default_and_selection_dependent_return_identitie
             "impl Default for crate::Widget { fn default() -> Self { Self } }\n",
         ),
         (
-            "#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n",
-            "fn_value.zero",
+            "mod model; use crate::model::Widget; pub fn set() { let mut value: Widget = Widget; value = Widget; }\n",
+            "assign_value.default",
+            "model",
+            unit,
+        ),
+        (
+            "mod model; pub fn set() { let mut value: Other = Other; value = Other; } use crate::model::Widget as Other;\n",
+            "assign_value.default",
             "model",
             unit,
         ),
     ]);
 }
 
+#[cfg_attr(test, test)]
+pub fn cleanup_retains_bare_imported_values_until_the_use_disappears() {
+    let hints = survivor_hints();
+    for (import, name) in [("Widget", "Widget"), ("Widget as Other", "Other")] {
+        let clean = |body: &str| {
+            let text = format!("mod model; pub fn set() {{ {body} }} use crate::model::{import};");
+            hints
+                .cleaned_with(Utf8Path::new("workspace"), &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
+                .unwrap()
+                .0
+        };
+        assert_eq!(clean(&format!("let mut value = {name}; value = {name};")).mutants, hints.mutants);
+        assert_eq!(clean("").mutants, [] as [Hint; 0]);
+    }
+}
+
 #[cfg_attr(not(miri), cfg(test))]
 fn assert_cleanup_preserves_package_identities(cases: &[(&str, &str, &str, &str)]) {
     let root = Utf8Path::new("workspace");
-    let cfg = crate::cfg::CfgSet::unconditional();
+    let cfg = CfgSet::unconditional();
     let mut losses = Vec::new();
     for &(text, selected, module, model_text) in cases {
         let model_path = format!("src/{module}.rs");
-        let model =
-            crate::parse::SourceFile::parse(model_path.clone(), model_text.into()).expect("the test supplies a valid module fixture");
-        let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).expect("the test supplies a valid source fixture");
-        let mut defaults = crate::ops::collect::Defaults::of_source_in(source.ast(), &cfg, "src/lib.rs");
-        defaults.absorb(crate::ops::collect::Defaults::of_source_in(model.ast(), &cfg, &model_path));
+        let model = SourceFile::parse(model_path.clone(), model_text.into()).expect("the test supplies a valid module fixture");
+        let source = SourceFile::parse("src/lib.rs", text.into()).expect("the test supplies a valid source fixture");
+        // Seed real campaign identities from package-wide evidence. File-local cleanup cannot
+        // treat its narrower view of Default implementations as proof that those IDs are stale.
+        let mut defaults = Defaults::of_source_in(source.ast(), &cfg, "src/lib.rs");
+        defaults.absorb(Defaults::of_source_in(model.ast(), &cfg, &model_path));
         defaults.bind_sources(&[
             ("src/lib.rs".into(), "src/lib.rs".into(), Vec::new()),
             (model_path, "src/lib.rs".into(), vec![module.into()]),
         ]);
-        let selection = crate::ops::Selection::parse(selected).expect("the test table uses supported selection names");
-        let mutants = crate::ops::collect::into_mutants(
-            &source,
-            "subject",
-            crate::ops::collect::collect_with(&source, &selection, &cfg, &defaults),
-        );
+        let selection = Selection::parse(selected).expect("the test table uses supported selection names");
+        let mutants = into_mutants(&source, "subject", collect_with(&source, &selection, &cfg, &defaults));
         assert_eq!(mutants.len(), 1, "{text}");
         let mut hints = survivor_hints();
         hints.mutants[0].id = mutants[0].id.clone();
@@ -99,6 +125,7 @@ fn assert_cleanup_preserves_package_identities(cases: &[(&str, &str, &str, &str)
             hints
                 .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.to_owned())))
                 .expect("the fixture supplies readable source and supported hints")
+                .0
         };
         let retained = clean(text);
         if retained.mutants != hints.mutants || retained.generalized != hints.generalized {
@@ -112,12 +139,21 @@ fn assert_cleanup_preserves_package_identities(cases: &[(&str, &str, &str, &str)
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_preserves_colliding_narrow_selection_exact_and_reach_identities() {
+pub fn cleanup_preserves_fallback_identities_when_stated_values_suppress_them() {
+    assert_single_source_identities("#[gamma::value(9)] pub fn value(a: u8) -> u8 { a + 1 }\n", "fn_value.zero");
+}
+
+#[cfg_attr(test, test)]
+pub fn cleanup_preserves_colliding_narrow_selection_exact_and_reach_identities() {
+    assert_single_source_identities("pub fn value() -> i32 { 0 }\n", "literal.int_to_one");
+}
+
+#[cfg_attr(not(miri), cfg(test))]
+fn assert_single_source_identities(text: &str, selected: &str) {
     let root = Utf8Path::new("workspace");
-    let text = "pub fn value() -> i32 { 0 }\n";
-    let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
-    let selection = crate::ops::Selection::parse("literal.int_to_one").unwrap();
-    let mutants = crate::ops::collect::into_mutants(&source, "subject", crate::ops::collect::collect(&source, &selection));
+    let source = SourceFile::parse("src/lib.rs", text.into()).unwrap();
+    let selection = Selection::parse(selected).unwrap();
+    let mutants = into_mutants(&source, "subject", collect(&source, &selection));
     assert_eq!(mutants.len(), 1);
     let mut hints = survivor_hints();
     hints.mutants[0].id = mutants[0].id.clone();
@@ -127,15 +163,24 @@ fn cleanup_preserves_colliding_narrow_selection_exact_and_reach_identities() {
         site: record::SiteIdentity::from_mutant(&mutants[0]),
         test_set: 0,
     }];
-    let cleaned = hints
-        .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.to_owned())))
+    let resolved = root.join("physical.rs");
+    let (cleaned, _) = hints
+        .cleaned_with(root, &[], |_, _, _| Ok(resolved.clone()), |path| {
+            assert_eq!(path, resolved);
+            Ok(Some(text.to_owned()))
+        })
         .unwrap();
     assert_eq!(cleaned.mutants, hints.mutants);
     assert_eq!(cleaned.generalized, hints.generalized);
+    let (obsolete, _) = hints
+        .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some("pub const VALUE: u8 = 7;\n".into())))
+        .unwrap();
+    assert_eq!(obsolete.mutants, [] as [Hint; 0]);
+    assert_eq!(obsolete.generalized, GeneralizedHints::empty_supported());
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_checks_non_path_call_arguments_and_keeps_plain_closures_cleanable() {
+pub fn cleanup_checks_non_path_call_arguments_and_keeps_plain_closures_cleanable() {
     let root = Utf8Path::new("workspace");
     for (expression, retain) in [
         ("(|| 0)()", false),
@@ -144,7 +189,7 @@ fn cleanup_checks_non_path_call_arguments_and_keeps_plain_closures_cleanable() {
     ] {
         let text = format!("mod model; pub fn value() -> i32 {{ {expression} }}");
         let hints = survivor_hints();
-        let cleaned = hints
+        let (cleaned, _) = hints
             .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
             .unwrap();
         if retain {
@@ -156,13 +201,13 @@ fn cleanup_checks_non_path_call_arguments_and_keeps_plain_closures_cleanable() {
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_still_removes_stale_hints_with_standard_value_paths_and_constructor_calls() {
+pub fn cleanup_still_removes_stale_hints_with_standard_value_paths_and_constructor_calls() {
     let root = Utf8Path::new("workspace");
     for namespace in ["std", "core"] {
         let text = format!(
             "pub fn value(input: i32) -> i32 {{ let _ = {namespace}::option::Option::Some(input); let _ = {namespace}::option::Option::<i32>::None; 0 }}"
         );
-        let cleaned = survivor_hints()
+        let (cleaned, _) = survivor_hints()
             .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
             .unwrap();
         assert_eq!(cleaned.mutants, [] as [Hint; 0]);
@@ -170,14 +215,14 @@ fn cleanup_still_removes_stale_hints_with_standard_value_paths_and_constructor_c
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_traverses_standard_struct_fields_for_inferred_type_uncertainty() {
+pub fn cleanup_traverses_standard_struct_fields_for_inferred_type_uncertainty() {
     let root = Utf8Path::new("workspace");
     for namespace in ["std", "core"] {
         for (value, retain) in [("model::Widget { value: 1 }", true), ("1", false)] {
             let text =
                 format!("mod model; pub fn value() -> i32 {{ let _ = {namespace}::ops::Range {{ start: {value}, end: {value} }}; 0 }}");
             let hints = survivor_hints();
-            let cleaned = hints
+            let (cleaned, _) = hints
                 .cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.clone())))
                 .unwrap();
             if retain {
@@ -190,13 +235,14 @@ fn cleanup_traverses_standard_struct_fields_for_inferred_type_uncertainty() {
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_returns_scripted_source_failures_and_removes_missing_sources() {
+pub fn cleanup_returns_scripted_source_failures_and_removes_missing_sources() {
     let root = Utf8Path::new("workspace");
     for (outcome, expected) in [
         (Ok(None), Some("`src/lib.rs` exceeds the source size limit while cleaning hints")),
-        (Err(std::io::Error::from(std::io::ErrorKind::NotFound)), None),
+        (Err(IoError::from(ErrorKind::NotFound)), None),
+        (Err(IoError::from(ErrorKind::NotADirectory)), None),
         (
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "unreadable")),
+            Err(IoError::new(ErrorKind::PermissionDenied, "unreadable")),
             Some("could not read `src/lib.rs` while cleaning hints: unreadable"),
         ),
     ] {
@@ -217,7 +263,7 @@ fn cleanup_returns_scripted_source_failures_and_removes_missing_sources() {
                 assert!(!failure.is_usage());
                 assert_eq!(failure.to_string(), expected);
             }
-            None => assert_eq!(result.unwrap().mutants, [] as [Hint; 0]),
+            None => assert_eq!(result.unwrap().0.mutants, [] as [Hint; 0]),
         }
         assert!(outcome.is_none());
         assert_eq!(hints.mutants.len(), 1);
@@ -225,10 +271,10 @@ fn cleanup_returns_scripted_source_failures_and_removes_missing_sources() {
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_traverses_standard_path_type_arguments_for_package_default_uncertainty() {
+pub fn cleanup_traverses_standard_path_type_arguments_for_package_default_uncertainty() {
     let hints = survivor_hints();
     let text = "pub fn value() -> i32 { let _ = core::option::Option::<model::Widget>::None; 0 }";
-    let cleaned = hints
+    let (cleaned, _) = hints
         .cleaned_with(
             Utf8Path::new("workspace"),
             &[],
@@ -240,13 +286,13 @@ fn cleanup_traverses_standard_path_type_arguments_for_package_default_uncertaint
 }
 
 #[cfg_attr(test, test)]
-fn cleanup_preserves_configured_error_payload_identities() {
+pub fn cleanup_preserves_configured_error_payload_identities() {
     let text = "pub fn value() -> core::result::Result<u8, u8> { core::result::Result::Ok(9) }";
-    let source = crate::parse::SourceFile::parse("src/lib.rs", text.into()).unwrap();
-    let mut selection = crate::ops::Selection::parse("fn_value.err_with").unwrap();
+    let source = SourceFile::parse("src/lib.rs", text.into()).unwrap();
+    let mut selection = Selection::parse("fn_value.err_with").unwrap();
     let errors = vec!["7".into(), "8".into()];
     selection.set_errors(errors.clone());
-    let mutants = crate::ops::collect::into_mutants(&source, "subject", crate::ops::collect::collect(&source, &selection));
+    let mutants = into_mutants(&source, "subject", collect(&source, &selection));
     assert_eq!(mutants.len(), 2);
     let mut hints = survivor_hints();
     hints.mutants = mutants
@@ -258,16 +304,76 @@ fn cleanup_preserves_configured_error_payload_identities() {
             unviable: false,
         })
         .collect();
-    for (errors, retained) in [(errors.as_slice(), true), (&[][..], false)] {
-        let cleaned = hints
+    for (policies, retained) in [(vec![vec!["1".into()], errors], true), (vec![], false)] {
+        let (cleaned, _) = hints
             .cleaned_with(
                 Utf8Path::new("workspace"),
-                errors,
+                &policies,
                 |path, _, _| Ok(path.to_owned()),
                 |_| Ok(Some(text.into())),
             )
             .unwrap();
         assert_eq!(cleaned.mutants.len(), if retained { 2 } else { 0 });
+    }
+}
+
+#[cfg_attr(test, test)]
+pub fn cleanup_retains_uncertain_return_types_and_shadowed_type_names_but_cleans_known_types() {
+    let root = Utf8Path::new("cleanup-type-context");
+    let clean = |text: &str| {
+        SourceFile::parse("src/lib.rs", text.into()).unwrap();
+        survivor_hints().cleaned_with(root, &[], |path, _, _| Ok(path.to_owned()), |_| Ok(Some(text.into()))).unwrap().0
+    };
+    // Keep one package type, one shadow and one cleanable import under the interpreter.
+    let cases = [
+        ("model::Widget", "mod model;", true),
+        ("u8", "use model::Widget as u8;", true),
+        ("u8", "use model::Widget as Other;", false),
+        ("core::option::Option<model::Widget>", "", true),
+        ("impl Iterator<Item = model::Widget>", "", true),
+        ("impl core::iter::Iterator<Item = u8>", "", true),
+        ("<model::Widget as Factory>::Value", "", true),
+        ("<u8 as core::ops::Add>::Output", "", true),
+        ("u8", "type u8 = model::Widget;", true),
+        ("u8", "type u8 = u16;", true),
+        ("Widget", "use model::Widget;", true),
+        ("u8::Associated", "", true),
+        ("u8", "struct std;", true),
+        ("u8", "struct std { value: u8 }", true),
+        ("u8", "struct std(u8);", true),
+        ("u8", "enum core { Value }", true),
+        ("u8", "union alloc { value: u8 }", true),
+        ("u8", "trait std {}", true),
+        ("u8", "extern crate model as std;", true),
+        ("u8", "extern crate model;", false),
+        ("u8", "use model::u8;", true),
+        ("u8", "use model::Widget;", false),
+        ("u8", "use model::*;", true),
+        ("u8", "use core::primitive::u8 as Other;", false),
+        ("u8", "use core::primitive::u8;", true),
+        ("u8", "use core::primitive::u8 as u8;", true),
+        ("u8", "#[cfg(test)] mod tests { use super::*; }", false),
+        ("u8", "#[test] fn test_only() -> model::Widget { loop {} }", false),
+        ("u8", "", false),
+        ("u8", "struct Holder { value: u8 }", false),
+        ("u8", "struct Holder(u8);", false),
+        ("core::option::Option<u8>", "", false),
+        ("()", "", false),
+    ];
+    let cases = if cfg!(miri) { &cases[..3] } else { &cases[..] };
+    for &(output, declaration, retained) in cases {
+        let text = format!("{declaration}\npub fn value() -> {output} {{ loop {{}} }}\n");
+        assert_eq!(clean(&text).mutants.len(), usize::from(retained), "{text}");
+    }
+    if cfg!(miri) {
+        return;
+    }
+    assert_eq!(clean("pub fn value() {}").mutants, [] as [Hint; 0]);
+    for output in [
+        "bool", "char", "&str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32",
+        "i64", "i128", "isize", "f32", "f64", "std::vec::Vec<u8>", "alloc::vec::Vec<u8>",
+    ] {
+        assert!(clean(&format!("pub fn value() -> {output} {{ loop {{}} }}\n")).mutants.is_empty(), "{output}");
     }
 }
 
@@ -289,7 +395,7 @@ fn hint_context() -> HintContext {
 }
 
 #[cfg_attr(not(miri), cfg(test))]
-fn survivor_hints() -> Hints {
+pub(super) fn survivor_hints() -> Hints {
     Hints {
         version: VERSION,
         tool: format!("{TOOL_PREFIX}fixture"),

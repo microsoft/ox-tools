@@ -9,7 +9,7 @@ use clap_complete::Shell;
 
 use super::When;
 use crate::ci::{Annotations, Level};
-use crate::error::error;
+use crate::discover::Partition;
 use crate::ops::registry::Selection;
 
 /// Workspace Cargo-tool help styling: bold green structure, bold cyan literals, and cyan values.
@@ -224,7 +224,7 @@ pub struct UnsuppressArgs {
 /// Arguments for `hints`.
 #[derive(Debug, Args, Default)]
 pub struct HintsArgs {
-    /// Remove stale hints using current source, without requiring a campaign record.
+    /// Remove stale hints from a compatible file using current source. Cannot be combined with --replace.
     #[arg(long, conflicts_with = "replace", help_heading = "Run control")]
     pub cleanup: bool,
     /// Path to the workspace or package whose latest campaign knowledge should be promoted.
@@ -239,11 +239,13 @@ pub struct HintsArgs {
     #[arg(long, value_name = "PATH", help_heading = "Cache")]
     pub cache_dir: Option<Utf8PathBuf>,
 
-    /// Write or clean this hints file, relative to the workspace root.
+    /// Override hints-output for promotion or cleanup. Relative paths start at the workspace root.
     #[arg(long, value_name = "PATH", help_heading = "Run control")]
     pub output: Option<Utf8PathBuf>,
 
-    /// Report what would be promoted without writing anything.
+    /// Preview promotion or cleanup without modifying the hints file.
+    ///
+    /// Previews still take the workspace lock and require a writable workspace cache.
     #[arg(long, help_heading = "Run control")]
     pub dry_run: bool,
 
@@ -260,9 +262,11 @@ pub struct HintsArgs {
 #[derive(Debug, Args, Clone)]
 #[command(next_help_heading = "Selecting what to mutate")]
 pub struct SelectArgs {
-    /// Relative capacity of each shard, as positive comma-separated integers.
+    /// Virtual-slot counts per shard, as positive comma-separated integers.
     ///
-    /// The number of weights supplies the shard count when --shard-count is omitted.
+    /// Scaling all weights by the same factor can move mutants between shards.
+    /// The list length supplies the count only if neither `--shard-count` nor `[shard].count`
+    /// sets it. See `[shard]` in the configuration reference for other constraints.
     #[arg(long, value_name = "WEIGHTS", value_delimiter = ',')]
     pub shard_weights: Vec<u32>,
     /// Path to the workspace or package to analyze.
@@ -637,15 +641,15 @@ pub struct MeasureArgs {
     reason = "each is an independent command-line flag, and grouping them would only obscure that"
 )]
 pub struct RunArgs {
-    /// Read hints files in order; later files override earlier files. Repeat for multiple inputs.
+    /// Read hints files in order. Repeated flags replace hints-files. Later files override earlier files.
     ///
-    /// Paths are relative to the workspace root. Defaults to gamma-hints.yaml.
+    /// Paths are relative to the workspace root. Without either setting, read gamma-hints.yaml.
     #[arg(long = "hints-file", value_name = "PATH", help_heading = "Cache")]
     pub hints_files: Vec<Utf8PathBuf>,
 
-    /// Destination for --update-hints, relative to the workspace root.
+    /// Override hints-output for --update-hints, relative to the workspace root.
     ///
-    /// Defaults to gamma-hints.yaml independently of the input files.
+    /// Without either output setting, write gamma-hints.yaml independently of the input files.
     #[arg(long, value_name = "PATH", help_heading = "Cache")]
     pub hints_output: Option<Utf8PathBuf>,
 
@@ -989,74 +993,23 @@ impl SelectArgs {
 
     /// Validates the effective sharding settings and names the shard to run.
     ///
-    /// This is the only place the count and the index are checked against each other, and it runs
-    /// on the values the configuration file and the command line have already been folded into.
-    /// The pair is whole nowhere else: the count belongs in the committed file, because every job
-    /// in the matrix has to agree on it, while the index differs per job and arrives on the command
-    /// line — so a check made while the command line is parsed would reject the split the file
-    /// exists to support, and a check made on the file alone would not see the index at all.
+    /// Returns the count and zero-based index after merging configuration and command-line
+    /// settings. Weights supply a missing count and must agree with an explicit count.
     ///
     /// A half pair is refused rather than rounded down to "no sharding". Silently running the whole
     /// population when a CI job asked for a slice of it is the failure that costs a night: the job
     /// passes, the report looks complete, and nothing says the run was eight times the size it was
     /// budgeted for.
     pub fn shard(&self) -> crate::Result<Option<(u32, u32)>> {
-        let weighted_count = if self.shard_weights.is_empty() {
-            None
-        } else {
-            // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Conversion failure requires more than u32::MAX weights, occupying at least 16GiB. A boundary test must not allocate this vector.")]
-            let count = u32::try_from(self.shard_weights.len()).map_err(|_cause| error!("too many shard weights").usage())?;
-            crate::discover::validate_shard_weights(count, &self.shard_weights).map_err(|cause| error!("{cause}").usage())?;
-            if self.shard_count.is_some_and(|explicit| explicit != count) {
-                return Err(error!("the number of shard weights must equal the shard count").usage());
-            }
-            Some(count)
-        };
-        match (self.shard_count.or(weighted_count), self.shard_index) {
-            (None, None) => Ok(None),
+        Ok(self.partition()?.as_ref().map(Partition::pair))
+    }
 
-            (Some(count), None) => Err(error!(
-                "a shard count of {count} was set without a shard index; a shard is both, so pass `--shard-index` or set `index` in the `[shard]` table"
-            )
-            .usage()),
-
-            (None, Some(index)) => Err(error!(
-                "a shard index of {index} was set without a shard count; a shard is both, so pass `--shard-count` or set `count` in the `[shard]` table"
-            )
-            .usage()),
-
-            (Some(count), Some(index)) => {
-                if count == 0 {
-                    return Err(error!("a shard count of 0 divides the population into nothing; it must be at least 1").usage());
-                }
-
-                if count > crate::merge::MAX_SHARDS {
-                    return Err(error!(
-                        "a shard count of {count} is more than the {} a merge will account for; a rotation that large cannot be merged back together",
-                        crate::merge::MAX_SHARDS
-                    )
-                    .usage());
-                }
-
-                if index >= count {
-                    return Err(error!(
-                        "shard index {index} is out of range for a shard count of {count}; valid indices are 0..{}",
-                        count - 1
-                    )
-                    .usage());
-                }
-
-                Ok(Some((count, index)))
-            }
-        }
+    pub(crate) fn partition(&self) -> crate::Result<Option<Partition<'_>>> {
+        Partition::resolve(self.shard_count, self.shard_index, self.shard_weights.as_slice().into())
     }
 
     pub(crate) fn shard_info(&self) -> crate::Result<Option<crate::elements::ShardInfo>> {
-        Ok(self.shard()?.map(|(count, index)| crate::elements::ShardInfo {
-            count,
-            index,
-            weights: self.shard_weights.clone(),
-        }))
+        Ok(self.partition()?.map(Partition::into_info))
     }
 }
 
@@ -1095,14 +1048,24 @@ mod tests {
         assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
         assert_eq!(args.select.shard_info().unwrap().unwrap().weights, [3, 1]);
         for (weights, count, index, expected) in [
-            (vec![0, 1], None, Some(0), "shard weights must all be positive"),
+            (
+                vec![0, 1],
+                None,
+                Some(0),
+                "shard weights must all be positive: weight at index 0 is zero",
+            ),
             (
                 vec![1, 1],
                 Some(3),
                 Some(0),
-                "the number of shard weights must equal the shard count",
+                "the number of shard weights must equal the shard count: expected 3, got 2",
             ),
-            (vec![u32::MAX, 1], None, Some(0), "the sum of shard weights exceeds u32::MAX"),
+            (
+                vec![u32::MAX, 1],
+                None,
+                Some(0),
+                "the sum of shard weights exceeds u32::MAX at index 1",
+            ),
             (
                 vec![3, 1],
                 None,
@@ -1127,6 +1090,10 @@ mod tests {
                 assert_eq!(failure.to_string(), expected);
             }
         }
+    }
+
+    #[test]
+    fn hints_cleanup_conflicts_with_replace() {
         assert_eq!(
             Cli::try_parse_from(["cargo-gamma", "hints", "--cleanup", "--replace"])
                 .unwrap_err()

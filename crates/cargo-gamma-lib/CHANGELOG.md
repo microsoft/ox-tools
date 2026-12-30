@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
+- ⚠️ Breaking
+
+  - cargo-gamma: require workspace-relative `hints-output` without `..`. For external paths, remove the setting and use `--hints-output` or `hints --output`.
+
+- ✨ Features
+
+  - cargo-gamma: add layered hints, cleanup, and weighted shards ([#547](https://github.com/microsoft/ox-tools/pull/547))
+
+- 🐛 Bug Fixes
+
+  - cargo-gamma: distinguish suppressed explicit mutant IDs ([#515](https://github.com/microsoft/ox-tools/pull/515))
+
 ## [0.9.3] - 2026-12-17
 
 - ✨ Features

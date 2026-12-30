@@ -14,7 +14,7 @@ use cargo_gamma_engine::parse::{SourceFile, exceeds_nesting_limit};
 use cargo_gamma_engine::schema::{AssignedMutant, Ordinal, instrument, instrument_with_guards};
 
 #[test]
-fn identity_discovery_retains_narrow_selection_ids_without_changing_campaign_deduplication() {
+fn campaign_collection_counts_identical_edits_from_different_mutators_once() {
     let file = SourceFile::parse("src/lib.rs", "pub fn value() -> i32 { 0 }".into()).unwrap();
     let narrow = collect(&file, &Selection::parse("literal.int_to_one").unwrap());
     assert_eq!(narrow.len(), 1);
@@ -22,6 +22,15 @@ fn identity_discovery_retains_narrow_selection_ids_without_changing_campaign_ded
     let ordinary = collect(&file, &all);
     let same_edit = |candidate: &&Candidate| candidate.span == narrow[0].span && candidate.replacement == narrow[0].replacement;
     assert_eq!(ordinary.iter().filter(same_edit).count(), 1);
+}
+
+#[test]
+fn identity_discovery_retains_narrow_selection_ids() {
+    let file = SourceFile::parse("src/lib.rs", "pub fn value() -> i32 { 0 }".into()).unwrap();
+    let narrow = collect(&file, &Selection::parse("literal.int_to_one").unwrap());
+    assert_eq!(narrow.len(), 1);
+    let all = Selection::parse("all").unwrap();
+    let same_edit = |candidate: &&Candidate| candidate.span == narrow[0].span && candidate.replacement == narrow[0].replacement;
     let identities = collect_identities(&file, &all);
     assert!(identities.iter().filter(same_edit).count() > 1);
     let expected = into_definitions(&file, narrow)[0].id.clone();

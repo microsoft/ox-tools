@@ -26,16 +26,18 @@ pub fn collect(file: &SourceFile, selection: &Selection) -> Vec<Candidate> {
     collect_in(file, selection, &CfgSet::unconditional())
 }
 
-/// Collects identities that narrower selections can emit, without deduplicating across mutators.
+/// Collects identities for candidates emitted under `selection`, keeping identical edits from
+/// different mutators distinct.
 ///
 /// Uses unconditional configuration and optimistic file-local declarations, like [`collect`].
-/// Candidates with the same edit but different mutators remain distinct. This supports persisted
-/// identity discovery, not campaign scoring; ordinary collection still deduplicates those edits.
+/// It does not enumerate candidates suppressed by the selection. For example, retaining both
+/// stated values and the fallback replacements they suppress requires separate scans with
+/// `fn_value.stated` enabled and disabled.
 #[must_use]
 pub fn collect_identities(file: &SourceFile, selection: &Selection) -> Vec<Candidate> {
     let cfg = CfgSet::unconditional();
     let defaults = Defaults::optimistic_of_in(&file.ast, &cfg);
-    let collector = Collector::new(file, selection, selection.errors(), &cfg, &defaults).retaining_mutator_identities();
+    let collector = Collector::for_identities(file, selection, &cfg, &defaults);
     finish(file, collector)
 }
 

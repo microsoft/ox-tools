@@ -460,14 +460,9 @@ pub(super) struct Collector<'a> {
     /// What the rest of the workspace implements `Default` for.
     defaults: &'a Defaults,
 
-    /// The spans and replacement texts already recorded, so no two candidates can be the same edit.
-    ///
-    /// Mutators are written independently and several of them converge on the same small integers:
-    /// `int_increment` and `int_to_one` both turn a literal `0` into `1`, and `int_decrement` and
-    /// `int_to_zero` both turn a `1` into `0`. Two names for one edit is still one edit — the same
-    /// build, the same tests, the same verdict — so the second is pure cost, and it also weights
-    /// its site twice in the score.
-    /// Keyed by span, holding the indices into `candidates` already emitted there.
+    /// Indices into `candidates` by span. Ordinary collection deduplicates by span and replacement
+    /// so identical edits do not count twice in the score. Identity discovery also compares the
+    /// mutator name to preserve each mutator's distinct identity for the same edit.
     ///
     /// Indices rather than the replacement text: the text is already owned by the candidate, and
     /// copying it into a key would be one heap allocation per site for a value thrown away at the
@@ -496,6 +491,18 @@ impl<'a> Collector<'a> {
         Self::with_indexes(file, selection, errors, cfg, defaults, indexes_in(&file.ast, selection, cfg))
     }
 
+    pub(super) fn for_identities(file: &'a SourceFile, selection: &'a Selection, cfg: &'a CfgSet, defaults: &'a Defaults) -> Self {
+        Self::initialize(
+            file,
+            selection,
+            selection.errors(),
+            cfg,
+            defaults,
+            indexes_in(&file.ast, selection, cfg),
+            true,
+        )
+    }
+
     /// Creates a collector from indexes a caller already built.
     ///
     /// Lets the fused phase-one pass (`collector::phase_one`) hand over the indexes it computed in
@@ -507,7 +514,19 @@ impl<'a> Collector<'a> {
         errors: &'a [String],
         cfg: &'a CfgSet,
         defaults: &'a Defaults,
+        indexes: Indexes,
+    ) -> Self {
+        Self::initialize(file, selection, errors, cfg, defaults, indexes, false)
+    }
+
+    fn initialize(
+        file: &'a SourceFile,
+        selection: &'a Selection,
+        errors: &'a [String],
+        cfg: &'a CfgSet,
+        defaults: &'a Defaults,
         mut indexes: Indexes,
+        retain_mutator_identities: bool,
     ) -> Self {
         let declarations = defaults.declarations_for(file, cfg);
         let calls = calls::Calls::with_declarations(&file.ast, cfg, &indexes, Arc::clone(&declarations));
@@ -603,18 +622,13 @@ impl<'a> Collector<'a> {
             errors,
             cfg,
             seen: HashMap::default(),
-            retain_mutator_identities: false,
+            retain_mutator_identities,
             loops: Vec::new(),
             resource_transparent: super::resource_namespaces::declaration_attributes(&file.ast.attrs),
             resource_iterators: HashMap::default(),
             resource_callers: defaults.resource_sources().complete_single_source(file.path.as_ref()).then(Vec::new),
             infallible_tries: HashSet::default(),
         }
-    }
-
-    pub(super) fn retaining_mutator_identities(mut self) -> Self {
-        self.retain_mutator_identities = true;
-        self
     }
 
     /// Consumes the collector, returning what it found.

@@ -3,9 +3,12 @@
 
 //! Walking the workspace to decide which files to parse and which mutants to plan.
 
+mod patterns;
 use core::any::type_name;
 use core::iter::once;
-use core::num::{NonZero, NonZeroU32};
+use core::num::NonZero;
+#[cfg(test)]
+use core::num::NonZeroU32;
 use core::panic::AssertUnwindSafe;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{fmt, mem};
@@ -16,19 +19,20 @@ use std::{fs, thread};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_metadata::{CargoOpt, Metadata, MetadataCommand, Target, TargetKind};
+use patterns::FilePatterns;
 use regex::RegexSet;
 use syn::visit::{self, Visit};
 use walkdir::WalkDir;
 
 use super::compile_fail::{CompileFailTarget, compile_fail_targets};
-use super::glob::{Glob, normalize_separators};
+use super::glob::normalize_separators;
 use super::killers::Killers;
-#[cfg(test)]
-use super::shard::shard_of;
-use super::shard::weighted_shard_of;
 use super::{Diff, Plan, TargetFile, module_identities, modules};
 use crate::cfg::{CfgSet, Cfgs, features};
 use crate::commands::{FeatureArgs, SelectArgs};
+#[cfg(test)]
+use crate::discover::shard::shard_of;
+use crate::discover::shard::{Partition, ShardSlots};
 use crate::error::{Error, error};
 use crate::exec::CargoOptions;
 use crate::model::{Channel, Interner, Mutant, MutantId, Outcome, Suppression};
@@ -68,7 +72,7 @@ pub fn plan(args: &SelectArgs, selection: &Selection, shard: Option<(u32, u32)>,
 pub(crate) fn plan_for_build(
     args: &SelectArgs,
     selection: &Selection,
-    shard: Option<(u32, u32)>,
+    shard: Option<ShardSlots>,
     cargo: &CargoOptions,
     notify: &mut impl FnMut(&str),
 ) -> Result<Plan> {
@@ -79,11 +83,12 @@ pub(crate) fn plan_for_build(
 pub(crate) fn plan_for_build_with_target(
     args: &SelectArgs,
     selection: &Selection,
-    shard: Option<(u32, u32)>,
+    shard: Option<ShardSlots>,
     cargo: &CargoOptions,
     notify: &mut impl FnMut(&str),
 ) -> Result<(Plan, Utf8PathBuf)> {
-    let survey = Survey::for_build(args, shard, cargo)?;
+    // #[gamma::skip(literal.bool_flip, tag = "native-boundary", reason = "Only a real Cargo metadata invocation with external dependencies distinguishes cache discovery here. The metadata command and both input policies are tested separately.")]
+    let survey = Survey::for_build_with_cache_inputs(args, shard, cargo, false)?;
     let target = survey.target.clone();
 
     plan_survey(survey, selection, notify).map(|plan| (plan, target))
@@ -212,8 +217,8 @@ pub struct Survey {
 
     diff: Option<Diff>,
     name_patterns: Option<RegexSet>,
-    shard: Option<(u32, u32)>,
-    shard_weights: Vec<u32>,
+    /// The active shard's virtual slots. Without weights, each shard owns one slot.
+    shard: Option<ShardSlots>,
     only_mutants: Option<HashSet<MutantId>>,
     settled: HashMap<MutantId, super::Settled>,
     exclude_trait_impls: Vec<String>,
@@ -331,16 +336,26 @@ impl Survey {
     ///
     /// # Errors
     ///
-    /// Returns an error if cargo metadata cannot be read, a named package does not exist, or the
-    /// diff cannot be parsed.
+    /// Returns an error if the supplied count and index conflict with the weights or are invalid,
+    /// cargo metadata cannot be read, a named package does not exist, or the diff cannot be parsed.
+    /// Passing `None` disables sharding regardless of the selection arguments.
     pub fn for_build(args: &SelectArgs, shard: Option<(u32, u32)>, cargo: &CargoOptions) -> Result<Self> {
-        Self::for_build_with_cache_inputs(args, shard, cargo, false)
+        Self::for_build_with_cache_inputs(args, Self::shard_slots(args, shard)?, cargo, false)
+    }
+
+    fn shard_slots(args: &SelectArgs, shard: Option<(u32, u32)>) -> Result<Option<ShardSlots>> {
+        let Some((count, index)) = shard else {
+            return Ok(None);
+        };
+        Ok(Partition::resolve(Some(count), Some(index), args.shard_weights.as_slice().into())?
+            .as_ref()
+            .map(Partition::slots))
     }
 
     // #[gamma::skip(all, reason = "survey construction integrates Cargo metadata, filesystem discovery, and process toolchain state; deterministic component tests cover normalization while isolated mutations are platform-dependent")]
     pub(crate) fn for_build_with_cache_inputs(
         args: &SelectArgs,
-        shard: Option<(u32, u32)>,
+        shard: Option<ShardSlots>,
         cargo: &CargoOptions,
         cache_inputs: bool,
     ) -> Result<Self> {
@@ -384,6 +399,7 @@ impl Survey {
         cargo: &CargoOptions,
         read_metadata: impl FnOnce(&MetadataCommand) -> std::result::Result<Metadata, cargo_metadata::Error>,
     ) -> Result<Self> {
+        let shard = Self::shard_slots(args, shard)?;
         cargo.validate()?;
 
         let name_patterns = if args.name_patterns.is_empty() {
@@ -419,7 +435,7 @@ impl Survey {
     fn for_build_with_metadata(
         args: &SelectArgs,
         name_patterns: Option<RegexSet>,
-        shard: Option<(u32, u32)>,
+        shard: Option<ShardSlots>,
         cargo: &CargoOptions,
         features: &FeatureArgs,
         metadata: &Metadata,
@@ -644,9 +660,13 @@ impl Survey {
             walked.sort();
             walked.dedup();
             let package_directories: Vec<Utf8PathBuf> = specs.values().map(|(directory, _version)| directory.clone()).collect();
-            diff.resolve_for_workspace(&root, &walked, &package_directories, || {
-                declared_module_targets(&declaration_files, &roots, &cfgs)
-            })?;
+            diff.resolve_excluding(
+                &root,
+                &walked,
+                &package_directories,
+                |path| patterns.excludes(path),
+                || declared_module_targets(&declaration_files, &roots, &cfgs),
+            )?;
 
             // A file the diff does not mention cannot contain a changed line, so it is dropped
             // before it is parsed rather than after, which is most of what makes `--in-diff` fast
@@ -654,7 +674,7 @@ impl Survey {
             files.retain(|file| diff.touches_file(&file.path));
         }
 
-        if let Some(pattern) = patterns.unmatched(&walked) {
+        if let Some(pattern) = patterns.unmatched(&walked, &root, &target) {
             return Err(error!(
                 "no source file matches `{pattern}`; patterns are relative to the workspace root and use `/` on every platform"
             )
@@ -686,7 +706,6 @@ impl Survey {
             name_patterns,
             shard,
             only_mutants: None,
-            shard_weights: args.shard_weights.clone(),
             settled: HashMap::default(),
             exclude_trait_impls: args.exclude_trait_impls.clone(),
             source_dirs: sorted(source_dirs),
@@ -962,9 +981,8 @@ impl Survey {
         let is_live = |mutant: &Mutant| mutant.outcome == Outcome::Pending;
         let before = mutants.iter().filter(|mutant| is_live(mutant)).count();
 
-        if let Some((count, index)) = self.shard {
-            let count = NonZeroU32::new(count).expect("SelectArgs::shard rejects a zero shard count");
-            mutants.retain(|mutant| !is_live(mutant) || weighted_shard_of(&mutant.id, count, &self.shard_weights) == index);
+        if let Some(shard) = self.shard {
+            mutants.retain(|mutant| !is_live(mutant) || shard.contains(&mutant.id));
         }
 
         // Each file shared its own strings as it produced its mutants, but a mutator name and a
@@ -2479,13 +2497,12 @@ fn module_targets_from(roots: &[Utf8PathBuf], declarations: &Declarations) -> Re
     }
 
     let declared = modules::resolved_declarations_with(&declarations.declared, modules::identity);
-    let inventory: HashSet<_> = declared.keys().cloned().collect();
     let roots = roots.iter().map(|root| modules::identity(root)).collect::<Vec<_>>();
     let excluded = modules::excluded_resolved_files(&roots, &declared);
     let mut targets = HashSet::default();
-    for (source, edges) in declared {
+    for (source, edges) in declared.iter() {
         for edge in edges {
-            let Some(target) = edge.target else {
+            let Some(target) = &edge.target else {
                 if edge.excluded
                     && matches!(
                         edge.kind,
@@ -2500,7 +2517,7 @@ fn module_targets_from(roots: &[Utf8PathBuf], declarations: &Declarations) -> Re
                 )
                 .usage());
             };
-            if !inventory.contains(&target) && !excluded.contains(&target) {
+            if !declared.contains(target) && !excluded.contains(target) {
                 return Err(error!(
                     "cannot prove that a standalone Rust diff path is unowned: `{}` declares module file `{}`, \
                      which is outside the declaration inventory",
@@ -2509,7 +2526,7 @@ fn module_targets_from(roots: &[Utf8PathBuf], declarations: &Declarations) -> Re
                 )
                 .usage());
             }
-            let _inserted = targets.insert(target);
+            let _inserted = targets.insert(target.clone());
         }
     }
     Ok(targets)
@@ -2944,49 +2961,6 @@ fn target_is_library(target: &Target) -> bool {
     })
 }
 
-/// Returns the first `--file` or `--exclude-file` pattern that matches no source file.
-///
-/// A pattern that matches nothing is nearly always a mistake — a typo, a stale path after a move,
-/// or separators written for the wrong platform. Left alone it produces an empty run that reports
-/// no mutants and exits successfully, which reads in CI exactly like a clean bill of health. The
-/// same reasoning already makes an unmatched `--mutators` selector an error.
-///
-/// `walked` names every mutable source file in the workspace, not only the files this run selects,
-/// so a workspace-wide pattern stays valid on a run narrowed with `--package`.
-struct FilePatterns<'args> {
-    include: Vec<(&'args str, Glob)>,
-    exclude: Vec<(&'args str, Glob)>,
-}
-
-impl<'args> FilePatterns<'args> {
-    fn new(args: &'args SelectArgs) -> Self {
-        let compile = |patterns: &'args [String]| patterns.iter().map(|pattern| (pattern.as_str(), Glob::new(pattern))).collect();
-
-        Self {
-            include: compile(&args.files),
-            exclude: compile(&args.exclude_files),
-        }
-    }
-
-    fn unmatched(&self, walked: &[Utf8PathBuf]) -> Option<&'args str> {
-        self.include
-            .iter()
-            .chain(&self.exclude)
-            .find(|(_pattern, compiled)| !walked.iter().any(|path| compiled.matches(path.as_str())))
-            .map(|(pattern, _compiled)| *pattern)
-    }
-
-    fn includes(&self, path: &Utf8Path) -> bool {
-        let text = path.as_str();
-
-        if self.exclude.iter().any(|(_pattern, compiled)| compiled.matches(text)) {
-            return false;
-        }
-
-        self.include.is_empty() || self.include.iter().any(|(_pattern, compiled)| compiled.matches(text))
-    }
-}
-
 /// Returns whether a file passes the include and exclude patterns.
 #[cfg(test)]
 fn is_included(path: &Utf8Path, args: &SelectArgs) -> bool {
@@ -3069,6 +3043,27 @@ mod tests {
     use super::*;
     use crate::testing::discover_fixture::counting_mutant;
 
+    #[test]
+    fn direct_surveys_validate_the_supplied_shard_before_reading_metadata() {
+        for (count, index, weights, expected) in [
+            (0, 0, vec![], "at least 1"),
+            (2, 2, vec![], "out of range"),
+            (3, 1, vec![3, 1], "number of shard weights"),
+            (2, 1, vec![0, 1], "positive"),
+            (2, 1, vec![u32::MAX, 1], "exceeds"),
+        ] {
+            let args = SelectArgs {
+                shard_weights: weights,
+                name_patterns: vec!["[".into()],
+                ..SelectArgs::default()
+            };
+            let error = Survey::for_build(&args, Some((count, index)), &CargoOptions::default()).unwrap_err();
+            assert!(error.is_usage() && error.to_string().contains(expected), "{error}");
+            let error = Survey::for_build(&args, None, &CargoOptions::default()).unwrap_err();
+            assert!(error.to_string().contains("invalid --re"), "{error}");
+        }
+    }
+
     fn selection_metadata() -> Metadata {
         let mut metadata: Metadata = from_str(include_str!("../../tests/fixtures/correctness/resource-dependencies.json")).unwrap();
         let mut unrelated = metadata.packages[1].clone();
@@ -3128,6 +3123,34 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.message(), "scripted profile collision");
+    }
+
+    #[test]
+    fn a_package_script_can_be_excluded_without_becoming_a_mutation_target() {
+        let root = Utf8Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/standalone-diff");
+        let mut metadata = selection_metadata();
+        metadata.workspace_root = root.clone();
+        metadata.workspace_members.truncate(1);
+        metadata.packages.truncate(1);
+        metadata.packages[0].manifest_path = root.join("Cargo.toml");
+        metadata.packages[0].targets.truncate(1);
+        metadata.packages[0].targets[0].src_path = root.join("unowned/lib.rs");
+        let mut args = SelectArgs {
+            dir: root,
+            workspace: true,
+            in_diff: Some("script.patch".into()),
+            ..SelectArgs::default()
+        };
+        let survey = |args: &SelectArgs, path: &str| {
+            inventory_survey(&metadata, args, walk_rust_files_excluding, |_| {
+                Ok(Diff::parse(&format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+changed\n")))
+            })
+        };
+        assert!(survey(&args, "script.rs").unwrap_err().is_usage());
+        args.exclude_files.push("script*.rs".into());
+        assert!(survey(&args, "script.rs").unwrap().files.is_empty());
+        assert_eq!(survey(&args, "unowned/lib.rs").unwrap().files.len(), 1);
+        assert!(survey(&args, "script-missing.rs").unwrap_err().is_usage());
     }
 
     #[test]
@@ -5090,7 +5113,7 @@ mod tests {
         let whole = survey.scan(None, &selection, &mut 0).expect("the settled population scans");
         let count = NonZeroU32::new(2).expect("two is nonzero");
         let index = 1 - shard_of(&settled, count);
-        survey.shard = Some((count.get(), index));
+        survey.shard = Survey::shard_slots(&SelectArgs::default(), Some((count.get(), index))).unwrap();
         let sharded = survey.scan(None, &selection, &mut 0).expect("the sharded population scans");
         assert!(
             sharded
@@ -6184,7 +6207,7 @@ mod tests {
             })
             .expect("the fixture must split across some small shard count");
 
-        survey.shard = Some((count, index));
+        survey.shard = Survey::shard_slots(&SelectArgs::default(), Some((count, index))).unwrap();
         let mut ordinals = 0;
         let shard = survey.scan(None, &selection, &mut ordinals).expect("sharded scan");
 

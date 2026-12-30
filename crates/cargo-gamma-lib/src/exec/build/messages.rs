@@ -9,6 +9,7 @@ use std::fs;
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 
+use crate::exec::workspace::CompilationOwnershipEvidence;
 use crate::{HashMap, HashSet};
 
 mod source_inputs;
@@ -233,14 +234,14 @@ pub(super) fn cargo_message(line: &str) -> Option<CargoMessage<'_>> {
 /// answer with a previous one and quietly conclude that everything was compiled, which is the
 /// wrong answer in exactly the case this is here to catch.
 pub(super) fn compiled_sources(stdout: &str, root: &Utf8Path) -> Option<HashSet<Utf8PathBuf>> {
-    compiled_sources_with(stdout, root, dep_files, |path| fs::read_to_string(path.as_std_path()))
+    compiled_sources_with(root, dep_files(stdout).iter().map(Utf8PathBuf::as_path), |path| {
+        fs::read_to_string(path.as_std_path())
+    })
 }
 
-pub(super) fn compilation_owners(
-    stdout: &str,
-    root: &Utf8Path,
-    packages: &HashMap<Utf8PathBuf, &str>,
-) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
+/// Collects available ownership and package-level gaps for one check.
+/// See [`CompilationOwnershipEvidence`] for the distinction between missing and empty entries.
+pub(super) fn compilation_owners(stdout: &str, root: &Utf8Path, packages: &HashMap<Utf8PathBuf, &str>) -> CompilationOwnershipEvidence {
     compilation_owners_at_with(
         stdout,
         root,
@@ -261,42 +262,47 @@ fn compilation_owners_at_with(
     packages: &HashMap<Utf8PathBuf, &str>,
     entries: impl FnMut(&Utf8Path) -> std::io::Result<Vec<Utf8PathBuf>>,
     mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
-) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
-    let mut indexed: HashMap<(Utf8PathBuf, String), Vec<Utf8PathBuf>> = HashMap::default();
-    for path in dep_files_with(stdout, entries) {
+) -> CompilationOwnershipEvidence {
+    let files = dep_files_with(stdout, entries);
+    let mut indexed: HashMap<&Utf8Path, HashMap<&str, Vec<&Utf8Path>>> = HashMap::default();
+    for path in &files {
         let (directory, (_, hash)) = path
             .parent()
             .zip(path.file_stem().and_then(|stem| stem.rsplit_once('-')))
             .expect("dep_files_with returns matched files with a parent and validated unit hash");
-        indexed.entry((directory.to_owned(), hash.to_owned())).or_default().push(path);
+        indexed.entry(directory).or_default().entry(hash).or_default().push(path);
     }
     let mut embedded = HashSet::default();
-    let (mut owners, unavailable) = compilation_owners_with(stdout, packages, |line| {
-        let mut files = Vec::new();
-        for (directory, hashes) in artifact_hashes(line) {
-            for hash in hashes {
-                if let Some(paths) = indexed.get(&(directory.clone(), hash)) {
-                    files.extend(paths.iter().cloned());
-                }
-            }
+    let mut graphs = HashMap::default();
+    let mut evidence = compilation_owners_with(stdout, packages, |message| {
+        let units: HashSet<_> = message.filenames.iter().filter_map(|name| artifact_unit(name)).collect();
+        let paths = units
+            .into_iter()
+            .filter_map(|(directory, hash)| indexed.get(directory)?.get(hash))
+            .flatten()
+            .copied();
+        // An empty parse gives no ownership evidence. Filtering proven data
+        // inputs below can legitimately leave an empty set of compiled files.
+        let mut found = compiled_sources_with(root, paths, &mut read).filter(|paths| !paths.is_empty())?;
+        if let Some(entry) = message.target.as_ref().and_then(|target| target.src_path.as_deref()) {
+            embedded.extend(source_inputs::remove_embedded_data(entry, root, &mut found, &mut graphs));
         }
-        let mut found = compiled_sources_with(line, root, |_| files, &mut read)?;
-        embedded.extend(source_inputs::remove_embedded_data(line, root, &mut found));
         Some(found)
     });
+    // A proven data-only input suppresses reporting fallback. Never erase a
+    // compiling peer that supplied ownership for the same file.
     for path in embedded {
-        owners.entry(path).or_default();
+        evidence.owners_by_file.entry(path).or_default();
     }
-    (owners, unavailable)
+    evidence
 }
 
 fn compilation_owners_with(
     stdout: &str,
     packages: &HashMap<Utf8PathBuf, &str>,
-    mut sources: impl FnMut(&str) -> Option<HashSet<Utf8PathBuf>>,
-) -> (HashMap<Utf8PathBuf, HashSet<String>>, HashSet<String>) {
-    let mut owners: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
-    let mut unavailable = HashSet::default();
+    mut sources: impl FnMut(&CargoMessage<'_>) -> Option<HashSet<Utf8PathBuf>>,
+) -> CompilationOwnershipEvidence {
+    let mut evidence = CompilationOwnershipEvidence::default();
     for line in stdout.lines() {
         let Ok(message) = serde_json::from_str::<CargoMessage<'_>>(line) else {
             continue;
@@ -307,31 +313,28 @@ fn compilation_owners_with(
         let Some(package) = message.manifest_path.as_deref().and_then(|path| packages.get(Utf8Path::new(path))) else {
             continue;
         };
-        if let Some(found) = sources(line) {
+        if let Some(found) = sources(&message) {
             for path in found {
-                owners.entry(path).or_default().insert((*package).to_owned());
+                evidence.owners_by_file.entry(path).or_default().insert((*package).to_owned());
             }
         } else {
-            unavailable.insert((*package).to_owned());
+            evidence.packages_with_missing_dep_info.insert((*package).to_owned());
         }
     }
-    (owners, unavailable)
+    evidence
 }
 
-fn compiled_sources_with(
-    stdout: &str,
+fn compiled_sources_with<'a>(
     root: &Utf8Path,
-    find_dep_files: impl FnOnce(&str) -> Vec<Utf8PathBuf>,
+    files: impl IntoIterator<Item = &'a Utf8Path>,
     mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
 ) -> Option<HashSet<Utf8PathBuf>> {
     let mut compiled: HashSet<Utf8PathBuf> = HashSet::default();
     let mut read_any = false;
-
-    for dep_file in find_dep_files(stdout) {
-        let Ok(text) = read(&dep_file) else {
+    for dep_file in files {
+        let Ok(text) = read(dep_file) else {
             continue;
         };
-
         read_any = true;
 
         for line in text.lines() {
@@ -436,6 +439,13 @@ fn dep_files_with(stdout: &str, mut entries: impl FnMut(&Utf8Path) -> std::io::R
     found
 }
 
+fn artifact_unit(filename: &str) -> Option<(&Utf8Path, &str)> {
+    let path = Utf8Path::new(filename);
+    let (_, hash) = path.file_stem()?.rsplit_once('-')?;
+    // #[gamma::skip(try.propagate_to_unwrap, tag = "equivalent", reason = "A file stem requires a filename, whose parent exists even for a single relative component.")]
+    (hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some((path.parent()?, hash))
+}
+
 fn artifact_hashes(stdout: &str) -> HashMap<Utf8PathBuf, HashSet<String>> {
     let mut wanted: HashMap<Utf8PathBuf, HashSet<String>> = HashMap::default();
 
@@ -449,20 +459,7 @@ fn artifact_hashes(stdout: &str) -> HashMap<Utf8PathBuf, HashSet<String>> {
             continue;
         }
 
-        for filename in &message.filenames {
-            let path = Utf8Path::new(filename.as_ref());
-
-            let Some((directory, stem)) = path.parent().zip(path.file_stem()) else {
-                continue;
-            };
-
-            let Some((_name, hash)) = stem.rsplit_once('-') else {
-                continue;
-            };
-            if hash.len() != 16 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                continue;
-            }
-
+        for (directory, hash) in message.filenames.iter().filter_map(|name| artifact_unit(name)) {
             let _added = wanted.entry(directory.to_owned()).or_default().insert(hash.to_owned());
         }
     }
@@ -484,7 +481,7 @@ mod final_survivor_tests {
 
     #[test]
     fn compilation_ownership_removes_only_embedded_inputs_and_tolerates_missing_directories() {
-        let directory = tempfile::tempdir_in(".").unwrap();
+        let directory = tempfile::tempdir().unwrap();
         let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
         fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
         fs::write(root.join("standalone.rs"), "pub fn only_data() {}").unwrap();
@@ -511,7 +508,11 @@ mod final_survivor_tests {
             packages.insert(manifest.clone(), package);
             fs::write(
                 root.join(format!("{package}-{hash}.d")),
-                format!("artifact: {entry} {}\n", root.join(input)),
+                format!(
+                    "artifact: {} {}\n",
+                    entry.as_str().replace(' ', "\\ "),
+                    root.join(input).as_str().replace(' ', "\\ ")
+                ),
             )
             .unwrap();
             messages.push(json!({"reason":"compiler-artifact","manifest_path":manifest,
@@ -526,12 +527,55 @@ mod final_survivor_tests {
             .map(|message| message.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        let (owners, unavailable) = compilation_owners(&stdout, &root, &packages);
+        let CompilationOwnershipEvidence {
+            owners_by_file: owners,
+            packages_with_missing_dep_info: unavailable,
+        } = compilation_owners(&stdout, &root, &packages);
         assert_eq!(owners[Utf8Path::new("shared.rs")], HashSet::from_iter(["compiled".to_owned()]));
         assert_eq!(owners[Utf8Path::new("embedded.rs")], HashSet::from_iter(["embedded".to_owned()]));
         assert!(owners[Utf8Path::new("standalone.rs")].is_empty());
         assert_eq!(owners.len(), 5);
         assert_eq!(unavailable, HashSet::from_iter(["missing".to_owned()]));
+        let compiled_only = super::super::native_test_util::compilation_owners(&stdout, &root, root.join("compiled/Cargo.toml"));
+        assert_eq!(compiled_only(), 2);
+    }
+
+    #[test]
+    fn readable_dep_info_without_paths_does_not_disprove_ownership() {
+        let root = Utf8Path::new("workspace");
+        let deps = root.join("deps");
+        let packages = HashMap::from_iter([(root.join("a/Cargo.toml"), "a"), (root.join("b/Cargo.toml"), "b")]);
+        let stdout = [
+            json!({"reason":"compiler-artifact","manifest_path":root.join("a/Cargo.toml"),
+                "filenames":[deps.join("liba-aaaaaaaaaaaaaaaa.rmeta")]}),
+            json!({"reason":"compiler-artifact","manifest_path":root.join("b/Cargo.toml"),
+                "filenames":[deps.join("libb-bbbbbbbbbbbbbbbb.rmeta"), deps.join("libb-bbbbbbbbbbbbbbbb.rlib")]}),
+        ]
+        .map(|message| message.to_string())
+        .join("\n");
+        for empty in ["", "not a rule\n", "artifact: \n"] {
+            let mut b_reads = 0;
+            let evidence = compilation_owners_at_with(
+                &stdout,
+                root,
+                &packages,
+                |_| Ok(vec![deps.join("a-aaaaaaaaaaaaaaaa.d"), deps.join("b-bbbbbbbbbbbbbbbb.d")]),
+                |path| {
+                    if path == deps.join("a-aaaaaaaaaaaaaaaa.d") {
+                        Ok(empty.to_owned())
+                    } else {
+                        b_reads += 1;
+                        Ok("artifact: a/src/shared.rs\n".to_owned())
+                    }
+                },
+            );
+            assert_eq!(b_reads, 1);
+            assert_eq!(
+                evidence.owners_by_file[Utf8Path::new("a/src/shared.rs")],
+                HashSet::from_iter(["b".to_owned()])
+            );
+            assert_eq!(evidence.packages_with_missing_dep_info, HashSet::from_iter(["a".to_owned()]));
+        }
     }
 
     #[test]
@@ -554,7 +598,10 @@ mod final_survivor_tests {
         .map(|message| message.to_string())
         .join("\n");
         let mut scans = Vec::new();
-        let (owners, unavailable) = compilation_owners_at_with(
+        let CompilationOwnershipEvidence {
+            owners_by_file: owners,
+            packages_with_missing_dep_info: unavailable,
+        } = compilation_owners_at_with(
             &stdout,
             root,
             &packages,
@@ -603,9 +650,11 @@ mod final_survivor_tests {
         ]
         .join("\n");
         let mut read = Vec::new();
-        let (owners, unavailable) = compilation_owners_with(&stdout, &packages, |line| {
-            let message: CargoMessage<'_> = serde_json::from_str(line).unwrap();
-            let name = message.target.unwrap().name.into_owned();
+        let CompilationOwnershipEvidence {
+            owners_by_file: owners,
+            packages_with_missing_dep_info: unavailable,
+        } = compilation_owners_with(&stdout, &packages, |message| {
+            let name = message.target.as_ref().unwrap().name.to_string();
             read.push(name.clone());
             match name.as_str() {
                 "a" => Some(HashSet::from_iter(["a/src/lib.rs".into(), "a/src/shared.rs".into()])),
@@ -645,14 +694,14 @@ mod final_survivor_tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let (owners, unavailable) = compilation_owners_with(&stdout, &packages, |line| {
-            let message = cargo_message(line).unwrap();
-            match message.target.unwrap().name.as_ref() {
-                "a" => None,
-                "b" => Some(HashSet::from_iter(["a/src/shared.rs".into()])),
-                "data" => Some(HashSet::default()),
-                _ => panic!("the fixture contains only its three compiler artifacts"),
-            }
+        let CompilationOwnershipEvidence {
+            owners_by_file: owners,
+            packages_with_missing_dep_info: unavailable,
+        } = compilation_owners_with(&stdout, &packages, |message| match message.target.as_ref().unwrap().name.as_ref() {
+            "a" => None,
+            "b" => Some(HashSet::from_iter(["a/src/shared.rs".into()])),
+            "data" => Some(HashSet::default()),
+            _ => panic!("the fixture contains only its three compiler artifacts"),
         });
         assert_eq!(
             owners,
@@ -711,19 +760,14 @@ mod final_survivor_tests {
     fn recovered_dep_info_walks_continue_after_the_first_read_or_directory_error() {
         let root = Utf8Path::new("workspace");
         let mut reads = Vec::new();
-        let compiled = compiled_sources_with(
-            "",
-            root,
-            |_| vec!["first.d".into(), "second.d".into()],
-            |path| {
-                reads.push(path.to_owned());
-                if path == Utf8Path::new("first.d") {
-                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "first read"))
-                } else {
-                    Ok("artifact: src/kept.rs\n".to_owned())
-                }
-            },
-        );
+        let compiled = compiled_sources_with(root, [Utf8Path::new("first.d"), Utf8Path::new("second.d")], |path| {
+            reads.push(path.to_owned());
+            if path == Utf8Path::new("first.d") {
+                Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "first read"))
+            } else {
+                Ok("artifact: src/kept.rs\n".to_owned())
+            }
+        });
         assert_eq!(reads, [Utf8PathBuf::from("first.d"), Utf8PathBuf::from("second.d")]);
         assert_eq!(compiled, Some(HashSet::from_iter([Utf8PathBuf::from("src/kept.rs")])));
 
@@ -839,16 +883,17 @@ mod final_survivor_tests {
         .join("\n");
         assert_eq!(
             compiled_sources_with(
-                &stdout,
                 root,
-                |stream| dep_files_with(stream, |directory| {
+                dep_files_with(&stdout, |directory| {
                     if directory == deps {
                         Ok(vec![deps.join("subject-0123456789abcdef.d"), deps.join("old-999.d")])
                     } else {
                         assert_eq!(directory, root.join("absent"));
                         Err(std::io::Error::new(std::io::ErrorKind::NotFound, "scripted missing directory"))
                     }
-                }),
+                })
+                .iter()
+                .map(Utf8PathBuf::as_path),
                 |path| {
                     assert_eq!(path, deps.join("subject-0123456789abcdef.d"));
                     Ok(format!(

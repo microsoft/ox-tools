@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
+pub(crate) use cargo_gamma_engine::ops::collect::collect_identities;
 use cargo_gamma_engine::ops::collect::into_definitions;
 pub use cargo_gamma_engine::ops::collect::{
-    Candidate, Defaults, ResourceDependency, Shape, check_stated, check_stated_and_collect_with, collect, collect_identities, collect_in,
-    collect_with,
+    Candidate, Defaults, ResourceDependency, Shape, check_stated, check_stated_and_collect_with, collect, collect_in, collect_with,
 };
 
 use crate::model::Mutant;

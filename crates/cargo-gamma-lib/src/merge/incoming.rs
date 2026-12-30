@@ -94,38 +94,25 @@ impl From<Incoming> for Report {
     }
 }
 
-impl Incoming {
-    /// Whether this document names a schema version the interchange format supports.
-    ///
-    /// This is kept on the input shape so a rejected version never becomes a `Report`: a
-    /// `Report` is a document this crate is willing to render or write.
-    pub(super) fn has_supported_schema_version(&self) -> bool {
-        crate::elements::supported_schema_version(&self.schema_version)
-    }
-
-    pub(super) fn schema_version(&self) -> &str {
-        &self.schema_version
-    }
-}
-
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod survivor_tests {
     use super::*;
 
     #[test]
-    fn survivor_incoming_schema_accessors_preserve_the_version_and_the_validators_closed_major_set() {
+    fn incoming_reports_preserve_supported_schema_versions() {
         for version in ["1", "1.0", "1.99.123", "2", "2.0.0", "3", "2.01", "2.0.0.0", ""] {
             let document = serde_json::json!({
                 "schemaVersion": version,
                 "thresholds": { "high": 100, "low": 0 },
                 "files": {}
             });
-            let incoming: Incoming = serde_json::from_value(document.clone()).unwrap();
-            assert_eq!(incoming.schema_version(), version);
             let supported = matches!(version, "1" | "1.0" | "1.99.123" | "2" | "2.0.0");
-            assert_eq!(incoming.has_supported_schema_version(), supported);
             assert_eq!(crate::elements::validate_schema(&document).is_ok(), supported);
+            if supported {
+                let incoming: Incoming = serde_json::from_value(document).unwrap();
+                assert_eq!(Report::from(incoming).schema_version, version);
+            }
         }
     }
 

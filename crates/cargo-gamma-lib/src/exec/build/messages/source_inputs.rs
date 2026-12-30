@@ -1,15 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-use std::borrow::Cow;
-use std::fs;
+//! Distinguish embedded data from compiled Rust sources. Keep compiler ownership
+//! whenever an unresolved module or macro makes that distinction uncertain.
+
+use std::{fs, io};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_engine::cfg::Verdict;
 use proc_macro2::TokenTree;
+use syn::punctuated::Punctuated;
 use syn::visit_mut::VisitMut;
+use syn::{LitStr, Meta, Token};
 
-use super::cargo_message;
 use crate::cfg::CfgSet;
 use crate::discover::{
     block_local_module, declarations_in_with, has_conditional_path, identity, inclusion_names_in_items, resolved_declarations_with,
@@ -17,34 +20,61 @@ use crate::discover::{
 use crate::parse::exceeds_nesting_limit;
 use crate::{HashMap, HashSet};
 
-pub(super) fn remove_embedded_data(stdout: &str, root: &Utf8Path, sources: &mut HashSet<Utf8PathBuf>) -> HashSet<Utf8PathBuf> {
-    let Some(entry) = cargo_message(stdout).and_then(|message| message.target?.src_path.map(Cow::into_owned)) else {
+/// Removes and returns only dep-info paths proven to be data-only. Unavailable
+/// or uncertain analysis leaves `sources` intact. Keep removed paths as explicit
+/// evidence of non-compiling use, not as missing ownership.
+pub(super) fn remove_embedded_data(
+    entry: &str,
+    root: &Utf8Path,
+    sources: &mut HashSet<Utf8PathBuf>,
+    graphs: &mut HashMap<Utf8PathBuf, Option<HashSet<Utf8PathBuf>>>,
+) -> HashSet<Utf8PathBuf> {
+    let entry = root.join(entry);
+    // #[gamma::skip(cond.always_false, tag = "performance-only", reason = "The graph always excludes the compiled entry from its data set, so scanning an entry-only dep-info list cannot remove anything.")]
+    if sources.iter().all(|path| root.join(path) == entry) {
+        return HashSet::default();
+    }
+    // Keep logical entry paths distinct: aliases can resolve different child modules.
+    let Some(data) = graphs
+        .entry(entry)
+        .or_insert_with_key(|path| data_only_inputs(path, |source| fs::read_to_string(source)))
+    else {
         return HashSet::default();
     };
-    if let Some(data) = data_only_inputs(&root.join(entry), |path| fs::read_to_string(path)) {
-        sources.extract_if(|path| data.contains(&identity(&root.join(path)))).collect()
-    } else {
-        HashSet::default()
-    }
+    extract_data(sources, data, |path| identity(&root.join(path)))
 }
 
-fn data_only_inputs(entry: &Utf8Path, read: impl FnMut(&Utf8Path) -> std::io::Result<String>) -> Option<HashSet<Utf8PathBuf>> {
+fn extract_data(
+    sources: &mut HashSet<Utf8PathBuf>,
+    data: &HashSet<Utf8PathBuf>,
+    mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
+) -> HashSet<Utf8PathBuf> {
+    if data.is_empty() {
+        return HashSet::default();
+    }
+    sources.extract_if(|path| data.contains(&identify(path))).collect()
+}
+
+fn data_only_inputs(entry: &Utf8Path, read: impl FnMut(&Utf8Path) -> io::Result<String>) -> Option<HashSet<Utf8PathBuf>> {
     data_only_inputs_with(entry, read, identity, Utf8Path::is_file)
 }
 
 fn data_only_inputs_with(
     entry: &Utf8Path,
-    mut read: impl FnMut(&Utf8Path) -> std::io::Result<String>,
+    mut read: impl FnMut(&Utf8Path) -> io::Result<String>,
     mut identify: impl FnMut(&Utf8Path) -> Utf8PathBuf,
     mut is_file: impl FnMut(&Utf8Path) -> bool,
 ) -> Option<HashSet<Utf8PathBuf>> {
-    let mut pending = vec![entry.to_owned()];
+    let mut pending = vec![(entry.to_owned(), entry.parent()?.to_owned())];
     let mut compiled = HashMap::default();
     let mut data = HashSet::default();
     let mut edges = Vec::new();
-    while let Some(path) = pending.pop() {
-        if let Some(previous) = compiled.insert(identify(&path), path.clone()) {
-            if previous != path {
+    let cfg = CfgSet::unconditional();
+    while let Some((path, directory)) = pending.pop() {
+        // An exact revisit ends a cycle. Logical aliases or different lookup
+        // directories can select different children, so neither proves data-only use.
+        if let Some((previous, base)) = compiled.insert(identify(&path), (path.clone(), directory.clone())) {
+            if previous != path || base != directory {
                 return None;
             }
             continue;
@@ -58,34 +88,41 @@ fn data_only_inputs_with(
         if has_conditional_path(&ast.items) || block_local_module(&ast).is_some() {
             return None;
         }
-        let (shadowed, aliases) = inclusion_names_in_items(&ast.items, &CfgSet::unconditional());
+        let (shadowed, aliases) = inclusion_names_in_items(&ast.items, &cfg);
         let mut embedded = EmbeddedInputs {
             base: path.parent()?,
             paths: HashSet::default(),
             shadowed,
-            aliases,
+            aliases: DataAliases::from_names(&aliases),
+            cfg: &cfg,
         };
         embedded.visit_file_mut(&mut ast);
         if embedded.shadowed {
             return None;
         }
         data.extend(embedded.paths.iter().map(|path| identify(path)));
-        let beside = embedded.base;
-        let directory = if path == entry || path.file_name() == Some("mod.rs") {
-            beside.to_owned()
-        } else {
-            path.with_extension("")
-        };
-        let found = declarations_in_with(&path, &directory, &ast, &CfgSet::unconditional(), &mut is_file);
-        for declaration in &found {
-            if let Some(target) = &declaration.target {
-                pending.push(target.clone());
+        let found = declarations_in_with(&path, &directory, &ast, &cfg, |target, beside| {
+            if !is_file(target) {
+                return false;
             }
-        }
+            let child_directory = if beside {
+                // #[gamma::skip(literal.bool_flip, tag = "equivalent", reason = "The preceding is_file check excludes empty paths, bare prefixes and filesystem roots, the only paths without a parent.")]
+                let Some(parent) = target.parent() else { return false };
+                parent.to_owned()
+            } else {
+                target.with_extension("")
+            };
+            pending.push((target.to_owned(), child_directory));
+            true
+        });
         edges.push((path, found));
     }
     let edges = resolved_declarations_with(&edges, identify);
-    if edges.values().flatten().any(|declaration| declaration.target.is_none()) {
+    if edges
+        .iter()
+        .flat_map(|(_, edges)| edges)
+        .any(|declaration| declaration.target.is_none())
+    {
         return None;
     }
     data.retain(|path| !compiled.contains_key(path));
@@ -125,28 +162,46 @@ impl VisitMut for ActiveModules {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DataAliases {
+    string: bool,
+    bytes: bool,
+}
+
+impl DataAliases {
+    fn from_names(names: &HashSet<String>) -> Self {
+        Self {
+            string: names.contains("include_str"),
+            bytes: names.contains("include_bytes"),
+        }
+    }
+}
+
 struct EmbeddedInputs<'a> {
     base: &'a Utf8Path,
     paths: HashSet<Utf8PathBuf>,
     shadowed: bool,
-    aliases: HashSet<String>,
+    aliases: DataAliases,
+    cfg: &'a CfgSet,
 }
 
 impl EmbeddedInputs<'_> {
-    fn scoped_aliases(&mut self, aliases: HashSet<String>, visit: impl FnOnce(&mut Self)) {
-        let previous = self.aliases.clone();
-        self.aliases.extend(aliases);
+    fn scoped_aliases(&mut self, shadowed: bool, aliases: &HashSet<String>, visit: impl FnOnce(&mut Self)) {
+        let previous = self.aliases;
+        let local = DataAliases::from_names(aliases);
+        self.aliases.string |= shadowed || local.string;
+        self.aliases.bytes |= shadowed || local.bytes;
         visit(self);
         self.aliases = previous;
     }
 }
 
 impl VisitMut for EmbeddedInputs<'_> {
-    fn visit_meta_mut(&mut self, i: &mut syn::Meta) {
-        if let syn::Meta::List(list) = i
+    fn visit_meta_mut(&mut self, i: &mut Meta) {
+        if let Meta::List(list) = i
             && list.path.is_ident("cfg_attr")
         {
-            if let Ok(arguments) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated) {
+            if let Ok(arguments) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
                 let mut arguments = arguments.into_iter();
                 if let Some(condition) = arguments.next()
                     && configuration_for_tokens(list.tokens.clone()).decide_meta(&condition) == Verdict::Yes
@@ -163,22 +218,22 @@ impl VisitMut for EmbeddedInputs<'_> {
 
     fn visit_item_mod_mut(&mut self, i: &mut syn::ItemMod) {
         if let Some((_, items)) = &i.content {
-            let (_, aliases) = inclusion_names_in_items(items, &CfgSet::unconditional());
-            self.scoped_aliases(aliases, |this| syn::visit_mut::visit_item_mod_mut(this, i));
+            let (shadowed, aliases) = inclusion_names_in_items(items, self.cfg);
+            self.scoped_aliases(shadowed, &aliases, |this| syn::visit_mut::visit_item_mod_mut(this, i));
         } else {
             syn::visit_mut::visit_item_mod_mut(self, i);
         }
     }
 
     fn visit_block_mut(&mut self, i: &mut syn::Block) {
-        let (_, aliases) = inclusion_names_in_items(
+        let (shadowed, aliases) = inclusion_names_in_items(
             i.stmts.iter().filter_map(|statement| match statement {
                 syn::Stmt::Item(item) => Some(item),
                 _ => None,
             }),
-            &CfgSet::unconditional(),
+            self.cfg,
         );
-        self.scoped_aliases(aliases, |this| syn::visit_mut::visit_block_mut(this, i));
+        self.scoped_aliases(shadowed, &aliases, |this| syn::visit_mut::visit_block_mut(this, i));
     }
 
     fn visit_item_macro_mut(&mut self, i: &mut syn::ItemMacro) {
@@ -199,10 +254,11 @@ impl VisitMut for EmbeddedInputs<'_> {
             _ => false,
         };
         if builtin
-            && let Ok(paths) = i.parse_body_with(syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated)
+            && let Ok(paths) = i.parse_body_with(Punctuated::<LitStr, Token![,]>::parse_terminated)
             && paths.len() == 1
         {
-            self.shadowed |= i.path.get_ident().is_some_and(|name| self.aliases.contains(&name.to_string()));
+            self.shadowed |=
+                self.aliases.string && i.path.is_ident("include_str") || self.aliases.bytes && i.path.is_ident("include_bytes");
             for path in paths {
                 self.paths.insert(self.base.join(path.value()));
             }
@@ -223,13 +279,13 @@ fn configuration_allows(attrs: &[syn::Attribute]) -> bool {
     while let Some(meta) = pending.pop() {
         let Ok(list) = meta.require_list() else { continue };
         if list.path.is_ident("cfg") {
-            if let Ok(predicate) = list.parse_args::<syn::Meta>()
+            if let Ok(predicate) = list.parse_args::<Meta>()
                 && cfg.decide_meta(&predicate) == Verdict::No
             {
                 return false;
             }
         } else if list.path.is_ident("cfg_attr")
-            && let Ok(arguments) = list.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            && let Ok(arguments) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
         {
             let mut arguments = arguments.into_iter();
             if let Some(condition) = arguments.next()
@@ -282,6 +338,55 @@ mod tests {
 
     fn graph(entry: &str, files: &[(&str, &str)]) -> Option<HashSet<Utf8PathBuf>> {
         graph_with_aliases(entry, files, &[])
+    }
+
+    #[test]
+    fn no_embedded_inputs_need_no_dep_info_identity_lookups() {
+        let mut sources = HashSet::from_iter([Utf8PathBuf::from("lib.rs")]);
+        let removed = extract_data(&mut sources, &HashSet::default(), |_| panic!("no embedded inputs to compare"));
+        assert!(removed.is_empty());
+        assert!(sources.contains(Utf8Path::new("lib.rs")));
+    }
+
+    #[test]
+    fn dep_info_can_name_only_the_embedded_input() {
+        let directory = crate::testing::workdir("embedded-input-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        fs::write(root.join("lib.rs"), "const DATA: &str = include_str!(\"data.rs\");").unwrap();
+        fs::write(root.join("data.rs"), "embedded").unwrap();
+        let mut sources = HashSet::from_iter([Utf8PathBuf::from("data.rs")]);
+        let removed = remove_embedded_data("lib.rs", root, &mut sources, &mut HashMap::default());
+        assert_eq!(removed, HashSet::from_iter([Utf8PathBuf::from("data.rs")]));
+        assert!(sources.is_empty());
+    }
+
+    #[test]
+    fn raw_identifiers_only_lose_the_prefix_in_inferred_paths() {
+        for (declaration, compiled, unrelated) in [
+            ("mod r#type;", "type.rs", "r#type.rs"),
+            ("mod r#type { mod child; }", "type/child.rs", "r#type/child.rs"),
+            ("#[path=\"r#type.rs\"] mod r#type;", "r#type.rs", "type.rs"),
+        ] {
+            let source = format!("{declaration} const DATA: &str = include_str!(\"{compiled}\");");
+            let files = [("lib.rs", source.as_str()), (compiled, ""), (unrelated, "")];
+            assert!(graph("lib.rs", &files).unwrap().is_empty(), "{declaration}");
+        }
+    }
+
+    #[test]
+    fn literal_module_paths_resolve_children_beside_the_target() {
+        let mut files = [
+            (
+                "lib.rs",
+                "#[path=\"src/parts.rs\"] mod parts; const DATA: &str = include_str!(\"src/shared.rs\");",
+            ),
+            ("src/parts.rs", "mod shared;"),
+            ("src/shared.rs", "pub fn guarded() {}"),
+            ("src/parts/shared.rs", "pub fn unrelated() {}"),
+        ];
+        assert!(graph("lib.rs", &files).unwrap().is_empty());
+        files[0].1 = "mod src { mod parts; } #[path=\"src/parts.rs\"] mod other;";
+        assert!(graph("lib.rs", &files).is_none());
     }
 
     fn graph_with_aliases(entry: &str, files: &[(&str, &str)], aliases: &[(&str, &str)]) -> Option<HashSet<Utf8PathBuf>> {
@@ -338,6 +443,19 @@ mod tests {
             graph_with_aliases(
                 "entry.rs",
                 &[("entry.rs", "mod first; mod second;"), ("actual.rs", ""),],
+                &[("first.rs", "actual.rs"), ("second.rs", "actual.rs")],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn distinct_module_aliases_in_the_same_directory_keep_ownership_uncertain() {
+        let entry = r#"#[path="first.rs"] mod first; #[path="second.rs"] mod second; const DATA: &str = include_str!("data.rs");"#;
+        assert!(
+            graph_with_aliases(
+                "entry.rs",
+                &[("entry.rs", entry), ("actual.rs", "")],
                 &[("first.rs", "actual.rs"), ("second.rs", "actual.rs")],
             )
             .is_none()
@@ -424,6 +542,16 @@ mod tests {
     }
 
     #[test]
+    fn a_scoped_glob_can_shadow_a_data_macro_in_a_doc_attribute() {
+        for scope in ["mod inner", "fn inner()"] {
+            for name in ["include_str", "include_bytes"] {
+                let source = format!("{scope} {{ use custom_macros::*; #[doc = {name}!(\"compiled.rs\")] struct S; }}");
+                assert_eq!(graph("lib.rs", &[("lib.rs", &source)]), None, "{source}");
+            }
+        }
+    }
+
+    #[test]
     fn block_scoped_include_aliases_are_not_assumed_to_embed_data() {
         for name in ["include_str", "include_bytes"] {
             for expression in [format!("{name}!(\"value.rs\")"), format!("{{ {name}!(\"value.rs\") }}")] {
@@ -434,6 +562,7 @@ mod tests {
         for text in [
             "fn data() { use std::vec::Vec; let _ = include_str!(\"data.rs\"); }",
             "fn data() { use core::include as include_str; let _ = std::include_str!(\"data.rs\"); }",
+            "fn data() { use core::include as include_bytes; let _ = std::include_bytes!(\"data.rs\"); }",
             "fn data() { { use core::include as include_str; } let _ = include_str!(\"data.rs\"); }",
         ] {
             assert_eq!(

@@ -301,13 +301,18 @@
 
 # Split the population across parallel CI jobs, then combine the reports with `cargo gamma merge`.
 #
-# An index and either a count or weights are required.
-# The count can stay in this file while each job passes its own index on the command line.
+# Enable only one example. Instead of setting `index` here, pass --shard-index for each job,
+# starting at zero.
+#
+# Eight equal shards:
 #
 # [shard]
 # count = 8
-# index = 0
-# weights = [3, 1] # Alternative to count: two machines with different capacities.
+#
+# Two shards for machines with different capacities:
+#
+# [shard]
+# weights = [3, 1]
 
 # ---------------------------------------------------------------------------------------------
 # Artifact destination

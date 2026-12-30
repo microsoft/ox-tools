@@ -3,6 +3,7 @@
 ## Contents
 
 * [Where the file lives](#where-the-file-lives)
+* [Hints files](#hints-files)
 * [How settings combine](#how-settings-combine)
 * [Unknown keys are an error](#unknown-keys-are-an-error)
 * [Selecting what to mutate](#selecting-what-to-mutate)
@@ -38,6 +39,8 @@ Gamma ignores `.cargo/mutants.toml` without a diagnostic.
 Its keys overlap only partly with Gamma's keys, and similar names can have
 different meanings. Configure Gamma separately in `gamma.toml`.
 
+## Hints files
+
 `gamma-hints.yaml` can sit beside the configuration file.
 It contains generated scheduling knowledge, not user-editable configuration.
 `cargo gamma hints` promotes knowledge from campaign records into this file.
@@ -59,6 +62,8 @@ hints-output = "local-hints.yaml"
 ```
 
 Later files replace matching exact and generalized hints from earlier files.
+Exact hints match by workspace-relative file and mutant ID.
+Unsupported generalized data does not cancel an exact override.
 Relative paths start at the workspace root.
 Repeated `--hints-file PATH` flags replace the configured input list.
 Without an input list, Gamma reads `gamma-hints.yaml`.
@@ -66,25 +71,40 @@ Missing or unsupported inputs do not stop a run.
 Local campaign records still take precedence over these inputs.
 
 The output destination is separate from the input list.
-`hints-output` or `--hints-output PATH` selects the destination for `run --update-hints`.
-`hints --output PATH` selects the destination for explicit promotion or cleanup.
-Without an output destination, Gamma writes `gamma-hints.yaml`.
+`run --update-hints`, `hints`, and `hints --cleanup` use `hints-output` from the selected configuration.
+To override it, pass `--hints-output PATH` to `run` or `--output PATH` to `hints`.
+Without either setting, Gamma uses `gamma-hints.yaml` at the workspace root.
+For `hints` and `hints --cleanup`, Gamma reads `gamma.toml` in the directory selected by `--dir`, or the current directory.
+In `gamma.toml`, use a relative `hints-output` path without `..`.
+The configured and default destinations must stay inside the workspace, even through symbolic links.
+To share an output outside the workspace, pass `--hints-output` or `hints --output` on the command line.
 `run --resume-testing --update-hints` uses the current output destination without reloading hints inputs.
 Reading a hints file never selects it for writing.
 
-Explicit and automatic publication lock the physical output filename through
-verification and recovery. Independent workspaces that share an output cannot
-publish concurrently. A conflicting publisher stops without waiting.
-The lock lives under `target/cargo-gamma/hints/` beside the physical output file.
+Explicit and automatic publication use one lock per physical output directory.
+This covers different spellings of a new filename on case-insensitive file systems.
+If another workspace publishes any file in that directory, the second publisher stops without waiting.
+Gamma reserves `.cargo-gamma-hints/` beside the physical output for the lock and its owner marker.
+Gamma creates a `.gitignore` there with `*` so Git ignores the lock files but not the hints file.
+If that `.gitignore` already exists, Gamma leaves it unchanged. Keep `*` in it to ignore all lock files.
+The marker stays valid when you move or rename the output directory.
 Cache-home settings and `--cache-dir` do not change this location.
 
 `cargo gamma hints --cleanup` removes stale entries without requiring a campaign record.
-Add `--dry-run` to preview removals.
+It ignores `--cache-dir`. It cannot read incompatible files or run with `--replace`.
+If the file is missing, cleanup reports the path and creates no hints file.
+Add `--dry-run` to preview removals and test-set compaction.
+Previews leave the hints file unchanged but need a writable workspace cache for the lock.
 Cleanup examines current source files, not the last filtered run.
 It scans all mutators with the configured error replacements.
-Cleanup reads `gamma.toml` from the directory selected by `--dir`, including a workspace member.
+Cleanup combines the error replacements in `gamma.toml` from the workspace root, each member, and the directory selected by `--dir`.
+This keeps replacements that other members still use in a shared hints file.
 Source paths and relative output paths still resolve from the workspace root.
 It removes obsolete identities and entries for deleted files.
+If Gamma cannot determine which hints are stale, it keeps all hints for the affected files.
+Cleanup and its preview report how many distinct files this affects.
+If a file replaces a directory, cleanup treats the sources below it as deleted.
+Cleanup refuses to read a source that resolves outside the workspace or is not a regular file.
 It preserves entries in unparseable files and files with conditional compilation
 other than `#[cfg(test)]`, because their identities can depend on another build configuration.
 Cleanup also removes obsolete generalized entries and unused reaching-test sets.
@@ -96,6 +116,7 @@ remain cleanable when the file has no such uncertainty.
 Constructor uncertainty includes nonstandard qualified value paths and calls.
 Local unit-struct declarations also retain entries because another file can
 implement `Default` for a bare constructor.
+Cleanup retains entries when a bare value names an imported constructor, even under a different name.
 Cleanup also retains `self` imports because they can bind a standard-looking prefix.
 Cleanup also collects fallback return mutations with stated-value hints disabled.
 It retains identities for identical edits from different mutators, so narrower
@@ -195,6 +216,10 @@ errors = ["MyError::Timeout"]
 # Debug output is diagnostic text without a stable formatting contract.
 exclude-trait-impls = ["Debug", "Display"]
 ```
+
+To exclude standalone Rust scripts from `--in-diff`, add a pattern such as
+`"crates/*/scripts/*.rs"` to `exclude-files`. The diff must identify an existing
+workspace-relative file without relying on a guessed prefix.
 
 `mutators` is a list in TOML and a comma-separated string on the command line.
 Gamma joins list entries with commas and uses the same parser for both forms.
@@ -594,15 +619,19 @@ Pass `--shard-index` separately on each machine.
 The first machine receives about three quarters of the mutants.
 The second receives about one quarter.
 `--shard-weights 3,1` replaces the configured weights.
-The list length supplies the count. An explicit count must match that length.
+If neither `--shard-count` nor `[shard].count` sets the count, Gamma uses the list length.
+An explicit count must match that length.
 The sum must fit in an unsigned 32-bit integer.
 Without weights, assignments remain unchanged.
 
 Weights define contiguous ranges of virtual slots.
 Gamma applies its existing jump hash to the total slot count.
-Reports record the weights. Merge reports identify incompatible splits.
-Equal weights of one match the existing equal split.
+Reports record the exact weights, even when all weights are one.
+Only the all-one list matches the count-only split for merge.
+Proportional changes such as `[3, 1]` to `[6, 2]` can change assignments.
 Changing weights can move mutants between physical shards, even when the total stays fixed.
+If you change the count or effective weights, use separate reporting windows for `merge --json-report`.
+Gamma rejects mixed counts even without weights.
 
 ## `artifact-dir`
 

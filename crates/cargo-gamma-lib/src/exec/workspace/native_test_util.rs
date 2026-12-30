@@ -3,6 +3,17 @@
 
 use super::*;
 
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(in crate::exec) fn interrupt_workspace_updates(work: &Workspace) {
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _owners = work.compilation_owners.lock().unwrap();
+        let _links = work.runtime_links.lock().unwrap();
+        panic!("interrupt an update while both locks are held");
+    }));
+    let _panic = interrupted.unwrap_err();
+}
+
 #[cfg(feature = "internals")]
 pub fn retain_prepared_locks(workspace: Workspace, workspace_lock: File, cache_lock: Option<File>) -> Workspace {
     Workspace::retain_prepared_locks(workspace, workspace_lock, cache_lock)
@@ -54,7 +65,7 @@ pub fn anchor_native_cargo_config(root: &Utf8Path, source: &Utf8Path) -> Result<
     anchor_cargo_config(root, source)
 }
 
-#[cfg(feature = "internals")]
+#[cfg(any(test, feature = "internals"))]
 pub fn with_workspace_resolver<T>(resolve: impl FnMut(&Utf8Path) -> Utf8PathBuf + 'static, body: impl FnOnce() -> T) -> T {
     struct Reset(Option<WorkspaceResolver>);
     impl Drop for Reset {
@@ -99,7 +110,8 @@ pub fn claim_native_state_with(
     if testing {
         claim_testing_state_with(selected, cache, resolve)
     } else {
-        claim_campaign_state_with(selected, cache, resolve)
+        let (root, base, lock, ()) = claim_campaign_state_with(selected, cache, resolve, |_| Ok(()))?;
+        Ok((root, base, lock))
     }
 }
 

@@ -11,6 +11,8 @@ use serde_json::Value;
 use super::cli::{ListArgs, ListCommand};
 use super::dispatch::EXIT_OK;
 use super::host::Host;
+use crate::discover::Partition;
+use crate::elements::ShardInfo;
 use crate::error::error;
 use crate::exec::CargoOptions;
 use crate::ops::registry;
@@ -23,22 +25,22 @@ pub(super) fn list<H: Host>(host: &mut H, args: &ListArgs, styler: Styler) -> cr
     let cargo = config.cargo_options();
     config.apply_selection(&mut select)?;
 
-    list_with_cargo(host, args, &select, styler, &cargo)
+    list_with_cargo(host, args, select, styler, &cargo)
 }
 
 /// Implements `list` with the configuration generation dispatch already resolved.
 fn list_with_cargo<H: Host>(
     host: &mut H,
     args: &ListArgs,
-    select: &super::cli::SelectArgs,
+    select: super::cli::SelectArgs,
     styler: Styler,
     cargo: &CargoOptions,
 ) -> crate::Result<i32> {
     match &args.command {
-        ListCommand::Mutators(args) => list_mutators(host, select, args.json),
-        ListCommand::Files(args) => list_files(host, select, args.json, styler, cargo),
+        ListCommand::Mutators(args) => list_mutators(host, &select, args.json),
+        ListCommand::Files(args) => list_files(host, &select, args.json, styler, cargo),
         ListCommand::Mutants(args) => list_mutants(host, select, args.json, args.json_report.as_ref(), styler, cargo),
-        ListCommand::Presets(args) => list_presets(host, select, args.json),
+        ListCommand::Presets(args) => list_presets(host, &select, args.json),
     }
 }
 
@@ -173,7 +175,8 @@ fn list_files<H: Host>(
     cargo: &CargoOptions,
 ) -> crate::Result<i32> {
     let selection = select.selection()?;
-    let plan = crate::discover::plan_for_build(select, &selection, select.shard()?, cargo, &mut |_| {})?;
+    let slots = select.partition()?.as_ref().map(Partition::slots);
+    let plan = crate::discover::plan_for_build(select, &selection, slots, cargo, &mut |_| {})?;
 
     list_file_population(host, select, json, styler, &plan)
 }
@@ -226,17 +229,21 @@ fn selected_files(plan: &crate::discover::Plan, name_filtered: bool) -> impl Ite
 /// Lists the mutants that would be generated.
 fn list_mutants<H: Host>(
     host: &mut H,
-    select: &super::cli::SelectArgs,
+    mut select: super::cli::SelectArgs,
     json: bool,
     json_report: Option<&Utf8PathBuf>,
     styler: Styler,
     cargo: &CargoOptions,
 ) -> crate::Result<i32> {
     let selection = select.selection()?;
-    let shard = select.shard()?;
-    let plan = crate::discover::plan_for_build(select, &selection, shard, cargo, &mut |_| {})?;
+    let shard = Partition::resolve(
+        select.shard_count,
+        select.shard_index,
+        core::mem::take(&mut select.shard_weights).into(),
+    )?;
+    let plan = crate::discover::plan_for_build(&select, &selection, shard.as_ref().map(Partition::slots), cargo, &mut |_| {})?;
 
-    list_mutant_population(host, select, json, json_report, styler, &plan, shard)
+    list_mutant_population(host, &select, json, json_report, styler, &plan, shard)
 }
 
 /// Renders the discovered population and publishes any requested report without rediscovery.
@@ -247,7 +254,7 @@ fn list_mutant_population<H: Host>(
     json_report: Option<&Utf8PathBuf>,
     styler: Styler,
     plan: &crate::discover::Plan,
-    shard: Option<(u32, u32)>,
+    shard: Option<Partition<'_>>,
 ) -> crate::Result<i32> {
     crate::report::skipped(host, plan, styler)?;
 
@@ -255,11 +262,7 @@ fn list_mutant_population<H: Host>(
         write_population_info(
             host,
             plan,
-            shard.map(|(count, index)| crate::elements::ShardInfo {
-                count,
-                index,
-                weights: select.shard_weights.clone(),
-            }),
+            shard.map(Partition::into_info),
             population_complete(select),
             !select.name_patterns.is_empty(),
             path,
@@ -306,47 +309,10 @@ fn population_complete(select: &super::cli::SelectArgs) -> bool {
 /// `merge` withdraws a mutant only when a newer unsharded, unfiltered input states the whole
 /// population of its file, and producing that from a run means paying for a run. Listing is the
 /// cheap way to say what exists now, so it is the one a nightly rotation can afford beside its shard.
-#[cfg(test)]
-fn write_population<H: Host>(
-    host: &mut H,
-    plan: &crate::discover::Plan,
-    shard: Option<(u32, u32)>,
-    population_complete: bool,
-    name_filtered: bool,
-    path: &Utf8PathBuf,
-) -> crate::Result<()> {
-    write_population_at(host, plan, shard, population_complete, name_filtered, path, SystemTime::now())
-}
-
-#[cfg(test)]
-fn write_population_at<H: Host>(
-    host: &mut H,
-    plan: &crate::discover::Plan,
-    shard: Option<(u32, u32)>,
-    population_complete: bool,
-    name_filtered: bool,
-    path: &Utf8PathBuf,
-    now: SystemTime,
-) -> crate::Result<()> {
-    write_population_info(
-        host,
-        plan,
-        shard.map(|(count, index)| crate::elements::ShardInfo {
-            index,
-            count,
-            weights: Vec::new(),
-        }),
-        population_complete,
-        name_filtered,
-        path,
-        now,
-    )
-}
-
 fn write_population_info<H: Host>(
     host: &mut H,
     plan: &crate::discover::Plan,
-    shard: Option<crate::elements::ShardInfo>,
+    shard: Option<ShardInfo>,
     population_complete: bool,
     name_filtered: bool,
     path: &Utf8PathBuf,
@@ -355,7 +321,7 @@ fn write_population_info<H: Host>(
     let info = crate::elements::RunInfo {
         started_at: now.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()),
         mutant_id_version:
-        // #[gamma::skip(option.some_to_none, reason = "write_population_at passes its RunInfo straight to elements::build. build_from always constructs returned config using mutant_id_version: Some(MUTANT_ID_VERSION), ..run, overwriting the supplied field regardless of Some/None. The local RunInfo is not retained elsewhere; replacing this input field with None cannot alter report fields, errors, bytes, or publication.", tag = "equivalent")]
+        // #[gamma::skip(option.some_to_none, reason = "elements::build overwrites the supplied mutant ID version with the current version before publication.", tag = "equivalent")]
         Some(crate::model::MUTANT_ID_VERSION),
         merged: false,
         population_complete: population_complete && shard.is_none(),
@@ -426,11 +392,13 @@ mod tests {
     fn recovered_mutant_listing_passes_the_actual_selection_completeness_into_the_published_population() {
         let plan = crate::discover::Survey::from_test_root("never-read-listing-root".into()).skeleton();
         let path = Utf8PathBuf::from("never-written-listing-population.json");
-        for (mutators, name_patterns, complete) in [
-            (None, Vec::new(), true),
-            (Some("arith.add_to_sub".to_owned()), Vec::new(), false),
-            (None, vec!["needle".to_owned()], false),
+        for (mutators, name_patterns, weighted, complete) in [
+            (None, Vec::new(), false, true),
+            (Some("arith.add_to_sub".to_owned()), Vec::new(), false, false),
+            (None, vec!["needle".to_owned()], false, false),
+            (None, Vec::new(), true, false),
         ] {
+            let shard = Partition::resolve(None, weighted.then_some(1), if weighted { vec![3, 1] } else { Vec::new() }.into()).unwrap();
             let name_filtered = !name_patterns.is_empty();
             let select = super::super::cli::SelectArgs {
                 mutators,
@@ -445,11 +413,16 @@ mod tests {
                     move |report, _path| {
                         assert_eq!(report.config.as_ref().unwrap().population_complete, complete);
                         assert_eq!(report.config.as_ref().unwrap().name_filtered, name_filtered);
+                        let actual = report.config.as_ref().unwrap().shard.as_ref();
+                        assert_eq!(
+                            actual.map(|shard| (shard.count, shard.index, shard.weights.as_slice())),
+                            weighted.then_some((2, 1, &[3, 1][..]))
+                        );
                         published.set(published.get() + 1);
                         Ok(())
                     }
                 }),
-                || list_mutant_population(&mut host, &select, true, Some(&path), Styler::new(false), &plan, None),
+                || list_mutant_population(&mut host, &select, true, Some(&path), Styler::new(false), &plan, shard),
             )
             .unwrap();
             assert_eq!(exit, EXIT_OK);
@@ -464,7 +437,15 @@ mod tests {
         let plan = crate::discover::Survey::from_test_root("never-read-population-root".into()).skeleton();
         let path = Utf8PathBuf::from("never-written-population.json");
         for complete in [false, true] {
-            for shard in [None, Some((5, 2))] {
+            for shard in [
+                None,
+                Some(ShardInfo {
+                    count: 5,
+                    index: 2,
+                    weights: Vec::new(),
+                }),
+            ] {
+                let sharded = shard.is_some();
                 let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
                 let mut host = Sink::default();
                 with_population_publisher(
@@ -476,20 +457,17 @@ mod tests {
                             Ok(())
                         }
                     }),
-                    || write_population(&mut host, &plan, shard, complete, false, &path),
+                    || write_population_info(&mut host, &plan, shard, complete, false, &path, UNIX_EPOCH),
                 )
                 .unwrap();
                 let seen = seen.borrow();
                 assert_eq!(seen.len(), 1);
                 assert_eq!(seen[0].0, path);
                 let config = &seen[0].1["config"];
-                assert_eq!(config["populationComplete"], complete && shard.is_none());
+                assert_eq!(config["populationComplete"], complete && !sharded);
                 assert_eq!(config["mutantIdVersion"], crate::model::MUTANT_ID_VERSION);
                 assert!(config.get("merged").is_none());
-                assert_eq!(
-                    config.get("shard"),
-                    shard.map(|(count, index)| json!({"count": count, "index": index})).as_ref()
-                );
+                assert_eq!(config.get("shard"), sharded.then(|| json!({"count": 5, "index": 2})).as_ref());
                 assert_eq!(host.out().len(), 0);
                 assert_eq!(host.err(), format!("Wrote {path}\n"));
             }
@@ -511,13 +489,14 @@ mod tests {
         let result = with_population_publisher(
             Box::new(|_report, _path| panic!("unparseable inline sources cannot be published")),
             || {
-                write_population(
+                write_population_info(
                     &mut host,
                     &plan,
                     None,
                     true,
                     false,
                     &Utf8PathBuf::from("never-written-population.json"),
+                    UNIX_EPOCH,
                 )
             },
         );
@@ -654,7 +633,7 @@ mod tests {
         let cargo = CargoOptions::default();
         list_files(&mut Sink::default(), &select, false, Styler::new(false), &cargo)
             .expect_err("file discovery must return the invalid manifest error");
-        list_mutants(&mut Sink::default(), &select, false, None, Styler::new(false), &cargo)
+        list_mutants(&mut Sink::default(), select, false, None, Styler::new(false), &cargo)
             .expect_err("mutant discovery must return the invalid manifest error");
     }
 
@@ -712,12 +691,18 @@ mod tests {
         let blocker = root.join("not-a-directory");
         fs::write(&blocker, "fixture").unwrap();
         let report = blocker.join("population.json");
-        write_population(&mut Sink::default(), &plan, None, true, false, &report).expect_err("a report below a file cannot be published");
-        list_mutants(&mut Sink::default(), &select, false, Some(&report), Styler::new(false), &cargo)
+        write_population_info(&mut Sink::default(), &plan, None, true, false, &report, UNIX_EPOCH)
+            .expect_err("a report below a file cannot be published");
+        list_mutants(&mut Sink::default(), select, false, Some(&report), Styler::new(false), &cargo)
             .expect_err("the listing must return the population publication failure");
 
         let report = root.join("population.json");
-        write_population(&mut BrokenHost, &plan, Some((5, 2)), true, false, &report)
+        let shard = ShardInfo {
+            count: 5,
+            index: 2,
+            weights: Vec::new(),
+        };
+        write_population_info(&mut BrokenHost, &plan, Some(shard), true, false, &report, UNIX_EPOCH)
             .expect_err("a failed publication diagnostic must be returned");
         let report: Value = from_slice(&fs::read(&report).unwrap()).unwrap();
         assert_eq!(report["config"]["shard"], json!({ "index": 2, "count": 5 }));
@@ -725,10 +710,10 @@ mod tests {
 
         let path = root.join("unknown-start-time.json");
         let before_epoch = UNIX_EPOCH.checked_sub(core::time::Duration::from_secs(1)).unwrap();
-        write_population_at(&mut Sink::default(), &plan, None, true, false, &path, before_epoch).unwrap();
+        write_population_info(&mut Sink::default(), &plan, None, true, false, &path, before_epoch).unwrap();
         let report: Value = from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(report["config"]["startedAt"], 0);
-        write_population_at(
+        write_population_info(
             &mut Sink::default(),
             &plan,
             None,
@@ -741,7 +726,7 @@ mod tests {
         let report: Value = from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(report["config"]["startedAt"], 1_234_567);
         assert_eq!(report["config"]["populationComplete"], true);
-        write_population_at(&mut Sink::default(), &plan, None, false, false, &path, before_epoch).unwrap();
+        write_population_info(&mut Sink::default(), &plan, None, false, false, &path, before_epoch).unwrap();
         let report: Value = from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(report["config"]["populationComplete"], false);
     }
@@ -779,12 +764,12 @@ mod tests {
         list_presets(&mut host, &select, true).expect_err("invalid selection must reject the preset listing");
         list_mutators(&mut host, &select, true).expect_err("invalid selection must reject the mutator listing");
         list_files(&mut host, &select, true, styler, &cargo).expect_err("invalid selection must reject the file listing");
-        list_mutants(&mut host, &select, true, None, styler, &cargo).expect_err("invalid selection must reject the mutant listing");
+        list_mutants(&mut host, select.clone(), true, None, styler, &cargo).expect_err("invalid selection must reject the mutant listing");
         select.mutators = None;
         select.shard_count = Some(0);
         select.shard_index = Some(0);
         list_files(&mut host, &select, false, styler, &cargo).expect_err("zero shard count must reject the file listing");
-        list_mutants(&mut host, &select, false, None, styler, &cargo).expect_err("zero shard count must reject the mutant listing");
+        list_mutants(&mut host, select, false, None, styler, &cargo).expect_err("zero shard count must reject the mutant listing");
         assert_eq!(host.out.len(), 0);
     }
 
@@ -862,12 +847,12 @@ mod tests {
                 }
             }
             host.out.clear();
-            list_mutants(&mut host, &select, json, None, Styler::new(false), &cargo).unwrap();
+            list_mutants(&mut host, select.clone(), json, None, Styler::new(false), &cargo).unwrap();
             if !json {
                 assert!(host.out().ends_with("\n\n1 suppressed\n"), "{}", host.out());
             }
             for remaining in 0..host.out().lines().count() {
-                let error = list_mutants(&mut LimitedHost(remaining), &select, json, None, Styler::new(false), &cargo).unwrap_err();
+                let error = list_mutants(&mut LimitedHost(remaining), select.clone(), json, None, Styler::new(false), &cargo).unwrap_err();
                 if json {
                     assert!(error.to_string().contains("could not write the mutant list as JSON"));
                 }

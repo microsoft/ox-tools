@@ -28,12 +28,9 @@ pub(crate) use modules::{
 #[cfg(any(test, feature = "internals"))]
 #[doc(hidden)]
 pub mod acceptance {
-    #[cfg(miri)]
+    #[cfg(all(miri, feature = "internals"))]
     #[doc(hidden)]
-    pub fn run_hints_cleanup_policy_tests() {
-        super::hints::tests::run();
-    }
-
+    pub use super::hints::hints_cleanup_policy;
     #[doc(hidden)]
     pub use super::survey::native_test_util;
     #[doc(hidden)]
@@ -75,9 +72,11 @@ pub use record::{
     rustflags, toolchain,
 };
 pub(crate) use record::{Settled, digest};
+#[cfg(all(test, not(miri)))]
+pub(crate) use shard::InvalidWeights;
 #[doc(inline)]
 pub use shard::shard_of;
-pub(crate) use shard::validate_weights as validate_shard_weights;
+pub(crate) use shard::{Partition, ShardSlots, validate_weights as validate_shard_weights};
 #[cfg(test)]
 #[doc(inline)]
 pub use survey::plan;

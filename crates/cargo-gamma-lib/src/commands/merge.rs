@@ -189,6 +189,12 @@ fn validate_merged_publication(args: &MergeArgs, merged: &crate::merge::Merged) 
         ));
     }
 
+    if args.json_report.is_some() && !merged.inconsistent.is_empty() {
+        return Err(error!(
+            "cannot publish merged JSON: reports used incompatible shard counts or weights; merge reports from the same partition"
+        ));
+    }
+
     let incompatible = merged.incompatible();
     if args.json_report.is_some() && incompatible > 0 {
         return Err(error!(
@@ -471,7 +477,9 @@ fn report_merge<H: Host>(host: &mut H, args: &MergeArgs, merged: &crate::merge::
         )?;
     }
 
-    if let Some(count) = merged.shard_count {
+    if !merged.inconsistent.is_empty() {
+        writeln!(stream, "{} rotation coverage is unavailable", styler.verb("Note"))?;
+    } else if let Some(count) = merged.shard_count {
         writeln!(
             stream,
             "{} {} of {count} shards seen, {:.0}% of the rotation",
@@ -489,8 +497,6 @@ fn report_merge<H: Host>(host: &mut H, args: &MergeArgs, merged: &crate::merge::
         }
     }
 
-    // Two runs at different shard counts or weights partitioned the population differently, so the coverage
-    // number above is not the claim it appears to be.
     for input in &merged.inconsistent {
         let input = encode_controls(input);
 
@@ -890,8 +896,7 @@ mod tests {
         assert!(output.is_dir());
     }
 
-    #[test]
-    fn equal_shard_counts_with_different_weights_name_the_partition_mismatch_in_both_diagnostics() {
+    fn mismatched_weighted_inputs() -> [(String, Report); 2] {
         let mut first = population(&["Killed"]);
         let mut second = first.clone();
         first.config.as_mut().unwrap().shard = Some(crate::elements::ShardInfo {
@@ -904,7 +909,43 @@ mod tests {
             count: 2,
             weights: vec![1, 3],
         });
-        let inputs = [("first.json".into(), first), ("second.json".into(), second)];
+        [("first.json".into(), first), ("second.json".into(), second)]
+    }
+
+    #[test]
+    fn mismatched_weights_prevent_reusable_json_before_any_writes() {
+        let inputs = mismatched_weighted_inputs();
+        let directory = workdir("merge-mismatched-weights-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let json = root.join("merged.json");
+        let html = root.join("merged.html");
+        let mut args = survivor_args("unused.json".into());
+        args.json_report = Some(json.clone());
+        args.html_report = Some(html.clone());
+        for existing in [false, true] {
+            if existing {
+                fs::write(&json, "previous").unwrap();
+            }
+            let error = merge_reports_at(&mut Sink::default(), &args, Styler::new(false), Some(110), &inputs).unwrap_err();
+            assert!(error.message().contains("incompatible shard counts or weights"), "{error}");
+            assert!(!html.exists());
+            if existing {
+                assert_eq!(fs::read_to_string(&json).unwrap(), "previous");
+            } else {
+                assert!(!json.exists());
+            }
+        }
+        args.json_report = None;
+        assert_eq!(
+            merge_reports_at(&mut Sink::default(), &args, Styler::new(false), Some(110), &inputs).unwrap(),
+            EXIT_OK
+        );
+        assert!(html.is_file());
+    }
+
+    #[test]
+    fn equal_shard_counts_with_different_weights_name_the_partition_mismatch_in_both_diagnostics() {
+        let inputs = mismatched_weighted_inputs();
         let mut args = survivor_args("unused.json".into());
         args.min_score = Some(100.0);
         let mut host = Sink::default();
@@ -913,9 +954,18 @@ mod tests {
             EXIT_GATE_FAILED
         );
         let output = host.err();
-        assert!(output.contains("second.json used incompatible shard counts or weights"), "{output}");
+        assert!(
+            ["first.json", "second.json"]
+                .iter()
+                .any(|name| output.contains(&format!("{name} used incompatible shard counts or weights"))),
+            "{output}"
+        );
         assert!(output.contains("1 report used incompatible shard counts or weights"), "{output}");
         assert!(!output.contains("used a different shard count"), "{output}");
+        assert!(output.contains("rotation coverage is unavailable"), "{output}");
+        for misleading in ["shards seen", "% of the rotation", "shards never run:"] {
+            assert!(!output.contains(misleading), "{output}");
+        }
     }
 
     #[test]
@@ -946,14 +996,15 @@ mod tests {
         ] {
             assert!(host.err().contains(required), "{}", host.err());
         }
-        fails_at_every_line(9, |host| report_merge(host, &args, &merged, Styler::new(false)));
+        assert!(!host.err().contains("shards never run:"));
+        fails_at_every_line(8, |host| report_merge(host, &args, &merged, Styler::new(false)));
         let mut host = Sink::default();
         assert!(report_incomplete_gate(&mut host, &merged, "score gate", Styler::new(true)).unwrap());
         assert!(host.err().contains("\u{1b}["));
         for (unavailable, window) in [(true, 1), (false, 0)] {
             args.window = window;
             merged.freshness_unavailable = unavailable;
-            fails_at_every_line(9, |host| report_merge(host, &args, &merged, Styler::new(false)));
+            fails_at_every_line(8, |host| report_merge(host, &args, &merged, Styler::new(false)));
         }
     }
 
@@ -1177,7 +1228,7 @@ mod tests {
         let input_dir = root.join("reports");
         fs::create_dir_all(&input_dir).expect("reports");
         write_report(&input_dir.join("a.json"), &report(0, 3, "Killed"));
-        write_report(&input_dir.join("b.json"), &report(1, 4, "Survived"));
+        write_report(&input_dir.join("b.json"), &report(1, 3, "Survived"));
         fs::write(input_dir.join("ignored.txt"), "not a report").expect("ignore");
 
         let args = MergeArgs {
@@ -1197,9 +1248,30 @@ mod tests {
         assert!(root.join("out/report.json").exists());
         assert!(root.join("out/report.html").exists());
         assert!(err.contains("shards never run"), "{err}");
-        assert!(err.contains("incompatible shard counts or weights"), "{err}");
-        assert!(err.contains("cannot evaluate a complete shard rotation"), "{err}");
+        assert!(err.contains("shards 2 were never run"), "{err}");
         assert_eq!(host.out.len(), 0);
+    }
+
+    #[test]
+    fn incompatible_shard_counts_refuse_staged_json_and_fail_gates_without_rotation_figures() {
+        let dir = workdir("merge-mismatched-counts-");
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        write_report(&root.join("a.json"), &report(0, 3, "Killed"));
+        write_report(&root.join("b.json"), &report(1, 4, "Survived"));
+        let mut args = survivor_args(root.to_owned());
+        args.min_score = Some(75.0);
+        let path = root.join("merged.json");
+        args.json_report = Some(path.clone());
+        let mut host = Sink::default();
+        let error = merge(&mut host, &args, Styler::new(false)).unwrap_err();
+        assert!(error.message().contains("incompatible shard counts or weights"), "{error}");
+        assert!(!path.exists());
+        args.json_report = None;
+        assert_eq!(merge(&mut host, &args, Styler::new(false)).unwrap(), EXIT_GATE_FAILED);
+        let err = host.err();
+        assert!(err.contains("cannot evaluate a complete shard rotation"), "{err}");
+        assert!(err.contains("rotation coverage is unavailable"), "{err}");
+        assert!(!err.contains("shards never run"), "{err}");
     }
 
     #[test]
@@ -1265,7 +1337,7 @@ mod tests {
         let input_dir = root.join("reports");
         fs::create_dir_all(&input_dir).expect("reports");
         write_report(&input_dir.join("a.json"), &report(0, 3, "Killed"));
-        write_report(&input_dir.join("b.json"), &report(1, 4, "Survived"));
+        write_report(&input_dir.join("b.json"), &report(1, 3, "Survived"));
 
         let args = MergeArgs {
             inputs: vec![input_dir],
@@ -1276,7 +1348,11 @@ mod tests {
             max_flaky: None,
         };
 
-        fails_at_every_line(8, |host| merge(host, &args, Styler::new(false)).map(|_| ()));
+        let mut complete = Sink::default();
+        assert_eq!(merge(&mut complete, &args, Styler::new(false)).unwrap(), EXIT_GATE_FAILED);
+        fails_at_every_line(complete.err().lines().count(), |host| {
+            merge(host, &args, Styler::new(false)).map(|_| ())
+        });
     }
 
     /// Merging without a gate or any report to write still succeeds and says what it saw.

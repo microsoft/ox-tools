@@ -8,6 +8,7 @@ use std::fs;
 use camino::{Utf8Path, Utf8PathBuf};
 use toml_edit::{DocumentMut, Item, Table, Value};
 
+use super::rustc_wrapper::publish_atomic;
 use super::workspace::absolute;
 use crate::Result;
 use crate::error::error;
@@ -53,406 +54,31 @@ impl Manifest {
             within: Utf8PathBuf::new(),
         })
     }
-}
 
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod final_survivor_tests {
-    #[cfg(windows)]
-    use std::os::windows::fs::OpenOptionsExt as _;
-
-    use super::*;
-
-    #[test]
-    fn runtime_link_save_refusal_keeps_the_same_document_for_retry() {
-        let path = Utf8PathBuf::from("workspace/Cargo.toml");
-        let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
-        let mut manifest = Manifest {
-            path: path.clone(),
-            document: original.parse().unwrap(),
-            changed: false,
-            within: Utf8PathBuf::new(),
-        };
-        manifest.link_runtime(Utf8Path::new("runtime")).unwrap();
-        let mut attempts = Vec::new();
-        let error = manifest
-            .save_with(|actual_path, text| {
-                attempts.push((actual_path.to_owned(), text.to_owned()));
-                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
-            })
-            .unwrap_err();
-        assert_eq!(error.message(), format!("could not update `{path}`"));
-        manifest
-            .save_with(|actual_path, text| {
-                attempts.push((actual_path.to_owned(), text.to_owned()));
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0], attempts[1]);
-        assert_eq!(attempts[0].0, path);
-        assert!(attempts[0].1.contains("gamma_rt"));
-        assert!(attempts[0].1.contains("# retained"));
+    pub(super) fn path(&self) -> &Utf8Path {
+        &self.path
     }
 
-    #[test]
-    fn injecting_guards_preserves_the_coordinators_matching_runtime_dependency() {
-        let mut manifest = Manifest {
-            path: "coordinator/Cargo.toml".into(),
-            document: include_str!("../../Cargo.toml").parse().unwrap(),
-            changed: false,
-            within: Utf8PathBuf::new(),
-        };
-        let coordinator_runtime = manifest.document["dependencies"]["gamma-runtime"].to_string();
-        let injected = Utf8Path::new(if cfg!(windows) {
-            "C:/injected-runtime"
-        } else {
-            "/injected-runtime"
-        });
-        manifest.redirect_runtime(injected, &WorkspaceRuntimeFeatures::default()).unwrap();
-        manifest.link_runtime(injected).unwrap();
-        assert_eq!(manifest.document["dependencies"]["gamma-runtime"].to_string(), coordinator_runtime);
-        assert_eq!(
-            manifest.document["dependencies"]["gamma_rt"]["package"].as_str(),
-            Some("cargo-gamma-rt")
-        );
-        assert_eq!(
-            manifest.document["dependencies"]["gamma_rt"]["path"].as_str(),
-            Some(injected.as_str())
-        );
-    }
-
-    #[test]
-    fn workspace_runtime_redirection_persists_feature_settings_and_change_tracking() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
-        fs::write(
-            &path,
-            "[workspace.dependencies]\ncargo-gamma-rt = {version = \"1\", features = [\"loom\"], default-features = false}\n",
-        )
-        .unwrap();
-        let mut manifest = Manifest::read(&path).unwrap();
-        manifest.redirect_workspace_runtime(&root.join("runtime")).unwrap();
-        assert!(manifest.changed);
-        manifest.save().unwrap();
-        let saved = Manifest::read(&path).unwrap();
-        let dependencies = &saved.document["workspace"]["dependencies"];
-        for key in [RUNTIME_CRATE, RUNTIME_PACKAGE] {
-            assert_eq!(
-                dependencies[key]["path"].as_str(),
-                Some(portable_path(&root.join("runtime")).as_str())
-            );
-        }
-        assert_eq!(
-            dependencies[RUNTIME_PACKAGE]["features"]
-                .as_array()
-                .unwrap()
-                .get(0)
-                .unwrap()
-                .as_str(),
-            Some("loom")
-        );
-        assert_eq!(dependencies[RUNTIME_PACKAGE]["default-features"].as_bool(), Some(false));
-        let original = "[workspace.dependencies]\nunrelated = \"1\"\n";
-        fs::write(&path, original).unwrap();
-        let mut manifest = Manifest::read(&path).unwrap();
-        manifest.redirect_workspace_runtime(&root.join("runtime")).unwrap();
-        assert!(!manifest.changed);
-        manifest.save().unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn runtime_redirection_distinguishes_top_level_target_only_and_absent_dependencies() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
-        for section in ["dependencies", "target.'cfg(unix)'.dependencies"] {
-            fs::write(
-                &path,
-                format!("[{section}]\ncargo-gamma-rt = {{ version = \"1\", features = [\"loom\"] }}\n"),
-            )
-            .unwrap();
-            let mut manifest = Manifest::read(&path).unwrap();
-            manifest
-                .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
-                .unwrap();
-            manifest.save().unwrap();
-            let saved = Manifest::read(&path).unwrap();
-            assert_eq!(
-                saved.document["dependencies"][RUNTIME_CRATE]["package"].as_str(),
-                Some(RUNTIME_PACKAGE)
-            );
-            assert_eq!(
-                saved.document["dependencies"][RUNTIME_CRATE]["features"]
-                    .as_array()
-                    .unwrap()
-                    .get(0)
-                    .unwrap()
-                    .as_str(),
-                Some("loom")
-            );
-            assert!(saved.document["dependencies"].get(RUNTIME_PACKAGE).is_none());
-        }
-        let missing = root.join("missing.toml");
-        let failure = Manifest::read(&missing).expect_err("a missing manifest cannot be read");
-        assert_eq!(failure.message(), format!("could not read `{missing}`"));
-        fs::write(&path, "[not a manifest").unwrap();
-        let failure = Manifest::read(&path).expect_err("a malformed manifest cannot be parsed");
-        assert!(failure.message().starts_with(&format!("could not parse `{path}`:")));
-    }
-
-    #[test]
-    fn sparse_target_tables_do_not_hide_later_runtime_dependencies_or_path_dependencies() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
-        for redirect in [false, true] {
-            fs::write(&path, format!(
-                "[target]\ndisabled = 7\n[target.empty]\nrunner = \"unused\"\n[target.live.dependencies]\n{RUNTIME_CRATE} = {{ package = \"{RUNTIME_PACKAGE}\", version = \"1\", features = [\"loom\"] }}\n"
-            )).unwrap();
-            let mut manifest = Manifest::read(&path).unwrap();
-            if redirect {
-                manifest
-                    .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
-                    .unwrap();
-            } else {
-                manifest.link_runtime(&root.join("runtime")).unwrap();
-            }
-            assert!(manifest.document["target"]["live"]["dependencies"].get(RUNTIME_CRATE).is_none());
-            assert_eq!(
-                manifest.document["dependencies"][RUNTIME_CRATE]["features"]
-                    .as_array()
-                    .unwrap()
-                    .get(0)
-                    .unwrap()
-                    .as_str(),
-                Some("loom")
-            );
-            manifest.save().unwrap();
-            assert!(fs::read_to_string(&path).unwrap().contains("loom"));
-        }
-        fs::write(
-            &path,
-            "[target]\ndisabled = 7\n[target.live.dependencies]\nordinary = \"1\"\nshared = { path = \"../../shared\" }\n",
-        )
-        .unwrap();
-        let mut manifest = Manifest::read(&path).unwrap();
-        manifest.anchor_paths(&root.join("member"), Utf8Path::new("member"));
-        assert_eq!(manifest.document["target"]["live"]["dependencies"]["ordinary"].as_str(), Some("1"));
-        assert_eq!(
-            manifest.document["target"]["live"]["dependencies"]["shared"]["path"].as_str(),
-            Some(portable_path(&normalize(&root.join("member/../../shared"))).as_str())
-        );
-    }
-
-    #[test]
-    fn runtime_redirection_propagates_conflicts_and_workspace_manifest_read_failures() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
-        fs::write(
-            &path,
-            format!("[dependencies]\n{RUNTIME_CRATE} = {{ package = \"another-crate\", version = \"1\" }}\n"),
-        )
-        .unwrap();
-        let mut manifest = Manifest::read(&path).unwrap();
-        let before = manifest.document.to_string();
-        let failure = manifest
-            .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
-            .expect_err("redirecting an unrelated reserved dependency must fail");
-        assert_eq!(
-            failure.message(),
-            format!(
-                "`gamma_rt` is already a dependency in `{path}` but cargo-gamma reserves that crate name for its guard runtime.\nRename that dependency so cargo-gamma can instrument this package."
-            )
-        );
-        assert_eq!(manifest.document.to_string(), before);
-        let missing = root.join("missing.toml");
-        let Err(failure) = WorkspaceRuntimeFeatures::from_workspace(&missing) else {
-            panic!("missing workspace feature declarations must not be silently defaulted")
-        };
-        assert_eq!(failure.message(), format!("could not read `{missing}`"));
-    }
-
-    #[test]
-    fn target_runtime_removals_are_saved_even_when_a_parseable_scalar_prevents_top_level_insertion() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let runtime = root.join("runtime");
-        for key in [RUNTIME_CRATE, RUNTIME_PACKAGE] {
-            let path = root.join(format!("{key}.toml"));
-            let entry = serde_json::to_string(&portable_path(&runtime)).unwrap();
-            fs::write(
-                &path,
-                format!(
-                    "dependencies = \"non-table input\"\n[target.'cfg(any())'.dependencies]\n{key} = {{ package = \"{RUNTIME_PACKAGE}\", path = {entry} }}\n"
-                ),
-            )
-            .unwrap();
-            let mut manifest = Manifest::read(&path).unwrap();
-            assert!(!manifest.changed);
-            manifest
-                .link_runtime_inheriting(&runtime, &WorkspaceRuntimeFeatures::default())
-                .unwrap();
-            assert!(
-                manifest.changed,
-                "removing {key} is a persisted edit even on the early non-table return"
-            );
-            manifest.save().unwrap();
-            let saved = Manifest::read(&path).unwrap();
-            assert_eq!(saved.document["dependencies"].as_str(), Some("non-table input"));
-            assert!(saved.document["target"]["cfg(any())"]["dependencies"].get(key).is_none());
-        }
-    }
-
-    #[test]
-    fn absolute_parent_components_are_never_reanchored_and_leading_dots_are_normalized() {
-        let root = Utf8PathBuf::from(if cfg!(windows) { "C:/path-policy" } else { "/path-policy" });
-        let spelling = root.as_str();
-        let separator = std::path::MAIN_SEPARATOR;
-        let absolute = Utf8PathBuf::from(format!("{spelling}{separator}{}absolute", format!("..{separator}").repeat(32)));
-        assert!(absolute.is_absolute());
-        assert!(escapes(&absolute));
-        assert!(escapes(&Utf8Path::new("member").join(&absolute)));
-        assert_eq!(anchor(absolute.as_str(), &root, Utf8Path::new("member")), None);
-        assert_eq!(normalize(Utf8Path::new("./a/../b")).as_str(), "b");
-        assert_eq!(normalize(Utf8Path::new(".")).as_str(), "");
-    }
-
-    #[test]
-    fn cargo_configuration_prefers_modern_flags_and_reports_each_creation_collision() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let cargo = root.join(".cargo");
-        fs::create_dir(&cargo).unwrap();
-        let modern = cargo.join("config.toml");
-        let legacy = cargo.join("config");
-        fs::write(
-            &modern,
-            "[build]\nrustflags = [\"modern\"]\n[target]\nskipped = 7\n[target.valid]\nrustflags = [\"target\"]\n",
-        )
-        .unwrap();
-        let old = "[build]\nrustflags = [\"legacy\"]\n";
-        fs::write(&legacy, old).unwrap();
-        cap_lints(&root).unwrap();
-        assert!(fs::read_to_string(&modern).unwrap().contains(CAP_LINTS));
-        let configured = Manifest::read(&modern).unwrap();
-        assert!(
-            configured.document["target"]["valid"]["rustflags"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|flag| flag.as_str() == Some(CAP_LINTS))
-        );
-        assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
-        fs::remove_dir_all(&cargo).unwrap();
-        fs::write(&cargo, "regular parent").unwrap();
-        let failure = cap_lints(&root).expect_err("a regular file cannot become the configuration directory");
-        assert_eq!(
-            failure.message(),
-            if cfg!(windows) {
-                format!("could not create `{cargo}`")
-            } else {
-                format!("could not resolve `{modern}`")
-            }
-        );
-        fs::remove_file(&cargo).unwrap();
-        fs::create_dir(&cargo).unwrap();
-        fs::create_dir(&modern).unwrap();
-        let failure = cap_lints(&root).expect_err("a configuration write cannot replace a directory");
-        assert_eq!(failure.message(), format!("could not write `{modern}`"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn configuration_anchoring_returns_write_failure_after_a_successful_shared_read() {
-        const SHARE_READ: u32 = 1;
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        fs::create_dir(root.join(".cargo")).unwrap();
-        let path = root.join(".cargo/config.toml");
-        let original = "paths = [\"../shared\"]\n";
-        fs::write(&path, original).unwrap();
-        let lock = fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&path).unwrap();
-        let failure =
-            anchor_cargo_config(&root, &root).expect_err("shared reading succeeds but the handle denies saving the anchored path");
-        assert_eq!(failure.message(), format!("could not update `{path}`"));
-        drop(lock);
-        assert_eq!(fs::read_to_string(&path).unwrap(), original);
-    }
-
-    #[test]
-    fn configuration_anchoring_keeps_earlier_commits_and_visits_paths_after_unchanged_entries() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
-        let cargo = root.join(".cargo");
-        fs::create_dir(&cargo).unwrap();
-        let modern = cargo.join("config.toml");
-        let legacy = cargo.join("config");
-        fs::write(&modern, "paths = [\"stay\", \"../shared\"]\n").unwrap();
-        fs::write(&legacy, "[broken").unwrap();
-        let failure = anchor_cargo_config(&root, &root).expect_err("the legacy configuration is malformed");
-        assert!(failure.message().starts_with(&format!("could not parse `{legacy}`")), "{failure}");
-        let document = Manifest::read(&modern).unwrap();
-        let paths = document.document["paths"].as_array().unwrap();
-        assert_eq!(paths.get(0).unwrap().as_str(), Some("stay"));
-        assert_eq!(
-            paths.get(1).unwrap().as_str(),
-            Some(portable_path(&normalize(&root.join("../shared"))).as_str())
-        );
-        assert_eq!(fs::read_to_string(&legacy).unwrap(), "[broken");
-    }
-
-    #[test]
-    fn anchoring_persists_changed_dependency_paths_in_every_supported_table() {
-        let directory = tempfile::tempdir_in(".").unwrap();
-        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
-        let path = root.join("Cargo.toml");
-        for table in [
-            "dependencies",
-            "dev-dependencies",
-            "build-dependencies",
-            "replace",
-            "patch.crates-io",
-            "workspace.dependencies",
-            "target.'cfg(unix)'.dependencies",
-        ] {
-            fs::write(
-                &path,
-                format!("[{table}]\nshared = {{ path = \"../../shared\" }}\nordinary = \"1\"\n"),
-            )
-            .unwrap();
-            let mut manifest = Manifest::read(&path).unwrap();
-            manifest.anchor_paths(&root.join("member"), Utf8Path::new("member"));
-            assert!(manifest.changed, "{table}");
-            manifest.save().unwrap();
-            let actual = fs::read_to_string(&path).unwrap();
-            let expected = portable_path(&normalize(&root.join("member/../../shared")));
-            assert!(actual.contains(&format!("path = \"{expected}\"")), "{table}: {actual}");
-            assert!(actual.contains("ordinary = \"1\""), "{table}: {actual}");
-        }
-    }
-}
-
-impl Manifest {
+    /// Writes this snapshot unconditionally. To remove an injected link, use
+    /// the prepared snapshot from before injection. Its unchanged flag says
+    /// nothing about the linked document now on disk.
     pub(super) fn restore(&self) -> Result<()> {
-        let mut original = self.clone();
-        original.changed = true;
-        original.save()
+        self.write_with(replace_manifest)
     }
 
     /// Writes the manifest back if anything changed.
     pub(super) fn save(&self) -> Result<()> {
-        self.save_with(|path, text| fs::write(path, text))
+        self.save_with(replace_manifest)
     }
 
     pub(super) fn save_with(&self, write: impl FnOnce(&Utf8Path, &str) -> std::io::Result<()>) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
+        self.write_with(write)
+    }
 
+    fn write_with(&self, write: impl FnOnce(&Utf8Path, &str) -> std::io::Result<()>) -> Result<()> {
         write(&self.path, &self.document.to_string()).map_err(|cause| error!("could not update `{}`", self.path).caused_by(cause))
     }
 
@@ -1024,6 +650,17 @@ pub(super) fn anchor_cargo_config(root: &Utf8Path, original: &Utf8Path) -> Resul
     Ok(())
 }
 
+fn replace_manifest(path: &Utf8Path, text: &str) -> std::io::Result<()> {
+    // Rename checks the directory's permissions, not the existing file's.
+    let metadata = fs::symlink_metadata(path)?;
+    // #[gamma::skip(cond.always_false, tag = "native-boundary", reason = "Windows rename itself rejects a read-only destination. The read-only config test verifies refusal and preserved bytes on both platforms, including Unix where this check is necessary.")]
+    // #[gamma::skip(logical.and_remove_left, tag = "non-contract", reason = "Only a read-only non-file differs. Such a destination is not a copied manifest, and the failure stage for replacing a read-only directory is not contractual.")]
+    if metadata.is_file() && metadata.permissions().readonly() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    publish_atomic(path, text.as_bytes())
+}
+
 /// The flag the instrumented tree is built with, so that the user's lint levels do not judge it.
 pub(super) const CAP_LINTS: &str = "--cap-lints=allow";
 
@@ -1122,10 +759,433 @@ fn append_flag(flags: &mut Item) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod final_survivor_tests {
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_updates_replace_a_swapped_link_without_writing_through_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Utf8Path::from_path(dir.path()).unwrap();
+        let path = root.join("Cargo.toml");
+        let external = tempfile::NamedTempFile::new().unwrap();
+        fs::write(external.path(), "sentinel").unwrap();
+        let text = "[package]\nname='subject'\nversion='0.0.0'\n";
+        fs::write(&path, text).unwrap();
+        let original = Manifest::read(&path).unwrap();
+        let mut linked = original.clone();
+        linked.link_runtime(&root.join("runtime")).unwrap();
+        for restore in [false, true] {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(external.path(), &path).unwrap();
+            if restore {
+                original.restore().unwrap();
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            } else {
+                linked.save().unwrap();
+                assert!(fs::read_to_string(&path).unwrap().contains("gamma_rt"));
+            }
+            assert_eq!(fs::read_to_string(external.path()).unwrap(), "sentinel");
+        }
+    }
+
+    #[test]
+    fn runtime_link_save_refusal_keeps_the_same_document_for_retry() {
+        let path = Utf8PathBuf::from("workspace/Cargo.toml");
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
+        let mut manifest = Manifest {
+            path: path.clone(),
+            document: original.parse().unwrap(),
+            changed: false,
+            within: Utf8PathBuf::new(),
+        };
+        manifest
+            .link_runtime(Utf8Path::new(if cfg!(windows) { "C:/runtime" } else { "/runtime" }))
+            .unwrap();
+        let mut attempts = Vec::new();
+        let error = manifest
+            .save_with(|actual_path, text| {
+                attempts.push((actual_path.to_owned(), text.to_owned()));
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            })
+            .unwrap_err();
+        assert_eq!(error.message(), format!("could not update `{path}`"));
+        manifest
+            .save_with(|actual_path, text| {
+                attempts.push((actual_path.to_owned(), text.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(attempts[0].0, path);
+        assert!(attempts[0].1.contains("gamma_rt"));
+        assert!(attempts[0].1.contains("# retained"));
+    }
+
+    #[test]
+    fn injecting_guards_preserves_the_coordinators_matching_runtime_dependency() {
+        let mut manifest = Manifest {
+            path: "coordinator/Cargo.toml".into(),
+            document: include_str!("../../Cargo.toml").parse().unwrap(),
+            changed: false,
+            within: Utf8PathBuf::new(),
+        };
+        let coordinator_runtime = manifest.document["dependencies"]["gamma-runtime"].to_string();
+        let injected = Utf8Path::new(if cfg!(windows) {
+            "C:/injected-runtime"
+        } else {
+            "/injected-runtime"
+        });
+        manifest.redirect_runtime(injected, &WorkspaceRuntimeFeatures::default()).unwrap();
+        manifest.link_runtime(injected).unwrap();
+        assert_eq!(manifest.document["dependencies"]["gamma-runtime"].to_string(), coordinator_runtime);
+        assert_eq!(
+            manifest.document["dependencies"]["gamma_rt"]["package"].as_str(),
+            Some("cargo-gamma-rt")
+        );
+        assert_eq!(
+            manifest.document["dependencies"]["gamma_rt"]["path"].as_str(),
+            Some(injected.as_str())
+        );
+    }
+
+    #[test]
+    fn workspace_runtime_redirection_persists_feature_settings_and_change_tracking() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        fs::write(
+            &path,
+            "[workspace.dependencies]\ncargo-gamma-rt = {version = \"1\", features = [\"loom\"], default-features = false}\n",
+        )
+        .unwrap();
+        let mut manifest = Manifest::read(&path).unwrap();
+        manifest.redirect_workspace_runtime(&root.join("runtime")).unwrap();
+        assert!(manifest.changed);
+        manifest.save().unwrap();
+        let saved = Manifest::read(&path).unwrap();
+        let dependencies = &saved.document["workspace"]["dependencies"];
+        for key in [RUNTIME_CRATE, RUNTIME_PACKAGE] {
+            assert_eq!(
+                dependencies[key]["path"].as_str(),
+                Some(portable_path(&root.join("runtime")).as_str())
+            );
+        }
+        assert_eq!(
+            dependencies[RUNTIME_PACKAGE]["features"]
+                .as_array()
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .as_str(),
+            Some("loom")
+        );
+        assert_eq!(dependencies[RUNTIME_PACKAGE]["default-features"].as_bool(), Some(false));
+        let original = "[workspace.dependencies]\nunrelated = \"1\"\n";
+        fs::write(&path, original).unwrap();
+        let mut manifest = Manifest::read(&path).unwrap();
+        manifest.redirect_workspace_runtime(&root.join("runtime")).unwrap();
+        assert!(!manifest.changed);
+        manifest.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn runtime_redirection_distinguishes_top_level_target_only_and_absent_dependencies() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        for section in ["dependencies", "target.'cfg(unix)'.dependencies"] {
+            fs::write(
+                &path,
+                format!("[{section}]\ncargo-gamma-rt = {{ version = \"1\", features = [\"loom\"] }}\n"),
+            )
+            .unwrap();
+            let mut manifest = Manifest::read(&path).unwrap();
+            manifest
+                .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
+                .unwrap();
+            manifest.save().unwrap();
+            let saved = Manifest::read(&path).unwrap();
+            assert_eq!(
+                saved.document["dependencies"][RUNTIME_CRATE]["package"].as_str(),
+                Some(RUNTIME_PACKAGE)
+            );
+            assert_eq!(
+                saved.document["dependencies"][RUNTIME_CRATE]["features"]
+                    .as_array()
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .as_str(),
+                Some("loom")
+            );
+            assert!(saved.document["dependencies"].get(RUNTIME_PACKAGE).is_none());
+        }
+        let missing = root.join("missing.toml");
+        let failure = Manifest::read(&missing).expect_err("a missing manifest cannot be read");
+        assert_eq!(failure.message(), format!("could not read `{missing}`"));
+        fs::write(&path, "[not a manifest").unwrap();
+        let failure = Manifest::read(&path).expect_err("a malformed manifest cannot be parsed");
+        assert!(failure.message().starts_with(&format!("could not parse `{path}`:")));
+    }
+
+    #[test]
+    fn sparse_target_tables_do_not_hide_later_runtime_dependencies_or_path_dependencies() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        for redirect in [false, true] {
+            fs::write(&path, format!(
+                "[target]\ndisabled = 7\n[target.empty]\nrunner = \"unused\"\n[target.live.dependencies]\n{RUNTIME_CRATE} = {{ package = \"{RUNTIME_PACKAGE}\", version = \"1\", features = [\"loom\"] }}\n"
+            )).unwrap();
+            let mut manifest = Manifest::read(&path).unwrap();
+            if redirect {
+                manifest
+                    .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
+                    .unwrap();
+            } else {
+                manifest.link_runtime(&root.join("runtime")).unwrap();
+            }
+            assert!(manifest.document["target"]["live"]["dependencies"].get(RUNTIME_CRATE).is_none());
+            assert_eq!(
+                manifest.document["dependencies"][RUNTIME_CRATE]["features"]
+                    .as_array()
+                    .unwrap()
+                    .get(0)
+                    .unwrap()
+                    .as_str(),
+                Some("loom")
+            );
+            manifest.save().unwrap();
+            assert!(fs::read_to_string(&path).unwrap().contains("loom"));
+        }
+        fs::write(
+            &path,
+            "[target]\ndisabled = 7\n[target.live.dependencies]\nordinary = \"1\"\nshared = { path = \"../../shared\" }\n",
+        )
+        .unwrap();
+        let mut manifest = Manifest::read(&path).unwrap();
+        manifest.anchor_paths(&root.join("member"), Utf8Path::new("member"));
+        assert_eq!(manifest.document["target"]["live"]["dependencies"]["ordinary"].as_str(), Some("1"));
+        assert_eq!(
+            manifest.document["target"]["live"]["dependencies"]["shared"]["path"].as_str(),
+            Some(portable_path(&normalize(&root.join("member/../../shared"))).as_str())
+        );
+    }
+
+    #[test]
+    fn runtime_redirection_propagates_conflicts_and_workspace_manifest_read_failures() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        fs::write(
+            &path,
+            format!("[dependencies]\n{RUNTIME_CRATE} = {{ package = \"another-crate\", version = \"1\" }}\n"),
+        )
+        .unwrap();
+        let mut manifest = Manifest::read(&path).unwrap();
+        let before = manifest.document.to_string();
+        let failure = manifest
+            .redirect_runtime(&root.join("runtime"), &WorkspaceRuntimeFeatures::default())
+            .expect_err("redirecting an unrelated reserved dependency must fail");
+        assert_eq!(
+            failure.message(),
+            format!(
+                "`gamma_rt` is already a dependency in `{path}` but cargo-gamma reserves that crate name for its guard runtime.\nRename that dependency so cargo-gamma can instrument this package."
+            )
+        );
+        assert_eq!(manifest.document.to_string(), before);
+        let missing = root.join("missing.toml");
+        let Err(failure) = WorkspaceRuntimeFeatures::from_workspace(&missing) else {
+            panic!("missing workspace feature declarations must not be silently defaulted")
+        };
+        assert_eq!(failure.message(), format!("could not read `{missing}`"));
+    }
+
+    #[test]
+    fn target_runtime_removals_are_saved_even_when_a_parseable_scalar_prevents_top_level_insertion() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let runtime = root.join("runtime");
+        for key in [RUNTIME_CRATE, RUNTIME_PACKAGE] {
+            let path = root.join(format!("{key}.toml"));
+            let entry = serde_json::to_string(&portable_path(&runtime)).unwrap();
+            fs::write(
+                &path,
+                format!(
+                    "dependencies = \"non-table input\"\n[target.'cfg(any())'.dependencies]\n{key} = {{ package = \"{RUNTIME_PACKAGE}\", path = {entry} }}\n"
+                ),
+            )
+            .unwrap();
+            let mut manifest = Manifest::read(&path).unwrap();
+            assert!(!manifest.changed);
+            manifest
+                .link_runtime_inheriting(&runtime, &WorkspaceRuntimeFeatures::default())
+                .unwrap();
+            assert!(
+                manifest.changed,
+                "removing {key} is a persisted edit even on the early non-table return"
+            );
+            manifest.save().unwrap();
+            let saved = Manifest::read(&path).unwrap();
+            assert_eq!(saved.document["dependencies"].as_str(), Some("non-table input"));
+            assert!(saved.document["target"]["cfg(any())"]["dependencies"].get(key).is_none());
+        }
+    }
+
+    #[test]
+    fn absolute_parent_components_are_never_reanchored_and_leading_dots_are_normalized() {
+        let root = Utf8PathBuf::from(if cfg!(windows) { "C:/path-policy" } else { "/path-policy" });
+        let spelling = root.as_str();
+        let separator = std::path::MAIN_SEPARATOR;
+        let absolute = Utf8PathBuf::from(format!("{spelling}{separator}{}absolute", format!("..{separator}").repeat(32)));
+        assert!(absolute.is_absolute());
+        assert!(escapes(&absolute));
+        assert!(escapes(&Utf8Path::new("member").join(&absolute)));
+        assert_eq!(anchor(absolute.as_str(), &root, Utf8Path::new("member")), None);
+        assert_eq!(normalize(Utf8Path::new("./a/../b")).as_str(), "b");
+        assert_eq!(normalize(Utf8Path::new(".")).as_str(), "");
+    }
+
+    #[test]
+    fn cargo_configuration_prefers_modern_flags_and_reports_each_creation_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let base = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let root = base.join("preference");
+        let cargo = root.join(".cargo");
+        fs::create_dir_all(&cargo).unwrap();
+        let modern = cargo.join("config.toml");
+        let legacy = cargo.join("config");
+        fs::write(
+            &modern,
+            "[build]\nrustflags = [\"modern\"]\n[target]\nskipped = 7\n[target.valid]\nrustflags = [\"target\"]\n",
+        )
+        .unwrap();
+        let old = "[build]\nrustflags = [\"legacy\"]\n";
+        fs::write(&legacy, old).unwrap();
+        cap_lints(&root).unwrap();
+        assert!(fs::read_to_string(&modern).unwrap().contains(CAP_LINTS));
+        let configured = Manifest::read(&modern).unwrap();
+        assert!(
+            configured.document["target"]["valid"]["rustflags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|flag| flag.as_str() == Some(CAP_LINTS))
+        );
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), old);
+        let root = base.join("parent-file");
+        fs::create_dir(&root).unwrap();
+        let cargo = root.join(".cargo");
+        let modern = cargo.join("config.toml");
+        fs::write(&cargo, "regular parent").unwrap();
+        let failure = cap_lints(&root).expect_err("a regular file cannot become the configuration directory");
+        assert_eq!(
+            failure.message(),
+            if cfg!(windows) {
+                format!("could not create `{cargo}`")
+            } else {
+                format!("could not resolve `{modern}`")
+            }
+        );
+        let root = base.join("config-directory");
+        let modern = root.join(".cargo/config.toml");
+        fs::create_dir_all(&modern).unwrap();
+        let failure = cap_lints(&root).expect_err("a configuration write cannot replace a directory");
+        assert_eq!(failure.message(), format!("could not write `{modern}`"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn configuration_anchoring_returns_write_failure_after_a_successful_shared_read() {
+        const SHARE_READ: u32 = 1;
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        fs::create_dir(root.join(".cargo")).unwrap();
+        let path = root.join(".cargo/config.toml");
+        let original = "paths = [\"../shared\"]\n";
+        fs::write(&path, original).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(SHARE_READ).open(&path).unwrap();
+        let failure =
+            anchor_cargo_config(&root, &root).expect_err("shared reading succeeds but the handle denies saving the anchored path");
+        assert_eq!(failure.message(), format!("could not update `{path}`"));
+        drop(lock);
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn configuration_anchoring_keeps_earlier_commits_and_visits_paths_after_unchanged_entries() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(directory.path().canonicalize().unwrap()).unwrap();
+        let cargo = root.join(".cargo");
+        fs::create_dir(&cargo).unwrap();
+        let modern = cargo.join("config.toml");
+        let legacy = cargo.join("config");
+        fs::write(&modern, "paths = [\"stay\", \"../shared\"]\n").unwrap();
+        fs::write(&legacy, "[broken").unwrap();
+        let failure = anchor_cargo_config(&root, &root).expect_err("the legacy configuration is malformed");
+        assert!(failure.message().starts_with(&format!("could not parse `{legacy}`")), "{failure}");
+        let document = Manifest::read(&modern).unwrap();
+        let paths = document.document["paths"].as_array().unwrap();
+        assert_eq!(paths.get(0).unwrap().as_str(), Some("stay"));
+        assert_eq!(
+            paths.get(1).unwrap().as_str(),
+            Some(portable_path(&normalize(&root.join("../shared"))).as_str())
+        );
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "[broken");
+    }
+
+    #[test]
+    fn anchoring_persists_changed_dependency_paths_in_every_supported_table() {
+        let directory = tempfile::tempdir_in(".").unwrap();
+        let root = Utf8PathBuf::from_path_buf(fs::canonicalize(directory.path()).unwrap()).unwrap();
+        let path = root.join("Cargo.toml");
+        for table in [
+            "dependencies",
+            "dev-dependencies",
+            "build-dependencies",
+            "replace",
+            "patch.crates-io",
+            "workspace.dependencies",
+            "target.'cfg(unix)'.dependencies",
+        ] {
+            fs::write(
+                &path,
+                format!("[{table}]\nshared = {{ path = \"../../shared\" }}\nordinary = \"1\"\n"),
+            )
+            .unwrap();
+            let mut manifest = Manifest::read(&path).unwrap();
+            manifest.anchor_paths(&root.join("member"), Utf8Path::new("member"));
+            assert!(manifest.changed, "{table}");
+            manifest.save().unwrap();
+            let actual = fs::read_to_string(&path).unwrap();
+            let expected = portable_path(&normalize(&root.join("member/../../shared")));
+            assert!(actual.contains(&format!("path = \"{expected}\"")), "{table}: {actual}");
+            assert!(actual.contains("ordinary = \"1\""), "{table}: {actual}");
+        }
+    }
+}
+
+#[cfg(test)]
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_removed_manifest_reports_the_missing_file() {
+        let directory = crate::testing::workdir("missing-manifest-");
+        let path = Utf8Path::from_path(directory.path()).unwrap().join("Cargo.toml");
+        let failure = replace_manifest(&path, "[workspace]\n").unwrap_err();
+        assert_eq!(failure.kind(), std::io::ErrorKind::NotFound);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn unchanged_manifests_are_not_recreated_and_existing_build_flags_are_extended() {
@@ -2055,24 +2115,24 @@ mod tests {
     /// back; if the file cannot be saved — permissions revoked between the read and the write, say
     /// — that failure has to surface rather than leaving the tree instrumented with the original,
     /// unanchored path that would fail to resolve.
-    #[cfg(unix)]
     #[test]
     fn a_cargo_config_that_cannot_be_saved_after_anchoring_is_reported() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let temporary = tempfile::tempdir().expect("tempdir");
         let root = Utf8PathBuf::from_path_buf(temporary.path().to_owned()).expect("utf8");
         let config = root.join(".cargo").join("config.toml");
 
         fs::create_dir_all(config.parent().expect("parent").as_std_path()).expect(".cargo");
-        fs::write(config.as_std_path(), "paths = [\"../vendored\"]\n").expect("config");
-        fs::set_permissions(config.as_std_path(), fs::Permissions::from_mode(0o400)).expect("chmod");
-
-        let error = anchor_cargo_config(&root, Utf8Path::new("/src/app")).expect_err("the file cannot be written");
-
-        fs::set_permissions(config.as_std_path(), fs::Permissions::from_mode(0o644)).expect("chmod back");
-
+        let original = "paths = [\"../vendored\"]\n";
+        fs::write(&config, original).unwrap();
+        let permissions = fs::metadata(&config).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&config, read_only).unwrap();
+        let result = anchor_cargo_config(&root, &root);
+        fs::set_permissions(&config, permissions).unwrap();
+        let error = result.expect_err("a read-only configuration must not be replaced");
         assert!(error.to_string().contains("could not update"), "{error}");
+        assert_eq!(fs::read_to_string(config).unwrap(), original);
     }
 
     /// A fresh `.cargo/config.toml` is created when a tree has none, and if the directory it would

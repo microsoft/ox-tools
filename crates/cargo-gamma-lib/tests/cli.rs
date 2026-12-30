@@ -7,10 +7,12 @@
 
 //! End-to-end tests of the command-line surface, driven through a fake host.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::process::{Command, Stdio};
 
 use camino::Utf8PathBuf;
+use cargo_gamma_lib::internals::discover::shard_of;
 use cargo_gamma_lib::testing::{Sink, gamma_base, private_system_tempdir, run, write_fixture, write_project};
 use tempfile::TempDir;
 
@@ -1062,6 +1064,31 @@ fn previewing_a_promotion_writes_no_file() {
 }
 
 #[test]
+fn hints_and_cleanup_share_the_configured_output_unless_overridden() {
+    let dir = workspace(SUBJECT);
+    seed_record(&dir, &population(&dir));
+    fs::write(dir.path().join("gamma.toml"), "hints-output = 'ci/hints.yaml'\n").unwrap();
+    let configured = dir.path().join("ci/hints.yaml");
+    let explicit = dir.path().join("other.yaml");
+    for command in [&["hints"][..], &["hints", "--output", "other.yaml"]] {
+        let (code, host) = invoke(&dir, command);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+    }
+    assert!(!dir.path().join("gamma-hints.yaml").exists());
+    let original = fs::read(&configured).unwrap();
+    assert!(explicit.is_file());
+    fs::write(dir.path().join("src/lib.rs"), "pub const VALUE: u8 = 0;\n").unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "other.yaml"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("2 records removed"), "{}", host.err());
+    assert_eq!(fs::read(&configured).unwrap(), original);
+    let (code, host) = invoke(&dir, &["hints", "--cleanup"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("2 records removed"), "{}", host.err());
+    assert_ne!(fs::read(configured).unwrap(), original);
+}
+
+#[test]
 fn hints_cleanup_needs_no_campaign_and_previews_then_atomically_removes_stale_entries() {
     let dir = workspace("pub fn value(x: u32) -> u32 { x + 7 }\n");
     let population = population(&dir);
@@ -1098,11 +1125,13 @@ fn hints_cleanup_uses_member_configuration_and_workspace_relative_paths() {
             &[
                 (
                     "Cargo.toml",
-                    "[package]\nname='subject'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\n",
+                    "[package]\nname='subject'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member', 'sibling']\n",
                 ),
                 ("gamma.toml", root_config),
                 ("member/Cargo.toml", "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n"),
                 ("member/gamma.toml", "errors = ['7', '8']\n"),
+                ("sibling/Cargo.toml", "[package]\nname='sibling'\nversion='0.1.0'\nedition='2024'\n"),
+                ("sibling/src/lib.rs", SUBJECT),
                 (
                     "member/src/lib.rs",
                     "pub fn value() -> core::result::Result<u8, u8> { core::result::Result::Ok(9) }\n",
@@ -1133,6 +1162,12 @@ fn hints_cleanup_uses_member_configuration_and_workspace_relative_paths() {
         fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
         let output = dir.path().join("member-hints.yaml");
         let original = fs::read(&output).unwrap();
+        for selected in [dir.path().to_owned(), dir.path().join("sibling")] {
+            let selected = Utf8PathBuf::from_path_buf(selected).unwrap();
+            let (code, host) = invoke_at(&selected, &["hints", "--cleanup", "--output", "member-hints.yaml"]);
+            assert_eq!(code, EXIT_OK, "{}", host.err());
+            assert_eq!(fs::read(&output).unwrap(), original);
+        }
         let (code, host) = invoke_at(
             &member,
             &[
@@ -1165,7 +1200,115 @@ fn hints_cleanup_uses_member_configuration_and_workspace_relative_paths() {
         assert!(host.err().contains("1 record removed"), "{}", host.err());
         let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(&output).unwrap()).unwrap();
         assert_eq!(cleaned["files"][0]["mutants"].as_sequence().unwrap().len(), 1);
+        let (code, host) = invoke_at(&member, &["list", "mutants", "--json", "--mutators", "fn_value.err_with"]);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        let remaining: serde_json::Value = serde_json::from_str(&host.out()).unwrap();
+        assert_eq!(remaining.as_array().unwrap().len(), 1);
+        assert_eq!(
+            cleaned["files"][0]["mutants"][0]["id"].as_str().unwrap(),
+            remaining[0]["id"].as_str().unwrap()
+        );
     }
+}
+
+#[test]
+fn cleanup_from_another_member_keeps_live_error_replacements_in_shared_hints() {
+    let dir = workspace("pub fn value() -> core::result::Result<u8, u8> { core::result::Result::Ok(9) }\n");
+    write_fixture(
+        dir.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname='subject'\nversion='0.1.0'\nedition='2024'\n[workspace]\nmembers=['member']\n",
+            ),
+            ("gamma.toml", "errors = ['7', '8']\nmutators = ['fn_value.err_with']\n"),
+            ("member/Cargo.toml", "[package]\nname='member'\nversion='0.1.0'\nedition='2024'\n"),
+            ("member/src/lib.rs", SUBJECT),
+            ("member/gamma.toml", "errors = ['1']\n"),
+        ],
+    );
+    let population = population(&dir);
+    assert_eq!(population.len(), 2);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let path = dir.path().join("gamma-hints.yaml");
+    let original = fs::read(&path).unwrap();
+    let member = Utf8PathBuf::from_path_buf(dir.path().join("member")).unwrap();
+    let (code, host) = invoke_at(&member, &["hints", "--cleanup"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert_eq!(fs::read(path).unwrap(), original);
+}
+
+#[test]
+fn cleanup_ignores_an_unowned_campaign_cache() {
+    let dir = workspace(SUBJECT);
+    let population = population(&dir);
+    seed_record(&dir, &population);
+    let (code, host) = invoke(&dir, &["hints"]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    let path = dir.path().join("gamma-hints.yaml");
+    let other = dir.path().join("unowned");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("unrelated"), "leave alone").unwrap();
+    fs::write(dir.path().join("src/lib.rs"), "pub fn unrelated() {}\n").unwrap();
+    let args = ["hints", "--cleanup", "--cache-dir", other.to_str().unwrap()];
+    for dry_run in [true, false] {
+        let mut command = args.to_vec();
+        if dry_run {
+            command.push("--dry-run");
+        }
+        let (code, host) = invoke(&dir, &command);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("2 records removed"), "{}", host.err());
+    }
+    assert!(!other.join(".cargo-gamma-owner").exists());
+    let cleaned: yaml_serde::Value = yaml_serde::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    assert_eq!(cleaned["files"], yaml_serde::Value::Sequence(Vec::new()));
+}
+
+#[test]
+fn cleanup_reports_a_missing_file_without_creating_it() {
+    let dir = workspace(SUBJECT);
+    let path = dir.path().join("gamma-hints.yaml");
+    for command in [&["hints", "--cleanup", "--dry-run"][..], &["hints", "--cleanup"]] {
+        let (code, host) = invoke(&dir, command);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("nothing to clean") && host.err().contains("gamma-hints.yaml"));
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn cleanup_refuses_incompatible_files_without_suggesting_replace() {
+    let dir = workspace(SUBJECT);
+    let path = dir.path().join("gamma-hints.yaml");
+    fs::write(&path, "version: 999\n").unwrap();
+    let (code, host) = invoke(&dir, &["hints", "--cleanup"]);
+    assert_ne!(code, EXIT_OK);
+    assert!(
+        host.err().contains("incompatible") && !host.err().contains("--replace"),
+        "{}",
+        host.err()
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "version: 999\n");
+}
+
+#[test]
+#[cfg(unix)]
+fn hints_diagnostics_escape_control_characters_without_changing_the_destination() {
+    let dir = workspace(SUBJECT);
+    seed_record(&dir, &population(&dir));
+    for command in [
+        &["hints", "--output", "local\nname.yaml", "--dry-run"][..],
+        &["hints", "--output", "local\nname.yaml"],
+    ] {
+        let (code, host) = invoke(&dir, command);
+        assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(host.err().contains("local\\nname.yaml"), "{}", host.err());
+        assert!(!host.err().contains("local\nname.yaml"));
+    }
+    assert!(dir.path().join("local\nname.yaml").is_file());
 }
 
 #[test]
@@ -1210,6 +1353,7 @@ fn hints_cleanup_publishes_unused_test_set_compaction_without_logical_record_cha
     fs::write(&output, &original).unwrap();
     let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml", "--dry-run"]);
     assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(host.err().contains("compact unused test sets"), "{}", host.err());
     assert_eq!(fs::read_to_string(&output).unwrap(), original);
     let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
     assert_eq!(code, EXIT_OK, "{}", host.err());
@@ -1235,20 +1379,29 @@ fn hints_cleanup_returns_configuration_and_source_errors_without_replacing_the_a
     assert!(host.err().contains("gamma.toml"), "{}", host.err());
     assert_eq!(fs::read(&output).unwrap(), original);
     fs::remove_file(config).unwrap();
-    fs::rename(dir.path().join(".git"), dir.path().join(".git-saved")).unwrap();
-    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    let unborn = workspace(SUBJECT);
+    assert!(
+        Command::new("git")
+            .current_dir(unborn.path())
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let unpublished = unborn.path().join("local.yaml");
+    fs::write(&unpublished, &original).unwrap();
+    let (code, host) = invoke(&unborn, &["hints", "--cleanup", "--output", "local.yaml"]);
     assert_eq!(code, EXIT_OK, "{}", host.err());
-    assert_eq!(fs::read(&output).unwrap(), original);
-    fs::write(dir.path().join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n").unwrap();
-    let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
+    assert_eq!(fs::read(&unpublished).unwrap(), original);
+    fs::write(unborn.path().join("src/lib.rs"), "pub fn value() -> u8 { 7 }\n").unwrap();
+    let (code, host) = invoke(&unborn, &["hints", "--cleanup", "--output", "local.yaml"]);
     assert_eq!(code, 3, "{}", host.err());
     assert!(
         host.err().contains("could not resolve `HEAD` for hints provenance"),
         "{}",
         host.err()
     );
-    assert_eq!(fs::read(&output).unwrap(), original);
-    fs::rename(dir.path().join(".git-saved"), dir.path().join(".git")).unwrap();
+    assert_eq!(fs::read(&unpublished).unwrap(), original);
     fs::write(dir.path().join("src/lib.rs"), [0xff]).unwrap();
     let (code, host) = invoke(&dir, &["hints", "--cleanup", "--output", "local.yaml"]);
     assert_eq!(code, 3, "{}", host.err());
@@ -1261,6 +1414,89 @@ fn hints_cleanup_returns_configuration_and_source_errors_without_replacing_the_a
 }
 
 #[test]
+fn configured_hints_paths_must_be_relative_for_runs_and_standalone_hints() {
+    let dir = workspace(SUBJECT);
+    let outside = private_system_tempdir("outside-hints-");
+    let absolute = outside.path().join("abs.yaml");
+    let traversal = format!("../{}/escape.yaml", outside.path().file_name().unwrap().to_str().unwrap());
+    for path in [absolute.to_str().unwrap(), &traversal] {
+        fs::write(dir.path().join("gamma.toml"), format!("hints-output = '{path}'")).unwrap();
+        for command in [
+            &["run", "--update-hints"][..],
+            &["run", "--resume-testing", "--update-hints"],
+            &["hints"],
+            &["hints", "--cleanup"],
+        ] {
+            let (code, host) = invoke(&dir, command);
+            assert_eq!(code, EXIT_USAGE, "{}", host.err());
+            assert!(host.err().contains("hints-output must be"), "{}", host.err());
+            assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn repository_hints_links_cannot_redirect_default_or_configured_publication() {
+    let dir = workspace(SUBJECT);
+    let outside = private_system_tempdir("outside-hints-");
+    seed_record(&dir, &population(&dir));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path().join("shared.yaml"), dir.path().join("gamma-hints.yaml")).unwrap();
+        for command in [["hints", "--replace"], ["hints", "--cleanup"]] {
+            let (code, host) = invoke(&dir, &command);
+            assert_eq!(code, EXIT_USAGE, "{}", host.err());
+            assert!(host.err().contains("outside its permitted root"), "{}", host.err());
+        }
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("linked")).unwrap();
+    }
+    #[cfg(windows)]
+    cargo_gamma_lib::internals::exec::sync_test_util::junction_for_test(
+        camino::Utf8Path::from_path(&dir.path().join("linked")).unwrap(),
+        camino::Utf8Path::from_path(outside.path()).unwrap(),
+    );
+    fs::write(dir.path().join("gamma.toml"), "hints-output = 'linked/nested/output.yaml'").unwrap();
+    let base = scratch_base(&dir);
+    for command in [
+        &["run", "--update-hints"][..],
+        &["run", "--resume-testing", "--cache-dir", base.as_str(), "--update-hints"],
+        &["hints"],
+        &["hints", "--cleanup"],
+    ] {
+        let (code, host) = invoke(&dir, command);
+        assert_eq!(code, EXIT_USAGE, "{}", host.err());
+        assert!(host.err().contains("outside its permitted root"), "{}", host.err());
+    }
+    assert!(fs::read_dir(outside.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn explicit_hints_destinations_can_be_shared_across_workspaces() {
+    let dir = workspace(SUBJECT);
+    let outside = private_system_tempdir("shared-hints-");
+    seed_record(&dir, &population(&dir));
+    let explicit = outside.path().join("explicit.yaml");
+    let (code, host) = invoke(&dir, &["hints", "--output", explicit.to_str().unwrap()]);
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(explicit.is_file());
+    let automatic = outside.path().join("automatic.yaml");
+    let (code, host) = invoke(
+        &dir,
+        &[
+            "run",
+            "--jobs",
+            "1",
+            "--update-hints",
+            "--hints-output",
+            automatic.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, EXIT_OK, "{}", host.err());
+    assert!(automatic.is_file());
+}
+
+#[test]
 fn run_consumes_selected_hints_and_promotes_to_an_independent_destination() {
     for configured in [false, true] {
         let dir = workspace(SUBJECT);
@@ -1270,10 +1506,15 @@ fn run_consumes_selected_hints_and_promotes_to_an_independent_destination() {
         assert_eq!(code, EXIT_OK, "{}", host.err());
         let input = fs::read(dir.path().join("ci.yaml")).unwrap();
         fs::remove_file(scratch_base(&dir).join("last-gamma-run.json")).unwrap();
+        let destination = if cfg!(unix) && configured {
+            "local\nname.yaml"
+        } else {
+            "local.yaml"
+        };
         let args = if configured {
             fs::write(
                 dir.path().join("gamma.toml"),
-                "hints-files = ['ci.yaml']\nhints-output = 'local.yaml'\n",
+                format!("hints-files = ['ci.yaml']\nhints-output = {destination:?}\n"),
             )
             .unwrap();
             vec!["run", "--jobs", "1", "--update-hints"]
@@ -1291,13 +1532,21 @@ fn run_consumes_selected_hints_and_promotes_to_an_independent_destination() {
         };
         let (code, host) = invoke(&dir, &args);
         assert_eq!(code, EXIT_OK, "{}", host.err());
+        assert!(!host.out().contains("Run `cargo gamma hints`"), "{}", host.out());
         let diagnostics: serde_json::Value =
             serde_json::from_slice(&fs::read(dir.path().join("target/cargo-gamma/gamma-diagnostics.json")).unwrap()).unwrap();
         assert_eq!(
             diagnostics["phases"]["sweep"]["accounting"]["initialExactHints"], 1,
             "{diagnostics}"
         );
-        assert!(dir.path().join("local.yaml").is_file(), "{}", host.err());
+        assert!(dir.path().join(destination).is_file(), "{}", host.err());
+        if cfg!(unix) && configured {
+            assert!(
+                host.err().contains("local\\nname.yaml") && !host.err().contains(destination),
+                "{}",
+                host.err()
+            );
+        }
         assert!(!dir.path().join("gamma-hints.yaml").exists());
         assert_eq!(fs::read(dir.path().join("ci.yaml")).unwrap(), input);
     }
@@ -1305,9 +1554,12 @@ fn run_consumes_selected_hints_and_promotes_to_an_independent_destination() {
 
 #[test]
 fn weighted_listing_reports_cover_each_mutant_once_and_record_the_partition() {
+    use core::num::NonZeroU32;
+
     let dir = workspace(SUBJECT);
-    let all: std::collections::BTreeSet<_> = population(&dir).into_iter().map(|(id, _)| id).collect();
-    let mut union = std::collections::BTreeSet::new();
+    let all: BTreeSet<_> = population(&dir).into_iter().map(|(id, _)| id).collect();
+    let mut union = BTreeSet::new();
+    let mut differs_from_equal_split = false;
     for index in ["0", "1"] {
         let path = dir.path().join(format!("shard-{index}.json"));
         let (code, host) = invoke(
@@ -1332,10 +1584,15 @@ fn weighted_listing_reports_cover_each_mutant_once_and_record_the_partition() {
             .values()
             .flat_map(|file| file["mutants"].as_array().unwrap())
         {
-            assert!(union.insert(mutant["id"].as_str().unwrap().to_owned()));
+            let id = mutant["id"].as_str().unwrap();
+            let expected = u32::from(shard_of(id, NonZeroU32::new(4).unwrap()) == 3);
+            assert_eq!(expected.to_string(), index, "{id}");
+            differs_from_equal_split |= expected != shard_of(id, NonZeroU32::new(2).unwrap());
+            assert!(union.insert(id.to_owned()));
         }
     }
     assert_eq!(union, all);
+    assert!(differs_from_equal_split, "the fixture must distinguish weighted and equal splits");
 }
 
 /// Regenerating an artifact from an unchanged record produces the same bytes and says so.

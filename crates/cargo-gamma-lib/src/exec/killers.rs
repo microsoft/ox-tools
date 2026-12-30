@@ -3,7 +3,7 @@
 
 //! Remembering which test caught each mutant, so the next run can try that one first.
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 
 #[cfg(test)]
 use crate::discover::SiteIdentity;
@@ -17,11 +17,8 @@ use crate::{HashMap, HashSet};
 /// soon as the harness announces a failure. What neither does is remember: the next run rediscovers
 /// the same killer by paying for everything ahead of it in the same order. This is the memory.
 ///
-/// It comes from two places and is written back to one. The run record beside the verdicts is the
-/// warm local copy; the checked-in artifact is the one that survives a clean checkout, which is the
-/// case this is worth the most in — a fresh CI container has no record at all, so without it every
-/// scheduled run pays full price for every re-kill. The record wins where both speak, because it is
-/// this machine's last answer rather than whatever was committed.
+/// Workspace hint files supply probes even on a clean checkout. Local run records take precedence
+/// over these files and receive new observations.
 ///
 /// Both sit on quite different terms from a verdict. A verdict is believed, so it is gated on the
 /// build context and on the digest of the file it was found in. Every entry here is a guess that
@@ -43,21 +40,16 @@ pub(crate) struct Killers {
 }
 
 impl Killers {
-    /// Reads the probes the record and the checked-in artifact hold, or returns an empty map.
-    ///
-    /// `base` is the scratch directory holding the run record; `root` is the workspace the artifact
-    /// is checked in to.
-    ///
-    /// Every failure on either side is an empty map. Being unable to read them costs the run only
-    /// the time it would have saved, which is what lets either file be deleted, truncated or
-    /// written by another version without anyone having to care.
     #[cfg(test)]
-    #[cfg_attr(coverage_nightly, coverage(off))]
     pub(super) fn load(base: &Utf8Path, root: &Utf8Path) -> Self {
         Self::load_files(base, root, &[])
     }
 
-    pub(super) fn load_files(base: &Utf8Path, root: &Utf8Path, paths: &[camino::Utf8PathBuf]) -> Self {
+    /// Reads workspace hint files relative to `root`, or the default file for an empty list.
+    /// Later files replace matching exact and generalized hints. The completed local record
+    /// under `base` takes precedence, followed by the incomplete record. Unreadable inputs
+    /// contribute no hints. See [Loading hints](https://github.com/microsoft/ox-tools/blob/main/crates/cargo-gamma/docs/SCHEDULING.md#3-loading-hints).
+    pub(super) fn load_files(base: &Utf8Path, root: &Utf8Path, paths: &[Utf8PathBuf]) -> Self {
         let promoted = Hints::load_files(root, paths);
         let record = RunRecord::load(base);
         let incomplete = RunRecord::load_incomplete(base);

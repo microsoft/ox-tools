@@ -216,6 +216,10 @@ pub struct Config {
     /// The shard this run covered, as `index` and `count`, when it was sharded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shard: Option<[u32; 2]>,
+
+    /// Configured virtual-slot counts in shard-index order, omitted for count-only runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shard_weights: Vec<u32>,
 }
 
 /// What the run cost, and how well it used the machine.
@@ -724,6 +728,7 @@ pub(crate) fn bundle_with_environment(
             metered: session.map(|session| session.metered),
             unbounded: session.and_then(|session| session.unbounded.clone()),
             shard: context.shard.map(|(count, index)| [index, count]),
+            shard_weights: Vec::new(),
         },
         run: Run {
             wall_ms,
@@ -1198,6 +1203,7 @@ mod tests {
             let bundle = bundle_with_environment(&plan, None, &context, None, None);
             assert_eq!(bundle.redaction, expected);
             assert_eq!(bundle.config.shard, Some([2, 7]));
+            assert!(serde_json::to_value(&bundle.config).unwrap().get("shardWeights").is_none());
             assert_eq!(
                 (bundle.run.wall_ms, bundle.run.cpu_ms, bundle.run.testing_ms),
                 (10_000, 20_000, 10_000)

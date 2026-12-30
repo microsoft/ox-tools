@@ -21,6 +21,7 @@ use crate::{HashMap, HashSet, Result};
 pub(super) struct Instrumented {
     pub(super) guards: Arc<Guards>,
     pub(super) unavailable: Vec<u32>,
+    /// Rewritten source files only, not runtime manifest saves or restores.
     pub(super) written: Vec<Utf8PathBuf>,
 }
 
@@ -61,8 +62,8 @@ pub struct Splices {
     /// Mutant positions grouped once as stages extend the plan.
     mutants_by_file: HashMap<Utf8PathBuf, Vec<usize>>,
 
-    /// The file containing each live ordinal, for withdrawal deltas.
-    file_by_ordinal: HashMap<u32, Utf8PathBuf>,
+    /// Positions for withdrawal deltas and sparse proof selections.
+    position_by_ordinal: HashMap<u32, usize>,
 
     indexed_files: usize,
     indexed_mutants: usize,
@@ -133,7 +134,7 @@ impl Splices {
     pub(super) fn plan_reordered(&mut self) {
         self.file_index.clear();
         self.mutants_by_file.clear();
-        self.file_by_ordinal.clear();
+        self.position_by_ordinal.clear();
         self.indexed_files = 0;
         self.indexed_mutants = 0;
         self.plan_identity = None;
@@ -142,6 +143,7 @@ impl Splices {
     }
 
     /// Writes the instrumented form of every mutated file into the copied tree.
+    /// Updates injected runtime dependencies in prepared scratch manifests as needed.
     ///
     /// Returns where each live mutant's guard landed, which is what attributes a compiler diagnostic
     /// back to the mutant responsible.
@@ -159,7 +161,7 @@ impl Splices {
             Arc::make_mut(&mut self.guards).clear();
             self.file_index.clear();
             self.mutants_by_file.clear();
-            self.file_by_ordinal.clear();
+            self.position_by_ordinal.clear();
             self.indexed_files = 0;
             self.indexed_mutants = 0;
             // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "The reset marks all current files dirty before refresh_index replaces the withdrawn set.")]
@@ -174,10 +176,11 @@ impl Splices {
         // #[gamma::skip(try.propagate_to_unwrap, reason = "Restoration publishes into the real copied workspace; scripting its failure requires the deferred instrumentation filesystem backend.", tag = "native-boundary")]
         self.restore_removed_files(work, plan)?;
         let dirty = self.refresh_index(plan, withdrawn);
-        self.instrument_selected(work, plan, &dirty, |ordinal| !withdrawn.contains(&ordinal), true)
+        self.instrument_selected(work, plan, &dirty, |ordinal| !withdrawn.contains(&ordinal), None)
     }
 
     /// Writes an exact active proof schema without constructing its population-sized complement.
+    /// Updates injected runtime dependencies in prepared scratch manifests as needed.
     pub(super) fn instrument_active(&mut self, work: &Workspace, plan: &Plan, active: &HashSet<u32>) -> Result<Instrumented> {
         if self.root != work.root {
             self.root = work.root.clone();
@@ -187,7 +190,7 @@ impl Splices {
             Arc::make_mut(&mut self.guards).clear();
             self.file_index.clear();
             self.mutants_by_file.clear();
-            self.file_by_ordinal.clear();
+            self.position_by_ordinal.clear();
             self.indexed_files = 0;
             self.indexed_mutants = 0;
             self.withdrawn.clear();
@@ -207,9 +210,14 @@ impl Splices {
                 .filter(|(_path, (ordinals, _guards))| !ordinals.is_empty())
                 .map(|(path, _placement)| path.clone()),
         );
-        dirty.extend(active.iter().filter_map(|ordinal| self.file_by_ordinal.get(ordinal)).cloned());
+        dirty.extend(
+            active
+                .iter()
+                .filter_map(|ordinal| self.position_by_ordinal.get(ordinal))
+                .map(|&position| plan.mutants[position].file.to_path_buf()),
+        );
         self.active_selection = true;
-        self.instrument_selected(work, plan, &dirty, |ordinal| active.contains(&ordinal), false)
+        self.instrument_selected(work, plan, &dirty, |ordinal| active.contains(&ordinal), Some(active))
     }
 
     fn instrument_selected(
@@ -218,7 +226,7 @@ impl Splices {
         plan: &Plan,
         dirty: &HashSet<Utf8PathBuf>,
         is_live: impl Fn(u32) -> bool,
-        include_guards: bool,
+        active: Option<&HashSet<u32>>,
     ) -> Result<Instrumented> {
         let mut unavailable = Vec::new();
         let mut written = Vec::new();
@@ -318,13 +326,22 @@ impl Splices {
             }
         }
 
-        let guards = plan
-            .mutants
-            .iter()
-            .filter_map(|mutant| self.guards.get(&mutant.ordinal).map(|(path, _)| (path.as_path(), &*mutant.package)));
-        work.retain_guard_runtime_links(guards)?;
+        let emitted = |position: usize| {
+            let mutant = &plan.mutants[position];
+            self.guards.get(&mutant.ordinal).map(|(path, _)| (path.as_path(), &*mutant.package))
+        };
+        if let Some(active) = active {
+            let positions = active.iter().filter_map(|ordinal| self.position_by_ordinal.get(ordinal).copied());
+            work.retain_guard_runtime_links(positions.filter_map(emitted))?;
+        } else {
+            work.retain_guard_runtime_links((0..plan.mutants.len()).filter_map(emitted))?;
+        }
         Ok(Instrumented {
-            guards: if include_guards { Arc::clone(&self.guards) } else { Arc::default() },
+            guards: if active.is_none() {
+                Arc::clone(&self.guards)
+            } else {
+                Arc::default()
+            },
             unavailable,
             written,
         })
@@ -372,8 +389,8 @@ impl Splices {
             self.active_selection = false;
         }
         for ordinal in withdrawn.symmetric_difference(&self.withdrawn) {
-            if let Some(path) = self.file_by_ordinal.get(ordinal) {
-                let _new = dirty.insert(path.clone());
+            if let Some(&position) = self.position_by_ordinal.get(ordinal) {
+                let _new = dirty.insert(plan.mutants[position].file.to_path_buf());
             }
         }
         self.withdrawn.clone_from(withdrawn);
@@ -389,7 +406,7 @@ impl Splices {
             dirty.extend(self.file_index.keys().cloned());
             self.file_index.clear();
             self.mutants_by_file.clear();
-            self.file_by_ordinal.clear();
+            self.position_by_ordinal.clear();
             self.indexed_files = 0;
             self.indexed_mutants = 0;
             // #[gamma::skip(stmt.delete_call, tag = "equivalent", reason = "The following loop starts at indexed_files zero and inserts every current path into dirty.")]
@@ -406,7 +423,7 @@ impl Splices {
         for (position, mutant) in plan.mutants.iter().enumerate().skip(self.indexed_mutants) {
             if mutant.ordinal > 0 {
                 self.mutants_by_file.entry(mutant.file.to_path_buf()).or_default().push(position);
-                let _previous = self.file_by_ordinal.insert(mutant.ordinal, mutant.file.to_path_buf());
+                let _previous = self.position_by_ordinal.insert(mutant.ordinal, position);
                 let _new = dirty.insert(mutant.file.to_path_buf());
             }
         }
@@ -488,8 +505,8 @@ mod tests {
                 ),
             )])),
             file_index: HashMap::from_iter([(path.clone(), 0)]),
-            mutants_by_file: HashMap::from_iter([(path.clone(), vec![0])]),
-            file_by_ordinal: HashMap::from_iter([(9, path)]),
+            mutants_by_file: HashMap::from_iter([(path, vec![0])]),
+            position_by_ordinal: HashMap::from_iter([(9, 0)]),
             indexed_files: 4,
             indexed_mutants: 5,
             plan_identity: Some(71),
@@ -506,7 +523,7 @@ mod tests {
         assert!(splices.placed.is_empty());
         assert!(splices.file_index.is_empty());
         assert!(splices.mutants_by_file.is_empty());
-        assert!(splices.file_by_ordinal.is_empty());
+        assert!(splices.position_by_ordinal.is_empty());
         assert_eq!((splices.indexed_files, splices.indexed_mutants), (0, 0));
         assert!(splices.withdrawn.is_empty());
         assert!(splices.active_selection);
@@ -540,8 +557,8 @@ mod tests {
                 ),
             )])),
             file_index: HashMap::from_iter([(path.clone(), 0)]),
-            mutants_by_file: HashMap::from_iter([(path.clone(), vec![0])]),
-            file_by_ordinal: HashMap::from_iter([(9, path)]),
+            mutants_by_file: HashMap::from_iter([(path, vec![0])]),
+            position_by_ordinal: HashMap::from_iter([(9, 0)]),
             indexed_files: 1,
             indexed_mutants: 1,
             plan_identity: Some(core::ptr::from_ref(plan) as usize),
@@ -612,7 +629,7 @@ mod tests {
             );
             assert_eq!(splices.file_index, HashMap::from_iter([(path.clone(), 0)]));
             assert_eq!(splices.mutants_by_file, HashMap::from_iter([(path.clone(), vec![0])]));
-            assert_eq!(splices.file_by_ordinal, HashMap::from_iter([(2, path.clone())]));
+            assert_eq!(splices.position_by_ordinal, HashMap::from_iter([(2, 0)]));
             assert_eq!((splices.indexed_files, splices.indexed_mutants), (1, 1));
             assert!(splices.withdrawn.is_empty());
             assert_eq!(splices.active_selection, proof);
@@ -695,8 +712,8 @@ mod tests {
         let path = Utf8PathBuf::from("src/lib.rs");
         let mut splices = Splices {
             file_index: HashMap::from_iter([(path.clone(), 2)]),
-            mutants_by_file: HashMap::from_iter([(path.clone(), vec![3])]),
-            file_by_ordinal: HashMap::from_iter([(5, path)]),
+            mutants_by_file: HashMap::from_iter([(path, vec![3])]),
+            position_by_ordinal: HashMap::from_iter([(5, 3)]),
             indexed_files: 7,
             indexed_mutants: 11,
             plan_identity: Some(13),
@@ -708,7 +725,7 @@ mod tests {
 
         assert!(splices.file_index.is_empty());
         assert!(splices.mutants_by_file.is_empty());
-        assert!(splices.file_by_ordinal.is_empty());
+        assert!(splices.position_by_ordinal.is_empty());
         assert_eq!(splices.indexed_files, 0);
         assert_eq!(splices.indexed_mutants, 0);
         assert_eq!(splices.plan_identity, None);
@@ -750,7 +767,7 @@ mod tests {
             guards: Arc::default(),
             file_index: HashMap::from_iter([(Utf8PathBuf::from("src/lib.rs"), 1)]),
             mutants_by_file: HashMap::from_iter([(Utf8PathBuf::from("src/lib.rs"), vec![1])]),
-            file_by_ordinal: HashMap::from_iter([(1, Utf8PathBuf::from("src/lib.rs"))]),
+            position_by_ordinal: HashMap::from_iter([(1, 1)]),
             indexed_files: 1,
             indexed_mutants: 1,
             plan_identity: Some(1),
@@ -770,7 +787,7 @@ mod tests {
         assert!(splices.placed.is_empty());
         assert!(splices.file_index.is_empty());
         assert!(splices.mutants_by_file.is_empty());
-        assert!(splices.file_by_ordinal.is_empty());
+        assert!(splices.position_by_ordinal.is_empty());
         assert_eq!(splices.indexed_files, 0);
         assert_eq!(splices.indexed_mutants, 0);
         assert!(splices.withdrawn.is_empty());
@@ -825,8 +842,8 @@ mod tests {
         assert!(dirty.contains(camino::Utf8Path::new("src/b.rs")));
         assert_eq!(splices.indexed_files, 1);
         assert_eq!(splices.indexed_mutants, 1);
-        assert_eq!(splices.file_by_ordinal.len(), 1);
-        assert!(splices.file_by_ordinal.contains_key(&1));
+        assert_eq!(splices.position_by_ordinal.len(), 1);
+        assert!(splices.position_by_ordinal.contains_key(&1));
     }
 
     #[test]
@@ -863,8 +880,8 @@ mod tests {
             HashSet::from_iter([Utf8PathBuf::from("src/lib.rs")])
         );
         assert_eq!(splices.mutants_by_file[camino::Utf8Path::new("src/lib.rs")], [0]);
-        assert_eq!(splices.file_by_ordinal.len(), 1);
-        assert!(!splices.file_by_ordinal.contains_key(&2));
+        assert_eq!(splices.position_by_ordinal.len(), 1);
+        assert!(!splices.position_by_ordinal.contains_key(&2));
     }
 
     #[test]
@@ -904,6 +921,20 @@ mod tests {
             assert!(splices.sources.is_empty());
             assert!(splices.guards.is_empty());
         }
+    }
+
+    #[test]
+    fn active_proof_reports_a_missing_manifest_instead_of_recreating_it() {
+        let (_directory, work) = super::super::tests::trivial_workspace("proof-missing-manifest-");
+        let manifest = work.root.join("Cargo.toml");
+        work.link_runtime_at("trivial", &manifest).unwrap();
+        fs::remove_file(&manifest).unwrap();
+
+        let failure = Splices::default()
+            .instrument_active(&work, &empty_plan(&work.root), &HashSet::default())
+            .unwrap_err();
+        assert!(failure.message().contains(manifest.as_str()), "{failure}");
+        assert!(!manifest.exists());
     }
 
     #[test]

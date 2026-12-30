@@ -192,10 +192,14 @@ Hints preserve test ordering learned by earlier campaigns.
 Gamma uses them to try likely killing tests and useful binaries earlier.
 Hints do not replace fresh test results.
 
-When incremental behavior is enabled, cargo-gamma merges:
+With incremental behavior enabled, cargo-gamma merges hints in this order:
 
-- `gamma-hints.yaml`, the checked-in hints artifact.
-- `last-gamma-run.json`, the local run record, which wins on conflicts.
+- The configured [hints files](CONFIG.md#hints-files) in list order, or `gamma-hints.yaml` for an empty list.
+- `last-gamma-run.json`, the completed local run record.
+- The incomplete local run record, if present.
+
+Later inputs replace matching hints. Workspace files match exact hints by source file and mutant ID.
+Generalized hints merge separately, so unsupported generalized data does not cancel an exact override.
 
 A mutant ID is the content-derived identifier of one specific generated
 replacement. It is derived from the workspace-relative source file, enclosing
@@ -467,8 +471,8 @@ After the sweep:
 
 - Exact mutant killers and generalized item/file/reach knowledge are stored in
   the local run record.
-- `cargo gamma hints` incrementally promotes applicable knowledge into
-  `gamma-hints.yaml` and preserves entries outside its selection.
+- `cargo gamma hints` incrementally promotes applicable knowledge into the
+  [configured output](CONFIG.md#hints-files) (`gamma-hints.yaml` by default) and preserves entries outside its selection.
   `--replace` rebuilds it from the selected population.
 - Build-round diagnostics attribute each round's withdrawals to packages. The
   elapsed time remains the measured workspace-wide Cargo invocation and is not

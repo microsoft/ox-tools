@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-engine"
 description = "Internal Rust source mutation engine for cargo-gamma"
-version = "0.9.3"
+version = "0.10.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -42,6 +42,7 @@ syn = { workspace = true, features = ["full", "parsing", "printing", "visit", "e
 
 [dev-dependencies]
 bolero = { workspace = true }
+divan = { workspace = true }
 tempfile = { workspace = true }
 walkdir = { workspace = true }
 

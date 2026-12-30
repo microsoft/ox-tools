@@ -416,6 +416,19 @@ fn recovered_non_utf8_manifest_does_not_hide_the_later_manifest_containment_erro
 }
 
 #[test]
+fn campaign_claim_returns_the_cache_resolved_under_the_workspace_lock() {
+    let directory = cargo_gamma_lib::testing::private_system_tempdir("campaign-claim-");
+    let root = Utf8Path::from_path(directory.path()).unwrap();
+    with_cache_home_at(root.join("cache"), || {
+        let mut bases = [root.join("old"), root.join("current")].into_iter();
+        let (workspace, base, _lock) =
+            claim_native_state_with(false, root, None, |_, _| Ok((root.to_owned(), bases.next().unwrap()))).unwrap();
+        assert_eq!(workspace, root);
+        assert_eq!(base, root.join("current"));
+    });
+}
+
+#[test]
 fn recovered_campaign_claim_returns_the_native_workspace_lock_error_before_re_resolving_state() {
     let root = Utf8Path::new("invalid\0campaign-lock-root");
     let mut resolutions = 0;
