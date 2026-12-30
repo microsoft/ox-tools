@@ -22,7 +22,7 @@ Schema 3 adds deferred generated-file ownership. Its migration requirements are:
 - Code that constructs `test_support::Manifest` with a struct literal must
   initialize `deferred_files`, or use `..Manifest::default()` when the
   remaining defaults are appropriate.
-- Cargo-anvil 0.38.x refuses schema-3 manifests rather than discarding that
+- `cargo-anvil` 0.38.x refuses schema-3 manifests rather than discarding that
   ownership state. To downgrade, restore the schema-2 manifest and generated
   files from version control; do not edit the schema number in place.
 
