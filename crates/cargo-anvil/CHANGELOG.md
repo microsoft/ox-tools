@@ -56,6 +56,12 @@
   - cargo-anvil: update 0.38.0 compatibility notes
   - cargo-anvil: update 0.38.0 recovery notes
 
+## [0.38.1] - 2026-12-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks
+
 ## [0.38.0] - 2026-12-28
 
 - ⚠️ Breaking
