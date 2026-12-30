@@ -2536,9 +2536,11 @@ fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previ
             },
             previous_checksum.to_owned(),
         ));
-        if let Some(deferred) = previous.deferred_file(previous_path) {
-            plan.retain_deferred_file(previous_path.to_owned(), live_path.to_owned(), deferred.clone());
-        }
+        plan.retain_deferred_file(
+            previous_path.to_owned(),
+            live_path.to_owned(),
+            previous.deferred_file(previous_path).cloned(),
+        );
     }
 }
 

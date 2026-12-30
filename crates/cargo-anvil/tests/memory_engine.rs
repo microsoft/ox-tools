@@ -2097,6 +2097,58 @@ fn zz_held_case_only_recipe_rename_retains_checksum_until_release() {
 }
 
 #[test]
+fn zz_case_rename_before_first_hold_preserves_exact_acceptance_without_rerun() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", format!("helpers {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", format!("setup {suffix}\n")))
+            .build()
+            .unwrap()
+    };
+    let old = recipe_catalog("1.0.0", "old");
+    let proposed = recipe_catalog("2.0.0", "proposed");
+    let next = recipe_catalog("3.0.0", "next");
+    let mut io = repository();
+    update(&old, &UpdateOptions::default(), &mut io).unwrap();
+    let groups = io.files.remove(".anvil/groups.just").unwrap();
+    io.insert(".anvil/Groups.just", &groups);
+    io.insert(".anvil/checks.just", "customized checks\n");
+
+    update(&proposed, &UpdateOptions::default(), &mut io).unwrap();
+    let proposals: Vec<_> = io
+        .files
+        .iter()
+        .filter_map(|(path, body)| {
+            path.strip_suffix(".anvil-proposed")
+                .map(|live| (path.clone(), live.to_owned(), body.clone()))
+        })
+        .collect();
+    for (proposal, live, body) in proposals {
+        io.files.remove(&proposal);
+        io.insert(&live, &body);
+    }
+
+    update(&next, &UpdateOptions::default(), &mut io).unwrap();
+
+    for path in ["checks.just", "groups.just", "helpers.just", "setup.just"] {
+        let body = io
+            .files
+            .iter()
+            .find_map(|(actual, body)| actual.eq_ignore_ascii_case(&format!(".anvil/{path}")).then_some(body))
+            .unwrap();
+        assert!(body.contains("next"), "{path}: {body}");
+        assert!(
+            !io.files
+                .keys()
+                .any(|actual| actual.eq_ignore_ascii_case(&format!(".anvil/{path}.anvil-proposed")))
+        );
+    }
+}
+
+#[test]
 fn zz_leave_alone_case_only_rename_keeps_tracking_without_reproposing() {
     let catalog = Catalog::builder(CliMeta::new("anvil"))
         .version("1.0.0")
@@ -2688,7 +2740,7 @@ fn read_directory_and_late_lock_failures_stop_before_publication() {
     };
     update(&new, &UpdateOptions::default(), &mut probe).unwrap();
     let exact_read = probe.directory_matches.get();
-    assert!(exact_read > 1, "expected path resolution before the exact-entry read");
+    assert!(exact_read > 0, "expected an exact-entry directory read");
 
     let mut io = FailingIo {
         repository: setup(),

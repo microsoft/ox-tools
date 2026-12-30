@@ -377,7 +377,7 @@ impl PlanItem {
 #[derive(Debug, Default)]
 pub struct Plan {
     items: Vec<PlanItem>,
-    deferred_file_transfers: BTreeMap<String, (String, DeferredFile)>,
+    deferred_file_transfers: BTreeMap<String, (String, Option<DeferredFile>)>,
     json_array_paths: BTreeMap<RegionKey, Vec<String>>,
     json_scanner_hosts: BTreeSet<String>,
     json_scanner_hosts_authoritative: bool,
@@ -393,7 +393,7 @@ impl Plan {
         self.items.push(item);
     }
 
-    pub(crate) fn retain_deferred_file(&mut self, previous_path: String, live_path: String, state: DeferredFile) {
+    pub(crate) fn retain_deferred_file(&mut self, previous_path: String, live_path: String, state: Option<DeferredFile>) {
         self.deferred_file_transfers.insert(live_path, (previous_path, state));
     }
 
@@ -826,8 +826,14 @@ impl Plan {
                 }
                 Decision::Remove | Decision::OrphanedKept => match &item.target {
                     Target::File { path } => {
-                        next.deferred_files
-                            .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                        if !self
+                            .deferred_file_transfers
+                            .values()
+                            .any(|(previous_path, _)| previous_path == path)
+                        {
+                            next.deferred_files
+                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
+                        }
                         next.files.remove(path);
                     }
                     Target::Region { host, id } => {
@@ -852,10 +858,11 @@ impl Plan {
 
         for (path, (previous_path, state)) in &self.deferred_file_transfers {
             next.deferred_files.remove(previous_path);
-            if !next
-                .deferred_files
-                .keys()
-                .any(|deferred_path| deferred_path.eq_ignore_ascii_case(path))
+            if let Some(state) = state
+                && !next
+                    .deferred_files
+                    .keys()
+                    .any(|deferred_path| deferred_path.eq_ignore_ascii_case(path))
             {
                 next.deferred_files.insert(path.clone(), state.clone());
             }
@@ -1998,7 +2005,7 @@ mod tests {
             },
         );
         let mut plan = Plan::default();
-        plan.retain_deferred_file("Groups".into(), "groups".into(), state.clone());
+        plan.retain_deferred_file("Groups".into(), "groups".into(), Some(state.clone()));
 
         let manifest = plan.projected_manifest(&previous);
 
@@ -2007,9 +2014,10 @@ mod tests {
         assert!(manifest.deferred_files.contains_key("other"));
 
         let mut superseded = Plan::default();
-        superseded.retain_deferred_file("Groups".into(), "groups".into(), state);
+        superseded.retain_deferred_file("Groups".into(), "groups".into(), Some(state));
         superseded.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh".into()));
         superseded.items[0].proposal_tracking = ProposalTracking::DeferredSibling;
+        superseded.push(PlanItem::orphaned_kept(Target::File { path: "Groups".into() }));
 
         let manifest = superseded.projected_manifest(&previous);
 
