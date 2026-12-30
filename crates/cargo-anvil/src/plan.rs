@@ -465,7 +465,6 @@ impl Plan {
             );
         }
         let has_proposal = self.items.iter().any(|item| is_coupled(item) && item.decision == Decision::Propose);
-        // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "proposal_pending is assigned only in the coupled-item loop above, so a non-coupled item cannot carry it")]
         let has_pending_proposal = self
             .items
             .iter()
@@ -489,7 +488,6 @@ impl Plan {
             if !is_coupled(item) {
                 continue;
             }
-            // #[gamma::skip(cond.always_true, tag = "equivalent", reason = "proposal tracking is consulted only for Propose decisions, so assigning Deferred to other coupled decisions cannot affect projection")]
             if item.decision == Decision::Propose {
                 item.proposal_tracking = ProposalTracking::DeferredBlocking;
             }
@@ -1586,6 +1584,16 @@ mod tests {
                 },
                 Decision::LeaveAlone,
             )
+            .with_owned_file_state(false, true)
+            .with_deferred_proposal(),
+        );
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: "outside-ordinary".into(),
+                },
+                Decision::LeaveAlone,
+            )
             .with_owned_file_state(false, true),
         );
         plan.push(PlanItem::write_file("outside-write", "outside\n".into(), "outside-sum".into()));
@@ -1620,6 +1628,36 @@ mod tests {
             .unwrap();
         assert!(plan.recipe_set_is_held());
         assert_eq!(plan.items[2].decision, Decision::Propose);
+    }
+
+    #[test]
+    fn zz_hold_does_not_mark_ordinary_leave_alone_siblings_as_deferred_blockers() {
+        let mut previous = Manifest::default();
+        previous.deferred_files.insert(
+            ".anvil/groups.just".into(),
+            DeferredFile {
+                checksum: "stale".into(),
+                blocks_set: true,
+            },
+        );
+        let mut plan = Plan::default();
+        plan.push(PlanItem::propose_file(".anvil/checks.just", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, true));
+        plan.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/groups.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_owned_file_state(false, true),
+        );
+
+        plan.couple_owned_file_updates(&[".anvil/checks.just", ".anvil/groups.just"], |_| Ok(false))
+            .unwrap();
+        let manifest = plan.projected_manifest(&previous);
+
+        assert!(manifest.deferred_files.contains_key(".anvil/checks.just"));
+        assert!(!manifest.deferred_files.contains_key(".anvil/groups.just"));
     }
 
     #[test]

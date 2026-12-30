@@ -10,8 +10,8 @@
 //! template content.
 //!
 //! Schema is documented in [`updates.md §1`](../../docs/design/updates.md).
-//! The schema version is `2`. Newer schemas cause the tool to refuse
-//! running; schema 1 is read without JSON scanner or selector provenance.
+//! The schema version is `3`. Newer schemas cause the tool to refuse
+//! running; older schemas are read with their available provenance.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -26,7 +26,7 @@ pub const MANIFEST_FILE_NAME: &str = ".anvil/manifest.toml";
 pub const LEGACY_MANIFEST_FILE_NAME: &str = ".anvil.lock";
 
 /// Current schema version we read/write.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The full parsed manifest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -771,7 +771,7 @@ mod tests {
     fn empty_manifest_round_trip() {
         let m1 = Manifest::default();
         let text = m1.to_toml();
-        assert_eq!(text, "version = 2\n");
+        assert_eq!(text, "version = 3\n");
         let m2 = Manifest::parse(&text).unwrap();
         assert_eq!(m1, m2);
     }
@@ -952,7 +952,7 @@ mod tests {
         let rewritten = manifest.to_toml();
         let reparsed = Manifest::parse(&rewritten).unwrap();
 
-        assert!(rewritten.starts_with("version = 2\n"));
+        assert!(rewritten.starts_with("version = 3\n"));
         assert_eq!(reparsed.file_checksum("generated.txt"), Some("sha256:file"));
         assert_eq!(reparsed.region_checksum("config.json", "settings"), Some("sha256:region"));
     }

@@ -12,7 +12,7 @@ file and `(host, region ID)`. Do not edit checksums to accept an update.
 Generated proposals also retain their deferred checksum so a later run can
 recognize an accepted proposal without forgetting the live revision.
 
-The current schema is 2. A manifest with a newer schema is refused: upgrade the
+The current schema is 3. A manifest with a newer schema is refused: upgrade the
 generator rather than deleting its ownership history. Paths are relative to
 and contained within the repository. Structural JSON regions also retain
 selector and scanner provenance for safe retirement.

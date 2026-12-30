@@ -5124,7 +5124,7 @@ mod tests {
             let stripped = managed.replace(newline, "");
             assert!(!stripped.contains('\r') && !stripped.contains('\n'), "{managed:?}");
             let manifest = introduced.projected_manifest(&Manifest::default());
-            assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+            assert_eq!(crate::manifest::SCHEMA_VERSION, 3);
             assert_eq!(
                 manifest.json_array_paths.values().next(),
                 Some(&vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()])
@@ -7151,7 +7151,7 @@ mod tests {
         assert_eq!(plan.items()[0].spliced_host.as_deref(), Some(expected));
         assert_eq!(plan.dry_run_exit_code(), 1);
         let manifest = plan.projected_manifest(&Manifest::default());
-        assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+        assert_eq!(crate::manifest::SCHEMA_VERSION, 3);
         assert_eq!(manifest.regions.len(), 1);
         let plan = array_plan(expected, &manifest, &catalog).unwrap();
         assert_eq!(plan.items()[0].decision, Decision::InSync);
