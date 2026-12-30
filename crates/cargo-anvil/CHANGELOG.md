@@ -2,21 +2,22 @@
 
 ## [Unreleased]
 
-## [0.38.1] - 2026-12-29
-
-- ✨ Features
-
-  - cargo-anvil: install catalog tools using >= minimum versions ([#537](https://github.com/microsoft/ox-tools/pull/537))
-  - cargo-anvil: honor Cargo source redirection in binstall and containers ([#526](https://github.com/microsoft/ox-tools/pull/526))
+## [0.38.2] - 2026-12-30
 
 - 🐛 Bug Fixes
 
   - cargo-anvil: escape PowerShell typographic quotes and reject unsafe workspace paths
-  - cargo-anvil: support Cargo workspaces in non-root repo directories ([#493](https://github.com/microsoft/ox-tools/pull/493))
 
 - ✔️ Tasks
 
+  - cargo-anvil: merge main and bump to 0.38.1
   - cargo-anvil: release v0.37.1
+
+## [0.38.1] - 2026-12-30
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks
 
 ## [0.38.0] - 2026-12-28
 

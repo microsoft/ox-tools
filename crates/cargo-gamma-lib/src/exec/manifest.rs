@@ -26,7 +26,7 @@ const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build
 /// Edits go through `toml_edit` rather than a parse-and-reserialize, so a manifest comes back out
 /// with its comments, key order and formatting exactly as the user wrote them. Only the values
 /// actually changed are touched.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Manifest {
     path: Utf8PathBuf,
     document: DocumentMut,
@@ -62,6 +62,38 @@ mod final_survivor_tests {
     use std::os::windows::fs::OpenOptionsExt as _;
 
     use super::*;
+
+    #[test]
+    fn runtime_link_save_refusal_keeps_the_same_document_for_retry() {
+        let path = Utf8PathBuf::from("workspace/Cargo.toml");
+        let original = "[package]\nname='subject'\nversion='0.0.0'\n# retained\n";
+        let mut manifest = Manifest {
+            path: path.clone(),
+            document: original.parse().unwrap(),
+            changed: false,
+            within: Utf8PathBuf::new(),
+        };
+        manifest.link_runtime(Utf8Path::new("runtime")).unwrap();
+        let mut attempts = Vec::new();
+        let error = manifest
+            .save_with(|actual_path, text| {
+                attempts.push((actual_path.to_owned(), text.to_owned()));
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            })
+            .unwrap_err();
+        assert_eq!(error.message(), format!("could not update `{path}`"));
+        manifest
+            .save_with(|actual_path, text| {
+                attempts.push((actual_path.to_owned(), text.to_owned()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+        assert_eq!(attempts[0].0, path);
+        assert!(attempts[0].1.contains("gamma_rt"));
+        assert!(attempts[0].1.contains("# retained"));
+    }
 
     #[test]
     fn injecting_guards_preserves_the_coordinators_matching_runtime_dependency() {
@@ -405,14 +437,23 @@ mod final_survivor_tests {
 }
 
 impl Manifest {
+    pub(super) fn restore(&self) -> Result<()> {
+        let mut original = self.clone();
+        original.changed = true;
+        original.save()
+    }
+
     /// Writes the manifest back if anything changed.
     pub(super) fn save(&self) -> Result<()> {
+        self.save_with(|path, text| fs::write(path, text))
+    }
+
+    pub(super) fn save_with(&self, write: impl FnOnce(&Utf8Path, &str) -> std::io::Result<()>) -> Result<()> {
         if !self.changed {
             return Ok(());
         }
 
-        fs::write(self.path.as_std_path(), self.document.to_string())
-            .map_err(|cause| error!("could not update `{}`", self.path).caused_by(cause))
+        write(&self.path, &self.document.to_string()).map_err(|cause| error!("could not update `{}`", self.path).caused_by(cause))
     }
 
     /// Rewrites every relative path that leaves the copied tree so that it points back into the
