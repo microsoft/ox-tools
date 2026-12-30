@@ -15,7 +15,6 @@
 
 - 🐛 Bug Fixes
 
-  - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks ([#538](https://github.com/microsoft/ox-tools/pull/538))
   - cargo-anvil: drop stale deferred aliases
   - cargo-anvil: isolate deferred case aliases
   - cargo-anvil: preserve deferred alias ownership
@@ -53,6 +52,10 @@
   - cargo-anvil: preserve coupled recipe upgrades
   - cargo-anvil: address review of the unique-target-names gate
   - cargo-anvil: provision the checker in recipe tests
+
+- 📚 Documentation
+
+  - cargo-anvil: regenerate 0.39 release notes
 
 - ✔️ Tasks
 
