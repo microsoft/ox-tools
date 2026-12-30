@@ -200,6 +200,7 @@ fn run_update_with(
     publish: impl FnOnce(&Path, &Plan, &Manifest) -> Result<(), AppError>,
 ) -> Result<RunOutcome, AppError> {
     let (repo_root, mut manifest, legacy_manifest_present) = discover(start_dir)?;
+    let previous_manifest = manifest.clone();
 
     // The single-tool guard: a repository is managed by exactly one
     // anvil-family tool. If the lock records a *different* tool, refuse
@@ -231,7 +232,7 @@ fn run_update_with(
 
     Ok(RunOutcome {
         plan,
-        previous_manifest: manifest,
+        previous_manifest,
         applied,
         backends,
     })
@@ -4075,6 +4076,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("injected late manifest read failure"), "{error}");
+    }
+
+    #[test]
+    fn update_returns_the_manifest_snapshot_from_before_planning() {
+        let root = Path::new("workspace");
+        let catalog = empty_catalog();
+        let mut initial = Manifest::default();
+        initial.files.insert("file".into(), "old-sum".into());
+        initial.deferred_files.insert(
+            "file".into(),
+            crate::manifest::DeferredFile {
+                checksum: "new-sum".into(),
+                blocks_set: true,
+            },
+        );
+        let mut promoted = initial.clone();
+        promoted.files.insert("file".into(), "new-sum".into());
+        promoted.deferred_files.clear();
+        let current_manifest = promoted.to_toml();
+
+        let outcome = run_update_with(
+            &catalog,
+            &Cli {
+                dry_run: true,
+                no_backends: true,
+                ..Cli::default()
+            },
+            root,
+            |_| Ok((root.to_owned(), initial.clone(), false)),
+            |_, manifest| {
+                *manifest = promoted.clone();
+                Ok((Plan::default(), Vec::new()))
+            },
+            |_| Ok(Some(current_manifest)),
+            |_, _, _| panic!("dry run must not publish"),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.previous_manifest, initial);
     }
 
     #[test]
