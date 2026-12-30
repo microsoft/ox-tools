@@ -12,7 +12,6 @@ enum AppraisalState {
         score: f64,
     },
     RequiredCheckFailure,
-    WeightedEvaluationFailure,
 }
 
 /// The outcome of evaluating a crate against policy expressions.
@@ -93,36 +92,10 @@ impl Appraisal {
     }
 
     #[must_use]
-    pub(crate) fn weighted_evaluation_failure(expression_outcomes: Vec<ExpressionOutcome>) -> Self {
-        debug_assert!(
-            expression_outcomes
-                .iter()
-                .any(|outcome| { matches!(outcome.disposition, super::ExpressionDisposition::Failed(_)) }),
-            "weighted-evaluation failures must contain an inconclusive outcome"
-        );
-        Self {
-            #[cfg(test)]
-            #[cfg(not(miri))]
-            risk: Risk::High,
-            expression_outcomes,
-            #[cfg(test)]
-            #[cfg(not(miri))]
-            available_points: 0,
-            #[cfg(test)]
-            #[cfg(not(miri))]
-            awarded_points: 0,
-            #[cfg(test)]
-            #[cfg(not(miri))]
-            score: 0.0,
-            state: AppraisalState::WeightedEvaluationFailure,
-        }
-    }
-
-    #[must_use]
     pub(crate) const fn risk(&self) -> Risk {
         match self.state {
             AppraisalState::Scored { risk, .. } => risk,
-            AppraisalState::RequiredCheckFailure | AppraisalState::WeightedEvaluationFailure => Risk::High,
+            AppraisalState::RequiredCheckFailure => Risk::High,
         }
     }
 
@@ -131,17 +104,12 @@ impl Appraisal {
         matches!(self.state, AppraisalState::RequiredCheckFailure)
     }
 
-    #[must_use]
-    pub(crate) const fn is_weighted_evaluation_failure(&self) -> bool {
-        matches!(self.state, AppraisalState::WeightedEvaluationFailure)
-    }
-
     /// Returns the weighted score, or `None` when evaluation did not produce one.
     #[must_use]
     pub(crate) const fn weighted_score(&self) -> Option<f64> {
         match self.state {
             AppraisalState::Scored { score, .. } => Some(score),
-            AppraisalState::RequiredCheckFailure | AppraisalState::WeightedEvaluationFailure => None,
+            AppraisalState::RequiredCheckFailure => None,
         }
     }
 
@@ -153,7 +121,7 @@ impl Appraisal {
                 awarded_points,
                 ..
             } => Some((awarded_points, available_points)),
-            AppraisalState::RequiredCheckFailure | AppraisalState::WeightedEvaluationFailure => None,
+            AppraisalState::RequiredCheckFailure => None,
         }
     }
 }
@@ -196,20 +164,5 @@ mod tests {
         assert!(!appraisal.is_required_check_failure());
         assert_eq!(appraisal.weighted_score(), Some(0.0));
         assert_eq!(appraisal.point_totals(), Some((0, 0)));
-    }
-
-    #[test]
-    fn test_weighted_evaluation_failure_records_distinct_skipped_score_state() {
-        let appraisal = Appraisal::weighted_evaluation_failure(vec![ExpressionOutcome::new(
-            "Weighted".into(),
-            "Weighted policy".into(),
-            ExpressionDisposition::Failed("unavailable".into()),
-        )]);
-
-        assert!(!appraisal.is_required_check_failure());
-        assert!(appraisal.is_weighted_evaluation_failure());
-        assert_eq!(appraisal.weighted_score(), None);
-        assert_eq!(appraisal.point_totals(), None);
-        assert_eq!(appraisal.risk(), Risk::High);
     }
 }

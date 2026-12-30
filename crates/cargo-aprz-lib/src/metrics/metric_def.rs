@@ -234,7 +234,7 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         "docs.standalone_examples",
         "Number of standalone example programs in the codebase",
         Documentation,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.example_count)),
+        |facts| facts.code_data.as_ref().map(|data| MetricValue::UInt(data.example_count)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
@@ -405,58 +405,49 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         "community.repo_contributors",
         "Number of contributors to the repository",
         Community,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.contributors)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::UInt(data.contributors)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "activity.commits_last_90_days",
         "Number of commits to the repository in the last 90 days",
         Activity,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.commits_last_90_days)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::UInt(data.commits_last_90_days)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "activity.commits_last_180_days",
         "Number of commits to the repository in the last 180 days",
         Activity,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.commits_last_180_days)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::UInt(data.commits_last_180_days)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "activity.commits_last_365_days",
         "Number of commits to the repository in the last 365 days",
         Activity,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.commits_last_365_days)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::UInt(data.commits_last_365_days)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "activity.commit_count",
         "Total number of commits in the repository",
         Activity,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.commit_count)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::UInt(data.commit_count)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "activity.first_commit_at",
         "Timestamp of the first commit in the repository",
         Activity,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::DateTime(data.first_commit_at)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::DateTime(data.first_commit_at)),
         || Some(MetricValue::DateTime(Timestamp::UNIX_EPOCH))
     ),
     metric_def!(
         "activity.last_commit_at",
         "Timestamp of the most recent commit in the repository",
         Activity,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::DateTime(data.last_commit_at)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::DateTime(data.last_commit_at)),
         || Some(MetricValue::DateTime(Timestamp::UNIX_EPOCH))
     ),
     // Issues
@@ -1650,10 +1641,7 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         "code.source_files",
         "Number of source files",
         Codebase,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.source_files_analyzed)),
+        |facts| facts.code_data.as_ref().map(|data| MetricValue::UInt(data.source_files_analyzed)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
@@ -1661,7 +1649,7 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         "Number of source files that had analysis errors",
         Codebase,
         |facts| facts
-            .codebase_data
+            .code_data
             .as_ref()
             .map(|data| MetricValue::UInt(data.source_files_with_errors)),
         || Some(MetricValue::UInt(0))
@@ -1670,62 +1658,49 @@ pub const METRIC_DEFINITIONS: &[MetricDef] = &[
         "code.code_lines",
         "Number of lines of production code (excluding tests)",
         Codebase,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.production_lines)),
+        |facts| facts.code_data.as_ref().map(|data| MetricValue::UInt(data.production_lines)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "code.test_lines",
         "Number of lines of test code",
         Codebase,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.test_lines)),
+        |facts| facts.code_data.as_ref().map(|data| MetricValue::UInt(data.test_lines)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "code.comment_lines",
         "Number of comment lines in the codebase",
         Codebase,
-        |facts| { facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.comment_lines)) },
-        || Some(MetricValue::UInt(0))
-    ),
-    metric_def!(
-        "code.transitive_dependencies",
-        "Number of transitive dependencies",
-        Codebase,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::UInt(data.transitive_dependencies)),
+        |facts| { facts.code_data.as_ref().map(|data| MetricValue::UInt(data.comment_lines)) },
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "trust.unsafe_blocks",
         "Number of unsafe blocks in the codebase",
         Trustworthiness,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::UInt(data.unsafe_count)),
+        |facts| facts.code_data.as_ref().map(|data| MetricValue::UInt(data.unsafe_count)),
         || Some(MetricValue::UInt(0))
     ),
     metric_def!(
         "trust.ci_workflows",
         "Whether CI/CD workflows were detected in the repository",
         Trustworthiness,
-        |facts| facts
-            .codebase_data
-            .as_ref()
-            .map(|data| MetricValue::Boolean(data.workflows_detected)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::Boolean(data.workflows_detected)),
         || Some(MetricValue::Boolean(false))
     ),
     metric_def!(
         "trust.miri_usage",
         "Whether Miri is used in CI",
         Trustworthiness,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::Boolean(data.miri_detected)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::Boolean(data.miri_detected)),
         || Some(MetricValue::Boolean(false))
     ),
     metric_def!(
         "trust.clippy_usage",
         "Whether Clippy is used in CI",
         Trustworthiness,
-        |facts| facts.codebase_data.as_ref().map(|data| MetricValue::Boolean(data.clippy_detected)),
+        |facts| facts.git_data.as_ref().map(|data| MetricValue::Boolean(data.clippy_detected)),
         || Some(MetricValue::Boolean(false))
     ),
     metric_def!(

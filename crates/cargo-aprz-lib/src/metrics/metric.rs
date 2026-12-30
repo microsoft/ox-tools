@@ -9,7 +9,7 @@ use crate::facts::CrateFacts;
 use crate::facts::advisories::AdvisoryData;
 #[cfg(test)]
 #[cfg(not(miri))]
-use crate::facts::codebase::CodebaseData;
+use crate::facts::codebase::{CodeData, GitData};
 #[cfg(test)]
 #[cfg(not(miri))]
 use crate::facts::coverage::CoverageData;
@@ -165,7 +165,7 @@ mod tests {
                     yanked_warning_count: 0,
                 },
             }),
-            codebase_data: ProviderResult::Found(CodebaseData {
+            code_data: ProviderResult::Found(CodeData {
                 source_files_analyzed: 10,
                 source_files_with_errors: 0,
                 production_lines: 1000,
@@ -173,7 +173,8 @@ mod tests {
                 comment_lines: 200,
                 unsafe_count: 2,
                 example_count: 3,
-                transitive_dependencies: 25,
+            }),
+            git_data: ProviderResult::Found(GitData {
                 workflows_detected: true,
                 miri_detected: false,
                 clippy_detected: true,

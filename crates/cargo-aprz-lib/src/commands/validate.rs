@@ -279,14 +279,14 @@ expression = "this is not a valid CEL expression !!!"
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
-    fn test_invalid_duration_format() {
+    fn test_invalid_backend_url() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = Utf8PathBuf::from(temp_dir.path().to_string_lossy().to_string()).join("invalid_duration.toml");
+        let config_path = Utf8PathBuf::from(temp_dir.path().to_string_lossy().to_string()).join("invalid_backend_url.toml");
 
         std::fs::write(
             &config_path,
             r#"
-crates_cache_ttl = "not a valid duration"
+backend_url = "not a URL"
 "#,
         )
         .expect("Failed to write test config");
@@ -298,13 +298,13 @@ crates_cache_ttl = "not a valid duration"
         };
         let result = validate_config(&mut host, &args);
 
-        assert!(result.is_err(), "Invalid duration format should fail validation");
-
-        // Extract just the error message before the context chain and backtrace
-        let error_msg = result.unwrap_err().to_string();
-        let without_context = error_msg.split("\n>").next().unwrap_or(&error_msg);
-        let snapshot_content = without_context.split("\nBacktrace:").next().unwrap_or(without_context).trim();
-        insta::assert_snapshot!(snapshot_content);
+        assert!(
+            result
+                .expect_err("invalid backend URL must fail validation")
+                .to_string()
+                .contains("backend_url"),
+            "invalid backend URL must identify the setting"
+        );
     }
 
     #[test]
@@ -429,18 +429,14 @@ expression = "crates.downloads"
 
     #[test]
     #[cfg_attr(miri, ignore = "Miri cannot call GetTempPathW")]
-    fn test_config_with_only_ttls() {
+    fn test_config_with_only_backend_url() {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
-        let config_path = Utf8PathBuf::from(temp_dir.path().to_string_lossy().to_string()).join("only_ttls.toml");
+        let config_path = Utf8PathBuf::from(temp_dir.path().to_string_lossy().to_string()).join("backend_url.toml");
 
         std::fs::write(
             &config_path,
             r#"
-crates_cache_ttl = "1h"
-hosting_cache_ttl = "2h"
-codebase_cache_ttl = "3h"
-coverage_cache_ttl = "4h"
-advisories_cache_ttl = "5h"
+backend_url = "https://aprz-pre01-d9byhch2d9gmddhv.b02.azurefd.net"
 "#,
         )
         .expect("Failed to write test config");
@@ -452,10 +448,7 @@ advisories_cache_ttl = "5h"
         };
         let result = validate_config(&mut host, &args);
 
-        assert!(
-            result.is_ok(),
-            "Config with only TTLs should be valid (expressions default to empty)"
-        );
+        assert!(result.is_ok(), "Config with only a backend URL should be valid");
     }
 
     #[test]

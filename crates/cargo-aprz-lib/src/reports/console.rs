@@ -5,12 +5,13 @@ use core::fmt::Write;
 use std::borrow::Cow;
 
 use owo_colors::OwoColorize;
+use rustc_hash::FxBuildHasher;
 use strum::IntoEnumIterator;
 use terminal_size::{Width, terminal_size};
 use unicode_width::UnicodeWidthStr as _;
 
 use super::{ReportableCrate, common};
-use crate::expr::Risk;
+use crate::expr::{Appraisal, Risk};
 use crate::metrics::{Metric, MetricCategory};
 use crate::{HashMap, Result};
 
@@ -142,6 +143,91 @@ fn generate_with_width<W: Write>(
         }
     }
 
+    if mode.appraisal && !crates.is_empty() {
+        if mode.metrics || mode.reasons {
+            write!(writer, "\n═══════════════════════════════════════\n\n")?;
+        } else {
+            writeln!(writer)?;
+        }
+        write_summary(crates, use_colors, writer, &mut terminal_width)?;
+    }
+
+    Ok(())
+}
+
+/// Renders a compact appraisal summary after the detailed package report.
+fn write_summary<W: Write>(
+    crates: &[ReportableCrate],
+    use_colors: bool,
+    writer: &mut W,
+    terminal_width: &mut impl FnMut() -> usize,
+) -> Result<()> {
+    let mut name_counts = HashMap::with_capacity_and_hasher(crates.len(), FxBuildHasher);
+    for crate_info in crates {
+        *name_counts.entry(crate_info.name.as_ref()).or_insert(0) += 1;
+    }
+
+    let mut high_risk = Vec::with_capacity(crates.len());
+    let mut medium_risk = Vec::with_capacity(crates.len());
+    let mut low_risk = Vec::with_capacity(crates.len());
+    let mut not_appraised = Vec::with_capacity(crates.len());
+
+    for crate_info in crates {
+        let label = if name_counts.get(crate_info.name.as_ref()).is_some_and(|count| *count > 1) {
+            format!("{} v{}", crate_info.name, crate_info.version)
+        } else {
+            crate_info.name.to_string()
+        };
+
+        match crate_info.appraisal.as_ref().map(Appraisal::risk) {
+            Some(Risk::High) => high_risk.push(label),
+            Some(Risk::Medium) => medium_risk.push(label),
+            Some(Risk::Low) => low_risk.push(label),
+            None => not_appraised.push(label),
+        }
+    }
+
+    let package_word = if crates.len() == 1 { "package" } else { "packages" };
+    let header = format!("Analyzed {} {package_word}:", crates.len());
+    if use_colors {
+        writeln!(writer, "{}", header.bold())?;
+    } else {
+        writeln!(writer, "{header}")?;
+    }
+
+    let high_risk_label = use_colors.then(|| "High risk".red().bold().to_string());
+    let medium_risk_label = use_colors.then(|| "Medium risk".yellow().bold().to_string());
+    let low_risk_label = use_colors.then(|| "Low risk".green().bold().to_string());
+    write_summary_bucket("High risk", high_risk_label.as_deref(), &high_risk, writer, terminal_width)?;
+    write_summary_bucket("Medium risk", medium_risk_label.as_deref(), &medium_risk, writer, terminal_width)?;
+    write_summary_bucket("Low risk", low_risk_label.as_deref(), &low_risk, writer, terminal_width)?;
+
+    if !not_appraised.is_empty() {
+        write_summary_bucket("Not appraised", None, &not_appraised, writer, terminal_width)?;
+    }
+
+    Ok(())
+}
+
+/// Writes one wrapped summary bucket while keeping its first-line prefix plain-width aligned.
+fn write_summary_bucket<W: Write>(
+    plain_label: &str,
+    colored_label: Option<&str>,
+    labels: &[String],
+    writer: &mut W,
+    terminal_width: &mut impl FnMut() -> usize,
+) -> Result<()> {
+    let plain_prefix = format!("- {plain_label} ({}): ", labels.len());
+    let list = if labels.is_empty() { "none".to_owned() } else { labels.join(", ") };
+    let wrapped_lines = wrap_text(&list, terminal_width(), plain_prefix.width());
+    let first_line = wrapped_lines
+        .first()
+        .expect("wrap_text always emits at least one line, even for an empty package list");
+    let display_label = colored_label.unwrap_or(plain_label);
+    writeln!(writer, "- {display_label} ({}): {first_line}", labels.len())?;
+    for line in wrapped_lines.iter().skip(1) {
+        writeln!(writer, "{line}")?;
+    }
     Ok(())
 }
 
@@ -284,7 +370,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::expr::{Appraisal, ExpressionDisposition, ExpressionOutcome};
+    use crate::expr::{ExpressionDisposition, ExpressionOutcome};
     use crate::metrics::{MetricDef, MetricValue};
 
     static NAME_DEF: MetricDef = MetricDef {
@@ -491,6 +577,137 @@ mod tests {
             assert!(output.contains("\x1b["), "expected ANSI styling for {risk:?}");
             assert!(output.contains("appraised as"));
         }
+    }
+
+    #[test]
+    fn appraisal_summary_groups_packages_and_distinguishes_duplicate_names() {
+        let crates = vec![
+            create_test_crate("repeat", "1.0.0", Some(Appraisal::new(Risk::High, vec![], 0, 0, 0.0))),
+            create_test_crate("repeat", "2.0.0", Some(Appraisal::new(Risk::High, vec![], 0, 0, 0.0))),
+            create_test_crate("middle", "3.0.0", Some(Appraisal::new(Risk::Medium, vec![], 0, 0, 50.0))),
+            create_test_crate("unknown", "4.0.0", None),
+        ];
+        let mode = ConsoleOutputMode {
+            appraisal: true,
+            reasons: false,
+            metrics: false,
+        };
+        let mut output = String::new();
+
+        generate_with_width(&crates, false, &mode, &mut output, || 120).unwrap();
+
+        assert!(
+            output.ends_with(
+                "\nAnalyzed 4 packages:\n\
+                 - High risk (2): repeat v1.0.0, repeat v2.0.0\n\
+                 - Medium risk (1): middle\n\
+                 - Low risk (0): none\n\
+                 - Not appraised (1): unknown\n"
+            ),
+            "summary: {output}"
+        );
+    }
+
+    #[test]
+    fn appraisal_summary_uses_singular_package_header() {
+        let crates = [create_test_crate(
+            "single",
+            "1.0.0",
+            Some(Appraisal::new(Risk::Low, vec![], 0, 0, 100.0)),
+        )];
+        let mode = ConsoleOutputMode {
+            appraisal: true,
+            reasons: false,
+            metrics: false,
+        };
+        let mut output = String::new();
+
+        generate_with_width(&crates, false, &mode, &mut output, || 80).unwrap();
+
+        assert!(
+            output.ends_with(
+                "\nAnalyzed 1 package:\n\
+                 - High risk (0): none\n\
+                 - Medium risk (0): none\n\
+                 - Low risk (1): single\n"
+            ),
+            "summary: {output}"
+        );
+    }
+
+    #[test]
+    fn appraisal_summary_wraps_package_lists_at_the_plain_prefix_width() {
+        let crates = vec![
+            create_test_crate("medium-alpha", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 0, 0, 50.0))),
+            create_test_crate("medium-bravo", "1.0.0", Some(Appraisal::new(Risk::Medium, vec![], 0, 0, 50.0))),
+        ];
+        let mode = ConsoleOutputMode {
+            appraisal: true,
+            reasons: false,
+            metrics: false,
+        };
+        let mut output = String::new();
+
+        generate_with_width(&crates, false, &mode, &mut output, || 32).unwrap();
+
+        assert!(
+            output.ends_with(concat!(
+                "- High risk (0): none\n",
+                "- Medium risk (2): medium-alpha,\n",
+                "                   medium-bravo\n",
+                "- Low risk (0): none\n",
+            )),
+            "wrapped summary: {output}"
+        );
+    }
+
+    #[test]
+    fn appraisal_summary_is_omitted_when_appraisal_output_is_disabled() {
+        let crates = [create_test_crate(
+            "hidden",
+            "1.0.0",
+            Some(Appraisal::new(Risk::High, vec![], 0, 0, 0.0)),
+        )];
+        let mode = ConsoleOutputMode {
+            appraisal: false,
+            reasons: false,
+            metrics: false,
+        };
+        let mut output = String::new();
+
+        generate_with_width(&crates, false, &mode, &mut output, || 80).unwrap();
+
+        assert_eq!(output, "");
+    }
+
+    #[test]
+    fn appraisal_summary_styles_only_the_header_and_risk_labels_when_colored() {
+        let crates = [create_test_crate(
+            "styled",
+            "1.0.0",
+            Some(Appraisal::new(Risk::High, vec![], 0, 0, 0.0)),
+        )];
+        let mode = ConsoleOutputMode {
+            appraisal: true,
+            reasons: false,
+            metrics: false,
+        };
+        let mut plain_output = String::new();
+        let mut colored_output = String::new();
+
+        generate_with_width(&crates, false, &mode, &mut plain_output, || 80).unwrap();
+        generate_with_width(&crates, true, &mode, &mut colored_output, || 80).unwrap();
+
+        assert!(!plain_output.contains("\x1b["), "plain output: {plain_output:?}");
+        assert!(
+            colored_output.contains("\x1b[1mAnalyzed 1 package:\x1b[0m"),
+            "colored summary header: {colored_output:?}"
+        );
+        assert!(
+            colored_output.contains("- \x1b[1m\x1b[31mHigh risk\x1b[39m\x1b[0m (1): styled"),
+            "colored risk label: {colored_output:?}"
+        );
+        assert!(!colored_output.contains("\x1b[31mstyled"), "package names must remain plain");
     }
 
     #[test]

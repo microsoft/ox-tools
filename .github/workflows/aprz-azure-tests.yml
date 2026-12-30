@@ -1,0 +1,42 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+name: cargo-aprz Azure tests
+
+on:
+  pull_request:
+    paths:
+      - 'crates/cargo-aprz*/**'
+      - 'infra/**'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: aprz-azure-tests-${{ github.head_ref || github.ref }}
+  # Allow in-flight runs to reach isolated container/table/queue cleanup before starting the next run.
+  cancel-in-progress: false
+
+jobs:
+  azure-tests:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+      - name: Install Rust
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: Azure login
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.APRZ_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.APRZ_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.APRZ_AZURE_SUBSCRIPTION_ID }}
+      - name: Run real Azure Storage integration test
+        env:
+          APRZ_VALIDATION_STORAGE_ACCOUNT: ${{ vars.APRZ_VALIDATION_STORAGE_ACCOUNT }}
+          ENABLE_AZURE_TESTS: 1
+        run: cargo test -p cargo-aprz-backend --test azure_integration -- --nocapture

@@ -159,20 +159,6 @@ pub(super) fn format_appraisal_details_with_separator(appraisal: &Appraisal, sep
         return format!("{summary}{separator}weighted score not calculated");
     }
 
-    if appraisal.is_weighted_evaluation_failure() {
-        let inconclusive = appraisal
-            .expression_outcomes
-            .iter()
-            .filter(|outcome| matches!(outcome.disposition, ExpressionDisposition::Failed(_)))
-            .count();
-        let summary = if inconclusive == 1 {
-            "1 weighted check inconclusive".to_string()
-        } else {
-            format!("{inconclusive} weighted checks inconclusive")
-        };
-        return format!("{summary}{separator}weighted score not calculated");
-    }
-
     let (awarded_points, available_points) = appraisal.point_totals().expect("scored appraisals have point totals");
     format!(
         "score = {:.0}, awarded points = {}, available points = {}",
@@ -479,33 +465,6 @@ mod tests {
         assert_eq!(
             format_appraisal_details_with_separator(&appraisal, " · "),
             "1 required check failed · weighted score not calculated"
-        );
-    }
-
-    #[test]
-    fn test_format_appraisal_details_explains_total_weighted_evaluation_failure() {
-        let appraisal = Appraisal::weighted_evaluation_failure(vec![
-            ExpressionOutcome::new("Passing".into(), "Passed.".into(), ExpressionDisposition::True),
-            ExpressionOutcome::new(
-                "Weighted 1".into(),
-                "Weighted policy 1".into(),
-                ExpressionDisposition::Failed("unavailable".into()),
-            ),
-            ExpressionOutcome::new(
-                "Weighted 2".into(),
-                "Weighted policy 2".into(),
-                ExpressionDisposition::Failed("unavailable".into()),
-            ),
-            ExpressionOutcome::new(
-                "Failing".into(),
-                "Failed without an evaluation error.".into(),
-                ExpressionDisposition::False,
-            ),
-        ]);
-
-        assert_eq!(
-            format_appraisal_status(&appraisal),
-            "HIGH RISK (2 weighted checks inconclusive; weighted score not calculated)"
         );
     }
 

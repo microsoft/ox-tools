@@ -33,6 +33,10 @@ fn refresh_interval() -> Duration {
 }
 
 const DETERMINATE_TEMPLATE: &str = "{prefix:>12} [{bar:25}] {msg}";
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise indeterminate rendering")
+)]
 const INDETERMINATE_TEMPLATE: &str = "{prefix:>12} [{spinner}] {msg}";
 
 struct DelayedProgressState {
@@ -70,16 +74,15 @@ pub struct ProgressReporter {
     #[cfg(test)]
     make_draw_target: Arc<dyn Fn() -> ProgressDrawTarget + Send + Sync>,
     clock: Clock,
+    #[cfg_attr(
+        not(any(test, feature = "internals")),
+        expect(dead_code, reason = "progress-line rendering remains covered by dedicated tests")
+    )]
     line_sink: LineSink,
     use_colors: bool,
 }
 
 impl ProgressReporter {
-    #[cfg(test)]
-    pub(super) fn rendered_prefix(&self) -> String {
-        self.bar.prefix()
-    }
-
     /// Create a new progress reporter.
     ///
     /// The progress bar will only become visible if operations continue beyond the delay threshold.
@@ -223,6 +226,10 @@ fn determinate_style() -> ProgressStyle {
         .progress_chars("=> ")
 }
 
+#[cfg_attr(
+    not(any(test, feature = "internals")),
+    expect(dead_code, reason = "progress style tests exercise indeterminate rendering")
+)]
 fn indeterminate_style() -> ProgressStyle {
     ProgressStyle::default_spinner()
         .template(INDETERMINATE_TEMPLATE)
@@ -668,6 +675,41 @@ mod tests {
         }
         assert_eq!(reporter.state.refreshes.load(Ordering::Relaxed), completed + 2);
         assert_eq!(term.contents(), determinate_frame, "determinate progress kept animating");
+        reporter.done();
+    }
+
+    #[test]
+    fn determinate_message_collapses_after_second_line_disappears() {
+        let term = CaptureTerm::default();
+        let message = Arc::new(Mutex::new("working\nWaiting on serde/code (1s)".to_owned()));
+        let control = ClockControl::new();
+        let reporter = ProgressReporter::with_clock(
+            Duration::ZERO,
+            false,
+            Box::new({
+                let term = term.clone();
+                move || ProgressDrawTarget::term_like(Box::new(term.clone()))
+            }),
+            Arc::new(|_| panic!("no diagnostic lines are scripted")),
+            control.to_clock(),
+            false,
+        );
+        reporter.set_determinate({
+            let message = Arc::clone(&message);
+            Box::new(move || (1, 0, message.lock().expect("test message lock is not poisoned").clone()))
+        });
+
+        reporter.refresh();
+        let rendered = term.contents();
+        assert!(rendered.contains("working"), "{rendered:?}");
+        assert!(rendered.contains("Waiting on serde/code (1s)"), "{rendered:?}");
+
+        *message.lock().expect("test message lock is not poisoned") = "working".to_owned();
+        reporter.refresh();
+        let rendered = term.contents();
+        assert!(rendered.contains("working"), "{rendered:?}");
+        assert!(!rendered.contains("Waiting on"), "{rendered:?}");
+        assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
         reporter.done();
     }
 

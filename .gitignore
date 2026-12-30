@@ -21,6 +21,7 @@ mutants.out.old
 .vscode/settings.json
 .vscode/mcp.json
 .cargo/config.toml
+.aprz-devstack.json
 
 # Binaries
 *.exe

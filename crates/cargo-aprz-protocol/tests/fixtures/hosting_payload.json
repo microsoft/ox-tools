@@ -1,0 +1,14 @@
+{
+  "collected_at": 1761100000,
+  "stars": 27500,
+  "forks": 2600,
+  "subscribers": 310,
+  "label_table": ["C-bug", "A-tokio", "E-easy", "regression"],
+  "issues": [
+    {"c":1760000000,"x":1759500000,"o":true,"l":[0,1]},
+    {"c":1758000000,"x":1759000000,"o":false,"l":[0,3]}
+  ],
+  "pull_requests": [
+    {"c":1761000000,"x":1761050000,"m":1761050000,"o":false}
+  ]
+}

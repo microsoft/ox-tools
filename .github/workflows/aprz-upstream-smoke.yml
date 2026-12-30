@@ -1,0 +1,30 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+name: cargo-aprz upstream smoke
+
+on:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aprz-upstream-smoke
+  cancel-in-progress: false
+
+jobs:
+  upstream-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          lfs: true
+      - name: Install Rust
+        run: rustup toolchain install --profile minimal --no-self-update
+      - name: Install Just
+        run: cargo install --locked --version '1.53.0' just
+      - name: Run live upstream smoke tests
+        run: just aprz-test-upstream

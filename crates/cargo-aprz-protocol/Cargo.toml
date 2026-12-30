@@ -1,0 +1,42 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-aprz-protocol"
+description = "Shared cargo-aprz backend protocol"
+version = "1.2.2"
+readme = "README.md"
+publish = true
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE*"]
+keywords = ["cargo", "protocol", "rust", "quality"]
+categories = ["development-tools"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-aprz-protocol"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[package.metadata.ox-gen-readme]
+disable = true
+
+[package.metadata.cargo_check_external_types]
+allowed_external_types = []
+
+[dependencies]
+percent-encoding = { workspace = true, features = ["alloc"] }
+semver = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+url = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

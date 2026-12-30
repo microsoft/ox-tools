@@ -1,0 +1,119 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+[package]
+name = "cargo-aprz-backend"
+description = "Backend roles for the cargo-aprz fact service"
+version = "1.2.2"
+publish = false
+readme = "README.md"
+keywords = ["cargo", "backend", "rust", "quality"]
+categories = ["command-line-utilities"]
+
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository = "https://github.com/microsoft/ox-tools/tree/main/crates/cargo-aprz-backend"
+
+[package.metadata.docs.rs]
+all-features = true
+
+# `cargo-aprz-backend` is `publish = false`; its library target exists only to
+# expose role entry points and storage/API helpers to `src/main.rs` and the
+# crate's own integration tests.
+[package.metadata.cargo_check_external_types]
+allowed_external_types = [
+    "axum::routing::Router",
+    "bytes::*",
+    "cargo_aprz_protocol::*",
+    "clap_builder::derive::*",
+    "ohno::app::error::AppError",
+    "serde::*",
+    "serde_core::*",
+    "serde_json::error::Error",
+    "tick::clock::Clock",
+    "url::Url",
+]
+
+[[bin]]
+name = "cargo-aprz-backend"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true, features = ["http1", "json", "matched-path", "tokio"] }
+azure_core = { workspace = true, features = ["tokio"] }
+azure_identity = { workspace = true, features = ["tokio"] }
+base64 = { workspace = true, features = ["std"] }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+cargo-aprz-protocol = { workspace = true }
+cargo_metadata = { workspace = true }
+clap = { workspace = true, features = [
+    "std",
+    "derive",
+    "help",
+    "usage",
+    "error-context",
+    "suggestions",
+    "env",
+] }
+csv = { workspace = true }
+fetch = { workspace = true, features = ["json", "rustls", "tokio"] }
+fetch_azure = { workspace = true }
+flate2 = { workspace = true, features = ["rust_backend"] }
+futures-util = { workspace = true }
+http-body-util = { workspace = true }
+jiff = { workspace = true, features = ["std"] }
+mimalloc = { workspace = true }
+ohno = { workspace = true, features = ["app-err"] }
+observed = { workspace = true }
+observed_destination_core = { workspace = true }
+observed_destination_stdout = { workspace = true }
+observed_otel = { workspace = true }
+offspring = { workspace = true }
+opentelemetry = { workspace = true, features = ["logs"] }
+opentelemetry-otlp = { workspace = true, features = ["http-proto", "logs", "reqwest-blocking-client", "reqwest-rustls"] }
+opentelemetry_sdk = { workspace = true, features = ["logs"] }
+percent-encoding = { workspace = true }
+ra_ap_syntax = { workspace = true }
+rustdoc-types-v50 = { workspace = true }
+rustdoc-types-v51 = { workspace = true }
+rustdoc-types-v52 = { workspace = true }
+rustdoc-types-v53 = { workspace = true }
+rustdoc-types-v54 = { workspace = true }
+rustdoc-types-v55 = { workspace = true }
+rustdoc-types-v56 = { workspace = true }
+rustdoc-types-v57 = { workspace = true }
+rustdoc-types-v58 = { workspace = true }
+rustdoc-types-v59 = { workspace = true }
+rustdoc-types-v60 = { workspace = true }
+rustdoc-types-v61 = { workspace = true }
+rustsec = { workspace = true }
+semver = { workspace = true, features = ["serde", "std"] }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std", "unbounded_depth"] }
+serde_stacker = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+tick = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync"] }
+tower-http = { workspace = true, features = ["compression-br", "compression-gzip"] }
+url = { workspace = true }
+uuid = { workspace = true, features = ["v4"] }
+xmlparser = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+observed_destination_memory = { workspace = true }
+tempfile = { workspace = true }
+tick = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+wiremock = { workspace = true }
+
+# >>> anvil-managed: anvil-lints
+[lints]
+workspace = true
+# <<< anvil-managed: anvil-lints

@@ -12,10 +12,14 @@
 //! A month is 30.44 days and a year is 365.25 days, matching that established grammar. Both are
 //! averages, so prefer days or weeks when the exact span matters.
 
-use core::fmt::{self, Write as _};
+use core::fmt;
+#[cfg(test)]
+use core::fmt::Write as _;
 use core::time::Duration;
 
+#[cfg(test)]
 use serde::de::Visitor;
+#[cfg(test)]
 use serde::{Deserializer, Serializer};
 
 /// Nanoseconds in one second.
@@ -134,6 +138,7 @@ pub(super) fn parse(text: &str) -> Result<Duration, ParseError> {
 }
 
 /// Appends one `<amount><unit>` pair, separating it from anything already written.
+#[cfg(test)]
 fn write_pair(out: &mut String, amount: u64, unit: &str, plural: bool) {
     if !out.is_empty() {
         out.push(' ');
@@ -146,6 +151,7 @@ fn write_pair(out: &mut String, amount: u64, unit: &str, plural: bool) {
 }
 
 /// Writes a duration in the grammar [`parse`] reads, largest unit first.
+#[cfg(test)]
 pub(super) fn format(value: Duration) -> String {
     let mut secs = value.as_secs();
     let nanos = value.subsec_nanos();
@@ -185,6 +191,7 @@ pub(super) fn format(value: Duration) -> String {
 /// # Errors
 ///
 /// Returns any error the serializer reports while writing the string.
+#[cfg(test)]
 pub(super) fn serialize<S>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -197,6 +204,7 @@ where
 /// # Errors
 ///
 /// Returns an error when the value is not a string, or is a string this grammar cannot read.
+#[cfg(test)]
 pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Duration, D::Error>
 where
     D: Deserializer<'de>,
@@ -205,9 +213,11 @@ where
 }
 
 /// Reads the string form of a duration.
+#[cfg(test)]
 #[derive(Debug)]
 struct DurationVisitor;
 
+#[cfg(test)]
 impl Visitor<'_> for DurationVisitor {
     type Value = Duration;
 

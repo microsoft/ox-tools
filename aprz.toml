@@ -24,31 +24,8 @@ medium_risk_threshold = 30.0
 # Score threshold at or above which a crate is considered low risk
 low_risk_threshold = 70.0
 
-# ----------------------------------------------------------------------------
-# Cache Configuration
-#
-# Control how long cached data is retained before being refreshed
-# Durations can be specified using human-readable formats like:
-# - "1 week", "2 weeks", etc.
-# - "7 days", "30 days", etc.
-# - "24 hours", "48 hours", etc.
-# - Or combinations: "1 week 2 days"
-# ----------------------------------------------------------------------------
-
-# Duration to keep crates.io cache data before re-downloading
-crates_cache_ttl = "1 week"
-
-# Duration to keep hosting (GitHub/Codeberg) cache data before re-fetching
-hosting_cache_ttl = "1 week"
-
-# Duration to keep cached codebase before re-fetching
-codebase_cache_ttl = "1 week"
-
-# Duration to keep cached coverage data before re-fetching
-coverage_cache_ttl = "1 week"
-
-# Duration to keep the advisory database cached before re-downloading
-advisories_cache_ttl = "1 week"
+# Optional Fact Service base URL. CLI and environment selection take precedence.
+# backend_url = "https://aprz-pre01.azurefd.net"
 
 # ----------------------------------------------------------------------------
 # Bug Labels

@@ -1,9 +1,8 @@
-# Words this repository uses that a general dictionary and Spellotron's built-in
-# vocabularies do not know.
 #
 # A lowercase entry matches the word in any casing; an entry containing a capital
 # must match exactly. Keep this sorted.
-
+# vocabularies do not know.
+# Words this repository uses that a general dictionary and Spellotron's built-in
 0o600
 0o644
 100k
@@ -54,6 +53,7 @@ aspirational
 AspNet
 AST
 async
+Azurite
 atomics
 attr
 attrs
@@ -96,6 +96,7 @@ bitflag
 bitset
 bitwise
 BLAKE3
+blobless
 bodiless
 BOM
 bool
@@ -142,6 +143,7 @@ canonicalize
 canonicalized
 canonicalizes
 canonicalizing
+cardinality
 cargo-llvm-cov
 cartography
 catchable
@@ -205,6 +207,7 @@ constructible
 Containerfile
 contoso
 converger
+cooldown
 cooldowns
 corpora's
 counterfactual
@@ -269,6 +272,7 @@ destructured
 Destructuring
 desugared
 desync
+desynchronized
 desynchronizes
 detections
 deterministically
@@ -320,6 +324,8 @@ encodings
 endian
 enqueueing
 enqueuing
+enrichments
+Entra
 enum
 enums
 env
@@ -408,6 +414,7 @@ globbing
 glommio
 glspc
 gradeable
+Grafana
 grapheme
 GraphQL
 greppable
@@ -537,6 +544,7 @@ llvm
 llvm-cov
 llvm-tools
 loadability
+localhost
 lockfile
 lockfiles
 lookahead
@@ -969,8 +977,8 @@ semver
 sentinel
 sentinels
 serde
-Serde's
 Serde-based
+Serde's
 Serialises
 serializable
 serializer
@@ -988,6 +996,7 @@ SIGKILL
 signalled
 signalling
 Sigstore
+sitecontainer
 skimmable
 skippable
 SLAs
@@ -1075,6 +1084,10 @@ syscalls
 sysinfo
 sysroot
 systemd
+Zig
+zlib
+zst
+zstd
 takedown
 targetless
 Tarjan
@@ -1086,6 +1099,7 @@ tempfile
 templated
 templates
 templating
+temporality
 testability
 testable
 testcase
@@ -1147,6 +1161,7 @@ unanalyzed
 unanchored
 unannotated
 unapplied
+unapply
 unary
 unasserted
 unassessed
@@ -1361,6 +1376,3 @@ xvfb
 xxH3
 xyzzy
 yaml
-Zig
-zlib
-zst

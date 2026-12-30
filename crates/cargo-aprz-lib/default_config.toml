@@ -7,7 +7,7 @@
 # This file controls how cargo-aprz behaves. In particular, this is where
 # you define expressions to appraise the relative quality of crate dependencies.
 #
-# Visit https://github.com/geeknoid/cargo-aprz for more information
+# Visit https://github.com/microsoft/ox-tools for more information.
 
 # ----------------------------------------------------------------------------
 # Risk Thresholds
@@ -24,31 +24,9 @@ medium_risk_threshold = 30.0
 # Score threshold at or above which a crate is considered low risk
 low_risk_threshold = 70.0
 
-# ----------------------------------------------------------------------------
-# Cache Configuration
-#
-# Control how long cached data is retained before being refreshed
-# Durations can be specified using human-readable formats like:
-# - "1 week", "2 weeks", etc.
-# - "7 days", "30 days", etc.
-# - "24 hours", "48 hours", etc.
-# - Or combinations: "1 week 2 days"
-# ----------------------------------------------------------------------------
-
-# Duration to keep crates.io cache data before re-downloading
-crates_cache_ttl = "1 week"
-
-# Duration to keep hosting (GitHub/Codeberg) cache data before re-fetching
-hosting_cache_ttl = "1 week"
-
-# Duration to keep cached codebase before re-fetching
-codebase_cache_ttl = "1 week"
-
-# Duration to keep cached coverage data before re-fetching
-coverage_cache_ttl = "1 week"
-
-# Duration to keep the advisory database cached before re-downloading
-advisories_cache_ttl = "1 week"
+# Optional Fact Service base URL. The command-line option and APRZ_BACKEND_URL
+# environment variable take precedence over this setting.
+# backend_url = "https://aprz-pre01.azurefd.net"
 
 # ----------------------------------------------------------------------------
 # Bug Labels

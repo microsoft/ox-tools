@@ -11,15 +11,11 @@ mod crate_version_data;
 mod crates_data;
 mod owner;
 mod owner_kind;
-mod provider;
 mod rust_edition;
-mod tables;
 
-#[cfg(test)]
-#[cfg(not(miri))]
 pub use crate_overall_data::CrateOverallData;
-#[cfg(test)]
-#[cfg(not(miri))]
 pub use crate_version_data::CrateVersionData;
 pub use crates_data::CratesData;
-pub use provider::{DEFAULT_DUMP_URL, Provider};
+pub use owner::Owner;
+pub use owner_kind::OwnerKind;
+pub use rust_edition::RustEdition;

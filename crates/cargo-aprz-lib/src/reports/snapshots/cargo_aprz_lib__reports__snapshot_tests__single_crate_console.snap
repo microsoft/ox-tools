@@ -1,5 +1,5 @@
 ---
-source: cargo-aprz-lib/src/reports/mod.rs
+source: crates/cargo-aprz-lib/src/reports/mod.rs
 expression: console_output
 ---
 comprehensive-crate v2.0.0 is appraised as LOW RISK (score = 100, awarded points = 3, available points = 3)
@@ -24,3 +24,10 @@ Community
 Trustworthiness
   trust.code_coverage_percentage : 99.99
   trust.ci_workflows             : true
+
+═══════════════════════════════════════
+
+Analyzed 1 package:
+- High risk (0): none
+- Medium risk (0): none
+- Low risk (1): comprehensive-crate

@@ -3,7 +3,7 @@
 
 use super::ProviderResult;
 use super::advisories::AdvisoryData;
-use super::codebase::CodebaseData;
+use super::codebase::{CodeData, GitData};
 use super::coverage::CoverageData;
 use super::crate_spec::CrateSpec;
 use super::crates::CratesData;
@@ -17,7 +17,8 @@ pub struct CrateFacts {
     pub crates_data: ProviderResult<CratesData>,
     pub hosting_data: ProviderResult<HostingData>,
     pub advisory_data: ProviderResult<AdvisoryData>,
-    pub codebase_data: ProviderResult<CodebaseData>,
+    pub code_data: ProviderResult<CodeData>,
+    pub git_data: ProviderResult<GitData>,
     pub coverage_data: ProviderResult<CoverageData>,
     pub docs_data: ProviderResult<DocsData>,
 }
