@@ -826,14 +826,6 @@ impl Plan {
                 }
                 Decision::Remove | Decision::OrphanedKept => match &item.target {
                     Target::File { path } => {
-                        if !self
-                            .deferred_file_transfers
-                            .values()
-                            .any(|(previous_path, _)| previous_path == path)
-                        {
-                            next.deferred_files
-                                .retain(|deferred_path, _| !deferred_path.eq_ignore_ascii_case(path));
-                        }
                         next.files.remove(path);
                     }
                     Target::Region { host, id } => {
@@ -867,9 +859,41 @@ impl Plan {
                 next.deferred_files.insert(path.clone(), state.clone());
             }
         }
+        next.deferred_files
+            .retain(|path, _| should_keep_deferred_file(path, &self.items, self.recipe_set_held));
 
         next
     }
+}
+
+fn should_keep_deferred_file(path: &str, items: &[PlanItem], recipe_set_held: bool) -> bool {
+    let retired = items.iter().any(|item| {
+        matches!(
+            (&item.decision, &item.target),
+            (Decision::Remove, Target::File { path: retired })
+                if retired.eq_ignore_ascii_case(path)
+        ) || matches!(
+            (&item.decision, &item.target),
+            (Decision::OrphanedKept, Target::File { path: retired })
+                if retired == path
+        )
+    });
+    if retired {
+        return false;
+    }
+    items.iter().any(|item| {
+        !matches!(item.decision, Decision::Remove | Decision::OrphanedKept)
+            && matches!(&item.target, Target::File { path: live } if live.eq_ignore_ascii_case(path))
+    }) || recipe_set_held && is_held_recipe_path(path)
+}
+
+fn is_held_recipe_path(path: &str) -> bool {
+    let folded = path.to_ascii_lowercase();
+    folded.starts_with(".anvil/container/")
+        || folded.starts_with(".anvil/")
+            && Path::new(&folded)
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("just"))
 }
 
 fn write_section(out: &mut String, header: &str, items: &[&PlanItem]) {
@@ -2006,18 +2030,28 @@ mod tests {
         );
         let mut plan = Plan::default();
         plan.retain_deferred_file("Groups".into(), "groups".into(), Some(state.clone()));
+        plan.push(PlanItem::insync(Target::File { path: "groups".into() }, "live".into()));
 
         let manifest = plan.projected_manifest(&previous);
 
         assert_eq!(manifest.deferred_files.get("groups"), Some(&state));
         assert!(!manifest.deferred_files.contains_key("Groups"));
-        assert!(manifest.deferred_files.contains_key("other"));
+        assert!(!manifest.deferred_files.contains_key("other"));
 
         let mut superseded = Plan::default();
         superseded.retain_deferred_file("Groups".into(), "groups".into(), Some(state));
+        superseded.retain_deferred_file(
+            "OtherOld".into(),
+            "other-new".into(),
+            Some(DeferredFile {
+                checksum: "other-transfer".into(),
+                blocks_set: true,
+            }),
+        );
         superseded.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh".into()));
         superseded.items[0].proposal_tracking = ProposalTracking::DeferredSibling;
         superseded.push(PlanItem::orphaned_kept(Target::File { path: "Groups".into() }));
+        superseded.push(PlanItem::insync(Target::File { path: "other-new".into() }, "other-live".into()));
 
         let manifest = superseded.projected_manifest(&previous);
 
@@ -2029,6 +2063,144 @@ mod tests {
             })
         );
         assert!(!manifest.deferred_files.contains_key("Groups"));
+    }
+
+    #[test]
+    fn projected_manifest_retires_deferred_only_files_unless_the_recipe_set_is_held() {
+        let mut previous = Manifest::default();
+        for (path, checksum) in [
+            (".anvil/extra.just", "extra"),
+            (".anvil/orphan.just", "orphan-recipe"),
+            (".ANVIL/REMOVED.JUST", "removed-recipe"),
+            ("unrelated.txt", "unrelated"),
+            ("live.txt", "live"),
+            ("REMOVED.TXT", "removed"),
+            ("orphan.txt", "orphan"),
+        ] {
+            previous.deferred_files.insert(
+                path.into(),
+                DeferredFile {
+                    checksum: checksum.into(),
+                    blocks_set: false,
+                },
+            );
+        }
+        assert!(Plan::default().projected_manifest(&previous).deferred_files.is_empty());
+
+        let mut removed = Plan::default();
+        removed.push(PlanItem::remove_file("removed.txt"));
+        removed.push(PlanItem::orphaned_kept(Target::File { path: "orphan.txt".into() }));
+        assert!(!removed.projected_manifest(&previous).deferred_files.contains_key("removed.txt"));
+        assert!(!removed.projected_manifest(&previous).deferred_files.contains_key("orphan.txt"));
+
+        let mut held = Plan::default();
+        held.push(
+            PlanItem::noop(
+                Target::File {
+                    path: ".anvil/checks.just".into(),
+                },
+                Decision::LeaveAlone,
+            )
+            .with_deferred_proposal(),
+        );
+        held.push(PlanItem::noop(Target::File { path: "live.txt".into() }, Decision::LeaveAlone).with_deferred_proposal());
+        held.push(PlanItem::remove_file(".anvil/removed.just"));
+        held.push(PlanItem::orphaned_kept(Target::File {
+            path: ".anvil/orphan.just".into(),
+        }));
+        held.couple_owned_file_updates(&[".anvil/checks.just"], |_| Ok(false)).unwrap();
+
+        let projected = held.projected_manifest(&previous);
+        assert!(projected.deferred_files.contains_key(".anvil/extra.just"));
+        assert!(!projected.deferred_files.contains_key(".anvil/orphan.just"));
+        assert!(!projected.deferred_files.contains_key(".ANVIL/REMOVED.JUST"));
+        assert!(projected.deferred_files.contains_key("live.txt"));
+        assert!(!projected.deferred_files.contains_key("unrelated.txt"));
+    }
+
+    #[test]
+    fn projected_manifest_orphan_removes_region_selector_provenance() {
+        let key = RegionKey {
+            host: "host.json".into(),
+            id: "region".into(),
+        };
+        let mut previous = Manifest::default();
+        previous.regions.insert(key.clone(), "sum".into());
+        previous.json_array_paths.insert(key.clone(), vec!["items".into()]);
+        let mut plan = Plan::default();
+        plan.push(PlanItem::orphaned_kept(Target::Region {
+            host: key.host.clone(),
+            id: key.id.clone(),
+        }));
+
+        let manifest = plan.projected_manifest(&previous);
+
+        assert!(!manifest.regions.contains_key(&key));
+        assert!(!manifest.json_array_paths.contains_key(&key));
+    }
+
+    #[test]
+    fn held_recipe_paths_are_scoped_to_anvil_recipes_and_container_inputs() {
+        for path in [
+            ".anvil/checks.just",
+            ".ANVIL/SETUP.JUST",
+            ".anvil/container/Dockerfile",
+            ".anvil/container/nested/input",
+        ] {
+            assert!(is_held_recipe_path(path), "{path}");
+        }
+        for path in [
+            "checks.just",
+            ".anvil/checks.txt",
+            "prefix/.anvil/container/input",
+            ".anvil-container/input",
+        ] {
+            assert!(!is_held_recipe_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn deferred_file_retention_follows_live_retired_and_hold_precedence() {
+        let live = PlanItem::noop(
+            Target::File {
+                path: ".anvil/live.just".into(),
+            },
+            Decision::LeaveAlone,
+        );
+        let unrelated = PlanItem::noop(Target::File { path: "unrelated".into() }, Decision::LeaveAlone);
+        let remove = PlanItem::remove_file(".ANVIL/REMOVED.JUST");
+        let orphan = PlanItem::orphaned_kept(Target::File {
+            path: ".anvil/orphan.just".into(),
+        });
+        let case_distinct_orphan = PlanItem::orphaned_kept(Target::File {
+            path: ".anvil/ORPHAN.just".into(),
+        });
+
+        assert!(should_keep_deferred_file(".ANVIL/LIVE.JUST", &[unrelated.clone(), live], false));
+        assert!(!should_keep_deferred_file(
+            ".anvil/removed.just",
+            &[unrelated.clone(), remove],
+            true
+        ));
+        assert!(!should_keep_deferred_file(".anvil/orphan.just", &[unrelated.clone(), orphan], true));
+        assert!(!should_keep_deferred_file(
+            ".anvil/orphan.just",
+            std::slice::from_ref(&case_distinct_orphan),
+            false
+        ));
+        assert!(should_keep_deferred_file(
+            ".anvil/orphan.just",
+            &[
+                unrelated,
+                case_distinct_orphan,
+                PlanItem::propose_file(".anvil/orphan.just", "fresh".into(), "fresh".into()),
+            ],
+            false
+        ));
+        assert!(should_keep_deferred_file(".anvil/extra.just", &[], true));
+        assert!(should_keep_deferred_file(".anvil/container/input", &[], true));
+        assert!(!should_keep_deferred_file("outside.just", &[], true));
+        assert!(!should_keep_deferred_file(".anvil/extra.just", &[], false));
     }
 
     #[test]

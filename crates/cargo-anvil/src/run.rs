@@ -2334,7 +2334,6 @@ fn plan_removals_with_array_hosts(
                 Err(error) => return Err(error),
             };
             if !exact_entry_exists {
-                retain_case_renamed_file_checksum(previous, plan, path, alias, last);
                 plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
                 continue;
             }
@@ -2527,12 +2526,15 @@ fn plan_removals_with_array_hosts(
 fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
     // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "both production call sites require resolved or alias paths to differ before calling this helper")]
     if previous_path != live_path {
+        let has_checksum_update = plan.file_has_checksum_update(live_path);
         plan.retain_deferred_file(
             previous_path.to_owned(),
             live_path.to_owned(),
-            previous.deferred_file(previous_path).cloned(),
+            (!has_checksum_update)
+                .then(|| previous.deferred_file(previous_path).cloned())
+                .flatten(),
         );
-        if !previous.files.contains_key(live_path) && !plan.file_has_checksum_update(live_path) {
+        if !previous.files.contains_key(live_path) && !has_checksum_update {
             plan.push(PlanItem::insync(
                 Target::File {
                     path: live_path.to_owned(),
@@ -3045,7 +3047,7 @@ mod tests {
             })
         );
         assert!(!projected.deferred_files.contains_key("Live"));
-        assert!(projected.deferred_files.contains_key("other"));
+        assert!(!projected.deferred_files.contains_key("other"));
 
         let initial_len = plan.items().len();
         retain_case_renamed_file_checksum(&previous, &mut plan, "live", "live", "old-sum");
