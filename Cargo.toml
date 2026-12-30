@@ -24,7 +24,7 @@ homepage = "https://github.com/microsoft/ox-tools"
 
 # external dependencies
 assert_cmd = { version = "2.2.2", default-features = false }
-base64 = { version = "0.22.1", default-features = false }
+base64 = { version = "0.23.1", default-features = false }
 blake3 = { version = "1.8.7", default-features = false }
 # bolero-libfuzzer 0.13.0 calls bolero_engine::any; bolero/std enables that API for its host build.
 # Newer Bolero releases require a derive crate that pins indexmap 2.11.2,
