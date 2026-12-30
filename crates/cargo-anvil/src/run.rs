@@ -2533,7 +2533,6 @@ fn plan_removals_with_array_hosts(
 }
 
 fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
-    // #[gamma::skip(logical.and_remove_left, tag = "equivalent", reason = "both production call sites require resolved or alias paths to differ before calling this helper")]
     if previous_path != live_path {
         let has_checksum_update = plan.file_has_checksum_update(live_path);
         let ordinary_leave_alone = plan.file_is_ordinary_leave_alone(live_path);
@@ -3195,6 +3194,14 @@ mod tests {
         reverted.push(PlanItem::orphaned_kept(Target::File { path: "Live".into() }));
         let projected = reverted.projected_manifest(&previous);
         assert_eq!(projected.files.get("live").map(String::as_str), Some("old-sum"));
+        assert!(projected.deferred_files.is_empty());
+
+        let mut updated = Plan::default();
+        updated.push(PlanItem::write_file("live", "new\n".into(), "new-sum".into()));
+        retain_case_renamed_file_checksum(&previous, &mut updated, "Live", "live", "old-sum");
+        updated.push(PlanItem::orphaned_kept(Target::File { path: "Live".into() }));
+        let projected = updated.projected_manifest(&previous);
+        assert_eq!(projected.files.get("live").map(String::as_str), Some("new-sum"));
         assert!(projected.deferred_files.is_empty());
 
         let initial_len = plan.items().len();

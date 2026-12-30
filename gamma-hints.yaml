@@ -1,7 +1,7 @@
 version: 4
 tool: cargo-gamma 0.9.3
 context:
-  repo_sha: 0b81c1725211ed9db9a6f9f817efb051cf8422a6
+  repo_sha: 1555bb3061a4a0111cb127000e3db5c40f20d80f
   generated_on: 2026-12-30
 files:
 - path: crates/cargo-anvil/src/anvil/artifacts/ado.rs
@@ -17139,6 +17139,8 @@ files:
     killer: 228
   - id: 06d48ac4de1e
     killer: 12
+  - id: 07117350c371
+    killer: 181
   - id: 071fb77a020e
     killer: 214
   - id: 0722892c1f65
@@ -19593,6 +19595,8 @@ files:
     killer: 127
   - id: c23b305c708a
     killer: 30
+  - id: c2c4ad2f54c3
+    killer: 181
   - id: c2ed8f91583b
     killer: 226
   - id: c305c9b92a36
@@ -327332,59 +327336,59 @@ generalized:
       order: 44
     - candidate: 639
       seeds: 1
-      hits: 102
+      hits: 106
       misses: 9
-      measuredMs: 20655
-      samples: 111
+      measuredMs: 21509
+      samples: 115
       order: 48
     - candidate: 1159
       seeds: 1
-      hits: 161
+      hits: 167
       misses: 8
-      measuredMs: 36211
-      samples: 169
+      measuredMs: 37756
+      samples: 175
       order: 53
     - candidate: 1163
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 8
-      measuredMs: 12170
-      samples: 59
+      measuredMs: 12690
+      samples: 61
       order: 59
     - candidate: 1174
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 8
-      measuredMs: 11489
-      samples: 59
+      measuredMs: 11962
+      samples: 61
       order: 61
     - candidate: 1173
       seeds: 1
-      hits: 124
+      hits: 130
       misses: 6
-      measuredMs: 25365
-      samples: 130
+      measuredMs: 26652
+      samples: 136
       order: 76
     - candidate: 1172
       seeds: 1
-      hits: 250
+      hits: 262
       misses: 9
-      measuredMs: 52769
-      samples: 259
+      measuredMs: 55897
+      samples: 271
       order: 78
     - candidate: 1161
       seeds: 1
-      hits: 208
+      hits: 218
       misses: 6
-      measuredMs: 45061
-      samples: 214
+      measuredMs: 47690
+      samples: 224
       order: 82
     - candidate: 1184
       seeds: 1
-      hits: 40
+      hits: 42
       misses: 0
-      measuredMs: 8444
-      samples: 40
+      measuredMs: 8981
+      samples: 42
       order: 106
   - file: crates/cargo-anvil/src/emit/toml_array_region.rs
     item: adopt_entries
@@ -328065,10 +328069,10 @@ generalized:
       order: 353
     - candidate: 899
       seeds: 1
-      hits: 127
+      hits: 131
       misses: 0
-      measuredMs: 36252
-      samples: 127
+      measuredMs: 37174
+      samples: 131
       order: 482
   - file: crates/cargo-anvil/src/io.rs
     item: <RepositoryIo<'_> as crate::UpdateIo>::read_file
@@ -328284,10 +328288,10 @@ generalized:
     candidates:
     - candidate: 1196
       seeds: 1
-      hits: 107
+      hits: 111
       misses: 0
-      measuredMs: 26843
-      samples: 107
+      measuredMs: 27799
+      samples: 111
       order: 488
   - file: crates/cargo-anvil/src/io.rs
     item: read_repository_directory_with
@@ -328655,10 +328659,10 @@ generalized:
     candidates:
     - candidate: 1172
       seeds: 1
-      hits: 42
+      hits: 44
       misses: 0
-      measuredMs: 10528
-      samples: 42
+      measuredMs: 11073
+      samples: 44
       order: 3088
   - file: crates/cargo-anvil/src/manifest.rs
     item: Manifest::file_checksum
@@ -328992,10 +328996,10 @@ generalized:
       order: 1803
     - candidate: 729
       seeds: 1
-      hits: 112
+      hits: 114
       misses: 12
-      measuredMs: 91559
-      samples: 124
+      measuredMs: 92011
+      samples: 126
       order: 1805
     - candidate: 717
       seeds: 1
@@ -329062,17 +329066,17 @@ generalized:
       order: 2270
     - candidate: 734
       seeds: 1
-      hits: 117
+      hits: 119
       misses: 4
-      measuredMs: 69512
-      samples: 121
+      measuredMs: 69823
+      samples: 123
       order: 2296
     - candidate: 723
       seeds: 1
-      hits: 240
+      hits: 244
       misses: 5
-      measuredMs: 162756
-      samples: 245
+      measuredMs: 163374
+      samples: 249
       order: 2305
     - candidate: 740
       seeds: 1
@@ -329083,31 +329087,31 @@ generalized:
       order: 2306
     - candidate: 711
       seeds: 1
-      hits: 477
+      hits: 499
       misses: 5
-      measuredMs: 75465
-      samples: 482
+      measuredMs: 79251
+      samples: 504
       order: 3036
     - candidate: 715
       seeds: 1
-      hits: 42
+      hits: 44
       misses: 5
-      measuredMs: 7437
-      samples: 47
+      measuredMs: 7836
+      samples: 49
       order: 3070
     - candidate: 1161
       seeds: 1
-      hits: 84
+      hits: 88
       misses: 2
-      measuredMs: 18038
-      samples: 86
+      measuredMs: 19051
+      samples: 90
       order: 3080
     - candidate: 712
       seeds: 1
-      hits: 82
+      hits: 86
       misses: 0
-      measuredMs: 12670
-      samples: 82
+      measuredMs: 13286
+      samples: 86
       order: 3127
   - file: crates/cargo-anvil/src/manifest.rs
     item: Manifest::path_for
@@ -329416,17 +329420,17 @@ generalized:
       order: 1893
     - candidate: 734
       seeds: 1
-      hits: 917
+      hits: 947
       misses: 4
-      measuredMs: 347842
-      samples: 921
+      measuredMs: 353117
+      samples: 951
       order: 2276
     - candidate: 1161
       seeds: 1
-      hits: 126
+      hits: 132
       misses: 0
-      measuredMs: 23752
-      samples: 126
+      measuredMs: 25072
+      samples: 132
       order: 3084
   - file: crates/cargo-anvil/src/manifest.rs
     item: contained_path_shape
@@ -329966,10 +329970,10 @@ generalized:
       order: 2683
     - candidate: 1119
       seeds: 1
-      hits: 55
+      hits: 57
       misses: 53
-      measuredMs: 30756
-      samples: 108
+      measuredMs: 31336
+      samples: 110
       order: 2744
     - candidate: 1126
       seeds: 1
@@ -330022,10 +330026,10 @@ generalized:
       order: 3278
     - candidate: 1188
       seeds: 1
-      hits: 815
+      hits: 845
       misses: 54
-      measuredMs: 441798
-      samples: 869
+      measuredMs: 457206
+      samples: 899
       order: 3352
     - candidate: 757
       seeds: 1
@@ -330050,143 +330054,143 @@ generalized:
       order: 3453
     - candidate: 1166
       seeds: 1
-      hits: 115
+      hits: 119
       misses: 24
-      measuredMs: 24620
-      samples: 139
+      measuredMs: 25583
+      samples: 143
       order: 3541
     - candidate: 1174
       seeds: 1
-      hits: 155
+      hits: 161
       misses: 22
-      measuredMs: 30305
-      samples: 177
+      measuredMs: 31394
+      samples: 183
       order: 3544
     - candidate: 1181
       seeds: 1
-      hits: 154
+      hits: 160
       misses: 24
-      measuredMs: 33001
-      samples: 178
+      measuredMs: 34240
+      samples: 184
       order: 3553
     - candidate: 797
       seeds: 1
-      hits: 562
+      hits: 584
       misses: 23
-      measuredMs: 80383
-      samples: 585
+      measuredMs: 83710
+      samples: 607
       order: 3564
     - candidate: 800
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 22
-      measuredMs: 10079
-      samples: 73
+      measuredMs: 10432
+      samples: 75
       order: 3566
     - candidate: 641
       seeds: 1
-      hits: 206
+      hits: 214
       misses: 22
-      measuredMs: 31921
-      samples: 228
+      measuredMs: 33122
+      samples: 236
       order: 3569
     - candidate: 795
       seeds: 1
-      hits: 565
+      hits: 587
       misses: 22
-      measuredMs: 83500
-      samples: 587
+      measuredMs: 87032
+      samples: 609
       order: 3571
     - candidate: 801
       seeds: 1
-      hits: 415
+      hits: 431
       misses: 22
-      measuredMs: 59360
-      samples: 437
+      measuredMs: 61699
+      samples: 453
       order: 3587
     - candidate: 798
       seeds: 1
-      hits: 103
+      hits: 107
       misses: 22
-      measuredMs: 16641
-      samples: 125
+      measuredMs: 17242
+      samples: 129
       order: 3599
     - candidate: 799
       seeds: 1
-      hits: 409
+      hits: 425
       misses: 24
-      measuredMs: 58263
-      samples: 433
+      measuredMs: 60562
+      samples: 449
       order: 3605
     - candidate: 796
       seeds: 1
-      hits: 153
+      hits: 159
       misses: 17
-      measuredMs: 23513
-      samples: 170
+      measuredMs: 24376
+      samples: 176
       order: 3633
     - candidate: 802
       seeds: 1
-      hits: 288
+      hits: 300
       misses: 17
-      measuredMs: 41586
-      samples: 305
+      measuredMs: 43449
+      samples: 317
       order: 3641
     - candidate: 803
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 17
-      measuredMs: 9937
-      samples: 68
+      measuredMs: 10317
+      samples: 70
       order: 3644
     - candidate: 1169
       seeds: 1
-      hits: 447
+      hits: 465
       misses: 19
-      measuredMs: 79138
-      samples: 466
+      measuredMs: 82781
+      samples: 484
       order: 3648
     - candidate: 1173
       seeds: 1
-      hits: 488
+      hits: 510
       misses: 18
-      measuredMs: 80071
-      samples: 506
+      measuredMs: 84050
+      samples: 528
       order: 3783
     - candidate: 807
       seeds: 1
-      hits: 215
+      hits: 225
       misses: 15
-      measuredMs: 31405
-      samples: 230
+      measuredMs: 32921
+      samples: 240
       order: 4110
     - candidate: 805
       seeds: 1
-      hits: 86
+      hits: 90
       misses: 16
-      measuredMs: 14504
-      samples: 102
+      measuredMs: 15303
+      samples: 106
       order: 4112
     - candidate: 1161
       seeds: 1
-      hits: 85
+      hits: 89
       misses: 8
-      measuredMs: 17361
-      samples: 93
+      measuredMs: 18301
+      samples: 97
       order: 4284
     - candidate: 808
       seeds: 1
-      hits: 41
+      hits: 43
       misses: 6
-      measuredMs: 6050
-      samples: 47
+      measuredMs: 6312
+      samples: 49
       order: 4528
     - candidate: 806
       seeds: 1
-      hits: 24
+      hits: 26
       misses: 1
-      measuredMs: 3318
-      samples: 25
+      measuredMs: 3675
+      samples: 27
       order: 6681
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::dry_run_exit_code
@@ -330252,41 +330256,41 @@ generalized:
       order: 2942
     - candidate: 1163
       seeds: 1
-      hits: 148
+      hits: 154
       misses: 4
-      measuredMs: 25194
-      samples: 152
+      measuredMs: 26244
+      samples: 158
       order: 3513
     - candidate: 1175
       seeds: 1
-      hits: 356
+      hits: 370
       misses: 4
-      measuredMs: 55126
-      samples: 360
+      measuredMs: 57246
+      samples: 374
       order: 3521
     - candidate: 1177
       seeds: 1
-      hits: 89
+      hits: 93
       misses: 1
-      measuredMs: 13533
-      samples: 90
+      measuredMs: 14173
+      samples: 94
       order: 3886
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::file_is_ordinary_leave_alone
     candidates:
     - candidate: 1063
       seeds: 1
-      hits: 42
+      hits: 54
       misses: 6
-      measuredMs: 7506
-      samples: 48
+      measuredMs: 9496
+      samples: 60
       order: 7727
     - candidate: 766
       seeds: 1
-      hits: 36
+      hits: 48
       misses: 0
-      measuredMs: 5919
-      samples: 36
+      measuredMs: 7912
+      samples: 48
       order: 7978
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::file_was_missing
@@ -330307,24 +330311,24 @@ generalized:
       order: 3189
     - candidate: 1163
       seeds: 1
-      hits: 155
+      hits: 161
       misses: 3
-      measuredMs: 25987
-      samples: 158
+      measuredMs: 27144
+      samples: 164
       order: 3515
     - candidate: 1182
       seeds: 1
-      hits: 154
+      hits: 160
       misses: 1
-      measuredMs: 25976
-      samples: 155
+      measuredMs: 27041
+      samples: 161
       order: 3523
     - candidate: 804
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 0
-      measuredMs: 7741
-      samples: 51
+      measuredMs: 7997
+      samples: 53
       order: 3556
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::has_changes
@@ -330500,10 +330504,10 @@ generalized:
       order: 514
     - candidate: 1113
       seeds: 1
-      hits: 161
+      hits: 163
       misses: 138
-      measuredMs: 359302
-      samples: 299
+      measuredMs: 359990
+      samples: 301
       order: 1427
     - candidate: 1114
       seeds: 1
@@ -330563,38 +330567,38 @@ generalized:
       order: 2187
     - candidate: 773
       seeds: 1
-      hits: 88
+      hits: 92
       misses: 2
-      measuredMs: 13450
-      samples: 90
+      measuredMs: 14103
+      samples: 94
       order: 3909
     - candidate: 752
       seeds: 1
-      hits: 176
+      hits: 184
       misses: 2
-      measuredMs: 27308
-      samples: 178
+      measuredMs: 28716
+      samples: 186
       order: 3912
     - candidate: 772
       seeds: 1
-      hits: 193
+      hits: 195
       misses: 8
-      measuredMs: 30162
-      samples: 201
+      measuredMs: 30509
+      samples: 203
       order: 4297
     - candidate: 1160
       seeds: 1
-      hits: 78
+      hits: 82
       misses: 3
-      measuredMs: 11562
-      samples: 81
+      measuredMs: 12092
+      samples: 85
       order: 4309
     - candidate: 1161
       seeds: 1
-      hits: 42
+      hits: 44
       misses: 2
-      measuredMs: 6740
-      samples: 44
+      measuredMs: 7111
+      samples: 46
       order: 4311
     - candidate: 1172
       seeds: 1
@@ -330612,31 +330616,31 @@ generalized:
       order: 4335
     - candidate: 1063
       seeds: 1
-      hits: 40
+      hits: 42
       misses: 2
-      measuredMs: 6081
-      samples: 42
+      measuredMs: 6415
+      samples: 44
       order: 4732
     - candidate: 777
       seeds: 1
-      hits: 89
+      hits: 91
       misses: 9
-      measuredMs: 14119
-      samples: 98
+      measuredMs: 14471
+      samples: 100
       order: 4931
     - candidate: 1165
       seeds: 1
-      hits: 123
+      hits: 129
       misses: 18
-      measuredMs: 20964
-      samples: 141
+      measuredMs: 22007
+      samples: 147
       order: 5149
     - candidate: 776
       seeds: 1
-      hits: 64
+      hits: 66
       misses: 9
-      measuredMs: 11183
-      samples: 73
+      measuredMs: 11480
+      samples: 75
       order: 5382
     - candidate: 1107
       seeds: 1
@@ -330661,38 +330665,38 @@ generalized:
       order: 6134
     - candidate: 1167
       seeds: 1
-      hits: 21
+      hits: 23
       misses: 10
-      measuredMs: 4471
-      samples: 31
+      measuredMs: 4835
+      samples: 33
       order: 6939
     - candidate: 1162
       seeds: 1
-      hits: 19
+      hits: 21
       misses: 3
-      measuredMs: 3006
-      samples: 22
+      measuredMs: 3315
+      samples: 24
       order: 7190
     - candidate: 775
       seeds: 1
-      hits: 23
+      hits: 25
       misses: 3
-      measuredMs: 3649
-      samples: 26
+      measuredMs: 4026
+      samples: 28
       order: 7209
     - candidate: 806
       seeds: 1
-      hits: 18
+      hits: 20
       misses: 2
-      measuredMs: 2873
-      samples: 20
+      measuredMs: 3185
+      samples: 22
       order: 7212
     - candidate: 768
       seeds: 1
-      hits: 17
+      hits: 19
       misses: 0
-      measuredMs: 2638
-      samples: 17
+      measuredMs: 2937
+      samples: 19
       order: 7470
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::push
@@ -330716,17 +330720,17 @@ generalized:
     candidates:
     - candidate: 1165
       seeds: 1
-      hits: 40
+      hits: 44
       misses: 0
-      measuredMs: 6878
-      samples: 40
+      measuredMs: 7563
+      samples: 44
       order: 6929
     - candidate: 1167
       seeds: 1
-      hits: 60
+      hits: 66
       misses: 0
-      measuredMs: 9723
-      samples: 60
+      measuredMs: 10848
+      samples: 66
       order: 6931
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::refusal
@@ -330829,10 +330833,10 @@ generalized:
       order: 4725
     - candidate: 777
       seeds: 1
-      hits: 113
+      hits: 121
       misses: 1
-      measuredMs: 17317
-      samples: 114
+      measuredMs: 18519
+      samples: 122
       order: 4928
   - file: crates/cargo-anvil/src/plan.rs
     item: Plan::retain_json_array_path
@@ -331068,10 +331072,10 @@ generalized:
       order: 1010
     - candidate: 770
       seeds: 1
-      hits: 270
+      hits: 276
       misses: 3
-      measuredMs: 157684
-      samples: 273
+      measuredMs: 159024
+      samples: 279
       order: 1298
     - candidate: 1120
       seeds: 1
@@ -331113,10 +331117,10 @@ generalized:
       order: 1022
     - candidate: 770
       seeds: 1
-      hits: 213
+      hits: 217
       misses: 6
-      measuredMs: 134829
-      samples: 219
+      measuredMs: 135755
+      samples: 223
       order: 1295
     - candidate: 1047
       seeds: 1
@@ -331158,10 +331162,10 @@ generalized:
       order: 1026
     - candidate: 770
       seeds: 1
-      hits: 213
+      hits: 217
       misses: 6
-      measuredMs: 128155
-      samples: 219
+      measuredMs: 128771
+      samples: 223
       order: 1325
     - candidate: 951
       seeds: 1
@@ -331189,10 +331193,10 @@ generalized:
       order: 2417
     - candidate: 770
       seeds: 1
-      hits: 188
+      hits: 194
       misses: 3
-      measuredMs: 51899
-      samples: 191
+      measuredMs: 52931
+      samples: 197
       order: 2418
     - candidate: 767
       seeds: 1
@@ -331234,10 +331238,10 @@ generalized:
       order: 1002
     - candidate: 770
       seeds: 1
-      hits: 391
+      hits: 399
       misses: 7
-      measuredMs: 227056
-      samples: 398
+      measuredMs: 228276
+      samples: 406
       order: 1307
     - candidate: 767
       seeds: 1
@@ -331289,10 +331293,10 @@ generalized:
       order: 1023
     - candidate: 770
       seeds: 1
-      hits: 213
+      hits: 217
       misses: 7
-      measuredMs: 125971
-      samples: 220
+      measuredMs: 126562
+      samples: 224
       order: 1318
     - candidate: 767
       seeds: 1
@@ -331334,10 +331338,10 @@ generalized:
       order: 1011
     - candidate: 770
       seeds: 1
-      hits: 271
+      hits: 277
       misses: 6
-      measuredMs: 138990
-      samples: 277
+      measuredMs: 139889
+      samples: 283
       order: 1321
     - candidate: 1200
       seeds: 1
@@ -331393,10 +331397,10 @@ generalized:
       order: 1015
     - candidate: 770
       seeds: 1
-      hits: 302
+      hits: 308
       misses: 6
-      measuredMs: 189634
-      samples: 308
+      measuredMs: 190932
+      samples: 314
       order: 1291
     - candidate: 1110
       seeds: 1
@@ -331417,10 +331421,10 @@ generalized:
     candidates:
     - candidate: 1161
       seeds: 1
-      hits: 42
+      hits: 44
       misses: 0
-      measuredMs: 7401
-      samples: 42
+      measuredMs: 7797
+      samples: 44
       order: 4328
   - file: crates/cargo-anvil/src/plan.rs
     item: PlanItem::with_json_array_path
@@ -331482,24 +331486,24 @@ generalized:
       order: 3072
     - candidate: 1163
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 2
-      measuredMs: 9115
-      samples: 53
+      measuredMs: 9479
+      samples: 55
       order: 3517
     - candidate: 1178
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 1
-      measuredMs: 9622
-      samples: 52
+      measuredMs: 9895
+      samples: 54
       order: 3528
     - candidate: 1174
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 0
-      measuredMs: 8942
-      samples: 51
+      measuredMs: 9365
+      samples: 53
       order: 3537
   - file: crates/cargo-anvil/src/plan.rs
     item: PlanItem::write_file
@@ -331541,10 +331545,10 @@ generalized:
       order: 1001
     - candidate: 770
       seeds: 1
-      hits: 289
+      hits: 297
       misses: 7
-      measuredMs: 135113
-      samples: 296
+      measuredMs: 136636
+      samples: 304
       order: 1302
     - candidate: 1196
       seeds: 1
@@ -331593,10 +331597,10 @@ generalized:
       order: 2963
     - candidate: 770
       seeds: 1
-      hits: 481
+      hits: 499
       misses: 0
-      measuredMs: 79112
-      samples: 481
+      measuredMs: 82298
+      samples: 499
       order: 3158
   - file: crates/cargo-anvil/src/plan.rs
     item: PlanItem::write_region
@@ -331631,10 +331635,10 @@ generalized:
       order: 991
     - candidate: 770
       seeds: 1
-      hits: 418
+      hits: 428
       misses: 3
-      measuredMs: 194714
-      samples: 421
+      measuredMs: 196347
+      samples: 431
       order: 1312
     - candidate: 1093
       seeds: 1
@@ -331724,17 +331728,17 @@ generalized:
     candidates:
     - candidate: 776
       seeds: 1
-      hits: 378
+      hits: 400
       misses: 10
-      measuredMs: 60777
-      samples: 388
+      measuredMs: 64389
+      samples: 410
       order: 5403
     - candidate: 765
       seeds: 1
-      hits: 231
+      hits: 245
       misses: 0
-      measuredMs: 35094
-      samples: 231
+      measuredMs: 37474
+      samples: 245
       order: 5643
   - file: crates/cargo-anvil/src/plan.rs
     item: make_temp_path
@@ -331765,24 +331769,24 @@ generalized:
     candidates:
     - candidate: 1160
       seeds: 1
-      hits: 73
+      hits: 77
       misses: 15
-      measuredMs: 13305
-      samples: 88
+      measuredMs: 14027
+      samples: 92
       order: 6359
     - candidate: 762
       seeds: 1
-      hits: 340
+      hits: 354
       misses: 10
-      measuredMs: 51416
-      samples: 350
+      measuredMs: 53800
+      samples: 364
       order: 6385
     - candidate: 776
       seeds: 1
-      hits: 228
+      hits: 252
       misses: 9
-      measuredMs: 35385
-      samples: 237
+      measuredMs: 39367
+      samples: 261
       order: 6424
   - file: crates/cargo-anvil/src/plan.rs
     item: write_file
@@ -336926,10 +336930,10 @@ generalized:
       order: 12316
     - candidate: 1062
       seeds: 1
-      hits: 1188
+      hits: 1234
       misses: 0
-      measuredMs: 182455
-      samples: 1188
+      measuredMs: 190554
+      samples: 1234
       order: 12501
   - file: crates/cargo-anvil/src/run.rs
     item: HostTextCache<'_>::exact_file_entry_exists
@@ -336957,10 +336961,10 @@ generalized:
       order: 12251
     - candidate: 1062
       seeds: 1
-      hits: 574
+      hits: 596
       misses: 0
-      measuredMs: 92230
-      samples: 574
+      measuredMs: 96404
+      samples: 596
       order: 12370
   - file: crates/cargo-anvil/src/run.rs
     item: HostTextCache<'_>::get_or_read
@@ -337012,10 +337016,10 @@ generalized:
       order: 12462
     - candidate: 1179
       seeds: 1
-      hits: 89
+      hits: 93
       misses: 0
-      measuredMs: 15956
-      samples: 89
+      measuredMs: 16730
+      samples: 93
       order: 12721
   - file: crates/cargo-anvil/src/run.rs
     item: HostTextCache<'_>::read_file
@@ -337498,10 +337502,10 @@ generalized:
       order: 7197
     - candidate: 968
       seeds: 1
-      hits: 144
+      hits: 146
       misses: 2
-      measuredMs: 97047
-      samples: 146
+      measuredMs: 97456
+      samples: 148
       order: 7201
     - candidate: 994
       seeds: 1
@@ -337568,10 +337572,10 @@ generalized:
       order: 12277
     - candidate: 1174
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 0
-      measuredMs: 12501
-      samples: 51
+      measuredMs: 13090
+      samples: 53
       order: 12400
   - file: crates/cargo-anvil/src/run.rs
     item: compose_owned_file_sections
@@ -337891,17 +337895,17 @@ generalized:
       order: 12467
     - candidate: 1171
       seeds: 1
-      hits: 207
+      hits: 215
       misses: 4
-      measuredMs: 38515
-      samples: 211
+      measuredMs: 40316
+      samples: 219
       order: 12473
     - candidate: 1169
       seeds: 1
-      hits: 341
+      hits: 355
       misses: 0
-      measuredMs: 55214
-      samples: 341
+      measuredMs: 57804
+      samples: 355
       order: 12491
   - file: crates/cargo-anvil/src/run.rs
     item: delta_region_body
@@ -338683,10 +338687,10 @@ generalized:
       order: 7242
     - candidate: 1120
       seeds: 1
-      hits: 517
+      hits: 521
       misses: 95
-      measuredMs: 1374426
-      samples: 612
+      measuredMs: 1375730
+      samples: 616
       order: 7246
     - candidate: 1111
       seeds: 1
@@ -338900,94 +338904,94 @@ generalized:
       order: 12366
     - candidate: 1182
       seeds: 1
-      hits: 102
+      hits: 106
       misses: 25
-      measuredMs: 20172
-      samples: 127
+      measuredMs: 20783
+      samples: 131
       order: 12403
     - candidate: 1186
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 33
-      measuredMs: 13600
-      samples: 84
+      measuredMs: 13882
+      samples: 86
       order: 12407
     - candidate: 1175
       seeds: 1
-      hits: 147
+      hits: 151
       misses: 28
-      measuredMs: 29039
-      samples: 175
+      measuredMs: 29705
+      samples: 179
       order: 12409
     - candidate: 1163
       seeds: 1
-      hits: 201
+      hits: 209
       misses: 25
-      measuredMs: 36651
-      samples: 226
+      measuredMs: 38162
+      samples: 234
       order: 12415
     - candidate: 1171
       seeds: 1
-      hits: 955
+      hits: 993
       misses: 24
-      measuredMs: 149589
-      samples: 979
+      measuredMs: 155245
+      samples: 1017
       order: 12428
     - candidate: 1178
       seeds: 1
-      hits: 228
+      hits: 236
       misses: 23
-      measuredMs: 40755
-      samples: 251
+      measuredMs: 41999
+      samples: 259
       order: 12431
     - candidate: 1185
       seeds: 1
-      hits: 51
+      hits: 53
       misses: 26
-      measuredMs: 12086
-      samples: 77
+      measuredMs: 12391
+      samples: 79
       order: 12438
     - candidate: 1179
       seeds: 1
-      hits: 48
+      hits: 50
       misses: 34
-      measuredMs: 13374
-      samples: 82
+      measuredMs: 13700
+      samples: 84
       order: 12603
     - candidate: 1164
       seeds: 1
-      hits: 58
+      hits: 60
       misses: 25
-      measuredMs: 14429
-      samples: 83
+      measuredMs: 14695
+      samples: 85
       order: 12605
     - candidate: 1176
       seeds: 1
-      hits: 473
+      hits: 495
       misses: 27
-      measuredMs: 78112
-      samples: 500
+      measuredMs: 82095
+      samples: 522
       order: 12709
     - candidate: 1157
       seeds: 1
-      hits: 42
+      hits: 44
       misses: 26
-      measuredMs: 10652
-      samples: 68
+      measuredMs: 11044
+      samples: 70
       order: 13007
     - candidate: 1168
       seeds: 1
-      hits: 77
+      hits: 81
       misses: 26
-      measuredMs: 16304
-      samples: 103
+      measuredMs: 16977
+      samples: 107
       order: 13136
     - candidate: 1183
       seeds: 1
-      hits: 45
+      hits: 49
       misses: 24
-      measuredMs: 11465
-      samples: 69
+      measuredMs: 12056
+      samples: 73
       order: 13281
     - candidate: 1170
       seeds: 1
@@ -338998,10 +339002,10 @@ generalized:
       order: 13563
     - candidate: 1129
       seeds: 1
-      hits: 9
+      hits: 11
       misses: 0
-      measuredMs: 1593
-      samples: 9
+      measuredMs: 2049
+      samples: 11
       order: 13704
   - file: crates/cargo-anvil/src/run.rs
     item: prepare_composed_host
@@ -339088,17 +339092,17 @@ generalized:
       order: 12719
     - candidate: 1169
       seeds: 1
-      hits: 44
+      hits: 46
       misses: 20
-      measuredMs: 11375
-      samples: 64
+      measuredMs: 11879
+      samples: 66
       order: 12741
     - candidate: 1173
       seeds: 1
-      hits: 53
+      hits: 55
       misses: 18
-      measuredMs: 12667
-      samples: 71
+      measuredMs: 13214
+      samples: 73
       order: 12743
     - candidate: 1180
       seeds: 1
@@ -339109,31 +339113,31 @@ generalized:
       order: 12755
     - candidate: 908
       seeds: 1
-      hits: 341
+      hits: 369
       misses: 9
-      measuredMs: 56871
-      samples: 350
+      measuredMs: 61921
+      samples: 378
       order: 12885
     - candidate: 1160
       seeds: 1
-      hits: 12
+      hits: 14
       misses: 9
-      measuredMs: 3731
-      samples: 21
+      measuredMs: 4163
+      samples: 23
       order: 13559
     - candidate: 1162
       seeds: 1
-      hits: 9
+      hits: 15
       misses: 0
-      measuredMs: 1594
-      samples: 9
+      measuredMs: 2700
+      samples: 15
       order: 13857
     - candidate: 997
       seeds: 1
-      hits: 6
+      hits: 10
       misses: 0
-      measuredMs: 1149
-      samples: 6
+      measuredMs: 1793
+      samples: 10
       order: 13864
   - file: crates/cargo-anvil/src/run.rs
     item: push_region
@@ -340242,61 +340246,61 @@ generalized:
     - candidate: 1143
       seeds: 1
       hits: 6
-      misses: 23
-      measuredMs: 5490
-      samples: 29
+      misses: 24
+      measuredMs: 5594
+      samples: 30
       order: 12216
     - candidate: 1130
       seeds: 1
       hits: 2
-      misses: 23
-      measuredMs: 4752
-      samples: 25
+      misses: 24
+      measuredMs: 4857
+      samples: 26
       order: 12224
     - candidate: 1016
       seeds: 1
       hits: 12
-      misses: 12
-      measuredMs: 3896
-      samples: 24
+      misses: 13
+      measuredMs: 3975
+      samples: 25
       order: 12356
     - candidate: 1175
       seeds: 1
-      hits: 177
-      misses: 4
-      measuredMs: 29838
-      samples: 181
+      hits: 181
+      misses: 5
+      measuredMs: 30620
+      samples: 186
       order: 12469
     - candidate: 1163
       seeds: 1
       hits: 63
-      misses: 4
-      measuredMs: 11876
-      samples: 67
+      misses: 5
+      measuredMs: 12011
+      samples: 68
       order: 12475
     - candidate: 1063
       seeds: 1
-      hits: 515
-      misses: 0
-      measuredMs: 81427
-      samples: 515
+      hits: 550
+      misses: 1
+      measuredMs: 87149
+      samples: 551
       order: 12497
   - file: crates/cargo-anvil/src/run.rs
     item: retain_missing_case_renamed_file_checksum
     candidates:
     - candidate: 1183
       seeds: 1
-      hits: 90
+      hits: 98
       misses: 6
-      measuredMs: 15236
-      samples: 96
+      measuredMs: 16677
+      samples: 104
       order: 13266
     - candidate: 1064
       seeds: 1
-      hits: 126
+      hits: 138
       misses: 1
-      measuredMs: 19928
-      samples: 127
+      measuredMs: 21913
+      samples: 139
       order: 13422
   - file: crates/cargo-anvil/src/run.rs
     item: retirement_syntax_or_refuse
@@ -340508,10 +340512,10 @@ generalized:
     candidates:
     - candidate: 1026
       seeds: 1
-      hits: 78
+      hits: 80
       misses: 15
-      measuredMs: 48920
-      samples: 93
+      measuredMs: 49450
+      samples: 95
       order: 5168
     - candidate: 960
       seeds: 1
@@ -340522,10 +340526,10 @@ generalized:
       order: 5169
     - candidate: 900
       seeds: 1
-      hits: 77
+      hits: 79
       misses: 14
-      measuredMs: 57611
-      samples: 91
+      measuredMs: 58105
+      samples: 93
       order: 5170
     - candidate: 959
       seeds: 1
@@ -556048,9 +556052,9 @@ generalized:
     - candidate: 10
       seeds: 1
       hits: 0
-      misses: 228
-      measuredMs: 916297
-      samples: 228
+      misses: 229
+      measuredMs: 917313
+      samples: 229
       order: 4064
     - candidate: 12
       seeds: 1
@@ -556076,9 +556080,9 @@ generalized:
     - candidate: 11
       seeds: 1
       hits: 0
-      misses: 84
-      measuredMs: 608275
-      samples: 84
+      misses: 85
+      measuredMs: 608897
+      samples: 85
       order: 4169
     - candidate: 19
       seeds: 1
@@ -556090,9 +556094,9 @@ generalized:
     - candidate: 16
       seeds: 1
       hits: 1
-      misses: 211
-      measuredMs: 25464233
-      samples: 212
+      misses: 212
+      measuredMs: 25480391
+      samples: 213
       order: 6669
     - candidate: 15
       seeds: 1
