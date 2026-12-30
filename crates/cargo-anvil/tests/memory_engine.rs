@@ -32,6 +32,21 @@ fn repository() -> MemoryRepository {
     io
 }
 
+fn accept_all_proposals(io: &mut MemoryRepository) {
+    let proposals: Vec<_> = io
+        .files
+        .iter()
+        .filter_map(|(path, body)| {
+            path.strip_suffix(".anvil-proposed")
+                .map(|live| (path.clone(), live.to_owned(), body.clone()))
+        })
+        .collect();
+    for (proposal, live, body) in proposals {
+        io.files.remove(&proposal);
+        io.insert(&live, &body);
+    }
+}
+
 #[test]
 #[cfg_attr(
     miri,
@@ -2118,18 +2133,7 @@ fn zz_case_rename_before_first_hold_preserves_exact_acceptance_without_rerun() {
     io.insert(".anvil/checks.just", "customized checks\n");
 
     update(&proposed, &UpdateOptions::default(), &mut io).unwrap();
-    let proposals: Vec<_> = io
-        .files
-        .iter()
-        .filter_map(|(path, body)| {
-            path.strip_suffix(".anvil-proposed")
-                .map(|live| (path.clone(), live.to_owned(), body.clone()))
-        })
-        .collect();
-    for (proposal, live, body) in proposals {
-        io.files.remove(&proposal);
-        io.insert(&live, &body);
-    }
+    accept_all_proposals(&mut io);
 
     update(&next, &UpdateOptions::default(), &mut io).unwrap();
 
@@ -2140,6 +2144,53 @@ fn zz_case_rename_before_first_hold_preserves_exact_acceptance_without_rerun() {
             .find_map(|(actual, body)| actual.eq_ignore_ascii_case(&format!(".anvil/{path}")).then_some(body))
             .unwrap();
         assert!(body.contains("next"), "{path}: {body}");
+        assert!(
+            !io.files
+                .keys()
+                .any(|actual| actual.eq_ignore_ascii_case(&format!(".anvil/{path}.anvil-proposed")))
+        );
+    }
+}
+
+#[test]
+fn zz_case_renamed_recipe_keeps_fresh_state_across_consecutive_held_upgrades() {
+    let recipe_catalog = |version: &str, suffix: &str| {
+        Catalog::builder(CliMeta::new("anvil"))
+            .version(version)
+            .with_artifact(Artifact::owned_file(".anvil/checks.just", format!("checks {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/groups.just", format!("groups {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/helpers.just", format!("helpers {suffix}\n")))
+            .with_artifact(Artifact::owned_file(".anvil/setup.just", format!("setup {suffix}\n")))
+            .build()
+            .unwrap()
+    };
+    let catalogs = [
+        recipe_catalog("1.0.0", "one"),
+        recipe_catalog("2.0.0", "two"),
+        recipe_catalog("3.0.0", "three"),
+        recipe_catalog("4.0.0", "four"),
+    ];
+    let mut io = repository();
+    update(&catalogs[0], &UpdateOptions::default(), &mut io).unwrap();
+    let groups = io.files.remove(".anvil/groups.just").unwrap();
+    io.insert(".anvil/Groups.just", &groups);
+    io.insert(".anvil/checks.just", "customized checks one\n");
+
+    update(&catalogs[1], &UpdateOptions::default(), &mut io).unwrap();
+    accept_all_proposals(&mut io);
+    io.insert(".anvil/checks.just", "customized checks two\n");
+    update(&catalogs[2], &UpdateOptions::default(), &mut io).unwrap();
+    accept_all_proposals(&mut io);
+
+    update(&catalogs[3], &UpdateOptions::default(), &mut io).unwrap();
+
+    for path in ["checks.just", "groups.just", "helpers.just", "setup.just"] {
+        let body = io
+            .files
+            .iter()
+            .find_map(|(actual, body)| actual.eq_ignore_ascii_case(&format!(".anvil/{path}")).then_some(body))
+            .unwrap();
+        assert!(body.contains("four"), "{path}: {body}");
         assert!(
             !io.files
                 .keys()
