@@ -97,9 +97,12 @@ the merge's first parent (`HEAD^1`) instead. Comparing `B` with `M` shows
 `0.9.2` on both sides, so the package is not a release candidate. This
 comparison stays the same even if `main` moves again before the job runs.
 
-Merge groups use `github.event.merge_group.base_sha`. If you customize the
-checkout, make sure `base_ref` identifies the intended target commit and
-that jobs comparing revisions fetch enough history to resolve it.
+Merge groups use `github.event.merge_group.base_sha`. For pull requests,
+starting with Anvil 0.38.1, the generated caller passes `HEAD^1` instead of
+a literal SHA. After fetching enough history to resolve the base commit,
+custom Bash steps that need a SHA can use `git rev-parse --verify
+"${BASE_REF}^{commit}"`. If you replace GitHub's default checkout, supply
+a `base_ref` that resolves to the intended target commit in that checkout.
 
 Two preparation jobs compute impact on Linux and Windows and upload
 `anvil-impact-Linux` and `anvil-impact-Windows`. PR groups download their OS

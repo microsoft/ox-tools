@@ -33,6 +33,7 @@ jobs:
       statuses: write
     with:
       # The PR event's base SHA can lag the target used to build the tested merge.
+      # HEAD^1 is the target parent of GitHub's default PR test-merge checkout.
       base_ref: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
       publish_commit_statuses: ${{ github.event_name == 'pull_request' }}
     secrets: inherit

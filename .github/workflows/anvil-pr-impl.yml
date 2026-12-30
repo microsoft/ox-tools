@@ -24,7 +24,7 @@ on:
         type: string
         default: windows-11-arm
       base_ref:
-        description: Git revision to compare against the checked-out PR merge or merge group.
+        description: Git revision that resolves to the comparison-base commit in the job checkout.
         type: string
         required: true
       publish_commit_statuses:
