@@ -5,6 +5,40 @@
 
 use core::num::NonZeroU32;
 
+pub(crate) fn validate_weights(count: u32, weights: &[u32]) -> Result<(), &'static str> {
+    if weights.is_empty() {
+        return Ok(());
+    }
+    if usize::try_from(count).ok() != Some(weights.len()) {
+        return Err("the number of shard weights must equal the shard count");
+    }
+    if weights.contains(&0) {
+        return Err("shard weights must all be positive");
+    }
+    weights
+        .iter()
+        .try_fold(0_u32, |sum, weight| sum.checked_add(*weight))
+        .ok_or("the sum of shard weights exceeds u32::MAX")?;
+    Ok(())
+}
+
+pub(crate) fn weighted_shard_of(id: &str, count: NonZeroU32, weights: &[u32]) -> u32 {
+    if weights.is_empty() {
+        return shard_of(id, count);
+    }
+    let total = weights.iter().copied().sum();
+    let slot = shard_of(id, NonZeroU32::new(total).expect("validated shard weights are positive"));
+    let mut end = 0;
+    let index = weights
+        .iter()
+        .position(|weight| {
+            end += weight;
+            slot < end
+        })
+        .expect("validated weight ranges cover every virtual slot");
+    u32::try_from(index).expect("validated weight count fits u32")
+}
+
 /// Assigns a mutant to a shard.
 ///
 /// This uses jump consistent hashing rather than `hash % count`, because the two behave very
@@ -77,6 +111,31 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_ranges_partition_virtual_slots_and_preserve_equal_assignments() {
+        let count = NonZeroU32::new(2).unwrap();
+        let slots = NonZeroU32::new(4).unwrap();
+        let mut totals = [0_usize; 2];
+        for value in 0..10_000 {
+            let id = format!("{value:012x}");
+            let assigned = weighted_shard_of(&id, count, &[3, 1]);
+            assert_eq!(assigned, u32::from(shard_of(&id, slots) == 3));
+            totals[usize::try_from(assigned).unwrap()] += 1;
+            assert_eq!(weighted_shard_of(&id, count, &[1, 1]), shard_of(&id, count));
+            assert_eq!(weighted_shard_of(&id, count, &[]), shard_of(&id, count));
+        }
+        assert!((7_200..7_800).contains(&totals[0]), "{totals:?}");
+        assert_eq!(totals.iter().sum::<usize>(), 10_000);
+        validate_weights(2, &[u32::MAX - 1, 1]).unwrap();
+        for (weights, error) in [
+            (&[0, 1][..], "shard weights must all be positive"),
+            (&[1][..], "the number of shard weights must equal the shard count"),
+            (&[u32::MAX, 1][..], "the sum of shard weights exceeds u32::MAX"),
+        ] {
+            assert_eq!(validate_weights(2, weights), Err(error));
+        }
+    }
 
     #[test]
     fn oct25_jump_assignments_match_an_integer_quotient_oracle_with_bounded_progress() {

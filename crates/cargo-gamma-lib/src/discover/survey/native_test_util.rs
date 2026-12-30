@@ -36,6 +36,7 @@ pub fn checked_survey(root: Utf8PathBuf) -> Survey {
         untracked_build_script_inputs: false,
         diff: None,
         shard: None,
+        shard_weights: Vec::new(),
         name_patterns: None,
         only_mutants: None,
         settled: HashMap::default(),
