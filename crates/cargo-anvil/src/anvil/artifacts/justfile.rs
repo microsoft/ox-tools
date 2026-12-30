@@ -106,6 +106,7 @@ macro_rules! check_functions {
                 (readme_check, "readme-check"),
                 (spellcheck, "spellcheck"),
                 (udeps, "udeps"),
+                (unique_target_names, "unique-target-names"),
                 (unused_deps, "unused-deps"),
             ]
         );
@@ -219,6 +220,7 @@ const CHECK_FILES: &[(&str, &str)] = split_recipe_files!(
         "release-dependencies",
         "spellcheck",
         "udeps",
+        "unique-target-names",
         "unused-deps",
     ]
 );
@@ -257,6 +259,7 @@ const CHECK_SETUP_FILES: &[(&str, &str)] = split_recipe_files!(
         "readme-check",
         "spellcheck",
         "udeps",
+        "unique-target-names",
         "unused-deps",
     ]
 );

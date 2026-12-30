@@ -308,6 +308,13 @@ anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
 
+[group("anvil-setup")]
+[private]
+anvil-tool-cargo-unique-target-names-install installer="install": (_install-tool "cargo-unique-target-names" cargo_unique_target_names_version installer)
+[group("anvil-setup")]
+[private]
+anvil-tool-cargo-unique-target-names-validate-prereqs: (_check-tool "cargo-unique-target-names" cargo_unique_target_names_version)
+
 # Catalog values are inclusive minimum versions for setup and validation.
 # Change catalog minimums and nightly pins in cargo-anvil's catalog and
 # regenerate rather than editing this generated file.
@@ -341,6 +348,7 @@ cargo_sort_version := "2.1.4"
 cargo_spellotron_version := "0.1.2"
 cargo_udeps_version := "0.1.61"
 cargo_unused_deps_version := "0.3.4"
+cargo_unique_target_names_version := "0.1.0"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
@@ -731,6 +739,16 @@ anvil-udeps-setup installer="install": anvil-toolchain-nightly-install (anvil-to
 [private]
 anvil-udeps-validate-prereqs: anvil-toolchain-nightly-validate-prereqs anvil-tool-cargo-udeps-validate-prereqs anvil-tool-cargo-each-validate-prereqs
 
+# Install prerequisites for the `anvil-unique-target-names` recipe.
+[group("anvil-setup")]
+[private]
+anvil-unique-target-names-setup installer="install": (anvil-tool-cargo-unique-target-names-install installer) (anvil-tool-cargo-each-install installer)
+
+# Validate prerequisites for the `anvil-unique-target-names` recipe.
+[group("anvil-setup")]
+[private]
+anvil-unique-target-names-validate-prereqs: anvil-tool-cargo-unique-target-names-validate-prereqs anvil-tool-rustc-validate-prereqs anvil-tool-cargo-each-validate-prereqs
+
 # Install prerequisites for the `anvil-unused-deps` recipe.
 [group("anvil-setup")]
 [private]
@@ -745,6 +763,7 @@ anvil-unused-deps-validate-prereqs: anvil-toolchain-nightly-validate-prereqs anv
 [private]
 anvil-pr-fast-setup installer="install": \
     (anvil-tool-cargo-delta-install installer) \
+    (anvil-unique-target-names-setup installer) \
     (anvil-fmt-setup installer) \
     (anvil-clippy-setup installer) \
     (anvil-cargo-sort-setup installer) \
@@ -765,6 +784,7 @@ anvil-pr-fast-setup installer="install": \
 [private]
 anvil-pr-fast-validate-prereqs: \
     anvil-tool-cargo-delta-validate-prereqs \
+    anvil-unique-target-names-validate-prereqs \
     anvil-fmt-validate-prereqs \
     anvil-clippy-validate-prereqs \
     anvil-cargo-sort-validate-prereqs \

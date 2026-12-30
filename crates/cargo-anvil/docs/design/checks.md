@@ -11,7 +11,7 @@ that floor universally.
 
 | Group | Checks |
 |-------|--------|
-| `pr-fast` | fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
+| `pr-fast` | unique-target-names, fmt, clippy, cargo-sort, license-headers, ensure-no-cyclic-deps, ensure-no-default-features, deny-test-features, doc-build, readme-check, spellcheck, pr-title, deny (without advisories), unused-deps, udeps, external-types |
 | `pr-test` | llvm-cov, doc-test, examples |
 | `pr-msrv` | msrv-test |
 | `pr-fuzzing` | bolero |
@@ -49,6 +49,7 @@ Locally, recipes run on the host OS. See [github.md](./github.md) and
 
 | Check | Contract |
 |-------|----------|
+| `unique-target-names` | Rejects Cargo-reported filename collisions among uplifted workspace outputs. It always checks every workspace package because a target in a changed package can collide with a target in an unchanged package. |
 | `fmt` | Runs pinned-nightly `cargo fmt` per explicitly selected workspace package through cargo-each, including root packages, regardless of impact. Non-member path dependencies are excluded. Local `--fix` applies the same scope. |
 | `clippy` | Checks selected packages with all targets and features, locked dependencies, and warnings as errors. |
 | `cargo-sort` | Checks dependency ordering and manifest formatting, preserving blank-line-separated dependency groups. |
@@ -344,7 +345,7 @@ Cargo-delta selects packages from the committed diff against the base.
 | modified | ensure-no-cyclic-deps, ensure-no-default-features | Skip when empty; otherwise check the tool's normal workspace/input domain. |
 | affected | clippy, check-all-targets, llvm-cov, doc-test, examples, msrv-test, mutants-diff, all Miri profiles, careful, loom, bolero, external-types, bench | Select affected packages; mutation testing further selects changed lines across the workspace. |
 | required | doc-build, unused-deps (package analysis), udeps, cargo-hack | Include affected packages and their workspace dependencies. |
-| unscoped | fmt, cargo-sort, license-headers, readme-check, spellcheck, pr-title, deny, audit, unused-deps (workspace dependency inheritance analysis), aprz, mutants-full | Run regardless of impact. |
+| unscoped | unique-target-names, fmt, cargo-sort, license-headers, readme-check, spellcheck, pr-title, deny, audit, unused-deps (workspace dependency inheritance analysis), aprz, mutants-full | Run regardless of impact. |
 
 Formatting uses cargo-each to keep each rustfmt invocation within Windows
 command-line size limits. It requires cargo-each during setup and prerequisite
@@ -353,6 +354,9 @@ and license-header checks also run over their full workspace/input domain withou
 impact analysis; they retain cargo-each for workspace toolchain selection. README
 templates and spelling dictionaries can be repository-level inputs, so their
 checks are unscoped.
+`unique-target-names` is unscoped for a different reason: package impact
+selection cannot omit unchanged packages whose targets may collide with targets
+in a changed package.
 Empty categories skip package-scoped work successfully. For `unused-deps`, an
 empty required package file skips package analysis but still runs the workspace
 dependency inheritance check. Invalid reports, unknown package names, and failed

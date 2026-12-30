@@ -9,11 +9,22 @@ region bodies belong to the catalog and edits require reconciliation.
 Commit `.anvil/manifest.toml` with the generated files. It records the managing
 tool, tool version, catalog checksum, and last-rendered checksum of each owned
 file and `(host, region ID)`. Do not edit checksums to accept an update.
+Generated proposals also retain their deferred checksum so a later run can
+recognize an accepted proposal without forgetting the live revision.
 
-The current schema is 2. A manifest with a newer schema is refused: upgrade the
+The current schema is 3. A manifest with a newer schema is refused: upgrade the
 generator rather than deleting its ownership history. Paths are relative to
 and contained within the repository. Structural JSON regions also retain
 selector and scanner provenance for safe retirement.
+
+Schema 3 adds deferred generated-file ownership. Its migration requirements are:
+
+- Code that constructs `test_support::Manifest` with a struct literal must
+  initialize `deferred_files`, or use `..Manifest::default()` when the
+  remaining defaults are appropriate.
+- `cargo-anvil` 0.38.x refuses schema-3 manifests rather than discarding that
+  ownership state. To downgrade, restore the schema-2 manifest and generated
+  files from version control; do not edit the schema number in place.
 
 An update can migrate legacy `.anvil.lock` ownership into
 `.anvil/manifest.toml`. Conflicting simultaneous legacy and current ownership
@@ -73,6 +84,28 @@ Repository ownership remains whole-file: editing one composed section dirties
 the physical file, and a later catalog change proposes the complete file.
 Section identities contribute to the catalog checksum, while the manifest
 stores one rendered checksum for the composed file.
+
+The generated anvil entry point, checks, groups, helpers, and setup files form
+one parse-time recipe set. If one of those files is customized, cargo-anvil proposes catalog
+changes to the other existing files in that set instead of updating them
+independently. The live recipe tree therefore stays on one compatible revision
+until the repository accepts the proposals together. Deferred proposals retain
+both the live and proposed checksums. Replacing the live file with the exact
+proposal advances ownership on the next run. Deleting the sidecar dismisses
+that proposal without repeating it for the same template, but the customized
+file continues to hold later sibling updates. To retain repository
+customizations while accepting a compatible set, save the customization,
+replace the live files with the exact proposals, run cargo-anvil, then reapply
+the customization. Retired generated recipe files, container inputs, and
+Dockerfile regions also remain live and tracked while the set is deferred, so
+an imported recipe cannot outlive content it requires. A missing tracked recipe
+whose template has not changed is restored during a hold. Other missing files
+are proposed with the rest, because writing one new revision beside deferred
+old files could leave the recipe tree unparseable. On first adoption, missing
+files have no older generated revision to preserve. If only part of the coupled
+set already exists with repository customizations, cargo-anvil refuses the
+unsafe adoption before writing anything; restore a complete compatible set or
+remove the pre-existing recipe files and regenerate them together.
 
 ## 3. Managed regions
 
@@ -191,7 +224,12 @@ generated body, empty it, or deliberately remove it before retrying.
 `<path>.anvil-proposed` contains the current template, not a merge. The live
 file is untouched. Review and merge it, replace the original, or delete the
 proposal to dismiss it. The same template is not proposed again unless the
-catalog changes. Proposal files are not ignored by Git.
+catalog changes. Compatibility-held recipe files remain recorded as unresolved
+after dismissal so later sibling revisions stay deferred, even though the same
+sidecar for the customized file is not recreated. Clean sibling proposals may
+be recreated while that blocker remains. Restoring the customized file to its
+last generated content or deleting it releases the hold. Proposal files are not
+ignored by Git.
 
 ## 7. Dry-run and summary
 

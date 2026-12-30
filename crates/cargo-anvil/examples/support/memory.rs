@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use cargo_anvil::{RepositoryEntry, UpdateIo};
 use ohno::{AppError, bail};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct MemoryRepository {
     pub files: BTreeMap<String, String>,
     pub mutations: Vec<String>,

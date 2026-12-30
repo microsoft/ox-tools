@@ -225,30 +225,35 @@ above compose these recipes into the default policy:
   [`cargo-sort`][__link4], license headers with
   [`cargo-heather`][__link5],
   [`cargo-ensure-no-cyclic-deps`][__link6],
-  and [`cargo-ensure-no-default-features`][__link7].
+  [`cargo-ensure-no-default-features`][__link7],
+  and [`cargo-unique-target-names`][__link8]
+  (`unique-target-names`), which rejects workspace targets that uplift to the
+  same file under `target/<profile>/` — the collisions Cargo reports as
+  `output filename collision` — across the whole workspace, because a target
+  in a changed package can collide with a target in an unchanged package.
 * **Documentation and repository policy:** Cargo documentation
   (`doc-build`), documentation tests (`doc-test`), generated README checks
-  with [`cargo-doc2readme`][__link8],
-  [`cargo-spellotron`][__link9], and
-  [Conventional Commits][__link10] pull-request
+  with [`cargo-doc2readme`][__link9],
+  [`cargo-spellotron`][__link10], and
+  [Conventional Commits][__link11] pull-request
   titles.
-* **Dependencies and public API:** [`cargo-deny`][__link11],
-  [`cargo-audit`][__link12],
-  [`cargo-aprz`][__link13],
-  [`cargo-udeps`][__link14],
-  [`cargo-unused-deps`][__link15],
-  [`cargo-check-external-types`][__link16].
+* **Dependencies and public API:** [`cargo-deny`][__link12],
+  [`cargo-audit`][__link13],
+  [`cargo-aprz`][__link14],
+  [`cargo-udeps`][__link15],
+  [`cargo-unused-deps`][__link16],
+  [`cargo-check-external-types`][__link17].
 * **Tests and coverage:** tests under the declared MSRV, coverage with
-  [`cargo-llvm-cov`][__link17] and
-  [`cargo-coverage-gate`][__link18],
+  [`cargo-llvm-cov`][__link18] and
+  [`cargo-coverage-gate`][__link19],
   documentation tests, example compilation, and execution of selected examples.
-* **Runtime analysis:** [`Miri`][__link19],
-  [`cargo-careful`][__link20],
-  [`Loom`][__link21], and
-  [`Bolero`][__link22].
+* **Runtime analysis:** [`Miri`][__link20],
+  [`cargo-careful`][__link21],
+  [`Loom`][__link22], and
+  [`Bolero`][__link23].
 * **Broader validation:** diff-scoped and full
-  [`cargo-gamma`][__link23] runs,
-  [`cargo-hack`][__link24] feature-powerset
+  [`cargo-gamma`][__link24] runs,
+  [`cargo-hack`][__link25] feature-powerset
   checks, and benchmark compilation.
 
 ### Configuring checks
@@ -302,7 +307,7 @@ a configured word list. Anvil reports both files until then.
 
 #### Coverage
 
-[`cargo-coverage-gate`][__link25]
+[`cargo-coverage-gate`][__link26]
 metadata controls workspace and package thresholds, target-specific policy,
 and intentional exclusions. The generated check delegates both supported
 feature configurations to `cargo coverage-gate run`, which filters coverage
@@ -472,9 +477,9 @@ customization.
 ### Building another tool on the engine
 
 The crate also exposes the catalog engine used by `cargo-anvil`. A
-downstream tool can start from [`Catalog::anvil`][__link26], add, replace, or remove
-[`Artifact`][__link27] values, select its own CLI identity, and pass the result to
-[`run_app`][__link28]:
+downstream tool can start from [`Catalog::anvil`][__link27], add, replace, or remove
+[`Artifact`][__link28] values, select its own CLI identity, and pass the result to
+[`run_app`][__link29]:
 
 ```rust
 use std::process::ExitCode;
@@ -509,15 +514,15 @@ normal content-conflict protections.
 
 ### In-process catalog updates
 
-[`update`][__link29] runs the same update engine as the CLI with explicit
-[`UpdateOptions`][__link30] and caller-supplied [`UpdateIo`][__link31]. It parses the workspace
+[`update`][__link30] runs the same update engine as the CLI with explicit
+[`UpdateOptions`][__link31] and caller-supplied [`UpdateIo`][__link32]. It parses the workspace
 and lock, plans changes, and applies them through that boundary, without
 reading process arguments, initializing tracing, consulting Git, or
 accessing the host environment or current directory.
 
 Implement `UpdateIo` over an in-memory repository to test a downstream
 catalog’s actual generation and upgrade behavior, not a mocked result.
-[`UpdateResult`][__link32] reports drift, refusals, diagnostics, and the plan summary;
+[`UpdateResult`][__link33] reports drift, refusals, diagnostics, and the plan summary;
 inspect generated files and `.anvil/manifest.toml` in the supplied repository.
 Use `dry_run` to perform the same planning without writes or deletions.
 An empty backend set explicitly selects local-only generation.
@@ -537,37 +542,38 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbPkLQpfXUdQYbxpAN-vPLxWYbF-mAHBrLYvEb_WHrvOEozZlhZIGDa2NhcmdvLWFudmlsZjAuMzguMWtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbEHQjjPur9mIbJuKETBdex_wb__OAIPgz2WIbLLdpykQ1c8JhZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
- [__link10]: https://www.conventionalcommits.org/
- [__link11]: https://embarkstudios.github.io/cargo-deny/
- [__link12]: https://crates.io/crates/cargo-audit
- [__link13]: https://crates.io/crates/cargo-aprz
- [__link14]: https://crates.io/crates/cargo-udeps
- [__link15]: https://crates.io/crates/cargo-unused-deps
- [__link16]: https://crates.io/crates/cargo-check-external-types
- [__link17]: https://crates.io/crates/cargo-llvm-cov
- [__link18]: https://crates.io/crates/cargo-coverage-gate
- [__link19]: https://github.com/rust-lang/miri
+ [__link10]: https://crates.io/crates/cargo-spellotron
+ [__link11]: https://www.conventionalcommits.org/
+ [__link12]: https://embarkstudios.github.io/cargo-deny/
+ [__link13]: https://crates.io/crates/cargo-audit
+ [__link14]: https://crates.io/crates/cargo-aprz
+ [__link15]: https://crates.io/crates/cargo-udeps
+ [__link16]: https://crates.io/crates/cargo-unused-deps
+ [__link17]: https://crates.io/crates/cargo-check-external-types
+ [__link18]: https://crates.io/crates/cargo-llvm-cov
+ [__link19]: https://crates.io/crates/cargo-coverage-gate
  [__link2]: https://doc.rust-lang.org/clippy/
- [__link20]: https://crates.io/crates/cargo-careful
- [__link21]: https://crates.io/crates/loom
- [__link22]: https://crates.io/crates/bolero
- [__link23]: https://crates.io/crates/cargo-gamma
- [__link24]: https://crates.io/crates/cargo-hack
- [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/fn.run_app.html
- [__link29]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=update
+ [__link20]: https://github.com/rust-lang/miri
+ [__link21]: https://crates.io/crates/cargo-careful
+ [__link22]: https://crates.io/crates/loom
+ [__link23]: https://crates.io/crates/bolero
+ [__link24]: https://crates.io/crates/cargo-gamma
+ [__link25]: https://crates.io/crates/cargo-hack
+ [__link26]: https://crates.io/crates/cargo-coverage-gate
+ [__link27]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=Catalog::anvil
+ [__link28]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=Artifact
+ [__link29]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/fn.run_app.html
  [__link3]: https://crates.io/crates/cargo-each
- [__link30]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateOptions
- [__link31]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateIo
- [__link32]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateResult
+ [__link30]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=update
+ [__link31]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateOptions
+ [__link32]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateIo
+ [__link33]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateResult
  [__link4]: https://crates.io/crates/cargo-sort
  [__link5]: https://crates.io/crates/cargo-heather
  [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps
  [__link7]: https://crates.io/crates/cargo-ensure-no-default-features
- [__link8]: https://crates.io/crates/cargo-doc2readme
- [__link9]: https://crates.io/crates/cargo-spellotron
+ [__link8]: https://crates.io/crates/cargo-unique-target-names
+ [__link9]: https://crates.io/crates/cargo-doc2readme

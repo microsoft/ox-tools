@@ -133,6 +133,8 @@ fn update_with_backend_resolution(
         |root, manifest| {
             let io = shared.borrow();
             let io = &**io;
+            // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies that deferred-state I/O errors are returned without publication; distinguishing this propagation boundary from panic adds no supported behavior")]
+            promote_accepted_files(io, root, manifest)?;
             let workspace = workspace::load_workspace_with_io(io)?;
             if let Some(directory) = Path::new(&workspace.manifest_relpath)
                 .parent()
@@ -193,11 +195,12 @@ fn run_update_with(
     args: &Cli,
     start_dir: &Path,
     discover: impl FnOnce(&Path) -> Result<(PathBuf, Manifest, bool), AppError>,
-    plan_update: impl FnOnce(&Path, &Manifest) -> Result<(Plan, Vec<Backend>), AppError>,
+    plan_update: impl FnOnce(&Path, &mut Manifest) -> Result<(Plan, Vec<Backend>), AppError>,
     read_manifest: impl FnOnce(&Path) -> Result<Option<String>, AppError>,
     publish: impl FnOnce(&Path, &Plan, &Manifest) -> Result<(), AppError>,
 ) -> Result<RunOutcome, AppError> {
-    let (repo_root, manifest, legacy_manifest_present) = discover(start_dir)?;
+    let (repo_root, mut manifest, legacy_manifest_present) = discover(start_dir)?;
+    let previous_manifest = manifest.clone();
 
     // The single-tool guard: a repository is managed by exactly one
     // anvil-family tool. If the lock records a *different* tool, refuse
@@ -212,7 +215,7 @@ fn run_update_with(
     // parsing, which could otherwise surface unrelated errors first.
     enforce_single_tool_guard(catalog, args, &manifest)?;
 
-    let (mut plan, backends) = plan_update(&repo_root, &manifest)?;
+    let (mut plan, backends) = plan_update(&repo_root, &mut manifest)?;
     let mut next = plan.projected_manifest(&manifest);
     next.tool = Some(catalog.cli().subcommand.clone());
     next.tool_version = Some(catalog.cli().version.clone());
@@ -229,7 +232,7 @@ fn run_update_with(
 
     Ok(RunOutcome {
         plan,
-        previous_manifest: manifest,
+        previous_manifest,
         applied,
         backends,
     })
@@ -240,6 +243,29 @@ fn manifest_matches(current: Result<Option<String>, AppError>, expected: &str) -
     Ok(current
         .as_deref()
         .is_some_and(|current| normalize_line_endings(current.as_bytes()) == normalize_line_endings(expected.as_bytes())))
+}
+
+fn promote_accepted_files(io: &dyn crate::UpdateIo, repo_root: &Path, manifest: &mut Manifest) -> Result<(), AppError> {
+    for (path, deferred) in std::mem::take(&mut manifest.deferred_files) {
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-path resolution failures propagate before publication")]
+        let resolved = crate::io::resolve_with_io(io, repo_root, &path)?;
+        // #[gamma::skip(try.propagate_to_unwrap, reason = "promotion_errors_stop_before_planning verifies deferred live-file read failures propagate before publication")]
+        let disk_checksum = io.read_file(&repo_root.join(&resolved))?.as_deref().map(checksum_str);
+        if disk_checksum.as_deref() == Some(deferred.checksum.as_str()) {
+            if path == resolved {
+                manifest.files.insert(resolved, deferred.checksum);
+            } else {
+                manifest.files.entry(resolved).or_insert(deferred.checksum);
+            }
+        } else {
+            if path == resolved {
+                manifest.deferred_files.insert(resolved, deferred);
+            } else if !manifest.files.contains_key(&resolved) {
+                manifest.deferred_files.entry(resolved).or_insert(deferred);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Enforce the single-tool guard: refuse if the lock names a different tool
@@ -407,6 +433,7 @@ fn build_plan_with_hosts(
         })?);
     }
 
+    couple_generated_recipe_updates(repo_root, manifest, &mut plan, hosts)?;
     plan_removals_with_array_hosts(repo_root, manifest, &mut plan, hosts, &composed, &recorded_json_scanner_hosts)?;
 
     let mut retained_scanner_hosts: BTreeSet<String> = composed
@@ -436,6 +463,23 @@ fn build_plan_with_hosts(
     }
 
     Ok(plan)
+}
+
+fn couple_generated_recipe_updates(repo_root: &Path, manifest: &Manifest, plan: &mut Plan, hosts: &HostTextCache) -> Result<(), AppError> {
+    // #[gamma::skip(collection.reverse_array, tag = "equivalent", reason = "These paths define an unordered membership set; coupling decisions do not depend on their iteration order.")]
+    let paths = [
+        ".anvil/anvil.just",
+        ".anvil/checks.just",
+        ".anvil/groups.just",
+        ".anvil/helpers.just",
+        ".anvil/setup.just",
+    ];
+    plan.couple_owned_file_updates(&paths, |path| {
+        let last_rendered = manifest
+            .file_checksum(path)
+            .expect("LeaveAlone owned files retain a manifest checksum");
+        hosts.case_insensitive_file_with_checksum_exists(repo_root, &format!("{path}.anvil-proposed"), last_rendered)
+    })
 }
 
 /// Reports cargo-spellcheck configuration that the Spellotron check no longer reads.
@@ -1162,6 +1206,7 @@ struct HostTextCache<'a> {
     newlines: HashMap<String, &'static str>,
     resolve: fn(&Path, &str) -> Result<String, AppError>,
     read: fn(&Path) -> Result<Option<String>, AppError>,
+    read_directory: fn(&Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError>,
     io: Option<&'a dyn crate::UpdateIo>,
 }
 
@@ -1172,6 +1217,7 @@ impl Default for HostTextCache<'_> {
             newlines: HashMap::new(),
             resolve: resolve_existing_case_insensitive,
             read: read_file_if_present,
+            read_directory: crate::io::read_repository_directory,
             io: None,
         }
     }
@@ -1190,6 +1236,58 @@ impl HostTextCache<'_> {
             Some(io) => io.read_file(path),
             None => (self.read)(path),
         }
+    }
+
+    fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        match self.io {
+            Some(io) => io.read_directory(path),
+            None => (self.read_directory)(path),
+        }
+    }
+
+    fn exact_file_entry_exists(&self, root: &Path, path: &str) -> Result<bool, AppError> {
+        let path = Path::new(path);
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "an empty path has no file name and returns false before the fallback parent value is observed")]
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(name) = path.file_name() else {
+            return Ok(false);
+        };
+        let parent = parent.to_string_lossy();
+        let resolved_parent = self.resolve_path(root, &parent)?;
+        let entries = self.read_directory(&root.join(&resolved_parent))?;
+        Ok(entries.is_some_and(|entries| entries.iter().any(|entry| !entry.is_directory && entry.name == name)))
+    }
+
+    fn case_insensitive_file_with_checksum_exists(&self, root: &Path, path: &str, expected: &str) -> Result<bool, AppError> {
+        let path = Path::new(path);
+        // #[gamma::skip(literal.str_to_xyzzy, tag = "equivalent", reason = "an empty path has no file name and returns false before the fallback parent value is observed")]
+        let parent = path.parent().unwrap_or_else(|| Path::new(""));
+        let Some(name) = path.file_name() else {
+            return Ok(false);
+        };
+        let parent = parent.to_string_lossy();
+        let resolved_parent = self.resolve_path(root, &parent)?;
+        let entries = self.read_directory(&root.join(&resolved_parent))?;
+        let Some(entries) = entries else {
+            return Ok(false);
+        };
+        let name = name.to_string_lossy();
+        let mut read_error = None;
+        for entry in entries
+            .iter()
+            .filter(|entry| !entry.is_directory && entry.name.eq_ignore_ascii_case(name.as_ref()))
+        {
+            match self.read_file(&root.join(&resolved_parent).join(&entry.name)) {
+                Ok(Some(content)) if checksum_str(&content) == expected => return Ok(true),
+                Ok(_) => {}
+                Err(error) => {
+                    if read_error.is_none() {
+                        read_error = Some(error);
+                    }
+                }
+            }
+        }
+        read_error.map_or(Ok(false), Err)
     }
 
     /// The current in-memory text for `host`, reading from disk on first
@@ -2193,7 +2291,11 @@ fn delta_region_body(host_text: Option<&str>, spec: &RegionSpec) -> DeltaRegionB
 /// This is what removes orphaned cloud-workflow artifacts, dropped catalog entries,
 /// disabled-backend files, and any other previously-tracked item that
 /// is no longer in scope.
-#[expect(clippy::too_many_lines, reason = "keeps file and region retirement decisions in one ordered pass")]
+#[expect(
+    clippy::question_mark,
+    clippy::too_many_lines,
+    reason = "keeps file and region retirement decisions in one ordered pass, with an explicit native-error branch for mutation classification"
+)]
 fn plan_removals_with_array_hosts(
     repo_root: &Path,
     previous: &Manifest,
@@ -2217,13 +2319,45 @@ fn plan_removals_with_array_hosts(
 
     for (path, last) in &previous.files {
         // The lock carries the casing the path had when the entry was written,
-        // while every live plan item carries the casing resolved from disk, so
-        // the two are compared through the same resolution. Without it a
-        // case-only rename makes anvil's own file look retired and the removal
-        // below deletes the artifact this very pass just wrote.
+        // while every live plan item carries either that resolved casing or a
+        // canonical path for a missing file being regenerated. Compare both
+        // resolved and case-insensitive identities so a case-only rename, even
+        // when the renamed file was then deleted, cannot queue removal of the
+        // artifact this pass writes.
         let resolved = hosts.resolve_path(repo_root, path)?;
         if live_files.contains(&resolved) {
+            if &resolved != path {
+                retain_case_renamed_file_checksum(previous, plan, path, &resolved, last);
+                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+            }
             continue;
+        }
+        if let Some(alias) = live_files
+            .iter()
+            .find(|live| live.eq_ignore_ascii_case(path) && plan.file_was_missing(live))
+            && alias != path
+        {
+            let exact_entry_exists = match hosts.exact_file_entry_exists(repo_root, &resolved) {
+                Ok(exists) => exists,
+                // #[gamma::skip(result.err_to_ok, tag = "native-boundary", reason = "this requires an injected directory-enumeration failure; read_directory_and_late_lock_failures_stop_before_publication verifies the error and zero-mutation outcome")]
+                Err(error) => return Err(error),
+            };
+            if !exact_entry_exists {
+                retain_missing_case_renamed_file_checksum(previous, plan, alias, last);
+                plan.push(PlanItem::orphaned_kept(Target::File { path: path.clone() }));
+                continue;
+            }
+        }
+        if plan.recipe_set_is_held() {
+            let folded = path.to_ascii_lowercase();
+            if folded.starts_with(".anvil/container/")
+                || folded.starts_with(".anvil/")
+                    && Path::new(&folded)
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("just"))
+            {
+                continue;
+            }
         }
         // A path that is no longer an owned file but *is* the host of a live
         // managed region has not been retired -- it has changed ownership
@@ -2293,6 +2427,9 @@ fn plan_removals_with_array_hosts(
         // from. Unreachable while every declared id is live; a region rename or
         // retirement is what exposes it.
         if matches!(composed.states.get(&resolved_host), Some(ComposedHostState::Unsafe(_))) {
+            continue;
+        }
+        if plan.recipe_set_is_held() && resolved_host.eq_ignore_ascii_case(".anvil/container/Dockerfile") {
             continue;
         }
         if live_regions.contains(&(resolved_host.clone(), key.id.clone())) {
@@ -2394,6 +2531,28 @@ fn plan_removals_with_array_hosts(
     }
 
     Ok(())
+}
+
+fn retain_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, previous_path: &str, live_path: &str, previous_checksum: &str) {
+    if previous_path != live_path {
+        let has_checksum_update = plan.file_has_checksum_update(live_path);
+        let ordinary_leave_alone = plan.file_is_ordinary_leave_alone(live_path);
+        plan.retain_deferred_file(
+            live_path.to_owned(),
+            (!has_checksum_update && !ordinary_leave_alone)
+                .then(|| previous.deferred_file(previous_path).cloned())
+                .flatten(),
+        );
+        if !previous.files.contains_key(live_path) && !has_checksum_update {
+            plan.push_case_renamed_checksum_transfer(live_path.to_owned(), previous_checksum.to_owned());
+        }
+    }
+}
+
+fn retain_missing_case_renamed_file_checksum(previous: &Manifest, plan: &mut Plan, live_path: &str, previous_checksum: &str) {
+    if !previous.files.contains_key(live_path) && !plan.file_has_checksum_update(live_path) {
+        plan.push_case_renamed_checksum_transfer(live_path.to_owned(), previous_checksum.to_owned());
+    }
 }
 
 #[cfg(test)]
@@ -2530,6 +2689,580 @@ mod tests {
     use crate::anvil::artifacts::region;
     use crate::manifest::RegionKey;
     use crate::{CliMeta, RegionId, TomlArrayRegionSpec};
+
+    fn scripted_proposal_entries(path: &Path) -> Option<Vec<crate::RepositoryEntry>> {
+        if path.as_os_str().is_empty() {
+            Some(vec![crate::RepositoryEntry {
+                name: ".anvil".into(),
+                is_directory: true,
+            }])
+        } else if path == Path::new(".anvil") {
+            Some(vec![
+                crate::RepositoryEntry {
+                    name: "checks.just".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "CHECKS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "CheckS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "cHeCkS.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+                crate::RepositoryEntry {
+                    name: "checks.just.anvil-proposed".into(),
+                    is_directory: false,
+                },
+            ])
+        } else {
+            None
+        }
+    }
+
+    fn scripted_read(path: &Path) -> Result<Option<String>, AppError> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("checks.just") => Ok(Some("checks\n".to_owned())),
+            Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
+            Some(_) => Err(app_err!("scripted proposal read failure")),
+            _ => Ok(None),
+        }
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the injectable file-reader callback used by HostTextCache"
+    )]
+    fn scripted_stale_read(path: &Path) -> Result<Option<String>, AppError> {
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("checks.just") => Ok(Some("checks\n".to_owned())),
+            Some(_) => Ok(Some("stale\n".to_owned())),
+            _ => Ok(None),
+        }
+    }
+
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the injectable directory-reader callback used by HostTextCache"
+    )]
+    fn scripted_read_directory(path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        Ok(scripted_proposal_entries(path))
+    }
+
+    struct OrderedProposalIo;
+
+    impl crate::UpdateIo for OrderedProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some("checks.just") => Ok(Some("checks\n".to_owned())),
+                Some("checks.just.anvil-proposed") => Ok(Some("current\n".to_owned())),
+                Some("cHeCkS.just.anvil-proposed") => Ok(Some("stale\n".to_owned())),
+                Some(_) => Err(app_err!("scripted proposal read failure")),
+                _ => Ok(None),
+            }
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(scripted_proposal_entries(path))
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    struct CaseDistinctProposalIo;
+
+    impl crate::UpdateIo for CaseDistinctProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Ok(match path.file_name().and_then(|name| name.to_str()) {
+                Some("Checks.just") => Some("customized\n".to_owned()),
+                _ => None,
+            })
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![crate::RepositoryEntry {
+                    name: "Checks.just".into(),
+                    is_directory: false,
+                }])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    struct ErrorProposalIo;
+
+    impl crate::UpdateIo for ErrorProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Err(app_err!("failed to read {}", path.display()))
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![
+                    crate::RepositoryEntry {
+                        name: "CHECKS.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                    crate::RepositoryEntry {
+                        name: "Checks.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                ])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    struct FilteredProposalIo;
+
+    impl crate::UpdateIo for FilteredProposalIo {
+        fn read_file(&self, path: &Path) -> Result<Option<String>, AppError> {
+            Ok(match path.file_name().and_then(|name| name.to_str()) {
+                Some("other.just.anvil-proposed" | "checks.just.anvil-proposed") => Some("current\n".to_owned()),
+                Some("Checks.just.anvil-proposed") => Some("stale\n".to_owned()),
+                _ => None,
+            })
+        }
+
+        fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+            Ok(if path.as_os_str().is_empty() {
+                Some(vec![crate::RepositoryEntry {
+                    name: ".anvil".into(),
+                    is_directory: true,
+                }])
+            } else if path == Path::new(".anvil") {
+                Some(vec![
+                    crate::RepositoryEntry {
+                        name: "other.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                    crate::RepositoryEntry {
+                        name: "checks.just.anvil-proposed".into(),
+                        is_directory: true,
+                    },
+                    crate::RepositoryEntry {
+                        name: "Checks.just.anvil-proposed".into(),
+                        is_directory: false,
+                    },
+                ])
+            } else {
+                None
+            })
+        }
+
+        fn write_file(&mut self, _: &Path, _: &str) -> Result<(), AppError> {
+            unreachable!("read-only test I/O")
+        }
+
+        fn remove_file(&mut self, _: &Path) -> std::io::Result<()> {
+            unreachable!("read-only test I/O")
+        }
+    }
+
+    #[test]
+    fn accepted_file_promotion_distinguishes_exact_and_still_pending_content() {
+        let mut exact = Manifest::default();
+        exact.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                blocks_set: false,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut exact).unwrap();
+        let checks_checksum = checksum_str("checks\n");
+        assert_eq!(
+            exact.files.get(".anvil/checks.just").map(String::as_str),
+            Some(checks_checksum.as_str())
+        );
+
+        let mut accepted_alias = Manifest::default();
+        accepted_alias.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                blocks_set: false,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut accepted_alias).unwrap();
+        assert_eq!(
+            accepted_alias.files.get(".anvil/checks.just").map(String::as_str),
+            Some(checks_checksum.as_str())
+        );
+        assert!(accepted_alias.deferred_files.is_empty());
+
+        let mut pending = Manifest::default();
+        pending.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending).unwrap();
+        assert!(pending.files.is_empty());
+        assert!(pending.deferred_files.contains_key(".anvil/checks.just"));
+
+        let mut aliased = Manifest::default();
+        aliased.files.insert(".anvil/checks.just".into(), "owned-lowercase".into());
+        aliased.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("checks\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut aliased).unwrap();
+        assert_eq!(aliased.files.get(".anvil/checks.just").map(String::as_str), Some("owned-lowercase"));
+        assert!(aliased.deferred_files.is_empty());
+
+        let mut pending_alias = Manifest::default();
+        pending_alias.deferred_files.insert(
+            ".anvil/Checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut pending_alias).unwrap();
+        assert!(pending_alias.deferred_files.contains_key(".anvil/checks.just"));
+        assert!(!pending_alias.deferred_files.contains_key(".anvil/Checks.just"));
+    }
+
+    #[test]
+    fn pending_alias_promotion_preserves_exact_and_tracked_destinations() {
+        let upper_state = crate::manifest::DeferredFile {
+            checksum: checksum_str("upper proposal\n"),
+            blocks_set: true,
+        };
+        let mut case_distinct = Manifest::default();
+        case_distinct
+            .deferred_files
+            .insert(".anvil/Checks.just".into(), upper_state.clone());
+        case_distinct.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("lower proposal\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&CaseDistinctProposalIo, Path::new(""), &mut case_distinct).unwrap();
+        assert_eq!(case_distinct.deferred_files.get(".anvil/Checks.just"), Some(&upper_state));
+        assert_eq!(case_distinct.deferred_files.len(), 1);
+
+        let mut tracked_destination = Manifest::default();
+        tracked_destination.files.insert(".anvil/Checks.just".into(), "owned-upper".into());
+        tracked_destination.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("lower proposal\n"),
+                blocks_set: true,
+            },
+        );
+        promote_accepted_files(&CaseDistinctProposalIo, Path::new(""), &mut tracked_destination).unwrap();
+        assert_eq!(
+            tracked_destination.files.get(".anvil/Checks.just").map(String::as_str),
+            Some("owned-upper")
+        );
+        assert!(tracked_destination.deferred_files.is_empty());
+
+        let exact_state = crate::manifest::DeferredFile {
+            checksum: checksum_str("exact proposal\n"),
+            blocks_set: true,
+        };
+        let mut exact_wins = Manifest::default();
+        exact_wins.deferred_files.insert(
+            ".anvil/CHECKS.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("alias proposal\n"),
+                blocks_set: true,
+            },
+        );
+        exact_wins.deferred_files.insert(".anvil/checks.just".into(), exact_state.clone());
+        promote_accepted_files(&OrderedProposalIo, Path::new(""), &mut exact_wins).unwrap();
+        assert_eq!(exact_wins.deferred_files.get(".anvil/checks.just"), Some(&exact_state));
+        assert_eq!(exact_wins.deferred_files.len(), 1);
+    }
+
+    #[test]
+    fn accepted_file_promotion_propagates_io_errors() {
+        let mut manifest = Manifest::default();
+        manifest.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("current\n"),
+                blocks_set: true,
+            },
+        );
+
+        let error = promote_accepted_files(&ErrorProposalIo, Path::new(""), &mut manifest).unwrap_err();
+
+        assert!(error.to_string().contains("failed to read"), "{error}");
+    }
+
+    fn scripted_directory_error(_: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+        Err(app_err!("scripted directory failure"))
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one table-driven fixture covers every file-entry helper branch")]
+    fn zz_host_cache_file_entry_helpers_use_scripted_io() {
+        let io = OrderedProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        assert!(!hosts.exact_file_entry_exists(Path::new(""), "").unwrap());
+        assert!(hosts.exact_file_entry_exists(Path::new(""), ".anvil/checks.just").unwrap());
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), "", "unused")
+                .unwrap()
+        );
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), "missing/proposal", "unused")
+                .unwrap()
+        );
+        assert!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/Checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap()
+        );
+
+        let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read: scripted_read,
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert!(hosts.exact_file_entry_exists(Path::new(""), ".anvil/checks.just").unwrap());
+
+        let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read: scripted_stale_read,
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/Checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap()
+        );
+
+        let io = ErrorProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        let error = hosts
+            .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"))
+            .unwrap_err();
+        assert!(error.to_string().contains("CHECKS.just.anvil-proposed"), "{error}");
+
+        let io = FilteredProposalIo;
+        let hosts = HostTextCache {
+            io: Some(&io),
+            ..HostTextCache::default()
+        };
+        assert!(
+            !hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just.anvil-proposed")
+                .unwrap()
+        );
+        assert!(
+            !hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap()
+        );
+
+        let hosts = HostTextCache {
+            resolve: |_, _| Err(app_err!("scripted resolution failure")),
+            read_directory: scripted_read_directory,
+            ..HostTextCache::default()
+        };
+        assert_eq!(
+            hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just")
+                .unwrap_err()
+                .to_string(),
+            "scripted resolution failure"
+        );
+        assert_eq!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap_err()
+                .to_string(),
+            "scripted resolution failure"
+        );
+
+        let hosts = HostTextCache {
+            resolve: |_, path| Ok(path.to_owned()),
+            read_directory: scripted_directory_error,
+            ..HostTextCache::default()
+        };
+        assert_eq!(
+            hosts
+                .exact_file_entry_exists(Path::new(""), ".anvil/checks.just")
+                .unwrap_err()
+                .to_string(),
+            "scripted directory failure"
+        );
+        assert_eq!(
+            hosts
+                .case_insensitive_file_with_checksum_exists(Path::new(""), ".anvil/checks.just.anvil-proposed", &checksum_str("current\n"),)
+                .unwrap_err()
+                .to_string(),
+            "scripted directory failure"
+        );
+    }
+
+    #[test]
+    fn zz_retain_case_renamed_checksum_requires_all_transfer_conditions() {
+        let mut previous = Manifest::default();
+        previous.set_file("Live", "old-sum");
+        previous.deferred_files.insert(
+            "Live".into(),
+            crate::manifest::DeferredFile {
+                checksum: "deferred-sum".into(),
+                blocks_set: false,
+            },
+        );
+        previous.deferred_files.insert(
+            "other".into(),
+            crate::manifest::DeferredFile {
+                checksum: "other-deferred".into(),
+                blocks_set: true,
+            },
+        );
+
+        let mut plan = Plan::default();
+        retain_case_renamed_file_checksum(&previous, &mut plan, "Live", "live", "old-sum");
+        assert!(plan.file_has_checksum_update("live"));
+        let projected = plan.projected_manifest(&previous);
+        assert_eq!(
+            projected.deferred_files.get("live"),
+            Some(&crate::manifest::DeferredFile {
+                checksum: "deferred-sum".into(),
+                blocks_set: false,
+            })
+        );
+        assert!(!projected.deferred_files.contains_key("Live"));
+        assert!(!projected.deferred_files.contains_key("other"));
+
+        let mut reverted = Plan::default();
+        reverted.push(PlanItem::noop(Target::File { path: "live".into() }, Decision::LeaveAlone));
+        retain_case_renamed_file_checksum(&previous, &mut reverted, "Live", "live", "old-sum");
+        reverted.push(PlanItem::orphaned_kept(Target::File { path: "Live".into() }));
+        let projected = reverted.projected_manifest(&previous);
+        assert_eq!(projected.files.get("live").map(String::as_str), Some("old-sum"));
+        assert!(projected.deferred_files.is_empty());
+
+        let mut updated = Plan::default();
+        updated.push(PlanItem::write_file("live", "new\n".into(), "new-sum".into()));
+        retain_case_renamed_file_checksum(&previous, &mut updated, "Live", "live", "old-sum");
+        updated.push(PlanItem::orphaned_kept(Target::File { path: "Live".into() }));
+        let projected = updated.projected_manifest(&previous);
+        assert_eq!(projected.files.get("live").map(String::as_str), Some("new-sum"));
+        assert!(projected.deferred_files.is_empty());
+
+        let initial_len = plan.items().len();
+        retain_case_renamed_file_checksum(&previous, &mut plan, "live", "live", "old-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        previous.set_file("existing", "existing-sum");
+        retain_case_renamed_file_checksum(&previous, &mut plan, "old", "existing", "old-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        retain_case_renamed_file_checksum(&previous, &mut plan, "another-old", "live", "other-sum");
+        assert_eq!(plan.items().len(), initial_len);
+
+        let mut empty_previous = Manifest::default();
+        let mut empty_plan = Plan::default();
+        retain_case_renamed_file_checksum(&empty_previous, &mut empty_plan, "same", "same", "sum");
+        assert_eq!(empty_plan.items().len(), 0);
+        empty_previous.set_file("live", "existing");
+        retain_case_renamed_file_checksum(&empty_previous, &mut empty_plan, "old", "live", "sum");
+        assert_eq!(empty_plan.items().len(), 0);
+    }
+
+    #[test]
+    fn zz_retain_missing_case_renamed_checksum_requires_missing_unupdated_live_path() {
+        let mut previous = Manifest::default();
+        previous.set_file("Groups", "old-sum");
+        previous.deferred_files.insert(
+            "Groups".into(),
+            crate::manifest::DeferredFile {
+                checksum: "stale-sum".into(),
+                blocks_set: false,
+            },
+        );
+        let mut held = Plan::default();
+        held.push(PlanItem::propose_file("groups", "fresh\n".into(), "fresh-sum".into()));
+        held.couple_owned_file_updates(&["groups"], |_| Ok(false)).unwrap();
+
+        retain_missing_case_renamed_file_checksum(&previous, &mut held, "groups", "old-sum");
+
+        let projected = held.projected_manifest(&previous);
+        assert_eq!(projected.files.get("groups").map(String::as_str), Some("old-sum"));
+        let fresh_checksum = checksum_str("fresh\n");
+        assert_eq!(
+            projected.deferred_files.get("groups").map(|state| state.checksum.as_str()),
+            Some(fresh_checksum.as_str())
+        );
+        assert!(!projected.deferred_files.contains_key("Groups"));
+
+        let mut already_owned = previous.clone();
+        already_owned.set_file("groups", "live-sum");
+        let mut no_write = Plan::default();
+        retain_missing_case_renamed_file_checksum(&already_owned, &mut no_write, "groups", "old-sum");
+        assert!(no_write.items().is_empty());
+
+        let mut normal_write = Plan::default();
+        normal_write.push(PlanItem::write_file("groups", "new\n".into(), "new-sum".into()));
+        retain_missing_case_renamed_file_checksum(&previous, &mut normal_write, "groups", "old-sum");
+        assert_eq!(normal_write.items().len(), 1);
+        assert!(normal_write.projected_manifest(&previous).deferred_files.is_empty());
+    }
 
     #[test]
     fn array_preflight_returns_unpaired_json_marker_errors() {
@@ -3343,6 +4076,45 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("injected late manifest read failure"), "{error}");
+    }
+
+    #[test]
+    fn update_returns_the_manifest_snapshot_from_before_planning() {
+        let root = Path::new("workspace");
+        let catalog = empty_catalog();
+        let mut initial = Manifest::default();
+        initial.files.insert("file".into(), "old-sum".into());
+        initial.deferred_files.insert(
+            "file".into(),
+            crate::manifest::DeferredFile {
+                checksum: "new-sum".into(),
+                blocks_set: true,
+            },
+        );
+        let mut promoted = initial.clone();
+        promoted.files.insert("file".into(), "new-sum".into());
+        promoted.deferred_files.clear();
+        let current_manifest = promoted.to_toml();
+
+        let outcome = run_update_with(
+            &catalog,
+            &Cli {
+                dry_run: true,
+                no_backends: true,
+                ..Cli::default()
+            },
+            root,
+            |_| Ok((root.to_owned(), initial.clone(), false)),
+            |_, manifest| {
+                *manifest = promoted.clone();
+                Ok((Plan::default(), Vec::new()))
+            },
+            |_| Ok(Some(current_manifest)),
+            |_, _, _| panic!("dry run must not publish"),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.previous_manifest, initial);
     }
 
     #[test]
@@ -4586,7 +5358,7 @@ mod tests {
             let stripped = managed.replace(newline, "");
             assert!(!stripped.contains('\r') && !stripped.contains('\n'), "{managed:?}");
             let manifest = introduced.projected_manifest(&Manifest::default());
-            assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+            assert_eq!(crate::manifest::SCHEMA_VERSION, 3);
             assert_eq!(
                 manifest.json_array_paths.values().next(),
                 Some(&vec!["EnlistmentRootPaths".to_owned(), "SourceRootDirs".to_owned()])
@@ -6613,7 +7385,7 @@ mod tests {
         assert_eq!(plan.items()[0].spliced_host.as_deref(), Some(expected));
         assert_eq!(plan.dry_run_exit_code(), 1);
         let manifest = plan.projected_manifest(&Manifest::default());
-        assert_eq!(crate::manifest::SCHEMA_VERSION, 2);
+        assert_eq!(crate::manifest::SCHEMA_VERSION, 3);
         assert_eq!(manifest.regions.len(), 1);
         let plan = array_plan(expected, &manifest, &catalog).unwrap();
         assert_eq!(plan.items()[0].decision, Decision::InSync);

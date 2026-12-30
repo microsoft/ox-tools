@@ -209,6 +209,13 @@ anvil-udeps: anvil-udeps-validate-prereqs anvil-impact
     cargo +{{ rust_nightly }} each {{ anvil_required_selection }} --once -- cargo +{{ rust_nightly }} udeps '{cargo-specs}' --all-features
     cargo +{{ rust_nightly }} each {{ anvil_required_selection }} --once -- cargo +{{ rust_nightly }} udeps '{cargo-specs}' --all-features --all-targets
 
+# Runs over the full workspace because a target in a changed package can collide
+# with a target in an unchanged package.
+
+# Check that no two workspace targets uplift to the same build artifact.
+anvil-unique-target-names: anvil-unique-target-names-validate-prereqs
+    cargo {{ anvil_stable_toolchain_arg }} unique-target-names
+
 # Check global catalog inheritance and required packages' unused/misplaced dependencies.
 [arg("fix", long, value="true")]
 anvil-unused-deps fix="false": anvil-unused-deps-validate-prereqs anvil-impact

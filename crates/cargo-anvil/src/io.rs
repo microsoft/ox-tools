@@ -150,24 +150,7 @@ impl crate::UpdateIo for RepositoryIo<'_> {
     }
 
     fn read_directory(&self, path: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
-        let absolute = self.root.join(path);
-        read_repository_directory_with(&absolute, |path| {
-            std::fs::read_dir(path).map(|entries| {
-                entries.map(|entry| {
-                    entry.and_then(|entry| {
-                        repository_entry_with(
-                            entry.file_name(),
-                            entry.file_type(),
-                            std::fs::FileType::is_dir,
-                            std::fs::FileType::is_symlink,
-                            // The injected entry policy covers links without requiring symlink privileges.
-                            #[cfg_attr(coverage_nightly, coverage(off))]
-                            || entry.path().is_dir(),
-                        )
-                    })
-                })
-            })
-        })
+        read_repository_directory(&self.root.join(path))
     }
 
     fn write_file(&mut self, path: &Path, content: &str) -> Result<(), AppError> {
@@ -186,6 +169,26 @@ impl crate::UpdateIo for RepositoryIo<'_> {
             std::fs::remove_file(destination)
         })
     }
+}
+
+pub(crate) fn read_repository_directory(dir: &Path) -> Result<Option<Vec<crate::RepositoryEntry>>, AppError> {
+    read_repository_directory_with(dir, |path| {
+        std::fs::read_dir(path).map(|entries| {
+            entries.map(|entry| {
+                entry.and_then(|entry| {
+                    repository_entry_with(
+                        entry.file_name(),
+                        entry.file_type(),
+                        std::fs::FileType::is_dir,
+                        std::fs::FileType::is_symlink,
+                        // The injected entry policy covers links without requiring symlink privileges.
+                        #[cfg_attr(coverage_nightly, coverage(off))]
+                        || entry.path().is_dir(),
+                    )
+                })
+            })
+        })
+    })
 }
 
 fn read_repository_directory_with<I: IntoIterator<Item = std::io::Result<crate::RepositoryEntry>>>(

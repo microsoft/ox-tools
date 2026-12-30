@@ -2,6 +2,91 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-30
+
+- ⚠️ Breaking
+
+  - cargo-anvil: note 0.38 refusal of schema 3 manifests
+  - cargo-anvil: require deferred_files and schema-2 restore migration
+  - cargo-anvil: document schema 3 migration
+
+- ✨ Features
+
+  - cargo-anvil: update unique target names gate
+  - cargo-anvil: reject colliding workspace target outputs
+
+- 🐛 Bug Fixes
+
+  - cargo-anvil: drop stale deferred aliases
+  - cargo-anvil: isolate deferred case aliases
+  - cargo-anvil: preserve deferred alias ownership
+  - cargo-anvil: preserve case-distinct deferred state
+  - cargo-anvil: preserve missing alias checksums
+  - cargo-anvil: version deferred ownership schema
+  - cargo-anvil: retire deferred recipe state safely
+  - cargo-anvil: track case renames across held upgrades
+  - cargo-anvil: retain fresh case-renamed proposals
+  - cargo-anvil: preserve fresh deferred recipe state
+  - cargo-anvil: release restored recipe blockers
+  - cargo-anvil: distinguish deferred recipe blockers
+  - cargo-anvil: preserve deferred recipe ownership
+  - cargo-anvil: return retirement lookup errors explicitly
+  - cargo-anvil: preserve tagged 0.38.0 notes
+  - cargo-anvil: finalize 0.39.0 review updates
+  - cargo-anvil: preserve merged release notes
+  - cargo-anvil: retain deferred recipe retirements
+  - cargo-anvil: couple the recipe entry point
+  - cargo-anvil: address generated recipe review
+  - cargo-anvil: tolerate unreadable proposal aliases
+  - cargo-anvil: select matching proposal sidecars
+  - cargo-anvil: resolve proposal and compiler aliases
+  - cargo-anvil: track unresolved recipe proposals
+  - cargo-anvil: preserve coupled recipe revisions
+  - cargo-anvil: distinguish case-sensitive retired files
+  - cargo-anvil: preserve renamed recipe tracking
+  - cargo-anvil: preserve exact recipe ownership baselines
+  - cargo-anvil: retain case-renamed recipe checksums
+  - cargo-anvil: transfer case-only recipe ownership
+  - cargo-anvil: retain pending coupled recipe holds
+  - cargo-anvil: scope coupled recipe holds to upgrades
+  - cargo-anvil: keep coupled recipe proposals compatible
+  - cargo-anvil: recover coupled recipe updates
+  - cargo-anvil: preserve coupled recipe upgrades
+  - cargo-anvil: address review of the unique-target-names gate
+  - cargo-anvil: provision the checker in recipe tests
+
+- 📚 Documentation
+
+  - cargo-anvil: use the 0.38.1 release boundary
+  - cargo-anvil: regenerate 0.39 release notes
+
+- ✔️ Tasks
+
+  - cargo-anvil: update 0.38.0 coverage notes
+  - cargo-anvil: update 0.38.0 Miri scope notes
+  - cargo-anvil: update 0.38.0 Miri notes
+  - cargo-anvil: update 0.38.0 retirement notes
+  - cargo-anvil: update 0.38.0 entry-point notes
+  - cargo-anvil: update 0.38.0 review notes
+  - cargo-anvil: update 0.38.0 fallback notes
+  - cargo-anvil: update 0.38.0 sidecar notes
+  - cargo-anvil: update 0.38.0 alias notes
+  - cargo-anvil: update 0.38.0 proposal notes
+  - cargo-anvil: update 0.38.0 coupling notes
+  - cargo-anvil: update 0.38.0 retirement notes
+  - cargo-anvil: update 0.38.0 tracking notes
+  - cargo-anvil: update 0.38.0 ownership notes
+  - cargo-anvil: update 0.38.0 checksum notes
+  - cargo-anvil: update 0.38.0 case-rename notes
+  - cargo-anvil: update 0.38.0 coupling notes
+  - cargo-anvil: update 0.38.0 upgrade notes
+  - cargo-anvil: update 0.38.0 compatibility notes
+  - cargo-anvil: update 0.38.0 recovery notes
+
+- Merge
+
+  - synchronize with main
+
 ## [0.38.1] - 2026-12-30
 
 - 🐛 Bug Fixes

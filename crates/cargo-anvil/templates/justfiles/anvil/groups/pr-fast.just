@@ -7,6 +7,7 @@
 # Run pull-request static analysis and repository policy checks.
 [group("anvil")]
 anvil-pr-fast: anvil-pr-fast-validate-prereqs \
+    anvil-unique-target-names \
     anvil-fmt \
     anvil-clippy \
     anvil-cargo-sort \

@@ -307,3 +307,10 @@ anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
+
+[group("anvil-setup")]
+[private]
+anvil-tool-cargo-unique-target-names-install installer="install": (_install-tool "cargo-unique-target-names" cargo_unique_target_names_version installer)
+[group("anvil-setup")]
+[private]
+anvil-tool-cargo-unique-target-names-validate-prereqs: (_check-tool "cargo-unique-target-names" cargo_unique_target_names_version)

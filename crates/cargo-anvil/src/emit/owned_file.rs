@@ -37,6 +37,14 @@ pub fn plan_owned_file(
     let disk_checksum = on_disk.as_deref().map(checksum_str);
     let template_checksum = checksum_str(rendered);
     let last_rendered = manifest.file_checksum(relpath);
+    if on_disk.is_some()
+        && disk_checksum.as_deref() != last_rendered
+        && manifest
+            .deferred_file(relpath)
+            .is_some_and(|deferred| deferred.blocks_set && deferred.checksum == template_checksum)
+    {
+        return Ok(PlanItem::noop(Target::File { path: relpath.to_owned() }, Decision::LeaveAlone).with_deferred_proposal());
+    }
 
     let inputs = DecisionInputs {
         last_rendered,
@@ -48,11 +56,20 @@ pub fn plan_owned_file(
     let item = match decide(&inputs) {
         UpdateDecision::InSync => PlanItem::insync(target, template_checksum),
         UpdateDecision::LeaveAlone => PlanItem::noop(target, Decision::LeaveAlone),
+        // #[gamma::skip(match_guard.always_true, tag = "equivalent", reason = "with_owned_file_state below overwrites missing-file identity from the observed disk state, and both Write constructors carry the same pending-template state here")]
+        UpdateDecision::Write if on_disk.is_none() => PlanItem::write_missing_file(
+            relpath,
+            rendered.to_owned(),
+            template_checksum.clone(),
+            last_rendered != Some(template_checksum.as_str()),
+            // #[gamma::skip(option.is_some_to_is_none, tag = "equivalent", reason = "with_owned_file_state below overwrites tracked identity from the same last_rendered value")]
+            last_rendered.is_some(),
+        ),
         UpdateDecision::Write => PlanItem::write_file(relpath, rendered.to_owned(), template_checksum),
         UpdateDecision::Propose => PlanItem::propose_file(relpath, rendered.to_owned(), template_checksum),
     };
 
-    Ok(item)
+    Ok(item.with_owned_file_state(on_disk.is_none(), last_rendered.is_some()))
 }
 
 #[cfg(test)]
@@ -69,6 +86,33 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let item = plan_owned_file(tmp.path(), &Manifest::default(), "a.txt", "content\n", read_file_if_present).unwrap();
         assert_eq!(item.decision, Decision::Write);
+        assert!(item.file_has_pending_template_update);
+    }
+
+    #[test]
+    fn zz_existing_tracked_write_is_not_classified_as_missing() {
+        let mut manifest = Manifest::default();
+        manifest.set_file("a.txt", checksum_str("old\n"));
+        let item = plan_owned_file(Path::new("repo"), &manifest, "a.txt", "new\n", |_| Ok(Some("old\n".to_owned()))).unwrap();
+        let mut plan = crate::plan::Plan::default();
+        plan.push(item);
+
+        assert_eq!(plan.items()[0].decision, Decision::Write);
+        assert!(!plan.file_was_missing("a.txt"));
+    }
+
+    #[test]
+    fn zz_missing_tracked_file_does_not_trigger_untracked_adoption_refusal() {
+        let mut manifest = Manifest::default();
+        manifest.set_file("setup", checksum_str("old\n"));
+        let missing = plan_owned_file(Path::new("repo"), &manifest, "setup", "new\n", |_| Ok(None)).unwrap();
+        let proposal = PlanItem::propose_file("checks", "checks\n".into(), "checks-sum".into()).with_owned_file_state(false, false);
+        let mut plan = crate::plan::Plan::default();
+        plan.push(proposal);
+        plan.push(missing);
+
+        plan.couple_owned_file_updates(&["checks", "setup"], |_| Ok(false)).unwrap();
+        assert!(plan.recipe_set_is_held());
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
@@ -102,6 +146,26 @@ mod tests {
         manifest.set_file("a.txt", &same_checksum);
         let item = plan_owned_file(tmp.path(), &manifest, "a.txt", "template\n", read_file_if_present).unwrap();
         assert_eq!(item.decision, Decision::LeaveAlone);
+    }
+
+    #[test]
+    fn case_distinct_file_does_not_inherit_another_files_deferred_proposal() {
+        let mut manifest = Manifest::default();
+        manifest.set_file(".anvil/Checks.just", checksum_str("upper old\n"));
+        manifest.deferred_files.insert(
+            ".anvil/checks.just".into(),
+            crate::manifest::DeferredFile {
+                checksum: checksum_str("upper new\n"),
+                blocks_set: true,
+            },
+        );
+
+        let item = plan_owned_file(Path::new("repo"), &manifest, ".anvil/Checks.just", "upper new\n", |_| {
+            Ok(Some("customized upper\n".to_owned()))
+        })
+        .unwrap();
+
+        assert_eq!(item.decision, Decision::Propose);
     }
 
     #[cfg_attr(miri, ignore = "uses filesystem; miri isolation forbids it")]
