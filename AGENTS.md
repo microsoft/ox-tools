@@ -38,11 +38,11 @@ may be missing. Keep the crate version, `Cargo.lock`, and generated manifest
 metadata synchronized; do not hand-edit `.anvil/manifest.toml` to fix this.
 
 Do not ship an `ox-tools` tool update and a `cargo-anvil` update that references
-the new tool version in the same PR. Any tool version referenced by
-`cargo-anvil` must already be published and available on `crates.io` before
-merging the `cargo-anvil` change that introduces or requires it, because
-`cargo-anvil` validation installs those tool versions from `crates.io` to
-validate the new version.
+the new tool version in the same PR. Any Cargo tool minimum referenced by
+`cargo-anvil` must already have a matching release published and available on
+`crates.io` before merging the `cargo-anvil` change that introduces or requires
+it, because `cargo-anvil` validation installs those Cargo tools from `crates.io`
+to validate the new version.
 
 Publishing a new version of a tool does not require publishing a new
 `cargo-anvil`. `cargo-anvil` declares minimum required tool versions in
