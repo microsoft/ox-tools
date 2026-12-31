@@ -125,6 +125,7 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
         ])
         .args(arguments)
         .env_remove("ANVIL_CARGO_BINSTALL")
+        .env_remove("JUST_VERBOSE")
         .current_dir(root)
         .output()
         .unwrap()
