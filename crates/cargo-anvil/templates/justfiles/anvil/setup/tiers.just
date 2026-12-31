@@ -44,6 +44,10 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools used to compute impact.
+[private]
+anvil-impact-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-delta-install installer)
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
 anvil-setup installer="install": \

@@ -13,8 +13,7 @@ inputs:
           `just anvil-setup` -- use for local "give me everything"
           flows.
         - "none": skip tool installation entirely; just restore the
-          Cargo cache and bootstrap just + binstall. Used by
-          anvil-impact, which installs cargo-each and cargo-delta afterwards.
+          Cargo cache and bootstrap just + binstall.
         - a name containing only lowercase letters, digits, and hyphens:
           install only that group's prerequisites via
           `just anvil-<group>-setup`.
@@ -83,11 +82,14 @@ runs:
       id: cargo-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        # The job suffix avoids concurrent saves; the prefix shares completed
-        # caches across sibling jobs without crossing catalog/toolchain changes.
-        key: anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just'@ANVIL_WORKSPACE_CARGO_INPUTS@) }}-${{ github.job }}
+        # The restore sentinel is never saved. Version-keyed entries are saved
+        # after setup and are preferred for this job, then for sibling jobs.
+        # A dot terminates the job ID because GitHub job IDs allow hyphens but
+        # not dots, preventing `check` from prefix-matching `check-extra`.
+        key: anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just'@ANVIL_WORKSPACE_CARGO_INPUTS@) }}-${{ github.job }}.restore
         restore-keys: |
-          anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just'@ANVIL_WORKSPACE_CARGO_INPUTS@) }}-
+          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just'@ANVIL_WORKSPACE_CARGO_INPUTS@) }}-${{ github.job }}.
+          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just'@ANVIL_WORKSPACE_CARGO_INPUTS@) }}-
         # Cargo's install ledgers make cached binaries visible to
         # `cargo install --list`. Build output is deliberately excluded.
         path: |
@@ -187,13 +189,72 @@ runs:
           *)    just "anvil-$ANVIL_GROUP-setup" binstall ;;
         esac
 
-    # Save partial installs even when setup fails so later runs do not repeat
-    # the entire cold bootstrap.
+    # Fingerprint the exact installed Cargo tool headers in `~/.cargo` after
+    # setup. Keep this non-failing and run it even after partial setup failures
+    # (unless the run was cancelled) so useful progress can be cached for retries.
+    - name: Compute cargo cache key
+      id: cargo-cache-key
+      if: ${{ !cancelled() }}
+      shell: bash
+      working-directory: @ANVIL_WORKSPACE_DIR_JSON@
+      env:
+        ANVIL_CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+        ANVIL_CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        PRIMARY_KEY="${ANVIL_CACHE_PRIMARY_KEY}"
+        MATCHED_KEY="${ANVIL_CACHE_MATCHED_KEY}"
+        if [[ -z "$PRIMARY_KEY" ]]; then
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        KEY_PREFIX="${PRIMARY_KEY%.restore}"
+        if ! RAW_INSTALLED="$(cargo install --list --root "$HOME/.cargo" 2>/dev/null)"; then
+          echo "::warning::Failed to list installed Cargo tools; skipping Cargo cache save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        INSTALLED="$(printf '%s\n' "$RAW_INSTALLED" | tr -d '\r' | grep -E '^[^[:space:]].*:$' | LC_ALL=C sort || true)"
+        if [[ -z "$INSTALLED" ]]; then
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "Installed Cargo tools:"
+        printf '%s\n' "$INSTALLED"
+        if command -v sha256sum >/dev/null 2>&1; then
+          if ! INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | sha256sum | cut -c1-16)"; then
+            echo "::warning::Failed to hash installed Cargo tools; skipping Cargo cache save."
+            echo "should-save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        elif command -v shasum >/dev/null 2>&1; then
+          if ! INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | shasum -a 256 | cut -c1-16)"; then
+            echo "::warning::Failed to hash installed Cargo tools; skipping Cargo cache save."
+            echo "should-save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        else
+          echo "::warning::No SHA-256 command available; skipping Cargo cache save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        SAVE_KEY="${KEY_PREFIX}.${INSTALLED_HASH}"
+        echo "save-key=${SAVE_KEY}" >> "$GITHUB_OUTPUT"
+        if [[ "$MATCHED_KEY" == "$SAVE_KEY" ]]; then
+          echo "Cargo cache already matches installed tool versions (${SAVE_KEY}); skipping save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "Cargo cache key changed (${MATCHED_KEY:-<miss>} -> ${SAVE_KEY}); will save."
+          echo "should-save=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Save whenever a usable save key was computed and it differs from the
+    # restored key (including on a cache miss or a sibling-job restore).
     - name: Save cargo cache
-      if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
+      if: ${{ !cancelled() && steps.cargo-cache-key.outputs.should-save == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+        key: ${{ steps.cargo-cache-key.outputs.save-key }}
         # Build output remains excluded.
         path: |
           ~/.cargo/registry/cache/

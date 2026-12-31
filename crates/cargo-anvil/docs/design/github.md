@@ -170,17 +170,27 @@ silently degrades later checks.
 
 ## Caching
 
-Cargo binaries, install ledgers, and registry downloads are cached by OS,
-architecture, Cargo configuration and toolchain files at both the repository
-and selected workspace roots, the catalog minimums hashed from
-`.anvil/setup.just`, and job. The key does not include resolved tool versions,
-so warm caches preserve earlier-installed binaries. Cold or evicted caches,
-and separate OS or architecture matrix legs on the same commit, can resolve
-newer releases matching the `>=` minimum. Deleting the Actions cache forces
-fresh resolution. Both legacy and TOML configuration filenames participate
-when present. Jobs can restore other jobs' installs within the same cache
-generation. `Cargo.lock` changes do not invalidate installed tools. Build
-outputs and impact artifacts are not part of this cache.
+Cargo binaries, install ledgers, and registry downloads in `~/.cargo` are cached
+by OS, architecture, Cargo configuration and toolchain files at both the
+repository and selected workspace roots, the catalog minimums hashed from
+`.anvil/setup.just`, and job. Restore uses an `anvil-v5-...-<job>.restore`
+sentinel that is never saved, with fallbacks first to the same job and then to
+any sibling job in the same cache generation. Setup always installs or upgrades
+to the latest release matching each `>= minimum`. Afterward,
+`cargo install --list --root "$HOME/.cargo"` crate headers are sorted and
+SHA-256 hashed to key a conditional cache save on the exact installed tool
+versions in `~/.cargo` (tools installed outside `~/.cargo` are not cached). When
+the restored entry already matches the computed save key for this job, nothing
+is uploaded again; on a miss, a sibling-job restore (which seeds this job's
+key), or a tool upgrade, the cache is saved under the computed key. GitHub may
+also save the tools installed so far after a partial setup failure (unless the
+run was cancelled) so a retry can reuse that progress. This split restore/save
+allows the next run to restore upstream releases immediately, including after
+the impact setup installs both `cargo-each` and `cargo-delta`. Both legacy and
+TOML configuration filenames participate when present. Jobs can restore other
+jobs' installs within the same cache generation. `Cargo.lock` changes do not
+invalidate installed tools. Build outputs and impact artifacts are not part of
+this cache.
 
 The test and MSRV jobs enable disk cleanup on GitHub-hosted runners, removing
 unused preinstalled non-Rust toolchains. Cleanup is disabled by default in the

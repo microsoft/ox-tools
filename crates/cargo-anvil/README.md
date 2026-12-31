@@ -199,15 +199,17 @@ Repositories with none of these fail instead of silently using a runner’s
 ambient compiler. Nightly-only checks use catalog pins. The MSRV group
 separately installs and tests the minimum version declared by the
 repository.
-Cargo catalog tools use inclusive minimum versions: setup installs the
-latest available release at or above each minimum, while validation accepts
-any installed version at or above it.
+Cargo catalog tools use inclusive minimum versions. `just anvil-setup` is
+the primary mechanism for installing and upgrading catalog tools, so initial
+and repeat runs behave consistently: both resolve the latest available
+release at or above each minimum. Validation accepts any installed version
+at or above the minimum.
 
 Tool installation is explicit:
 
 ```console
-just anvil-setup         # install every tool and toolchain in the catalog
-just anvil-pr-fast-setup # install only prerequisites for the fast PR group
+just anvil-setup         # install or upgrade catalog Cargo tools and install pinned toolchains and components
+just anvil-pr-fast-setup # install or upgrade prerequisites for the fast PR group
 ```
 
 Generated checks validate their prerequisites before executing and provide
@@ -537,7 +539,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbPkLQpfXUdQYbxpAN-vPLxWYbF-mAHBrLYvEb_WHrvOEozZlhZIGDa2NhcmdvLWFudmlsZjAuMzguMWtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbNSz46a8VTIQbQa02-wyeDiEbrQa18xBgRbgbS1Gl1HTKe_RhZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/
@@ -557,14 +559,14 @@ This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Br
  [__link23]: https://crates.io/crates/cargo-gamma
  [__link24]: https://crates.io/crates/cargo-hack
  [__link25]: https://crates.io/crates/cargo-coverage-gate
- [__link26]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=Catalog::anvil
- [__link27]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=Artifact
- [__link28]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/fn.run_app.html
- [__link29]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=update
+ [__link26]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=Catalog::anvil
+ [__link27]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=Artifact
+ [__link28]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/fn.run_app.html
+ [__link29]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=update
  [__link3]: https://crates.io/crates/cargo-each
- [__link30]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateOptions
- [__link31]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateIo
- [__link32]: https://docs.rs/cargo-anvil/0.38.1/cargo_anvil/?search=UpdateResult
+ [__link30]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateOptions
+ [__link31]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateIo
+ [__link32]: https://docs.rs/cargo-anvil/0.39.0/cargo_anvil/?search=UpdateResult
  [__link4]: https://crates.io/crates/cargo-sort
  [__link5]: https://crates.io/crates/cargo-heather
  [__link6]: https://crates.io/crates/cargo-ensure-no-cyclic-deps

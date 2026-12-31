@@ -124,9 +124,18 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
             inventory,
         ])
         .args(arguments)
+        .env_remove("ANVIL_CARGO_BINSTALL")
         .current_dir(root)
         .output()
         .unwrap()
+}
+
+fn command_output(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 /// Runs binstall installation with executable stand-ins and returns installer invocations.
@@ -537,7 +546,7 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     ));
 }
 #[test]
-fn setup_uses_lazy_inventory_and_minimum_install_policy() {
+fn setup_renders_lazy_inventory_and_minimum_version_commands() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
@@ -591,27 +600,131 @@ fn check_tool_accepts_registry_annotated_inventory() {
 
 #[test]
 #[serial]
-fn install_tool_skips_registry_annotated_satisfied_version() {
+fn install_tool_emits_installer_command_when_minimum_is_satisfied() {
     if !recipe_tools_available() {
         return;
     }
 
     let generated = generated();
     let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n";
-    let output = run_just_with_inventory(
-        generated.temp.path(),
-        inventory,
+    let cases: &[&[&str]] = &[
         &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "install"],
-    );
-    let output_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+        &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "binstall"],
+    ];
+    for arguments in cases {
+        let output = run_just_with_inventory(generated.temp.path(), inventory, arguments);
+        let output_text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
 
+        assert!(output.status.success(), "{output_text}");
+        assert!(
+            output_text.contains(r#"cargo install --locked --version ">=0.9.0" cargo-each"#),
+            "{output_text}"
+        );
+        assert!(!output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
+        if arguments.contains(&"binstall") {
+            assert!(
+                output_text.contains(r#"cargo binstall --no-confirm --locked --version ">=0.9.0" cargo-each"#),
+                "{output_text}"
+            );
+            assert!(output_text.contains(" || cargo install"), "{output_text}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn install_tool_always_installs_missing_or_below_minimum_tools() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    for installer in ["install", "binstall"] {
+        for inventory in [
+            "",
+            "cargo-each v0.8.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n",
+        ] {
+            let output = run_just_with_inventory(
+                generated.temp.path(),
+                inventory,
+                &["--dry-run", "_install-tool", "cargo-each", "0.9.0", installer],
+            );
+            let output_text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+
+            assert!(output.status.success(), "{installer}: {output_text}");
+            assert!(
+                output_text.contains(r#"cargo install --locked --version ">=0.9.0" cargo-each"#),
+                "{installer}: {output_text}"
+            );
+            if installer == "binstall" {
+                assert!(
+                    output_text.contains(r#"cargo binstall --no-confirm --locked --version ">=0.9.0" cargo-each"#),
+                    "{output_text}"
+                );
+            } else {
+                assert!(!output_text.contains("cargo binstall"), "{output_text}");
+                assert!(!output_text.contains("cargo install --locked cargo-binstall"), "{output_text}");
+            }
+            assert!(!output_text.contains("satisfies >= 0.9.0"), "{output_text}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn anvil_impact_setup_installs_only_cargo_each_and_cargo_delta() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    let output = run_just_with_inventory(generated.temp.path(), "", &["--dry-run", "anvil-impact-setup", "install"]);
+    let output_text = command_output(&output);
     assert!(output.status.success(), "{output_text}");
-    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
-    assert!(!output_text.contains("cargo install"));
+
+    let mut installed_tools = output_text
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .starts_with("cargo install --locked --version ")
+                .then(|| trimmed.split_whitespace().last().unwrap())
+        })
+        .collect::<Vec<_>>();
+    installed_tools.sort_unstable();
+    assert_eq!(installed_tools, ["cargo-delta", "cargo-each"], "{output_text}");
+}
+
+#[test]
+#[serial]
+fn anvil_setup_deduplicates_binstall_bootstrap() {
+    if !recipe_tools_available() {
+        return;
+    }
+
+    let generated = generated();
+    for (name, inventory, expected) in [
+        ("missing", "", 1),
+        ("available", "cargo-binstall v1.26.2:\n    cargo-binstall\n", 0),
+    ] {
+        let output = run_just_with_inventory(generated.temp.path(), inventory, &["--dry-run", "anvil-setup", "binstall"]);
+        let output_text = command_output(&output);
+
+        assert!(output.status.success(), "{name}: {output_text}");
+        assert_eq!(
+            output_text.matches("cargo install --locked cargo-binstall").count(),
+            expected,
+            "{name}: {output_text}"
+        );
+    }
 }
 
 #[test]
@@ -1131,4 +1244,112 @@ fn generated_root_imports_only_the_hub() {
     assert!(!root.contains("checks.just"));
     assert!(!root.contains("setup.just"));
     assert!(!root.contains("container.just"));
+}
+
+#[cfg(unix)]
+#[test]
+fn github_compute_cargo_cache_key_decides_save_from_inventory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let action = cargo_anvil::artifacts::github::setup_action();
+    let mut script = None;
+    let mut in_step = false;
+    let mut next_is_run = false;
+    for event in saphyr_parser::Parser::new_from_str(action.body()) {
+        if let saphyr_parser::Event::Scalar(value, ..) = event.unwrap().0 {
+            if value == "cargo-cache-key" {
+                in_step = true;
+            } else if in_step && value == "run" {
+                next_is_run = true;
+            } else if next_is_run {
+                script = Some(value.into_owned());
+                break;
+            }
+        }
+    }
+    let script = script.unwrap();
+
+    let temp = TempDir::new().unwrap();
+    let bin_dir = temp.path().join("bin");
+    let fake_home = temp.path().join("home");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&fake_home).unwrap();
+
+    // Stub `cargo` verifies `--root "$HOME/.cargo"` and emits fixture output or
+    // exits nonzero when `FAKE_CARGO_FAIL=1`.
+    let cargo_stub = bin_dir.join("cargo");
+    write(
+        &cargo_stub,
+        "#!/usr/bin/env bash\n\
+         set -euo pipefail\n\
+         if [[ \"$*\" != \"install --list --root $HOME/.cargo\" ]]; then\n\
+           echo \"unexpected args: $*\" >&2\n\
+           exit 2\n\
+         fi\n\
+         if [[ \"${FAKE_CARGO_FAIL:-0}\" == \"1\" ]]; then\n\
+           exit 1\n\
+         fi\n\
+         printf '%s\\n' \"$FAKE_CARGO_INVENTORY\"\n",
+    );
+    std::fs::set_permissions(&cargo_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let run_case = |primary_key: &str, matched_key: &str, inventory: &str, fail_cargo: bool| -> Vec<(String, String)> {
+        let output_file = temp.path().join("github_output");
+        std::fs::write(&output_file, "").unwrap();
+        let path = std::env::join_paths(std::iter::once(bin_dir.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())))
+            .unwrap();
+        let output = Command::new("bash")
+            .args(["-c", &script])
+            .env("PATH", path)
+            .env("HOME", &fake_home)
+            .env("GITHUB_OUTPUT", &output_file)
+            .env("ANVIL_CACHE_PRIMARY_KEY", primary_key)
+            .env("ANVIL_CACHE_MATCHED_KEY", matched_key)
+            .env("FAKE_CARGO_INVENTORY", inventory)
+            .env("FAKE_CARGO_FAIL", if fail_cargo { "1" } else { "0" })
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "script failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&output_file)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+    };
+
+    let primary = "anvil-v5-Linux-X64-abc123-check.restore";
+    let inv_v1 = "cargo-each v0.9.0:\n    cargo-each\n";
+    let inv_v2 = "cargo-each v0.9.1:\n    cargo-each\n";
+
+    // Cold miss computes save-key and enables saving.
+    let miss = run_case(primary, "", inv_v1, false);
+    let save_key_v1 = miss.iter().find(|(k, _)| k == "save-key").unwrap().1.clone();
+    assert!(save_key_v1.starts_with("anvil-v5-Linux-X64-abc123-check."), "{save_key_v1}");
+    assert!(miss.iter().any(|(k, v)| k == "should-save" && v == "true"), "{miss:?}");
+
+    // Warm exact match skips redundant upload.
+    let warm = run_case(primary, &save_key_v1, inv_v1, false);
+    assert!(warm.iter().any(|(k, v)| k == "should-save" && v == "false"), "{warm:?}");
+
+    // Upgraded tool version changes save-key and enables saving.
+    let upgraded = run_case(primary, &save_key_v1, inv_v2, false);
+    let save_key_v2 = upgraded.iter().find(|(k, _)| k == "save-key").unwrap().1.clone();
+    assert_ne!(save_key_v2, save_key_v1);
+    assert!(upgraded.iter().any(|(k, v)| k == "should-save" && v == "true"), "{upgraded:?}");
+
+    // Sibling-job restore with identical inventory still seeds this job's key.
+    let sibling_key = save_key_v1.replace("-check.", "-other.");
+    let sibling = run_case(primary, &sibling_key, inv_v1, false);
+    assert!(sibling.iter().any(|(k, v)| k == "save-key" && v == &save_key_v1), "{sibling:?}");
+    assert!(sibling.iter().any(|(k, v)| k == "should-save" && v == "true"), "{sibling:?}");
+
+    // Failed inventory command stays non-fatal and skips saving.
+    let failed = run_case(primary, "", "", true);
+    assert!(failed.iter().any(|(k, v)| k == "should-save" && v == "false"), "{failed:?}");
 }

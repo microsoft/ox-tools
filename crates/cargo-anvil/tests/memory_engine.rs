@@ -21,6 +21,7 @@ use cargo_anvil::{
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
+use saphyr_parser::{Event, Parser};
 
 const HISTORICAL_HOST: &str = include_str!("fixtures/update-0.20.1/gitattributes");
 const HISTORICAL_LOCK: &str = include_str!("fixtures/update-0.20.1/anvil.lock");
@@ -60,6 +61,100 @@ fn workspace_catalog() -> Catalog {
         .unwrap()
 }
 
+/// Minimal YAML value tree used to decode generated CI templates in tests.
+///
+/// Decoding the rendered YAML verifies the actual task input values after YAML
+/// escaping — in particular, single-quoted scalars (`key`) and literal blocks
+/// (`restoreKeys`) require different apostrophe representations, which raw
+/// substring matching cannot reliably distinguish.
+#[derive(Debug)]
+enum YamlValue {
+    Scalar(String),
+    Sequence(Vec<Self>),
+    Mapping(Vec<(Self, Self)>),
+}
+
+/// Decodes a generated YAML fixture into a [`YamlValue`] tree so tests can
+/// assert post-escaping task inputs rather than raw YAML formatting.
+fn parse_rendered_yaml(rendered: &str) -> YamlValue {
+    #[derive(Debug)]
+    enum Container {
+        Sequence(Vec<YamlValue>),
+        Mapping(Vec<YamlValue>),
+    }
+
+    fn append(stack: &mut [Container], root: &mut Option<YamlValue>, value: YamlValue) {
+        match stack.last_mut() {
+            Some(Container::Sequence(children) | Container::Mapping(children)) => children.push(value),
+            None => *root = Some(value),
+        }
+    }
+
+    let mut stack = Vec::new();
+    let mut root = None;
+    for event in Parser::new_from_str(rendered) {
+        match event.unwrap().0 {
+            Event::Scalar(value, ..) => append(&mut stack, &mut root, YamlValue::Scalar(value.into_owned())),
+            Event::SequenceStart(..) => stack.push(Container::Sequence(Vec::new())),
+            Event::MappingStart(..) => stack.push(Container::Mapping(Vec::new())),
+            Event::SequenceEnd | Event::MappingEnd => {
+                let container = stack.pop().unwrap();
+                let value = match container {
+                    Container::Sequence(children) => YamlValue::Sequence(children),
+                    Container::Mapping(children) => {
+                        let mut children = children.into_iter();
+                        let mut fields = Vec::new();
+                        while let Some(key) = children.next() {
+                            fields.push((key, children.next().unwrap()));
+                        }
+                        YamlValue::Mapping(fields)
+                    }
+                };
+                append(&mut stack, &mut root, value);
+            }
+            _ => {}
+        }
+    }
+    root.unwrap()
+}
+
+fn yaml_mapping_field_opt<'a>(value: &'a YamlValue, name: &str) -> Option<&'a YamlValue> {
+    let YamlValue::Mapping(fields) = value else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| matches!(key, YamlValue::Scalar(key) if key == name))
+        .map(|(_, value)| value)
+}
+
+fn yaml_mapping_field<'a>(value: &'a YamlValue, name: &str) -> &'a YamlValue {
+    yaml_mapping_field_opt(value, name).unwrap()
+}
+
+fn yaml_scalar(value: &YamlValue) -> &str {
+    let YamlValue::Scalar(value) = value else {
+        panic!("expected YAML scalar");
+    };
+    value
+}
+
+fn ado_cache_inputs(rendered: &str) -> (String, String) {
+    let document = parse_rendered_yaml(rendered);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(&document, "steps") else {
+        panic!("expected steps sequence");
+    };
+    let step = steps
+        .iter()
+        .find(|step| yaml_mapping_field_opt(step, "task").is_some_and(|task| yaml_scalar(task) == "Cache@2"))
+        .unwrap();
+    let inputs = yaml_mapping_field(step, "inputs");
+    (
+        yaml_scalar(yaml_mapping_field(inputs, "key")).to_owned(),
+        yaml_scalar(yaml_mapping_field(inputs, "restoreKeys")).to_owned(),
+    )
+}
+
 #[test]
 fn public_builtin_bodies_are_usable_without_workspace_rendering() {
     let delta = region::delta();
@@ -74,6 +169,141 @@ fn public_builtin_bodies_are_usable_without_workspace_rendering() {
     ] {
         assert!(!artifact.body().contains("@ANVIL_WORKSPACE_"), "{}", artifact.body());
     }
+}
+
+#[test]
+fn rendered_ci_and_container_setup_use_expected_commands_and_cache_settings() {
+    let mut repository = MemoryRepository::default();
+    repository.insert(
+        "Cargo.toml",
+        "[workspace]\nresolver = \"2\"\nmembers = [\"crate\"]\n\
+         [workspace.package]\nrust-version = \"1.95\"\n",
+    );
+    repository.insert(
+        "crate/Cargo.toml",
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         rust-version = \"1.95\"\n",
+    );
+    repository.insert("crate/src/lib.rs", "pub fn value() -> u8 { 1 }\n");
+
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub, Backend::Ado];
+    update(&Catalog::anvil(), &options, &mut repository).unwrap();
+
+    let contracts = [
+        (
+            ".anvil/github/actions/setup/action.yml",
+            &[
+                "just anvil-setup binstall",
+                "just \"anvil-$ANVIL_GROUP-setup\" binstall",
+                "anvil-v5-",
+                "id: cargo-cache-key",
+                "steps.cargo-cache-key.outputs.should-save == 'true'",
+                "!cancelled()",
+            ][..],
+        ),
+        (
+            ".anvil/ado/steps/setup.yml",
+            &["just anvil-setup", "just anvil-${{ parameters.group }}-setup"][..],
+        ),
+        (".anvil/github/actions/impact/action.yml", &["group: impact"][..]),
+        (".anvil/ado/steps/impact.yml", &["group: impact"][..]),
+    ];
+    for (path, expected) in contracts {
+        let rendered = &repository.files[path];
+        for command in expected {
+            assert!(rendered.contains(command), "missing rendered CI contract in {path}: {command}");
+        }
+    }
+
+    let container = &repository.files[".anvil/container/Dockerfile"];
+    assert!(container.contains("just anvil-setup binstall"));
+}
+
+#[test]
+fn rendered_ado_setup_tiers_cargo_cache_by_group_and_utc_day() {
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::Ado];
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    let rendered = &io.files[".anvil/ado/steps/setup.yml"];
+    let document = parse_rendered_yaml(rendered);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(&document, "steps") else {
+        panic!("expected steps sequence");
+    };
+
+    let fingerprint_index = steps
+        .iter()
+        .position(|step| {
+            yaml_mapping_field_opt(step, "displayName").is_some_and(|name| yaml_scalar(name) == "anvil setup (fingerprint Cargo inputs)")
+        })
+        .unwrap();
+    let cache_index = steps
+        .iter()
+        .position(|step| yaml_mapping_field_opt(step, "task").is_some_and(|task| yaml_scalar(task) == "Cache@2"))
+        .unwrap();
+    assert!(fingerprint_index < cache_index, "cache period must be published before Cache@2");
+
+    let fingerprint_script = yaml_scalar(yaml_mapping_field(&steps[fingerprint_index], "pwsh"));
+    assert!(
+        fingerprint_script.contains("ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)"),
+        "{fingerprint_script}"
+    );
+    assert!(
+        fingerprint_script.contains("##vso[task.setvariable variable=anvil_cache_period]$period"),
+        "{fingerprint_script}"
+    );
+
+    let (key, restore_keys) = ado_cache_inputs(rendered);
+    let group_segment = r#""${{ iif(eq(parameters.group, ''), 'all', format('group-{0}', parameters.group)) }}""#;
+    assert!(key.starts_with("anvil-v6 | "), "{key}");
+    assert!(key.contains(group_segment), "{key}");
+    let restore_lines = restore_keys.lines().collect::<Vec<_>>();
+    assert_eq!(restore_lines.len(), 2, "{restore_keys}");
+    assert_eq!(
+        restore_lines[0],
+        key.strip_suffix(r#" | "$(anvil_cache_period)""#).unwrap(),
+        "{restore_keys}"
+    );
+    assert_eq!(
+        restore_lines[1],
+        restore_lines[0].strip_suffix(&format!(" | {group_segment}")).unwrap(),
+        "{restore_keys}"
+    );
+}
+
+#[test]
+fn github_cache_key_delimiters_prevent_job_id_prefix_collisions() {
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    let document = parse_rendered_yaml(&io.files[".anvil/github/actions/setup/action.yml"]);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(yaml_mapping_field(&document, "runs"), "steps") else {
+        panic!("expected runs.steps sequence");
+    };
+    let restore_step = steps
+        .iter()
+        .find(|step| yaml_mapping_field_opt(step, "id").is_some_and(|id| yaml_scalar(id) == "cargo-cache"))
+        .unwrap();
+    let with = yaml_mapping_field(restore_step, "with");
+    let primary_key = yaml_scalar(yaml_mapping_field(with, "key"));
+    let restore_keys = yaml_scalar(yaml_mapping_field(with, "restore-keys")).lines().collect::<Vec<_>>();
+
+    assert!(primary_key.ends_with("-${{ github.job }}.restore"), "{primary_key}");
+    assert_eq!(restore_keys.len(), 2, "{restore_keys:?}");
+    assert_eq!(restore_keys[0], primary_key.strip_suffix("restore").unwrap(), "{restore_keys:?}");
+
+    // Substituting overlapping job IDs confirms `check`'s same-job prefix cannot
+    // match a saved key for `check-extra`.
+    let check_prefix = restore_keys[0].replace("${{ github.job }}", "check");
+    let check_extra_save_key = format!("{}0123456789abcdef", restore_keys[0].replace("${{ github.job }}", "check-extra"));
+    assert!(
+        !check_extra_save_key.starts_with(&check_prefix),
+        "{check_prefix} vs {check_extra_save_key}"
+    );
 }
 
 #[test]
@@ -425,7 +655,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     let cache = setup.split_once("    - name: Restore cargo cache\n").unwrap().1;
     let cache = cache.split("\n    - name:").next().unwrap();
-    assert_eq!(cache.matches("hashFiles(").count(), 2);
+    assert_eq!(cache.matches("hashFiles(").count(), 3);
     for expression in cache.split("hashFiles(").skip(1) {
         let inputs = expression.split_once(')').unwrap().0;
         for root in ["", "sources/", "sources/Rust workspace/"] {
@@ -441,11 +671,10 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
     }
     let setup = &io.files[".anvil/ado/steps/setup.yml"];
+    let (cache_key, _) = ado_cache_inputs(setup);
     assert_eq!(
-        setup.lines().find(|line| line.trim_start().starts_with("key:")),
-        Some(
-            "      key: 'anvil-v5 | \"$(Agent.OS)\" | \"$(Agent.OSArchitecture)\" | \"$(anvil_toolchain_fingerprint)\" | .anvil/setup.just'"
-        )
+        cache_key,
+        r#"anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ iif(eq(parameters.group, ''), 'all', format('group-{0}', parameters.group)) }}" | "$(anvil_cache_period)""#
     );
     let fingerprint = setup
         .split("    displayName: anvil setup (fingerprint Cargo inputs)")
@@ -489,7 +718,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
-        "anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
+        r"anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
         "anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs",
         "_install-tool cargo-bolero",
         "_check-tool cargo-bolero",
@@ -522,7 +751,7 @@ fn nested_workspace_cache_inputs_escape_github_expression_strings() {
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
         for directory in ["parent''s directory", "parent''s directory/Rust''s workspace"] {
-            assert_eq!(setup.matches(&format!("'./{directory}/{name}'")).count(), 2);
+            assert_eq!(setup.matches(&format!("'./{directory}/{name}'")).count(), 3);
         }
     }
     assert!(
