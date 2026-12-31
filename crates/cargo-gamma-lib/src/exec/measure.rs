@@ -438,12 +438,9 @@ impl Oracle {
 
 /// Checks that the tree compiles before a single mutant is applied to it.
 ///
-/// This is what lets every later compiler error be absorbed. The instrumented build compiles this
-/// same tree with guards written into it, so once this passes, an error that appears afterwards was
-/// introduced by a mutant and the rollback loop can withdraw it without troubling anyone. Without
-/// it, a tree whose own test targets do not compile fails in the middle of a run and reports a
-/// mutant it cannot name, which sends the reader hunting through their own source for a fault that
-/// was there before the tool arrived.
+/// The pristine check rules out existing source errors for the checked targets.
+/// Gamma then uses available compiler evidence to prepare additional runtime
+/// dependencies in scratch manifests before writing any guards.
 ///
 /// The packages named are the ones the final build will compile, but computed from the packages
 /// this run intends to mutate rather than from the ones that turn out to hold live mutants. That
@@ -475,7 +472,7 @@ fn preflight(
     let checking = reaching_packages(&survey.reach, &intending, &scope);
     converger.freeze_context(checking.as_deref());
     let cleared = Converger::preflight(work, plan, checking.as_deref(), &intended, config.test_lib, config.build, events)?;
-    link_compilation_runtimes(work, survey, plan)?;
+    link_compilation_runtimes(work, &intending, plan)?;
     end_preflight(events);
 
     // A check that only passed after widening requires the instrumented build to stay wide too;
@@ -1095,12 +1092,25 @@ fn link_package_runtimes(work: &Workspace, survey: &Survey, plan: &Plan) -> Resu
     link_package_runtimes_with(survey, |package| work.link_runtime(package, &plan.files))
 }
 
-fn link_compilation_runtimes(work: &Workspace, survey: &Survey, plan: &Plan) -> Result<()> {
-    let mutable: HashSet<_> = survey.packages().into_iter().collect();
-    let compiled = work.compilation_packages();
+/// Mutable packages already have links. Pristine preflight identifies other
+/// packages that compile selected shared files, even outside the mutation
+/// inventory. Each later schema retains links only for the guards it emits.
+fn link_compilation_runtimes(work: &Workspace, mutable: &HashSet<&str>, plan: &Plan) -> Result<()> {
+    let compiled = work.compilation_packages(plan.files.iter().map(|file| file.path.as_path()))?;
+    link_compilation_runtimes_with(mutable, &compiled, plan, |package, directory| {
+        work.link_runtime_at(package, &work.root.join(directory).join("Cargo.toml"))
+    })
+}
+
+fn link_compilation_runtimes_with(
+    mutable: &HashSet<&str>,
+    compiled: &HashSet<String>,
+    plan: &Plan,
+    mut link: impl FnMut(&str, &camino::Utf8Path) -> Result<()>,
+) -> Result<()> {
     for (package, (directory, _)) in &plan.specs {
-        if compiled.contains(package) && !mutable.contains(package) {
-            work.link_runtime_at(package, &work.root.join(directory).join("Cargo.toml"))?;
+        if compiled.contains(package.as_str()) && !mutable.contains(package.as_str()) {
+            link(package, directory)?;
         }
     }
     Ok(())
@@ -2123,107 +2133,92 @@ mod tests {
         assert!(events.phases.iter().any(|(_, detail)| detail == "0 packages, 0 mutants"));
     }
 
+    fn preflight_with_stdout(survey: &Survey, plan: &Plan, work: &Workspace, stdout: Vec<u8>) -> Result<()> {
+        let config = Config {
+            test_workspace: true,
+            ..Config::default()
+        };
+        super::super::build::with_compiler(
+            move |_, _, _, _| {
+                Ok(Some(std::process::Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: stdout.clone(),
+                    stderr: Vec::new(),
+                }))
+            },
+            || preflight(survey, plan, work, &config, &mut Converger::default(), &mut Recorder::default()).map(|_| ()),
+        )
+    }
+
+    #[test]
+    fn preflight_returns_interrupted_ownership_errors_when_recording_or_linking() {
+        let survey = Survey::from_test_root("workspace".into());
+        let plan = survey.skeleton();
+        let work = Workspace::adopt(survey.root.clone(), survey.target.clone());
+        super::super::workspace::native_test_util::interrupt_workspace_updates(&work);
+        let failure = preflight_with_stdout(&survey, &plan, &work, Vec::new()).unwrap_err();
+        assert!(failure.message().contains("ownership"), "{failure}");
+        let failure = link_compilation_runtimes(&work, &HashSet::default(), &plan).unwrap_err();
+        assert!(failure.message().contains("ownership"), "{failure}");
+    }
+
+    #[test]
+    fn preflight_links_the_peer_manifest_or_returns_its_error() {
+        let directory = crate::testing::workdir("preflight-peer-");
+        let root = Utf8Path::from_path(directory.path()).unwrap();
+        let mut survey = Survey::from_test_root(root.to_owned());
+        survey.files.push(TargetFile {
+            path: "shared.rs".into(),
+            absolute: root.join("shared.rs"),
+            package: "alpha".into(),
+            source: None,
+        });
+        let mut plan = survey.skeleton();
+        plan.specs.insert("peer".to_owned(), ("peer".into(), "0.0.0".to_owned()));
+        let work = Workspace::adopt(root.to_owned(), root.join("target"));
+        fs::create_dir(root.join("peer")).unwrap();
+        let manifest = root.join("peer").join("Cargo.toml");
+        fs::write(root.join("shared.rs"), "pub fn shared() {}").unwrap();
+        fs::write(root.join("peer-aaaaaaaaaaaaaaaa.d"), "artifact: shared.rs\n").unwrap();
+        let artifact = json!({
+            "reason": "compiler-artifact",
+            "manifest_path": manifest,
+            "target": {"src_path": root.join("shared.rs")},
+            "filenames": [root.join("libpeer-aaaaaaaaaaaaaaaa.rmeta")],
+        });
+        let check = || preflight_with_stdout(&survey, &plan, &work, to_vec(&artifact).unwrap());
+        let failure = check().unwrap_err();
+        assert!(failure.message().contains(manifest.as_str()), "{failure}");
+        fs::write(&manifest, "[package]\nname='peer'\nversion='0.0.0'\n").unwrap();
+        check().unwrap();
+        assert!(fs::read_to_string(&manifest).unwrap().contains("gamma_rt"));
+    }
+
     #[test]
     fn preflight_links_compiling_packages_missing_from_the_mutation_inventory() {
+        let mut plan = crate::fixtures::plan(Vec::new());
+        plan.specs = ["mutable", "peer", "unrelated"]
+            .into_iter()
+            .map(|package| (package.to_owned(), (Utf8PathBuf::from(package), "0.0.0".to_owned())))
+            .collect();
+        let mutable = HashSet::from_iter(["mutable"]);
+        let compiled = HashSet::from_iter(["mutable".to_owned(), "peer".to_owned()]);
         for refuse_manifest in [false, true] {
-            let (_directory, initial, _selection, mut config) = orchestration_fixture("pub fn subject() -> bool { true }\n");
-            let manifest = initial.root.join("Cargo.toml");
-            let mut document = std::fs::read_to_string(&manifest)
-                .unwrap()
-                .parse::<toml_edit::DocumentMut>()
-                .unwrap();
-            document["workspace"]["members"] = toml_edit::value(toml_edit::Array::from_iter(["peer", "uncompiled"]));
-            std::fs::write(&manifest, document.to_string()).unwrap();
-            crate::testing::write_fixture(
-                initial.root.as_std_path(),
-                &[
-                    ("peer/Cargo.toml", "[package]\nname='peer'\nversion='0.0.0'\nedition='2024'\n"),
-                    ("peer/src/lib.rs", "pub fn peer() -> bool { true }\n"),
-                    (
-                        "uncompiled/Cargo.toml",
-                        "[package]\nname='uncompiled'\nversion='0.0.0'\nedition='2024'\n[lib]\ntest=false\ndoctest=false\n",
-                    ),
-                    ("uncompiled/src/lib.rs", "pub fn uncompiled() -> bool { true }\n"),
-                ],
-            );
-            let survey = Survey::new(
-                &crate::commands::SelectArgs {
-                    dir: initial.root,
-                    workspace: true,
-                    files: vec!["peer/src/lib.rs".into()],
-                    ..crate::commands::SelectArgs::default()
-                },
-                None,
-            )
-            .unwrap();
-            assert_eq!(survey.packages(), ["peer"]);
-            let plan = survey.skeleton();
-            let work = Workspace::adopt(survey.root.clone(), survey.target.clone());
-            work.link_runtime("peer", &plan.files).unwrap();
-            let peer_manifest = work.root.join("peer/Cargo.toml");
-            let uncompiled_manifest = work.root.join("uncompiled/Cargo.toml");
-            let uncompiled_original = std::fs::read_to_string(&uncompiled_manifest).unwrap();
-            let unchanged = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-            std::fs::File::options()
-                .write(true)
-                .open(&peer_manifest)
-                .unwrap()
-                .set_modified(unchanged)
-                .unwrap();
-            std::fs::create_dir_all(&work.target).unwrap();
-            let mut artifacts = Vec::new();
-            for (package, directory) in [("subject", work.root.clone()), ("peer", work.root.join("peer"))] {
-                let artifact = work.target.join(format!("lib{package}-aaaaaaaaaaaaaaaa.rmeta"));
-                let source = directory.join("src/lib.rs").as_str().replace(' ', "\\ ");
-                std::fs::write(
-                    work.target.join(format!("{package}-aaaaaaaaaaaaaaaa.d")),
-                    format!("{artifact}: {source}\n"),
-                )
-                .unwrap();
-                artifacts.push(
-                    json!({
-                        "reason": "compiler-artifact", "manifest_path": directory.join("Cargo.toml"), "filenames": [artifact]
-                    })
-                    .to_string(),
-                );
-            }
-            let stdout = artifacts.join("\n");
-            let compiled_manifest = work.root.join("Cargo.toml");
-            config.test_workspace = true;
-            let result = super::super::build::with_compiler(
-                move |_, _, _, _| {
-                    if refuse_manifest {
-                        std::fs::write(&compiled_manifest, "[package").unwrap();
-                    }
-                    Ok(Some(std::process::Output {
-                        status: std::process::ExitStatus::from_raw(0),
-                        stdout: stdout.clone().into_bytes(),
-                        stderr: Vec::new(),
-                    }))
-                },
-                || {
-                    preflight(
-                        &survey,
-                        &plan,
-                        &work,
-                        &config,
-                        &mut configured_converger(&config),
-                        &mut Recorder::default(),
-                    )
-                },
-            );
-            assert_eq!(
-                work.compilation_packages(),
-                HashSet::from_iter(["subject".to_owned(), "peer".to_owned()])
-            );
+            let mut linked = Vec::new();
+            let result = link_compilation_runtimes_with(&mutable, &compiled, &plan, |package, directory| {
+                linked.push(package.to_owned());
+                assert_eq!(directory, Utf8Path::new("peer"));
+                if refuse_manifest {
+                    return Err(error!("peer manifest refused"));
+                }
+                Ok(())
+            });
+            assert_eq!(linked, ["peer"]);
             if refuse_manifest {
-                assert!(result.err().unwrap().message().starts_with("could not parse"));
+                assert_eq!(result.unwrap_err().message(), "peer manifest refused");
             } else {
                 result.unwrap();
-                assert!(std::fs::read_to_string(work.root.join("Cargo.toml")).unwrap().contains("gamma_rt"));
             }
-            assert_eq!(std::fs::metadata(peer_manifest).unwrap().modified().unwrap(), unchanged);
-            assert_eq!(std::fs::read_to_string(uncompiled_manifest).unwrap(), uncompiled_original);
         }
     }
 

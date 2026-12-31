@@ -4,7 +4,7 @@
 [package]
 name = "cargo-gamma-lib"
 description = "Internal library for cargo-gamma"
-version = "0.9.3"
+version = "0.10.0"
 readme = "README.md"
 keywords = ["cargo", "mutation-testing", "testing"]
 categories = ["development-tools::testing"]
@@ -88,9 +88,15 @@ cargo-gamma-attrs = { workspace = true }
 # cross-crate agreement tests available without adding a registry or release-order dependency.
 cargo-gamma-attrs-impl = { path = "../cargo-gamma-attrs-impl", features = ["agreement"] }
 cargo-gamma-process = { workspace = true, features = ["fault-injection"] }
+divan = { workspace = true }
 quote = { workspace = true }
 tempfile = { workspace = true }
 tick = { workspace = true, features = ["test-util"] }
+
+[[bench]]
+name = "gamma_pipeline"
+harness = false
+required-features = ["internals"]
 
 [[test]]
 name = "agreement"
@@ -127,7 +133,7 @@ name = "instrumented_compiles"
 required-features = ["internals"]
 
 [[test]]
-name = "hints_policy_miri"
+name = "cargo_gamma_lib_hints_policy_miri"
 required-features = ["internals"]
 
 [[test]]

@@ -1009,10 +1009,8 @@ impl Identities {
         }
         let mut visited = HashSet::default();
         let mut remaining = self.links.len().saturating_add(path.len()).saturating_add(1);
+        let mut lookup_depth = None;
         loop {
-            if path.first().is_some_and(|name| name == "crate") {
-                let _root = path.remove(0);
-            }
             if
             // #[gamma::skip(logical.or_remove_right, reason = "Identities::resolve_path retains its finite decreasing budget and visited-path guard. Removing the visited check still returns None at the budget for cycles; permitting one extra unchanged iteration after no link matches immediately hits visited (or the budget) and returns the same None. Positive declaration resolutions and chosen link replacements are unchanged.", tag = "equivalent")]
             remaining == 0 || !visited.insert(path.clone()) {
@@ -1033,7 +1031,32 @@ impl Identities {
                 .rev()
             {
                 if let Some(target) = self.links.get(&path[..end]) {
-                    let _old = path.splice(..end, target.as_ref()?.iter().cloned());
+                    let target = match target.as_deref()? {
+                        [root, rest @ ..] if root == "crate" => rest,
+                        target => target,
+                    };
+                    // `pub use open::open` can keep inserting `open` forever. Once the path
+                    // exceeds every terminal and the rewrite preserves every searchable prefix,
+                    // the same link must win again. Shorter paths can still reach a declaration.
+                    if
+                    // #[gamma::skip(logical.and_remove_left, relational.gt_to_ge, logical.and_to_or, tag = "equivalent", reason = "A target starting with the key cannot be shorter. At equal length it is the key itself, so the visited set already stops the rewrite. Growing targets still need the full prefix check below.")]
+                    // #[gamma::skip(logical.and_remove_right, tag = "performance-only", reason = "The depth covers every link key. Matching the full rewritten prefix below also proves that the target starts with the key.")]
+                    target.len() > end && target.starts_with(&path[..end]) {
+                        let depth = *lookup_depth.get_or_insert_with(|| {
+                            self.links
+                                .keys()
+                                .chain(self.declarations.keys())
+                                .chain(&self.enum_variants)
+                                .map(Vec::len)
+                                .max()
+                                .unwrap_or_default()
+                        });
+                        // #[gamma::skip(relational.gt_to_ge, tag = "equivalent", reason = "At equal depth the terminal lookup already failed. An unchanged prefix after growth repeats the same winning link beyond every terminal.")]
+                        if path.len() > depth && path[..depth].iter().eq(target.iter().chain(&path[end..]).take(depth)) {
+                            return None;
+                        }
+                    }
+                    let _old = path.splice(..end, target.iter().cloned());
                     replaced = true;
                     break;
                 }
@@ -2058,7 +2081,50 @@ mod tests {
     fn prefix_expanding_alias_cycles_are_unknown_and_terminate() {
         let file = parse_file("type Alias = Alias::Nested;").unwrap();
         let identities = Identities::of(&file, &CfgSet::unconditional());
-        assert_eq!(identities.resolve_path(&["Alias".into()]), None);
+        assert_eq!(
+            identities.resolve_path_with(&["Alias".into()], |path| {
+                assert!(path.len() <= 2, "the only searchable prefix is already stable after one expansion");
+                identities.declarations.contains_key(path)
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_long_path_can_still_shrink_or_expose_a_more_specific_link() {
+        let path = |s: &str| s.split("::").map(str::to_owned).collect::<Vec<_>>();
+        let identities = Identities {
+            declarations: HashMap::from_iter([(path("a"), Some(false)), (path("d::x::y"), Some(false))]),
+            links: HashMap::from_iter([
+                (path("a::a"), Some(path("a"))),
+                (path("b"), Some(path("b::nested"))),
+                (path("b::nested::c"), Some(path("d"))),
+            ]),
+            ..Identities::default()
+        };
+        assert_eq!(identities.resolve_path(&path("a::a::a::a")), Some(path("a")));
+        assert_eq!(identities.resolve_path(&path("b::c::x::y")), Some(path("d::x::y")));
+    }
+
+    #[test]
+    fn a_same_named_reexport_stops_growing_only_beyond_reachable_names() {
+        for target in ["open::open", "crate::open::open"] {
+            let file = parse_file(&format!("mod open {{ pub mod open {{ pub struct Found; }} }} pub use {target};")).unwrap();
+            let mut identities = Identities::of(&file, &CfgSet::unconditional());
+            for index in 0..100 {
+                let _old = identities.links.insert(vec![format!("Name{index}")], None);
+            }
+            let found = vec!["open".into(), "open".into(), "Found".into()];
+            assert_eq!(identities.resolve_path(&["open".into(), "Found".into()]), Some(found), "{target}");
+            // Unrelated exports must not let an unresolved name grow beyond the lookup tables.
+            assert_eq!(
+                identities.resolve_path_with(&["open".into(), "Option".into()], |path| {
+                    assert!(path.len() <= 4, "{target}: {path:?}");
+                    identities.declarations.contains_key(path)
+                }),
+                None
+            );
+        }
     }
 
     #[test]

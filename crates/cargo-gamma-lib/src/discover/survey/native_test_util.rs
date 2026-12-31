@@ -3,6 +3,11 @@
 
 use super::*;
 
+#[must_use]
+pub fn unmatched_exclusion<'a>(root: &Utf8Path, args: &'a SelectArgs) -> Option<&'a str> {
+    FilePatterns::new(args).unmatched(&[], root, &root.join("target"))
+}
+
 pub fn resource_path(root: &Utf8Path, path: &Utf8Path) -> Result<Utf8PathBuf> {
     super::placed_under(root, path, "resource evidence")
 }
@@ -36,7 +41,6 @@ pub fn checked_survey(root: Utf8PathBuf) -> Survey {
         untracked_build_script_inputs: false,
         diff: None,
         shard: None,
-        shard_weights: Vec::new(),
         name_patterns: None,
         only_mutants: None,
         settled: HashMap::default(),

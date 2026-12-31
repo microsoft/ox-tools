@@ -364,9 +364,24 @@ Scores from different profiles are not directly comparable.
 A campaign validates its pristine scratch workspace once and freezes the package,
 target, feature, profile, and compiler context for all subsequent exclusion work.
 Gamma installs runtime dependency links for mutable packages before this validation.
-Cargo's dependency files from successful validation identify every package that
-compiles each physical source file. Additional compiling packages receive links
-after validation, including packages with no files in the mutation selection.
+After validation, Gamma uses available Cargo dependency files to identify which
+packages compile each physical source file. Gamma adds links to other packages
+that compile selected files, even if those packages have no mutations of their own.
+Missing, unreadable or empty dependency information cannot prove that a package
+does not compile a file.
+
+For each emitted guard, Gamma keeps a link for every known compiler owner,
+a package that compiles the guarded file. Gamma also keeps the reporting
+package's link if the file lacks an ownership entry or that package lacks
+dependency information. The reporting package is the one that Gamma credits
+with the mutation. An empty entry records proven data-only use, not missing
+evidence. Each schema, isolation proof and compiler withdrawal removes only
+Gamma's injections that no remaining guard needs. Gamma restores the prepared
+manifest, including dependencies that the project declared. Before a manifest
+update, Gamma makes sure that the path still resolves inside the scratch tree.
+Gamma writes each update or restoration to a new file beside the manifest.
+It then replaces the manifest without following a symbolic link at the destination.
+
 Source declarations distinguish compiled modules and `include!` inputs from
 literal `include_str!` and `include_bytes!` data inputs. Data-only peers do not
 retain runtime links, while a file that is both compiled and embedded still does.
@@ -376,7 +391,10 @@ Conditional module paths and block-local file modules also retain that ownership
 Modules inside included files retain ownership because their paths depend on the
 include context. This applies even when the file is also an ordinary module.
 Crate-root modules resolve beside the root file, regardless of its filename.
-Ordinary module files continue to resolve their children under their own stems.
+Modules with a literal `#[path]` resolve children beside the named file.
+Ordinary `mod.rs` files resolve children beside the file. Other ordinary module
+files resolve their children under their own stems. Raw identifiers omit the
+`r#` prefix in inferred paths, but literal paths keep their spelling.
 This includes ordinary files named `lib.rs` or `main.rs`. Only Cargo's target
 source establishes crate-root context for ownership analysis.
 Proven-inactive module declarations do not establish compilation ownership.
@@ -395,18 +413,7 @@ Passive import inventories alone do not prevent data-only filtering. Existing
 scope resolution preserves unresolved source edges across modules and includes.
 Source analysis applies the existing nesting precheck before recursive parsing.
 Files past that limit retain compiler ownership instead of entering the parser.
-Each schema or isolation proof then restores the prepared manifest of every
-package that compiles no guarded file. Compiler ownership determines retention
-for each guarded file. A file with no compiler ownership falls back to its
-reporting packages. A reporting package with unavailable dependency information
-also retains its link, even when another package provides compiler ownership.
-Available information that establishes data-only use suppresses that fallback.
-Proven data-only inputs retain empty ownership entries. Without a compiling peer,
-these entries still suppress fallback when the reporting package has complete
-compiler evidence.
-Data-only use of a guarded file does not retain a dependency
-in its reporting package. This removes only Gamma's injection, preserves
-dependencies declared by the project, and also applies after compiler withdrawals.
+
 Checks and isolation proofs use that same metadata-check invocation; the final
 build adds code generation without narrowing the target or package selection.
 Before baseline execution, resource discovery, and runner setup, emitted test
@@ -661,9 +668,22 @@ Unanalyzed files do not acquire this authority. Merged `notBuilt` counts reflect
 the retained, deduplicated outcomes after supersession, not the sum of input
 report observations.
 
+Discovery and fresh run and listing reports use the same validated shard selection.
+Direct survey callers can pass no shard to disable sharding. Otherwise, the
+survey validates the supplied count and index together with the selection weights
+before discovery. It computes the selected range of virtual slots once.
+Reports retain the exact weights. Diagnostics keep `config.shard` as `[index, count]`
+and include `config.shardWeights` only when the run specifies weights, including on resume.
+Report writers and readers reject invalid weight counts, zero weights, and totals
+above `u32::MAX`. Both JSON writers retain the typed weight error as the source
+of the serialization error. The merge reader rejects malformed weights in Gamma metadata
+instead of treating the report as unsharded.
+
+Merge treats omitted weights and explicit all-one weights as equivalent.
 Merge warnings and incomplete-gate errors identify incompatible shard counts
-or weights. Equal physical counts do not make different weighted partitions
-a complete rotation.
+or weights. For those inputs the summary reports unavailable rotation coverage
+instead of a percentage and missing indices. Console and HTML output remain
+available, but a request for reusable JSON fails before any output is written.
 
 Runtime startup failures are infrastructure failures, not mutant kills. This
 includes both failure to acquire the startup environment and a guard reached
@@ -945,6 +965,9 @@ candidates; one from another checkout is normalized only when its suffix
 uniquely identifies one candidate. Git's C-quoted filename bytes are decoded
 before matching. Non-UTF-8 Rust paths are refused, never matched to a valid
 filename containing Unicode replacement characters.
+An exact, safe workspace-relative path to an existing Rust file can match an
+explicit exclusion even outside Cargo targets. Such files also count when
+validating exclusion patterns, but never satisfy an inclusion pattern.
 Nonmutation target helpers are inventoried
 with validation-only walks that prune Cargo's resolved target directory and
 conventional `target` and `.git` directories at workspace and package roots;
@@ -959,17 +982,31 @@ fail-open contract as corrupt or foreign-version artifacts.
 
 Runs load `hints-files` in order, or the default `gamma-hints.yaml` when unset.
 CLI input lists replace configured lists. Relative paths start at the workspace root.
-Later inputs replace matching exact and generalized hints. Local records retain precedence.
-`hints-output` selects only the destination for automatic promotion.
+Later inputs replace exact hints by workspace-relative file and mutant ID.
+Generalized hints merge independently. Unsupported generalized data does not cancel an exact override.
+The completed local record takes precedence over workspace files. The incomplete local record takes precedence over both.
+`hints-output` selects the destination for automatic promotion, standalone promotion, and cleanup.
+Standalone commands read `gamma.toml` in the selected directory. Without a configured path,
+the destination is `gamma-hints.yaml` at the workspace root.
 Testing resume applies the current output destination without reloading hints inputs.
-`hints --output` selects the destination for explicit promotion or cleanup.
+`hints --output` and `run --hints-output` override the configured destination.
 Inputs never implicitly select an output.
+Normal and resumed runs reject absolute paths and `..` in configured outputs.
+Gamma resolves configured and default outputs inside the physical workspace before it claims the publication lock.
+Only explicit command-line destinations can select a shared file outside that workspace.
 
-`hints --cleanup` does not require a campaign record.
+`hints --cleanup` takes the workspace lock without resolving or validating campaign state.
 It scans current source with all mutators and configured error replacements.
-Cleanup reads configuration from the directory selected by `--dir`, including a
-workspace member. Source identities and output paths remain workspace-relative.
+Cleanup combines configured error replacements from the selected directory,
+the workspace root, and all workspace members. A hint does not identify which
+configuration produced it. Gamma collects identities for each distinct list in
+its original order because a replacement's position contributes to its ID.
+Source identities and output paths remain workspace-relative.
+Cleanup retains empty and non-normal source paths without opening them.
 It removes obsolete identities and deleted paths, then compacts generalized test sets.
+A former directory replaced by a file makes the sources below it absent.
+Cleanup reads only regular files at their resolved paths inside the workspace.
+It refuses other objects before opening them. Identities keep the original workspace-relative paths.
 Conditionally compiled files other than ordinary test modules and unparseable
 files retain their entries. Their absence from one discovery cannot prove staleness.
 Cleanup supports `--dry-run`, refuses unsupported generations, and reuses promotion
@@ -980,20 +1017,32 @@ evidence is incomplete for return and assignment mutations.
 This includes nonstandard qualified value paths and calls, and `self` imports
 that can bind a standard-looking prefix. Local unit-struct declarations also
 retain entries because another file can implement `Default` for a bare constructor.
+Cleanup also retains entries when a bare value names an explicit import, including a renamed import.
 Standard-rooted paths and calls remain
 cleanable when the file has no other uncertainty.
 Cleanup unions separately converted stated-value and fallback mutation passes.
 These passes retain distinct mutator identities for identical edits, including
 identities emitted by narrower campaign selections.
-Structural test-set compaction is published even when logical record counts are unchanged.
+Cleanup previews and publishes test-set compaction even when logical record counts are unchanged.
+When cleanup keeps all hints for a file because it cannot prove which hints are stale,
+the summary and preview count that source path once, regardless of the number of records.
+They omit this notice when no files are uncertain.
+If the selected file is missing, cleanup reports its path without creating it.
 
 Explicit and automatic hints publication also hold a lock keyed by the physical
-destination filename through verification and rollback. The lock lives under
-`target/cargo-gamma/hints/<destination-identity>` beside the physical output file.
+destination directory. The lock lives in `.cargo-gamma-hints/` beside the physical output.
+Its owner marker names the parent as `..` so the lock stays valid when the directory moves.
+After verifying ownership under the lock, Gamma creates a `.gitignore` containing `*` in that directory.
+It never overwrites an existing file or writes through a link at that path.
+Campaign cache markers still use absolute workspace paths.
+This covers case aliases of a new file and serializes different files in the same directory.
+Gamma refuses outputs in that namespace and links that redirect the lock.
 Its location does not depend on cache-home settings or `--cache-dir`, so independent
 workspaces sharing an output cannot overwrite each other's unfinished publication.
 Contention fails without waiting.
-Publication resolves the physical filename once and preserves output symlinks.
+Preparation can precede lock acquisition, so Gamma compares the loaded generation
+with the current file under the lock before replacement. It holds the lock through
+verification and rollback. Publication preserves output symlinks.
 
 Checked-in hints use grouped YAML schema version 4. Ordinary `cargo gamma hints` reads
 the persisted campaign record directly: after resolving and validating the
@@ -1330,3 +1379,52 @@ its physical ancestry must already be owned by the invoking user or root and
 must not permit another user to replace entries. Sticky shared ancestors such
 as `/tmp` are accepted, but the cache directory itself must not be writable by
 group or other.
+On Linux, a user namespace can hide the owner of `/`. Gamma accepts `/` as
+an ancestor if `/proc/self/uid_map` shows that the reported owner has no
+mapping. The permission rules still apply. No other directory gets this exception.
+
+## Local performance baselines
+
+`just anvil-bench` compiles the benchmarks. Run Divan locally to compare
+revisions because shared CI workers vary in processor and file system load.
+The following commands reproduce the benchmark profile on Linux:
+
+```sh
+export CARGO_PROFILE_BENCH_LTO=false CARGO_PROFILE_BENCH_CODEGEN_UNITS=16
+cargo bench --locked -p cargo-gamma-lib --features internals --bench gamma_pipeline -- --sample-count 31 --sample-size 1
+cargo bench --locked -p cargo-gamma-engine --bench analysis -- --sample-count 15 --sample-size 1
+```
+
+Save the output for the base revision. Repeat on the same host, CPU, toolchain,
+and profile for the proposed change. Compare each median and allocation count
+with its saved value. If either increases by more than 15%, repeat both runs
+in reverse order. Investigate a repeatable increase before merging.
+Compare the fastest and slowest samples to spot noisy measurements.
+
+The table shows one local comparison on Linux x86-64 with Rust 1.99.1
+and an AMD EPYC 7763. Each cell gives median milliseconds and allocations
+per operation. Both runs used the same CPU. Fixture setup is outside the timer.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Clean 1024 hints across 64 files and two error policies | 98.49 / 335186 | 62.55 / 224517 |
+| Resolve compiler ownership for 20 targets | 10.90 / 10658 | 5.245 / 5401 |
+| Match script exclusions beside 4000 unrelated files | 4.176 / 8421 | 0.03248 / 22 |
+| Instrument two active mutations across a 100-file plan | 1.261 / 4079 | 0.9679 / 4079 |
+| Change withdrawals in the same plan | 3.298 / 6548 | 2.700 / 6548 |
+| Merge 5120 mutations from 16 weighted shards | 38.81 / 37882 | 33.74 / 37850 |
+
+Cleanup collects fallback function replacements only in files with value
+attributes. It looks up each hint by reference. Ownership analysis skips
+18 entry-only targets and reads the shared 51-file graph once instead of twice.
+Script exclusions with a literal directory prefix skip unrelated trees.
+The search skips Cargo's output directory but includes other directories named `target`.
+Gamma matches a symbolic link by its `.rs` name if it points to a regular file.
+The search does not follow directory links.
+Patterns that match by filename alone still need the full search.
+
+Instrumentation and merge serve as controls, not claimed speedups.
+Their timing differences illustrate the effect of host load.
+The [engine measurements](../../cargo-gamma-engine/docs/DESIGN.md#analysis-cost-benchmarks)
+cover collection and guard rendering separately. These measurements exclude
+Cargo builds and test execution. They do not predict total campaign time.

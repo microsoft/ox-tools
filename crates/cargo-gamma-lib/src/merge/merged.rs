@@ -46,13 +46,13 @@ pub struct Merged {
     /// Distinct shard indices seen.
     pub shards_seen: BTreeSet<u32>,
 
-    /// The shard count the inputs agreed on, when they agreed.
+    /// The largest shard count among the compatible identity schemes.
     pub shard_count: Option<u32>,
 
-    /// Inputs whose shard count disagreed with the others.
+    /// Inputs whose shard count or effective weights differ from the reference partition.
     ///
-    /// Worth reporting rather than resolving: mixing a run at count 30 with one at count 40 means
-    /// the two partitioned the population differently, so "shards seen" no longer means coverage.
+    /// For example, `[3, 1]` and `[1, 3]` both describe two shards but assign different
+    /// populations, so pooling their indices cannot establish rotation coverage.
     pub inconsistent: Vec<String>,
 
     /// Inputs excluded because they use a different mutant-identity scheme.

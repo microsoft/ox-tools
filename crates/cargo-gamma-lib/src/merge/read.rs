@@ -15,7 +15,6 @@ use serde_json::Value;
 
 use super::incoming::Incoming;
 use super::merged::MAX_SHARDS;
-use super::status::scoring;
 use crate::Result;
 use crate::elements::Report;
 use crate::error::error;
@@ -115,7 +114,11 @@ fn read_limited_with_io(
     }
 
     let (text, bytes_read) = read_contents(&mut input, path, limit)?;
+    let report = decode(text, &shown_path, now)?;
+    Ok(ReadReport { report, bytes: bytes_read })
+}
 
+fn decode(text: String, shown_path: &str, now: impl FnOnce() -> Option<u64>) -> Result<Report> {
     let document: Value =
         serde_json::from_str(&text).map_err(|cause| error!("{shown_path} is not a mutation report").caused_by(cause).usage())?;
 
@@ -124,20 +127,23 @@ fn read_limited_with_io(
 
     crate::elements::validate_schema(&document).map_err(|cause| error!("{shown_path} is not a mutation report: {cause}").usage())?;
 
+    // Reject malformed Gamma weights before conversion can discard the entire run.
+    // Other producers are free to use this field for unrelated configuration.
+    if document.pointer("/framework/name").and_then(Value::as_str) == Some(crate::elements::FRAMEWORK_NAME)
+        && let Some(weights) = document.pointer("/config/shard/weights")
+        && !weights.as_array().is_some_and(|values| {
+            values
+                .iter()
+                .all(|value| value.as_u64().is_some_and(|weight| u32::try_from(weight).is_ok()))
+        })
+    {
+        return Err(error!("{shown_path}: config.shard.weights must be a list of unsigned 32-bit integers").usage());
+    }
+
     let incoming: Incoming =
 
         // #[gamma::skip(try.propagate_to_unwrap, reason = "The immediately preceding schema validator checks every field decoded by Incoming, including nested file/mutant DTO types and ranges; on supported 64-bit targets this validated Value has no remaining serde conversion error.", tag = "equivalent")]
         serde_json::from_value(document).map_err(|cause| error!("{shown_path} is not a mutation report").caused_by(cause).usage())?;
-
-    if
-    // #[gamma::skip(cond.always_false, reason = "The same parsed document has already passed elements::validate_schema, whose schemaVersion string check calls supported_schema_version accepting only majors1/2. Incoming.has_supported_schema_version uses that same predicate, so its false/unsupported branch is unreachable here.", tag = "equivalent")]
-    !incoming.has_supported_schema_version() {
-        return Err(error!(
-            "{shown_path} declares unsupported schema version `{}`; merge accepts only schema versions 1 and 2",
-            encode_controls(incoming.schema_version())
-        )
-        .usage());
-    }
 
     let report = Report::from(incoming);
     let mut ids: BTreeMap<&str, &str> = BTreeMap::new();
@@ -157,7 +163,8 @@ fn read_limited_with_io(
     }
 
     if let Some(shard) = report.config.as_ref().and_then(|config| config.shard.as_ref()) {
-        crate::discover::validate_shard_weights(shard.count, &shard.weights).map_err(|cause| error!("{shown_path}: {cause}").usage())?;
+        crate::discover::validate_shard_weights(shard.count, &shard.weights)
+            .map_err(|cause| error!("{shown_path}").caused_by(cause).usage())?;
         if shard.count > MAX_SHARDS {
             return Err(error!(
                 "{shown_path} claims a rotation of {} shards, more than the {MAX_SHARDS} a merge will account for",
@@ -180,28 +187,6 @@ fn read_limited_with_io(
         }
     }
 
-    // A status outside the schema's closed set is refused rather than guessed at. The merge scores
-    // by status, so a corrupt or misspelled one — `Kiled` for `Killed` — silently became an
-    // undetected mutant and moved the score of a rotation the reader had no reason to distrust.
-    // The offender is chosen by name rather than by whichever the map yields first, so the same
-    // document always produces the same message.
-    let undefined = report
-        .files
-        .iter()
-        .flat_map(|(file, result)| result.mutants.iter().map(move |mutant| (file, mutant)))
-        .filter(|(_, mutant)| scoring(&mutant.status).is_none())
-        .min_by_key(|(file, mutant)| (*file, &mutant.id));
-
-    if let Some((file, mutant)) = undefined {
-        return Err(error!(
-            "{shown_path} gives mutant `{}` in `{}` the status `{}`, which a mutation report cannot carry",
-            encode_controls(&mutant.id),
-            encode_controls(file),
-            encode_controls(&mutant.status)
-        )
-        .usage());
-    }
-
     if let Some(config) = report.config.as_ref()
         // A clock this machine cannot read is not evidence about the input's, so a system time
         // before the epoch skips the comparison rather than refusing every report on the disk.
@@ -216,7 +201,7 @@ fn read_limited_with_io(
         .usage());
     }
 
-    Ok(ReadReport { report, bytes: bytes_read })
+    Ok(report)
 }
 
 /// Opens without waiting for a FIFO writer, so its file type can be rejected from this handle.
@@ -295,16 +280,6 @@ mod stream_tests {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    #[test]
-    fn weighted_shard_reports_reject_invalid_weights_at_the_input_boundary() {
-        for weights in ["[0,1,1,1]", "[1]", "[4294967295,1,1,1]"] {
-            let text = COMPLETE.replace("\"count\": 4", &format!("\"count\": 4, \"weights\": {weights}"));
-            assert!(read_text(&text).unwrap_err().is_usage(), "{weights}");
-        }
-        let text = COMPLETE.replace("\"count\": 4", "\"count\": 4, \"weights\": [3,1,1,1]");
-        assert_eq!(read_text(&text).unwrap().config.unwrap().shard.unwrap().weights, [3, 1, 1, 1]);
-    }
-
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt as _;
 
@@ -312,6 +287,50 @@ mod tests {
 
     use super::*;
     use crate::testing::workdir;
+
+    fn decode_weighted(weights: &str) -> Result<Report> {
+        let text = COMPLETE
+            .replace("other-tool", "cargo-gamma")
+            .replace("\"count\": 4", &format!("\"count\": 4, \"weights\": {weights}"));
+        decode(text, "weighted.json", || Some(100))
+    }
+
+    #[test]
+    fn weighted_shard_reports_reject_invalid_weights_at_the_input_boundary() {
+        use core::error::Error as _;
+
+        for weights in ["[0,1,1,1]", "[1]", "[4294967295,1,1,1]"] {
+            let error = decode_weighted(weights).unwrap_err();
+            assert!(error.is_usage(), "{weights}");
+            assert!(error.to_string().contains("weighted.json"), "{error}");
+            assert!(error.source().unwrap().is::<crate::discover::InvalidWeights>(), "{error}");
+        }
+    }
+
+    #[test]
+    fn malformed_shard_weights_cannot_erase_run_identity() {
+        for weights in ["null", r#"["1",1,1,1]"#, "[-1,1,1,1]", "[4294967296,1,1,1]"] {
+            let error = decode_weighted(weights).unwrap_err();
+            assert!(error.is_usage(), "{weights}");
+            assert!(error.message().contains("weighted.json"), "{error}");
+            assert!(error.message().contains("config.shard.weights"), "{error}");
+        }
+    }
+
+    #[test]
+    fn unrelated_shard_metadata_stays_opaque() {
+        let text = COMPLETE.replace("\"count\": 4", "\"count\": 4, \"weights\": \"opaque\"");
+        let report = decode(text, "other.json", || Some(100)).unwrap();
+        assert!(report.config.is_none());
+    }
+
+    #[test]
+    fn weighted_shard_reports_preserve_explicit_and_legacy_partitions() {
+        let report = decode_weighted("[3,1,1,1]").unwrap();
+        assert_eq!(report.config.unwrap().shard.unwrap().weights, [3, 1, 1, 1]);
+        let legacy = decode(COMPLETE.into(), "legacy.json", || Some(100)).unwrap();
+        assert_eq!(legacy.config.unwrap().shard.unwrap().weights, [] as [u32; 0]);
+    }
 
     #[test]
     fn report_metadata_failures_after_open_are_returned_with_the_input_path() {

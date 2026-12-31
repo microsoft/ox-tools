@@ -32,9 +32,9 @@ pub(crate) use publication::{
 pub(crate) use publication::{before_next_publication, fail_next_directory_sync, next_scratch_path};
 #[doc(inline)]
 pub use publication::{publish, write};
+pub(crate) use report::{FRAMEWORK_NAME, build_from, is_flaky_status, is_not_built_status, validate_schema};
 #[doc(inline)]
 pub use report::{
     FileResult, Framework, Location, MergeProvenance, MutantResult, Position, Report, RunInfo, ShardInfo, SourceProvenance, Thresholds,
     VerdictProvenance, build, to_json, write_json,
 };
-pub(crate) use report::{build_from, is_flaky_status, is_not_built_status, supported_schema_version, validate_schema};

@@ -202,19 +202,25 @@ impl Diff {
         self.resolve_with(root, candidates, None)
     }
 
-    /// Resolves paths with enough workspace context to distinguish standalone Rust scripts from
-    /// source owned by a package.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::resolve`], except that an exact existing Rust path outside
-    /// every package directory is skipped if it is not a module target.
-    /// Propagates an error if module ownership evidence is needed but cannot be loaded.
-    pub(super) fn resolve_for_workspace(
+    #[cfg(test)]
+    fn resolve_for_workspace(
         &mut self,
         root: &Utf8Path,
         candidates: &[Utf8PathBuf],
         package_directories: &[Utf8PathBuf],
+        load_module_targets: impl FnMut() -> Result<HashSet<Utf8PathBuf>>,
+    ) -> Result<()> {
+        self.resolve_excluding(root, candidates, package_directories, |_| false, load_module_targets)
+    }
+
+    /// Exact existing Rust files can be explicitly excluded, or implicitly skipped if
+    /// outside all package directories and not module targets. Never skip a guessed path.
+    pub(super) fn resolve_excluding(
+        &mut self,
+        root: &Utf8Path,
+        candidates: &[Utf8PathBuf],
+        package_directories: &[Utf8PathBuf],
+        excluded: impl Fn(&Utf8Path) -> bool,
         mut load_module_targets: impl FnMut() -> Result<HashSet<Utf8PathBuf>>,
     ) -> Result<()> {
         self.resolve_with(
@@ -222,6 +228,7 @@ impl Diff {
             candidates,
             Some(WorkspacePaths {
                 package_directories,
+                excluded: &excluded,
                 load_module_targets: &mut load_module_targets,
             }),
         )
@@ -260,20 +267,30 @@ impl Diff {
                     continue;
                 }
 
-                if source.is_none_or(|source| source.exact) && is_standalone_rust_path(root, &path, workspace.package_directories) {
-                    let targets = match &mut module_targets {
-                        Some(targets) => targets,
-                        empty => empty.insert((workspace.load_module_targets)()?),
-                    };
-                    if targets.contains(&super::modules::identity(&root.join(&path))) {
-                        unresolved.push(raw);
-                    } else {
+                if source.is_none_or(|source| source.exact)
+                    && path.extension() == Some("rs")
+                    && safe_relative(&path)
+                    && root.join(&path).is_file()
+                {
+                    if (workspace.excluded)(&path) {
                         skipped_standalone = true;
+                        continue;
                     }
+                    if !workspace.package_directories.iter().any(|directory| path.starts_with(directory)) {
+                        let targets = match &mut module_targets {
+                            Some(targets) => targets,
+                            empty => empty.insert((workspace.load_module_targets)()?),
+                        };
+                        if targets.contains(&super::modules::identity(&root.join(&path))) {
+                            unresolved.push(raw);
+                        } else {
+                            skipped_standalone = true;
+                        }
 
-                    // This exact file is either unowned or unresolved; neither outcome should
-                    // redirect its line numbers to a different file via fuzzy matching.
-                    continue;
+                        // This exact file is either unowned or unresolved; neither outcome should
+                        // redirect its line numbers to a different file via fuzzy matching.
+                        continue;
+                    }
                 }
             }
 
@@ -615,19 +632,8 @@ fn locate_with(
 /// Workspace ownership evidence used only for exact Rust files outside package directories.
 struct WorkspacePaths<'a> {
     package_directories: &'a [Utf8PathBuf],
+    excluded: &'a dyn Fn(&Utf8Path) -> bool,
     load_module_targets: &'a mut dyn FnMut() -> Result<HashSet<Utf8PathBuf>>,
-}
-
-fn is_standalone_rust_path(root: &Utf8Path, path: &Utf8Path, package_directories: &[Utf8PathBuf]) -> bool {
-    if path.extension() != Some("rs") || !safe_relative(path) {
-        return false;
-    }
-
-    if package_directories.iter().any(|directory| path.starts_with(directory)) {
-        return false;
-    }
-
-    root.join(path).is_file()
 }
 
 /// Whether a path can be interpreted relative to the workspace without escaping it.
@@ -1634,6 +1640,28 @@ diff --git b/standalone-diff/script.rs b/standalone-diff/script.rs
         for (path, line) in targets.iter().zip([7, 9]) {
             assert!(diff.touches(path, line, line), "{path}");
         }
+    }
+
+    #[test]
+    fn excluding_a_script_does_not_drop_another_changed_source() {
+        let mut diff = Diff::parse(concat!(
+            "+++ standalone-diff/script.rs\n@@ -0,0 +1 @@\n+changed\n",
+            "+++ standalone-diff/unowned/lib.rs\n@@ -0,0 +1 @@\n+changed\n"
+        ));
+        // Exercise the early exit regardless of the map's iteration order.
+        let mut paths = diff.touched.keys().cloned();
+        let excluded = paths.next().unwrap();
+        let selected = paths.next().unwrap();
+        diff.resolve_excluding(
+            diff_fixture(),
+            core::slice::from_ref(&selected),
+            &[],
+            |path| path == excluded,
+            || panic!("both scripts are accounted for"),
+        )
+        .unwrap();
+        assert!(!diff.touches_file(&excluded));
+        assert!(diff.touches(&selected, 1, 1));
     }
 
     #[test]

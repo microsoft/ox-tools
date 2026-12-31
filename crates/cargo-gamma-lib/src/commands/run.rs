@@ -4,7 +4,9 @@
 use core::time::Duration;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(test, feature = "internals"))]
+use std::time::UNIX_EPOCH;
+use std::time::{Instant, SystemTime};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -17,13 +19,19 @@ use super::verdict_log::VerdictLog;
 use super::when::When;
 use crate::config::Config;
 use crate::diag::{Bundle, Context, bundle, bundle_with_environment, to_json};
-use crate::discover::Plan;
+use crate::discover::{Partition, Plan};
+use crate::elements::RunInfo;
 use crate::error::{Error, error};
 use crate::exec::{self, RecordPreparation};
 use crate::model::{Mutant, Outcome};
 use crate::report::{Listings, Progress, Stats, Styler, encode_controls, quantity};
 #[cfg(any(test, feature = "internals"))]
 use crate::testing::pause_after_cache_adoption;
+
+mod provenance;
+#[cfg(test)]
+use provenance::seconds_since_epoch;
+use provenance::{report_info, resumed_report_info, run_info_at};
 
 const GITHUB_ACTIONS: &str = "GITHUB_ACTIONS";
 
@@ -38,7 +46,7 @@ const fn listings(args: &RunArgs, announced: bool, promotable: Option<bool>, sup
         killed: args.show_killed,
         unviable: args.show_unviable,
         announced,
-        promotable,
+        promotable: if args.hints_files.is_empty() { promotable } else { Some(false) },
         suppressible,
         stats: None,
     }
@@ -94,70 +102,6 @@ pub(super) fn memory_policy(args: &RunArgs) -> exec::MemoryPolicy {
         limit: args.measure.memory_limit,
         baseline_limit: args.measure.baseline_memory_limit,
     }
-}
-
-/// Records what `merge` needs to know about this run.
-///
-/// The shard identity travels in the report rather than in the filename, because a filename is a
-/// convention and this has to survive being copied into an artifact bucket by someone who does not
-/// know the convention.
-fn run_info(args: &RunArgs, tests: Option<usize>, dropped: &[String]) -> crate::elements::RunInfo {
-    run_info_at(args, tests, dropped, SystemTime::now())
-}
-
-fn run_info_at(args: &RunArgs, tests: Option<usize>, dropped: &[String], now: SystemTime) -> crate::elements::RunInfo {
-    crate::elements::RunInfo {
-        tests,
-        started_at: seconds_since_epoch(now),
-        mutant_id_version: Some(crate::model::MUTANT_ID_VERSION),
-        merged: false,
-        population_complete: args.select.in_diff.is_none()
-            && args.select.mutators.is_none()
-            && args.select.shard_count.is_none()
-            && args.select.shard_weights.is_empty()
-            && args.select.name_patterns.is_empty()
-            && args.mutants.is_empty()
-            && !args.only_survivors,
-        name_filtered: !args.select.name_patterns.is_empty(),
-        shard: args.select.shard_info().ok().flatten(),
-        // Filled in by `build` from the plan it is given, so that it cannot disagree with the
-        // mutants in the same report.
-        not_built: None,
-        dropped_test_packages: dropped.to_vec(),
-        merge_provenance: None,
-    }
-}
-
-fn report_info(
-    args: &RunArgs,
-    retained: Option<&crate::elements::RunInfo>,
-    tests: Option<usize>,
-    dropped: &[String],
-) -> crate::elements::RunInfo {
-    let mut info = retained.cloned().unwrap_or_else(|| run_info(args, tests, dropped));
-    info.tests = tests;
-    info.dropped_test_packages = dropped.to_vec();
-    info
-}
-
-fn resumed_report_info(retained: Option<&crate::elements::RunInfo>) -> crate::elements::RunInfo {
-    retained.cloned().unwrap_or_else(|| crate::elements::RunInfo {
-        started_at: 0,
-        mutant_id_version: Some(crate::model::MUTANT_ID_VERSION),
-        merged: true,
-        population_complete: false,
-        name_filtered: false,
-        shard: None,
-        tests: None,
-        not_built: None,
-        dropped_test_packages: Vec::new(),
-        merge_provenance: None,
-    })
-}
-
-fn seconds_since_epoch(at: SystemTime) -> u64 {
-    at.duration_since(UNIX_EPOCH)
-        .map_or(Duration::ZERO.as_secs(), |since| since.as_secs())
 }
 
 /// Where a run's documents go, once the defaults and any overrides have been settled.
@@ -216,7 +160,7 @@ fn emit_reports<H: Host>(
     args: &RunArgs,
     plan: &Plan,
     advice: Option<&str>,
-    tests: Option<usize>,
+    info: &RunInfo,
     dropped: &[String],
     styler: Styler,
 ) -> crate::Result<()> {
@@ -225,10 +169,10 @@ fn emit_reports<H: Host>(
         args,
         plan,
         &ReportContents {
-            retained_info: None,
+            retained_info: info,
             source_root: None,
             advice,
-            tests,
+            tests: info.tests,
             dropped,
         },
         styler,
@@ -236,7 +180,7 @@ fn emit_reports<H: Host>(
 }
 
 struct ReportContents<'a> {
-    retained_info: Option<&'a crate::elements::RunInfo>,
+    retained_info: &'a RunInfo,
     source_root: Option<&'a Utf8Path>,
     advice: Option<&'a str>,
     tests: Option<usize>,
@@ -256,7 +200,7 @@ fn emit_reports_from<H: Host>(
         plan,
         contents.source_root,
         crate::elements::Thresholds::default(),
-        Some(report_info(args, contents.retained_info, contents.tests, contents.dropped)),
+        Some(report_info(contents.retained_info, contents.tests, contents.dropped)),
     )?;
     let mut stream = host.error();
 
@@ -286,9 +230,9 @@ fn emit_reports_from<H: Host>(
 ///
 /// The reports replace a previous run's, which would otherwise read as this one's — to a reader,
 /// and to `explain` and `--only-survivors` alike.
-fn emit_empty<H: Host>(host: &mut H, args: &RunArgs, plan: &Plan, dropped: &[String], styler: Styler) -> crate::Result<()> {
+fn emit_empty<H: Host>(host: &mut H, args: &RunArgs, plan: &Plan, info: &RunInfo, dropped: &[String], styler: Styler) -> crate::Result<()> {
     writeln!(host.error(), "no mutants were generated")?;
-    emit_reports(host, args, plan, None, None, dropped, styler)
+    emit_reports(host, args, plan, None, info, dropped, styler)
 }
 
 /// Writes the SARIF log and, when requested, the diff annotations and job summary.
@@ -452,8 +396,14 @@ pub(super) fn distinguish(score: f64, minimum: f64) -> (String, String) {
 
 // #[gamma::skip(all, reason = "exit-code gating is covered end-to-end through the injected Host; private branch mutants duplicate the directly tested gate predicates and rendered diagnostics")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-pub(super) fn run_session<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: Styler) -> crate::Result<i32> {
-    let executed = measured(host, args, progress_when, styler)?;
+pub(super) fn run_session<H: Host>(
+    host: &mut H,
+    args: &RunArgs,
+    partition: Option<Partition<'_>>,
+    progress_when: When,
+    styler: Styler,
+) -> crate::Result<i32> {
+    let executed = measured(host, args, partition, progress_when, styler)?;
     Ok(finish_run(host, args, styler, executed))
 }
 
@@ -729,7 +679,7 @@ fn cache_context(args: &RunArgs, cargo: &exec::CargoOptions) -> Option<crate::di
 }
 
 impl RecordPreparation {
-    fn for_run(args: &RunArgs, survey: &crate::discover::Survey, context: crate::discover::ContextDigest) -> Self {
+    fn for_run(args: &RunArgs, survey: &crate::discover::Survey, context: crate::discover::ContextDigest, info: &RunInfo) -> Self {
         let base = exec::campaign_base(&survey.root, &survey.target, args.measure.cache_dir.as_deref());
         let inputs = crate::discover::RunRecord::snapshot_with_external(
             &survey.root,
@@ -739,7 +689,7 @@ impl RecordPreparation {
         );
 
         Self {
-            report_info: Some(run_info(args, None, &[])),
+            report_info: Some(info.clone()),
             base,
             context,
             inputs,
@@ -911,8 +861,13 @@ fn validate_requested_mutants(requested: &crate::HashSet<super::CanonicalMutantI
 
 /// Settles everything the measured run needs from the command line.
 pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
+    let incremental = args.incremental.unwrap_or(exec::IncrementalMode::Build);
     exec::Config {
-        hints_files: args.hints_files.clone(),
+        hints_files: if !args.dry_run && incremental.is_enabled() {
+            args.hints_files.clone()
+        } else {
+            Vec::new()
+        },
         jobs: exec::resolve_jobs(args.measure.jobs),
         test_timeout_multiplier: args.measure.test_timeout_multiplier.unwrap_or(DEFAULT_TEST_TIMEOUT_MULTIPLIER),
         baseline: !args.no_baseline,
@@ -944,7 +899,7 @@ pub(super) fn run_config(args: &RunArgs, styler: Styler) -> exec::Config {
         nextest: args.measure.nextest,
         unstable_libtest_fail_fast: args.unstable_libtest_fail_fast,
         resources: args.measure.resource_concurrency.clone(),
-        incremental: args.incremental.unwrap_or(exec::IncrementalMode::Build),
+        incremental,
         timeout_floor: args
             .measure
             .minimum_test_timeout
@@ -1056,7 +1011,13 @@ fn adopt(
 )]
 // #[gamma::skip(all, reason = "the command orchestrator coordinates subprocesses, cache locks, terminal state, and cleanup; its externally observable branches are covered by integration tests, while isolated mutations are platform/resource dependent")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: Styler) -> crate::Result<Executed> {
+fn measured<H: Host>(
+    host: &mut H,
+    args: &RunArgs,
+    partition: Option<Partition<'_>>,
+    progress_when: When,
+    styler: Styler,
+) -> crate::Result<Executed> {
     if args.resume_testing {
         return resumed_testing(host, args, progress_when, styler);
     }
@@ -1066,7 +1027,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     })?;
     let started = Instant::now();
     let selection = args.select.selection()?;
-    let shard = args.select.shard()?;
+    let shard = partition.as_ref().map(Partition::slots);
     let visible = progress_when.resolve(host.is_terminal());
     let mut progress = Progress::new(visible, styler, host.terminal_width());
 
@@ -1122,7 +1083,8 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     fs::create_dir_all(&artifact_dir).map_err(|cause| error!("could not create artifact directory `{artifact_dir}`").caused_by(cause))?;
 
     let (record_context, reusable_context) = contexts.map_or((None, None), |(record, reusable)| (Some(record), reusable));
-    let record = record_context.map(|context| RecordPreparation::for_run(args, &survey, context));
+    let info = run_info_at(args, partition, SystemTime::now());
+    let record = record_context.map(|context| RecordPreparation::for_run(args, &survey, context, &info));
     let cache_locks = if should_claim_cache(record.is_some(), args.dry_run) {
         Some(exec::claim_cache(&survey.root, &survey.target, args.measure.cache_dir.as_deref())?)
     } else {
@@ -1149,7 +1111,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
 
         progress.finish(host);
         if plan.mutants.is_empty() {
-            emit_empty(host, args, &plan, &[], styler)?;
+            emit_empty(host, args, &plan, &info, &[], styler)?;
             emit_diag(host, args, &plan, None, started, styler)?;
 
             return Ok(Executed {
@@ -1159,7 +1121,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
         }
 
         crate::report::summarize(host, &plan, styler, listings(args, false, None, None))?;
-        emit_reports(host, args, &plan, None, None, &[], styler)?;
+        emit_reports(host, args, &plan, None, &info, &[], styler)?;
         emit_diag(host, args, &plan, None, started, styler)?;
 
         return Ok(Executed {
@@ -1248,7 +1210,6 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     // only ever cost the next run some time.
     let mut promotable = false;
     let mut suppressible = false;
-    let retained_info = record.as_ref().and_then(|record| record.report_info.clone());
     if let Some(prepared) = record {
         let record_locks = if built.is_none() {
             match exec::claim_cache(&plan.root, &survey.target, args.measure.cache_dir.as_deref()) {
@@ -1283,7 +1244,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
 
     report_cache(host, adopted, styler)?;
     if plan.mutants.is_empty() {
-        emit_empty(host, args, &plan, &dropped, styler)?;
+        emit_empty(host, args, &plan, &info, &dropped, styler)?;
         emit_diag(host, args, &plan, None, started, styler)?;
         warn_auxiliary(host, log_failure.as_ref(), styler);
 
@@ -1297,7 +1258,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
     let Some(mut built) = built else {
         crate::report::summarize(host, &plan, styler, listings(args, announced, Some(promotable), Some(suppressible)))?;
 
-        emit_reports(host, args, &plan, stuck_panel(&stuck).as_deref(), None, &dropped, styler)?;
+        emit_reports(host, args, &plan, stuck_panel(&stuck).as_deref(), &info, &dropped, styler)?;
         emit_diag(host, args, &plan, None, started, styler)?;
         report_dropped(host, &dropped, styler)?;
         report_stuck(host, &stuck, styler)?;
@@ -1327,7 +1288,7 @@ fn measured<H: Host>(host: &mut H, args: &RunArgs, progress_when: When, styler: 
         args,
         &plan,
         &ReportContents {
-            retained_info: retained_info.as_ref(),
+            retained_info: &info,
             source_root: Some(&built.work.report_source_root()),
             advice: Some(&panel),
             tests: built.session.tests,
@@ -1537,7 +1498,7 @@ fn resumed_report_contents<'a>(
     dropped: &'a [String],
 ) -> ReportContents<'a> {
     ReportContents {
-        retained_info: Some(retained_info),
+        retained_info,
         source_root: Some(source_root),
         advice: Some(advice),
         tests,
@@ -2042,13 +2003,14 @@ fn write_diag_bundle_to(
 ) -> crate::Result<()> {
     let jobs = exec::resolve_jobs(args.measure.jobs);
     let cargo = diagnostic_cargo_options(args);
+    let shard = args.select.shard_info()?;
     let context = Context {
         cargo_profile: cargo.effective_profile(),
         cores: exec::available_parallelism(),
         jobs,
         wall: started.elapsed(),
         mutators: args.select.selection().map(|selection| selection.sorted()).unwrap_or_default(),
-        shard: args.select.shard().ok().flatten(),
+        shard: shard.as_ref().map(|shard| (shard.count, shard.index)),
 
         // Only when `--diag` asked for it. Measuring it is a walk of every build artifact the run
         // produced, which on a large workspace costs more than the figure is worth to a run that
@@ -2060,7 +2022,10 @@ fn write_diag_bundle_to(
         version: env!("CARGO_PKG_VERSION"),
     };
 
-    let bundle = bundle(plan, session, &context);
+    let mut bundle = bundle(plan, session, &context);
+    if let Some(shard) = shard {
+        bundle.config.shard_weights = shard.weights;
+    }
 
     crate::elements::write(path, &to_json(&bundle))
         .map_err(|cause| crate::error::error!("could not write the diagnostics bundle to `{path}`").caused_by(cause))?;
@@ -2150,6 +2115,12 @@ fn advice_markdown(args: &RunArgs, plan: &Plan, session: &exec::Session, wall: D
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+fn run_info(args: &RunArgs, tests: Option<usize>, dropped: &[String]) -> RunInfo {
+    report_info(&run_info_at(args, args.select.partition().unwrap(), UNIX_EPOCH), tests, dropped)
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod miri_tests {
     use super::*;
     use crate::fixtures;
@@ -2159,7 +2130,7 @@ mod miri_tests {
     fn oct29_name_filtered_run_metadata_cannot_withdraw_unmatched_historical_mutants() {
         let mut args = RunArgs::default();
         args.select.name_patterns.push("selected".into());
-        let info = run_info_at(&args, None, &[], UNIX_EPOCH + Duration::from_secs(200));
+        let info = run_info_at(&args, None, UNIX_EPOCH + Duration::from_secs(200));
         assert!(!info.population_complete);
         assert!(info.name_filtered);
         let old = crate::fixtures::report_with(
@@ -2312,6 +2283,22 @@ mod miri_tests {
     }
 
     #[test]
+    fn exact_mutant_reruns_keep_ordered_hints_unless_execution_or_reuse_is_disabled() {
+        let mut args = RunArgs {
+            mutants: vec!["deadbeefcafe".to_owned()],
+            hints_files: vec!["ci.yaml".into(), "local.yaml".into()],
+            ..RunArgs::default()
+        };
+        let styler = Styler::new(false);
+        assert_eq!(run_config(&args, styler).hints_files, args.hints_files);
+        args.dry_run = true;
+        assert_eq!(run_config(&args, styler).hints_files, [] as [Utf8PathBuf; 0]);
+        args.dry_run = false;
+        args.incremental = Some(exec::IncrementalMode::No);
+        assert_eq!(run_config(&args, styler).hints_files, [] as [Utf8PathBuf; 0]);
+    }
+
+    #[test]
     fn population_authority_is_explicit_and_filtered_runs_cannot_claim_it() {
         let mut args = RunArgs::default();
         assert!(run_info(&args, None, &[]).population_complete);
@@ -2331,7 +2318,10 @@ mod miri_tests {
         args.select.shard_index = None;
         args.select.shard_weights = vec![3, 1];
         args.select.shard_index = Some(0);
-        assert!(!run_info(&args, None, &[]).population_complete);
+        let info = run_info_at(&args, args.select.partition().unwrap(), UNIX_EPOCH + Duration::from_secs(200));
+        assert!(!info.population_complete);
+        let shard = info.shard.unwrap();
+        assert_eq!((shard.index, shard.count, shard.weights), (0, 2, vec![3, 1]));
         args.select.shard_weights.clear();
         args.select.shard_index = None;
         args.select.files.push("src/*.rs".into());
@@ -2353,7 +2343,7 @@ mod miri_tests {
         assert!(!decoded.population_complete);
         let resumed = resumed_report_info(Some(&decoded));
         assert!(!resumed.population_complete);
-        let reported = report_info(&RunArgs::default(), Some(&resumed), Some(3), &[]);
+        let reported = report_info(&resumed, Some(3), &[]);
         assert!(!reported.population_complete);
     }
 
@@ -3407,7 +3397,8 @@ mod tests {
         args.select.shard_count = Some(7);
         args.select.shard_index = Some(3);
         let now = UNIX_EPOCH + Duration::from_secs(1_234_567);
-        let info = run_info_at(&args, Some(19), &["omitted".to_owned()], now);
+        let info = run_info_at(&args, args.select.partition().unwrap(), now);
+        let info = report_info(&info, Some(19), &["omitted".to_owned()]);
         assert_eq!(info.started_at, 1_234_567);
         assert_eq!(info.tests, Some(19));
         assert_eq!(info.dropped_test_packages, ["omitted"]);
@@ -3446,6 +3437,17 @@ mod tests {
     }
 
     #[test]
+    fn diagnostics_reject_incomplete_shards_before_publication() {
+        let dir = workdir("diag-shard-");
+        let path = Utf8Path::from_path(dir.path()).unwrap().join("diag.json");
+        let mut args = RunArgs::default();
+        args.select.shard_count = Some(2);
+        let error = write_diag_bundle_to(&args, &fixtures::plan(Vec::new()), None, Instant::now(), &path).unwrap_err();
+        assert!(error.is_usage(), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
     #[cfg(feature = "system-tests")]
     fn survivor_artifact_failures_remain_errors_and_do_not_print_success_messages() {
         let directory = workdir("run-artifact-survivors-");
@@ -3461,7 +3463,7 @@ mod tests {
         let styler = Styler::new(false);
         let started = Instant::now();
         let session = session();
-        assert!(emit_reports(&mut host, &args, &plan, None, None, &[], styler).is_err());
+        assert!(emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], styler).is_err());
         assert!(emit_ci(&mut host, &args, &plan, None, styler).is_err());
         assert!(emit_diag_bundle(&mut host, &args, &plan, Some(&session), started, styler).is_err());
         assert!(emit_diag_bundle_to(&mut host, &args, &plan, None, started, styler, &blocked.join("diag")).is_err());
@@ -3479,7 +3481,8 @@ mod tests {
         let args = RunArgs::default();
         let session = session();
         let styler = Styler::new(false);
-        crate::testing::fails_at_every_line(3, |host| emit_reports(host, &args, &plan, None, Some(19), &[], styler));
+        let info = run_info(&args, Some(19), &[]);
+        crate::testing::fails_at_every_line(3, |host| emit_reports(host, &args, &plan, None, &info, &[], styler));
         crate::testing::fails_at_every_line(1, |host| emit_ci(host, &args, &plan, None, styler));
         crate::testing::fails_at_every_line(1, |host| {
             emit_diag_bundle(host, &args, &plan, Some(&session), Instant::now(), styler)
@@ -4190,7 +4193,7 @@ mod tests {
         for emitter in 0..8 {
             let mut host = Sink::default();
             match emitter {
-                0 => emit_reports(&mut host, &args, &plan, None, Some(19), &[], styler).unwrap(),
+                0 => emit_reports(&mut host, &args, &plan, None, &run_info(&args, Some(19), &[]), &[], styler).unwrap(),
                 1 => report_stuck(&mut host, &["distinct failure".into()], styler).unwrap(),
                 2 => emit_diag(&mut host, &args, &plan, Some(&session), Instant::now(), styler).unwrap(),
                 3 => emit_diag_bundle(&mut host, &args, &plan, Some(&session), Instant::now(), styler).unwrap(),
@@ -4316,7 +4319,8 @@ mod tests {
             if filtered {
                 args.select.name_patterns.push("less".into());
             }
-            let prepared = RecordPreparation::for_run(&args, &survey, crate::discover::ContextDigest::default());
+            let info = run_info_at(&args, None, UNIX_EPOCH);
+            let prepared = RecordPreparation::for_run(&args, &survey, crate::discover::ContextDigest::default(), &info);
             assert_eq!(prepared.name_filtered, filtered);
             let info = prepared.report_info.unwrap();
             assert_eq!(info.name_filtered, filtered);
@@ -4383,7 +4387,7 @@ mod tests {
             &RunArgs::default(),
             &plan,
             &ReportContents {
-                retained_info: None,
+                retained_info: &run_info_at(&RunArgs::default(), None, UNIX_EPOCH),
                 source_root: Some(&snapshot),
                 advice: None,
                 tests: None,
@@ -4819,7 +4823,7 @@ mod tests {
         let mut host = Sink::default();
 
         assert!(
-            measured(&mut host, &args, When::Always, Styler::new(false)).is_err(),
+            measured(&mut host, &args, args.select.partition().unwrap(), When::Always, Styler::new(false)).is_err(),
             "a missing workspace must fail discovery"
         );
 
@@ -4841,7 +4845,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        measured(&mut host, &args, When::Always, Styler::new(false)).expect("workspace discovery");
+        measured(&mut host, &args, args.select.partition().unwrap(), When::Always, Styler::new(false)).expect("workspace discovery");
 
         assert!(host.err().contains("Analyzing the workspace"), "{}", host.err());
         assert!(host.err().contains("Analyzed the workspace"), "{}", host.err());
@@ -5052,7 +5056,7 @@ mod tests {
     fn resumed_report_provenance_preserves_shard_age_and_other_shards() {
         let retained = crate::fixtures::report_with(Some((1, 3)), 100, Vec::new()).config.unwrap();
         let info = resumed_report_info(Some(&retained));
-        let info = report_info(&RunArgs::default(), Some(&info), Some(17), &["dropped".to_owned()]);
+        let info = report_info(&info, Some(17), &["dropped".to_owned()]);
         let mut expected = retained;
         expected.tests = Some(17);
         expected.dropped_test_packages = vec!["dropped".to_owned()];
@@ -5265,7 +5269,7 @@ mod tests {
                 ..Default::default()
             };
 
-            emit_reports(host, &args, &plan, None, None, &[], Styler::new(false))
+            emit_reports(host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false))
         });
     }
 
@@ -5295,7 +5299,16 @@ mod tests {
         let mut host = Sink::default().with_env("GITHUB_STEP_SUMMARY", summary.as_str());
         let plan = plan();
 
-        emit_reports(&mut host, &args, &plan, Some("embedded advice"), None, &[], Styler::new(false)).expect("reports");
+        emit_reports(
+            &mut host,
+            &args,
+            &plan,
+            Some("embedded advice"),
+            &run_info(&args, None, &[]),
+            &[],
+            Styler::new(false),
+        )
+        .expect("reports");
 
         let out = String::from_utf8(host.out).expect("utf-8");
         let err = String::from_utf8(host.err).expect("utf-8");
@@ -5341,7 +5354,7 @@ mod tests {
         let args = RunArgs::default();
         let base = plan.root.join("target/cargo-gamma");
 
-        emit_reports(&mut host, &args, &plan, None, None, &[], Styler::new(false)).expect("reports");
+        emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false)).expect("reports");
 
         assert!(base.join("gamma-report.json").exists());
         assert!(base.join("gamma-report.html").exists());
@@ -5387,7 +5400,7 @@ mod tests {
             ..Default::default()
         };
 
-        emit_reports(&mut host, &args, &plan, None, None, &[], Styler::new(false)).expect("reports");
+        emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false)).expect("reports");
 
         assert!(artifact_dir.join("gamma-report.json").exists());
         assert!(artifact_dir.join("gamma-report.html").exists());
@@ -5411,7 +5424,7 @@ mod tests {
             ..Default::default()
         };
 
-        emit_reports(&mut host, &args, &plan, None, None, &[], Styler::new(false)).expect("reports");
+        emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false)).expect("reports");
 
         assert!(plan.root.join("target/cargo-gamma/gamma-report.json").exists());
         assert!(!cache.join("gamma-report.json").exists());
@@ -5457,7 +5470,7 @@ mod tests {
             let error = if blocked == "gamma-perf-advice.md" {
                 emit_advice(&mut host, &args, &plan, &session(), Duration::from_secs(20), Styler::new(false))
             } else {
-                emit_reports(&mut host, &args, &plan, None, None, &[], Styler::new(false))
+                emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false))
             }
             .expect_err("a blocked default artifact path is an error");
 
@@ -5501,7 +5514,7 @@ mod tests {
 
         let mut host = Sink::default().with_env("GITHUB_STEP_SUMMARY", "");
 
-        emit_reports(&mut host, &args, &plan, None, None, &[], Styler::new(false)).expect("primary reports");
+        emit_reports(&mut host, &args, &plan, None, &run_info(&args, None, &[]), &[], Styler::new(false)).expect("primary reports");
 
         assert!(base.join("gamma-report.json").exists());
         assert!(base.join("gamma-report.html").exists());
@@ -5579,7 +5592,7 @@ mod tests {
         let shard = crate::elements::ShardInfo {
             count: 3,
             index: 1,
-            weights: Vec::new(),
+            weights: vec![3, 2, 1],
         };
         let frozen = resumed_reporting_args(&live, 7, Some("relational.lt_to_le"), &[], Some(&shard), Some("gamma"));
         let plan = plan();
@@ -5596,6 +5609,7 @@ mod tests {
         assert_eq!(diagnostics["config"]["jobs"], 7);
         assert_eq!(diagnostics["config"]["mutators"], json!(["relational.lt_to_le"]));
         assert_eq!(diagnostics["config"]["shard"], json!([1, 3]));
+        assert_eq!(diagnostics["config"]["shardWeights"], json!([3, 2, 1]));
         let panel = summary_panel(&frozen, &plan, &measured, &[], &[], Duration::from_mins(2));
         assert!(panel.contains("at 7 jobs"), "{panel}");
         assert!(!panel.contains("under test"), "{panel}");
@@ -6041,7 +6055,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_GATE_FAILED, "stdout:\n{}\nstderr:\n{}", host.out(), host.err());
         assert!(host.err().contains("expected survived, but this mutant was"), "{}", host.err());
@@ -6078,7 +6092,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_GATE_FAILED);
         assert!(host.err().contains("is below the required 50.0%"), "{}", host.err());
@@ -6124,7 +6138,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_GATE_FAILED, "stdout:\n{}\nstderr:\n{}", host.out(), host.err());
         assert!(host.err().contains("is below the required 100.0%"), "{}", host.err());
@@ -6175,7 +6189,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_OK, "stdout:\n{}\nstderr:\n{}", host.out(), host.err());
         let documents = Documents::resolve(&args, &root);
@@ -6221,7 +6235,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_OK);
         assert!(
@@ -6261,7 +6275,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_OK);
         assert!(host.err().contains("Kept"), "{}", host.err());
@@ -6303,7 +6317,8 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let error = run_session(&mut host, &args, When::Never, Styler::new(false)).expect_err("broken artifact directory");
+        let error = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false))
+            .expect_err("broken artifact directory");
 
         assert!(error.to_string().contains("could not create artifact directory"), "{error}");
     }
@@ -6330,7 +6345,8 @@ mod tests {
                 };
                 let mut host = Sink::default();
 
-                let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+                let code =
+                    run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
                 assert_eq!(code, EXIT_OK, "{}", host.err());
                 assert!(host.err().contains("no mutants were generated"), "{}", host.err());
@@ -6363,7 +6379,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        emit_empty(&mut host, &args, &plan, &[], Styler::new(false)).expect("empty reports");
+        emit_empty(&mut host, &args, &plan, &run_info(&args, None, &[]), &[], Styler::new(false)).expect("empty reports");
 
         assert!(host.err().starts_with("no mutants were generated\n"), "{}", host.err());
         let documents = Documents::resolve(&args, &root);
@@ -6376,7 +6392,7 @@ mod tests {
         assert!(documents.html.is_file(), "{}", documents.html);
 
         fails_at_every_line(host.err().lines().count(), |host| {
-            emit_empty(host, &args, &plan, &[], Styler::new(false))
+            emit_empty(host, &args, &plan, &run_info(&args, None, &[]), &[], Styler::new(false))
         });
     }
 
@@ -6404,7 +6420,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         assert_eq!(code, EXIT_OK, "{}", host.err());
         assert!(!host.err().contains("never evaluated"), "{}", host.err());
@@ -6441,7 +6457,7 @@ mod tests {
         };
         let mut host = Sink::default();
 
-        let code = run_session(&mut host, &args, When::Never, Styler::new(false)).expect("run session");
+        let code = run_session(&mut host, &args, args.select.partition().unwrap(), When::Never, Styler::new(false)).expect("run session");
 
         // A build the tool could not converge is not a successful run, whatever was written.
         assert_ne!(code, EXIT_OK, "{}", host.err());

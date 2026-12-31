@@ -66,10 +66,11 @@ population even when the file bytes are unchanged.
    identity positions when a semantic rule withholds a candidate.
 5. Emit mutation metadata for the coordinator to select and compile.
 
-Ordinary discovery deduplicates identical edits across mutators. Persisted-hint
-identity discovery uses `collect_identities` to retain the identities that
-narrower selections can emit for those edits. It still deduplicates identical
-edits within each mutator. This mode does not change campaign scoring.
+Ordinary discovery deduplicates identical edits across mutators.
+For persisted hints, `collect_identities` keeps each mutator's identity for the same edit.
+It still deduplicates identical edits within each mutator and emits only candidates that the supplied selection permits.
+Callers need separate scans to collect stated values and the fallback replacements they suppress.
+This mode does not change campaign scoring.
 
 Discovery excludes code disabled by the supplied configuration and test-only
 code. Runtime guards are not inserted into const contexts or patterns.
@@ -482,11 +483,23 @@ mechanics are recorded in the [implementation guide](IMPLEMENTATION.md).
 ### Analysis-cost benchmarks
 
 Run `cargo bench --locked -p cargo-gamma-engine --bench analysis` to measure
-candidate collection and `instrument_with_guards` independently. The immutable
-workload includes structs, methods, loops, matches, iterator closures, and early
-returns. Replicating it into 32, 128, and 512 modules scales source size and
-mutant count; each result reports both, with one warmup and ten measured
-iterations. Parsing and candidate preparation stay outside the rendering timer.
-The benchmark has no extra dependencies and sets no machine-speed pass threshold.
-Its timings are observations, not proof of a performance improvement without
-comparable before-and-after measurements on the same host and profile.
+`collect`, `collect_identities`, and `instrument_with_guards` separately.
+Divan reports the median, range, and allocations per operation.
+Parsing and candidate preparation stay outside the guard rendering timer.
+The mixed case adds stated values, test gates, and `Result` functions to
+128 modules and enables all mutators.
+
+Each cell gives the median in milliseconds and the allocation count.
+The [Gamma benchmark procedure](../../cargo-gamma-lib/docs/DESIGN.md#local-performance-baselines)
+specifies the profile and how to compare revisions.
+
+| Modules | Candidates | Identities | Guards |
+| --- | ---: | ---: | ---: |
+| 32 | 27.41 / 159305 | 55.09 / 159305 | 10.78 / 34650 |
+| 128 | 105.5 / 636487 | 151.9 / 636487 | 42.70 / 138461 |
+| 512 | 462.3 / 2545029 | 599.3 / 2545029 | 148.7 / 553688 |
+| Mixed | 278.8 / 1246859 | 327.6 / 1246859 | 86.16 / 185190 |
+
+On the fixed selection, a fourfold increase in module count costs about
+four times as many allocations in all three operations.
+The mixed case uses a different selection, so it is not a fourth scaling point.

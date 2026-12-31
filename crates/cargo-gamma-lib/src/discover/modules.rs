@@ -21,9 +21,12 @@
 //! each file is reached. A file reached only through a test-only or inactive configuration
 //! declaration cannot contribute production mutants, no matter what it contains.
 
+use std::cell::OnceCell;
+
 use camino::{Utf8Path, Utf8PathBuf};
 use cargo_gamma_engine::cfg::{Verdict, expression_attributes};
 use proc_macro2::{TokenStream, TokenTree};
+use syn::ext::IdentExt as _;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Block, Ident, Item, ItemMod, Meta};
 
@@ -37,11 +40,13 @@ pub enum DeclarationKind {
     Module,
     /// A module that can inherit shadowed inclusion names from its declaring file.
     ShadowedModule,
-    /// A source inclusion whose resolution depends on the inherited macro scope.
+    /// A source inclusion, or evidence of one with no known target. A live unresolved
+    /// inclusion can reach any file, so it prevents exclusion as test-only code.
     Inclusion,
     /// Imports or shadowing in this file, or inherited by a resolved inclusion target.
     MacroScope,
-    /// An otherwise unclassified macro that can use names supplied by included sources.
+    /// A macro that becomes unresolved inclusion evidence only if scope resolution
+    /// cannot rule out shadowing.
     MacroInvocation,
 }
 
@@ -75,28 +80,31 @@ pub(crate) fn declarations_with(
     path: &Utf8Path,
     ast: &syn::File,
     cfg: &CfgSet,
-    is_file: impl FnMut(&Utf8Path) -> bool,
+    mut is_file: impl FnMut(&Utf8Path) -> bool,
 ) -> Vec<Declaration> {
     let Some(directory) = owned_directory(path) else {
         return Vec::new();
     };
-    declarations_in_with(path, &directory, ast, cfg, is_file)
+    declarations_in_with(path, &directory, ast, cfg, |target, _| is_file(target))
 }
 
+/// `path` is the logical source path for file-relative lookups. `directory` is the
+/// base for plain `mod` declarations, which Cargo target roots can override.
+/// `resolve` receives each candidate and whether its children resolve beside it
+/// rather than under its stem. Included files cannot prove module context.
 pub(crate) fn declarations_in_with(
     path: &Utf8Path,
     directory: &Utf8Path,
     ast: &syn::File,
     cfg: &CfgSet,
-    is_file: impl FnMut(&Utf8Path) -> bool,
+    mut resolve: impl FnMut(&Utf8Path, bool) -> bool,
 ) -> Vec<Declaration> {
-    let mut is_file = is_file;
     let mut found = Vec::new();
     let beside = path
         .parent()
         .expect("declaration callers resolve a parent directory before visiting a source file");
 
-    walk(&ast.items, directory, beside, cfg, false, &mut found, &mut is_file);
+    walk(&ast.items, directory, beside, cfg, false, &mut found, &mut resolve);
     let (shadowed, aliases) = inclusion_names(ast, cfg);
     if shadowed || !aliases.is_empty() {
         found.push(Declaration {
@@ -110,7 +118,7 @@ pub(crate) fn declarations_in_with(
         cfg,
         excluded: false,
         found: &mut found,
-        is_file: &mut is_file,
+        is_file: &mut |target: &Utf8Path| resolve(target, true),
         shadowed,
         aliases,
     }
@@ -149,7 +157,7 @@ fn walk(
     cfg: &CfgSet,
     inherited_exclusion: bool,
     found: &mut Vec<Declaration>,
-    is_file: &mut impl FnMut(&Utf8Path) -> bool,
+    resolve: &mut impl FnMut(&Utf8Path, bool) -> bool,
 ) {
     let start = found.len();
     for item in items {
@@ -159,22 +167,28 @@ fn walk(
         // An inline module is a directory rather than a file: `mod outer { mod inner; }` puts
         // `inner` under `outer/`, and its own test gating is inherited by everything below it.
         if let Some((_brace, items)) = module.content.as_ref() {
-            let nested =
-                path_attribute(&module.attrs).map_or_else(|| directory.join(module.ident.to_string()), |relative| base.join(relative));
+            let nested = path_attribute(&module.attrs)
+                .map_or_else(|| directory.join(module.ident.unraw().to_string()), |relative| base.join(relative));
 
             // Inside an inline module both rules point at the same place, so from here down a
             // `#[path]` and a plain declaration resolve against the module's own directory.
-            walk(items, &nested, &nested, cfg, excluded, found, is_file);
+            walk(items, &nested, &nested, cfg, excluded, found, resolve);
             continue;
         }
 
-        let name = module.ident.to_string();
-        let candidates = path_attribute(&module.attrs).map_or_else(
-            || vec![directory.join(format!("{name}.rs")), directory.join(&name).join("mod.rs")],
-            |relative| vec![base.join(relative)],
-        );
-
-        let target = candidates.into_iter().find(|target| is_file(target));
+        let target = if let Some(relative) = path_attribute(&module.attrs) {
+            let target = base.join(relative);
+            resolve(&target, true).then_some(target)
+        } else {
+            let name = module.ident.unraw().to_string();
+            let file = directory.join(format!("{name}.rs"));
+            if resolve(&file, false) {
+                Some(file)
+            } else {
+                let target = directory.join(name).join("mod.rs");
+                resolve(&target, true).then_some(target)
+            }
+        };
         found.push(Declaration {
             kind: DeclarationKind::Module,
             target,
@@ -218,7 +232,7 @@ impl<F> Includes<'_, F> {
     }
 }
 
-fn expanding_attribute(meta: &Meta, cfg: &CfgSet, shadowed: bool, aliases: &HashSet<String>) -> bool {
+fn expanding_attribute(meta: &Meta, cfg: &CfgSet, shadowed: bool, aliases: &HashSet<String>, tests: Option<&OnceCell<CfgSet>>) -> bool {
     let Some(name) = meta.path().get_ident() else {
         return true;
     };
@@ -227,11 +241,14 @@ fn expanding_attribute(meta: &Meta, cfg: &CfgSet, shadowed: bool, aliases: &Hash
             list.parse_args_with(syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated)
                 .map_or(true, |arguments| {
                     arguments.len() < 2
-                        || cfg.decide_meta(&arguments[0]) != Verdict::No
+                        || (cfg.decide_meta(&arguments[0]) != Verdict::No
+                            || tests.is_some_and(|tests| {
+                                tests.get_or_init(|| cfg.clone().with_test()).decide_meta(&arguments[0]) != Verdict::No
+                            }))
                             && arguments
                                 .iter()
                                 .skip(1)
-                                .any(|argument| expanding_attribute(argument, cfg, shadowed, aliases))
+                                .any(|argument| expanding_attribute(argument, cfg, shadowed, aliases, tests))
                 })
         }),
         "derive" => meta.require_list().map_or(true, |list| {
@@ -290,7 +307,7 @@ fn expanding_attribute(meta: &Meta, cfg: &CfgSet, shadowed: bool, aliases: &Hash
 }
 impl<'ast, F: FnMut(&Utf8Path) -> bool> Visit<'ast> for Includes<'_, F> {
     fn visit_attribute(&mut self, i: &'ast Attribute) {
-        if expanding_attribute(&i.meta, self.cfg, self.shadowed, &self.aliases) {
+        if expanding_attribute(&i.meta, self.cfg, self.shadowed, &self.aliases, None) {
             self.found.push(Declaration {
                 kind: DeclarationKind::Inclusion,
                 target: None,
@@ -508,19 +525,19 @@ fn inclusion_names(ast: &syn::File, cfg: &CfgSet) -> (bool, HashSet<String>) {
 )]
 pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'ast Item>, cfg: &CfgSet) -> (bool, HashSet<String>) {
     #[derive(Default)]
-    struct Finder {
+    struct Finder<'ast> {
         shadowed: bool,
         aliases: HashSet<String>,
         use_prefix: Option<syn::Ident>,
         depth: usize,
-        invocations: Vec<syn::Path>,
+        invocations: Vec<&'ast syn::Path>,
         definitions: Vec<TokenStream>,
-        attributes: Vec<Meta>,
+        attributes: Vec<&'ast Meta>,
     }
-    impl<'ast> Visit<'ast> for Finder {
+    impl<'ast> Visit<'ast> for Finder<'ast> {
         fn visit_attribute(&mut self, i: &'ast Attribute) {
             if self.depth == 0 {
-                self.attributes.push(i.meta.clone());
+                self.attributes.push(&i.meta);
             }
         }
 
@@ -545,7 +562,7 @@ pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'a
                 if i.ident.is_some() {
                     self.definitions.push(i.mac.tokens.clone());
                 } else {
-                    self.invocations.push(i.mac.path.clone());
+                    self.invocations.push(&i.mac.path);
                 }
             }
             visit::visit_item_macro(self, i);
@@ -553,7 +570,7 @@ pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'a
         fn visit_item_mod(&mut self, i: &'ast syn::ItemMod) {
             self.shadowed |= self.depth == 0 && (i.ident == "std" || i.ident == "core" || imports_macros(&i.attrs));
             if self.depth == 0 {
-                self.attributes.extend(i.attrs.iter().map(|attribute| attribute.meta.clone()));
+                self.attributes.extend(i.attrs.iter().map(|attribute| &attribute.meta));
             }
             self.depth += 1;
             visit::visit_item_mod(self, i);
@@ -603,27 +620,15 @@ pub(crate) fn inclusion_names_in_items<'ast>(items: impl IntoIterator<Item = &'a
             .definitions
             .into_iter()
             .any(|tokens| mentions_source_ownership(tokens, &finder.aliases));
-    let test_cfg = cfg.clone().with_test();
-    let expanding = finder.attributes.iter().any(|meta| {
-        // #[gamma::skip(logical.or_remove_left, tag = "equivalent", reason = "with_test retains every non-No original verdict, so the second call includes every expansion from the first. Nested shadow-argument OR expressions matter only when both flags are false, when either operand remains false.")]
-        (
-            // #[gamma::skip(call.replace_with_default, call_result.default, tag = "equivalent", reason = "with_test merges the original library verdict with the unit-test verdict. A cfg_attr condition accepted by cfg remains non-No in test_cfg, so every expansion from this first call is also found by the second.")]
-            expanding_attribute(
-                meta,
-                cfg,
-                // #[gamma::skip(logical.or_remove_left, logical.or_remove_right, logical.or_to_and, tag = "equivalent", reason = "If either flag is true, the final returned shadowed-or-opaque expression is already true. Otherwise both flags and every mutated form of this argument are false.")]
-                finder.shadowed || opaque,
-                &finder.aliases,
-            )
-        ) || expanding_attribute(
-            meta,
-            &test_cfg,
-            // #[gamma::skip(logical.or_remove_left, logical.or_remove_right, logical.or_to_and, tag = "equivalent", reason = "If either flag is true, the final returned shadowed-or-opaque expression is already true. Otherwise both flags and every mutated form of this argument are false.")]
-            finder.shadowed || opaque,
-            &finder.aliases,
-        )
-    });
-    (finder.shadowed || opaque || expanding, finder.aliases)
+    // Only a negative cfg_attr verdict can change in the test build.
+    let tests = OnceCell::new();
+    let shadowed = finder.shadowed
+        || opaque
+        || finder
+            .attributes
+            .into_iter()
+            .any(|meta| expanding_attribute(meta, cfg, false, &finder.aliases, Some(&tests)));
+    (shadowed, finder.aliases)
 }
 
 fn builtin_inclusion(path: &syn::Path) -> bool {
@@ -786,11 +791,24 @@ pub(super) fn excluded_files_with(
     excluded_resolved_files(&roots, &edges)
 }
 
+/// A graph with physical identities and no passive macro records.
+pub(crate) struct ResolvedDeclarations(HashMap<Utf8PathBuf, Vec<Declaration>>);
+
+impl ResolvedDeclarations {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Utf8PathBuf, &Vec<Declaration>)> {
+        self.0.iter()
+    }
+
+    pub(super) fn contains(&self, path: &Utf8Path) -> bool {
+        self.0.contains_key(path)
+    }
+}
+
 /// Normalizes identities and resolves passive macro evidence into source edges.
 pub(crate) fn resolved_declarations_with(
     declared: &[(Utf8PathBuf, Vec<Declaration>)],
     mut identity: impl FnMut(&Utf8Path) -> Utf8PathBuf,
-) -> HashMap<Utf8PathBuf, Vec<Declaration>> {
+) -> ResolvedDeclarations {
     let mut edges: HashMap<Utf8PathBuf, Vec<Declaration>> = HashMap::default();
     for (from, list) in declared {
         edges
@@ -870,7 +888,7 @@ pub(crate) fn resolved_declarations_with(
     for list in edges.values_mut() {
         list.retain(|declaration| !matches!(declaration.kind, DeclarationKind::MacroScope | DeclarationKind::MacroInvocation));
     }
-    edges
+    ResolvedDeclarations(edges)
 }
 
 fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Declaration>>) {
@@ -890,7 +908,8 @@ fn invalidate_included_module_contexts(edges: &mut HashMap<Utf8PathBuf, Vec<Decl
 }
 
 /// Computes test-only reachability from already resolved source edges and root identities.
-pub(super) fn excluded_resolved_files(roots: &[Utf8PathBuf], edges: &HashMap<Utf8PathBuf, Vec<Declaration>>) -> HashSet<Utf8PathBuf> {
+pub(super) fn excluded_resolved_files(roots: &[Utf8PathBuf], resolved: &ResolvedDeclarations) -> HashSet<Utf8PathBuf> {
+    let edges = &resolved.0;
     let mut live: HashSet<Utf8PathBuf> = HashSet::default();
     let mut queue: Vec<&Utf8Path> = roots.iter().map(Utf8PathBuf::as_path).collect();
 
@@ -1056,8 +1075,9 @@ mod tests {
         let source = Utf8Path::new("workspace/crates/app/src/lib.rs");
         let ast = parse("mod outer { include!(\"../../../scripts/shared.rs\",); }");
         let target = Utf8Path::new("workspace/crates/app/src/../../../scripts/shared.rs");
-        let found = declarations_with(source, &ast, &CfgSet::unconditional(), |path| {
+        let found = declarations_in_with(source, source.parent().unwrap(), &ast, &CfgSet::unconditional(), |path, beside| {
             assert_eq!(path, target);
+            assert!(beside, "included source does not introduce a module directory");
             true
         });
 
@@ -1112,7 +1132,7 @@ mod tests {
             ("cfg_attr(all(), unknown)", true),
         ] {
             assert_eq!(
-                expanding_attribute(&syn::parse_str(meta).unwrap(), &cfg, false, &HashSet::default()),
+                expanding_attribute(&syn::parse_str(meta).unwrap(), &cfg, false, &HashSet::default(), None),
                 expanding,
                 "{meta}"
             );
@@ -1136,7 +1156,7 @@ mod tests {
         ] {
             let aliases = aliases.into_iter().map(str::to_owned).collect();
             assert_eq!(
-                expanding_attribute(&syn::parse_str(meta).unwrap(), &cfg, shadowed, &aliases),
+                expanding_attribute(&syn::parse_str(meta).unwrap(), &cfg, shadowed, &aliases, None),
                 expanding,
                 "{meta}, shadowed={shadowed}, aliases={aliases:?}"
             );
@@ -2380,7 +2400,7 @@ mod tests {
         let resolved = resolved_declarations_with(&declared, Utf8Path::to_owned);
         for source in ["parent", "grandparent"] {
             assert_eq!(
-                resolved[Utf8Path::new(source)]
+                resolved.0[Utf8Path::new(source)]
                     .iter()
                     .map(|edge| (edge.kind, edge.target.as_deref()))
                     .collect::<Vec<_>>(),
@@ -2412,7 +2432,7 @@ mod tests {
         ];
         let resolved = resolved_declarations_with(&declared, Utf8Path::to_owned);
         assert_eq!(
-            resolved[Utf8Path::new("sibling")]
+            resolved.0[Utf8Path::new("sibling")]
                 .iter()
                 .map(|edge| (edge.kind, edge.target.as_deref()))
                 .collect::<Vec<_>>(),
@@ -2446,7 +2466,7 @@ mod tests {
         ];
         let resolved = resolved_declarations_with(&declared, Utf8Path::to_owned);
         assert_eq!(
-            resolved[Utf8Path::new("unrelated")]
+            resolved.0[Utf8Path::new("unrelated")]
                 .iter()
                 .map(|edge| (edge.kind, edge.target.as_deref()))
                 .collect::<Vec<_>>(),

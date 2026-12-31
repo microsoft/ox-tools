@@ -98,6 +98,8 @@ pub use session::{AttemptCost, InitialHints, PackageSweepCost, Phases, Session, 
 #[cfg(feature = "internals")]
 #[doc(hidden)]
 pub use sweep::run_scheduler_native_smoke;
+#[cfg(all(test, windows))]
+pub(crate) use sync::native_test_util::junction_for_test;
 #[doc(inline)]
 pub use test_binary::TestBinary;
 pub(crate) use testing_state::{RecordPreparation, TestingState, finish_testing_record, invalidate_testing, partial_testing_record};
@@ -108,8 +110,8 @@ pub(crate) use verdict::run_loom_models;
 #[cfg(any(test, feature = "internals"))]
 pub(crate) use workspace::production_campaign_base;
 pub(crate) use workspace::{
-    TestingResumeIo, campaign_base_from_state, claim_cache, claim_campaign_state, claim_hints_destination, claim_testing_state,
-    claim_workspace, remember_campaign_base, same_existing_path,
+    TestingResumeIo, campaign_base_from_state, claim_cache, claim_campaign_state, claim_campaign_state_for, claim_hints_destination,
+    claim_testing_state, claim_workspace, locate_testing_state, remember_campaign_base, same_existing_path,
 };
 #[doc(inline)]
 pub use workspace::{Workspace, campaign_base, clean_cache, footprint, gamma_base, scratch_tree};

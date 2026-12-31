@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::discover::Plan;
-use crate::error::error;
+use crate::error::{Error, error};
 use crate::model::{Mutant, Outcome};
 use crate::parse::SourceFile;
 use crate::{HashMap, HashSet, Result};
@@ -37,7 +37,7 @@ const SCHEMA_VERSION: &str = "2";
 pub(super) const SUPPORTED_SCHEMA_MAJOR: u32 = 2;
 
 /// The `framework.name` this tool writes, and the only one a cross-run reader accepts.
-pub(super) const FRAMEWORK_NAME: &str = "cargo-gamma";
+pub(crate) const FRAMEWORK_NAME: &str = "cargo-gamma";
 
 type SchemaResult<T> = core::result::Result<T, String>;
 
@@ -246,17 +246,21 @@ pub struct ShardInfo {
     /// How many shards the population was divided into.
     pub count: u32,
 
-    /// Relative capacities in shard-index order. Absent for an equal split.
+    /// Virtual-slot counts in shard-index order. An empty list denotes the legacy count-only
+    /// split and is omitted from JSON. Explicit all-one weights are retained and give the same
+    /// split for that count. Scaling weights proportionally can change the partition.
+    /// See `[shard]` in the configuration reference for assignment and validation rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weights: Vec<u32>,
 }
 
 impl ShardInfo {
-    pub(crate) fn effective_weights(&self) -> Vec<u32> {
+    /// Merge comparison key. Omitted weights and an explicit all-one list are equivalent.
+    pub(crate) fn effective_weights(&self) -> &[u32] {
         if self.weights.iter().all(|weight| *weight == 1) {
-            Vec::new()
+            &[]
         } else {
-            self.weights.clone()
+            &self.weights
         }
     }
 }
@@ -1042,7 +1046,7 @@ fn render_with_first_line_offset(mutant: &Mutant, source: &SourceFile, first_lin
 ///
 /// Returns an error if the report does not satisfy the schema, or if it cannot be serialized.
 pub fn to_json(report: &Report) -> Result<String> {
-    validate_report(report).map_err(|cause| error!("could not serialize the report: {cause}"))?;
+    validate_report(report).map_err(serialization_error)?;
 
     serde_json::to_string_pretty(report).map_err(|cause| error!("could not serialize the report").caused_by(cause))
 }
@@ -1062,9 +1066,14 @@ pub fn to_json(report: &Report) -> Result<String> {
 /// Returns an error if the report does not satisfy the schema, or if it cannot be serialized or
 /// written to `path`.
 pub fn write_json(report: &Report, path: &Utf8Path) -> Result<()> {
-    validate_report(report).map_err(|cause| error!("could not serialize the report: {cause}"))?;
+    validate_report(report).map_err(serialization_error)?;
 
     crate::elements::write_streamed(path, |writer| serde_json::to_writer_pretty(writer, report).map_err(io::Error::from))
+}
+
+fn serialization_error(mut cause: Error) -> Error {
+    cause.set_message(format!("could not serialize the report: {}", cause.message()));
+    cause
 }
 
 /// Validates a report this crate built, against the same rules as the untyped document check.
@@ -1078,9 +1087,9 @@ pub fn write_json(report: &Report, path: &Utf8Path) -> Result<()> {
 /// [`validate_schema`] stays, and is not implemented in terms of this: it is asked about documents
 /// this crate did not write, where the types have not yet been established and the answer must not
 /// depend on `serde` having accepted them.
-fn validate_report(report: &Report) -> SchemaResult<()> {
+fn validate_report(report: &Report) -> Result<()> {
     if !supported_schema_version(&report.schema_version) {
-        return Err(format!(
+        return Err(error!(
             "schema version `{}` at report.schemaVersion must match the supported pattern",
             report.schema_version
         ));
@@ -1088,12 +1097,17 @@ fn validate_report(report: &Report) -> SchemaResult<()> {
 
     for (name, threshold) in [("high", report.thresholds.high), ("low", report.thresholds.low)] {
         if threshold > 100 {
-            return Err(format!("report.thresholds.{name} must be at most 100"));
+            return Err(error!("report.thresholds.{name} must be at most 100"));
         }
     }
 
+    if let Some(shard) = report.config.as_ref().and_then(|config| config.shard.as_ref()) {
+        crate::discover::validate_shard_weights(shard.count, &shard.weights)
+            .map_err(|cause| Error::from_diagnostic(format!("report.config.shard.weights: {cause}"), cause))?;
+    }
+
     for (name, file) in &report.files {
-        validate_file_result(file, &format!("report.files[{name:?}]"))?;
+        validate_file_result(file, &format!("report.files[{name:?}]")).map_err(Error::new)?;
     }
 
     Ok(())
@@ -1140,6 +1154,7 @@ fn validate_file_result(file: &FileResult, path: &str) -> SchemaResult<()> {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use core::error::Error as _;
     use core::ops::Range;
     use std::borrow::Cow;
 
@@ -1694,13 +1709,16 @@ mod tests {
         assert_eq!(validate_schema(&document), Ok(()));
         let mut report = fixtures::report_with(None, 0, vec![fixtures::mutant_result()]);
         report.thresholds = Thresholds { high: 101, low: 102 };
-        assert_eq!(validate_report(&report).unwrap_err(), "report.thresholds.high must be at most 100");
+        assert_eq!(
+            validate_report(&report).unwrap_err().message(),
+            "report.thresholds.high must be at most 100"
+        );
         report.thresholds = Thresholds::default();
         let mutant = &mut report.files.get_mut("src/lib.rs").unwrap().mutants[0];
         mutant.location.start = Position { line: 0, column: 0 };
         mutant.location.end = Position { line: 0, column: 0 };
         assert_eq!(
-            validate_report(&report).unwrap_err(),
+            validate_report(&report).unwrap_err().message(),
             "report.files[\"src/lib.rs\"].mutants[0].location.start.line must be at least 1"
         );
     }
@@ -2681,11 +2699,27 @@ mod tests {
     }
 
     #[test]
+    fn report_writers_reject_invalid_shard_weights_before_publication() {
+        let directory = crate::testing::workdir("elements-invalid-weights-");
+        let path = Utf8PathBuf::from_path_buf(directory.path().join("report.json")).unwrap();
+        let mut report = fixtures::report_with(Some((0, 2)), 100, Vec::new());
+        for weights in [vec![1], vec![0, 1], vec![u32::MAX, 1]] {
+            report.config.as_mut().unwrap().shard.as_mut().unwrap().weights = weights;
+            for failure in [to_json(&report).unwrap_err(), write_json(&report, &path).unwrap_err()] {
+                assert!(failure.message().contains("serialize the report"), "{failure}");
+                assert!(failure.message().contains("config.shard.weights"), "{failure}");
+                assert!(failure.source().unwrap().is::<crate::discover::InvalidWeights>(), "{failure}");
+            }
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn serialization_refuses_reports_outside_the_adopted_schema() {
         let mut version = fixtures::report();
         version.schema_version = "3".to_owned();
         assert_eq!(
-            validate_report(&version).unwrap_err(),
+            validate_report(&version).unwrap_err().message(),
             "schema version `3` at report.schemaVersion must match the supported pattern"
         );
 
@@ -2693,14 +2727,14 @@ mod tests {
         threshold.thresholds.high = 101;
 
         assert_eq!(
-            validate_report(&threshold).unwrap_err(),
+            validate_report(&threshold).unwrap_err().message(),
             "report.thresholds.high must be at most 100"
         );
 
         threshold.thresholds.high = 100;
         threshold.thresholds.low = 101;
         assert_eq!(
-            validate_report(&threshold).unwrap_err(),
+            validate_report(&threshold).unwrap_err().message(),
             "report.thresholds.low must be at most 100"
         );
 

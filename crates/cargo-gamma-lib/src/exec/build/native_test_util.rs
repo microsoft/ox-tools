@@ -15,6 +15,11 @@ pub use super::isolation::{
 pub use super::{BuildScope, Convergence, Converger, Isolation};
 use super::{Events, Plan, Result, Workspace};
 
+pub fn compilation_owners<'a>(stdout: &'a str, root: &'a camino::Utf8Path, manifest: camino::Utf8PathBuf) -> impl Fn() -> usize + 'a {
+    let packages = core::iter::once((manifest, "subject")).collect();
+    move || super::messages::compilation_owners(stdout, root, &packages).owners_by_file.len()
+}
+
 type ScriptedCompiler = Box<dyn FnMut(&Workspace, &[String], Option<Duration>, &mut dyn Events, &Command) -> Result<Option<Output>>>;
 
 std::thread_local! {

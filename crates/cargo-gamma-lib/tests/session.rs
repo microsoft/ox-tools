@@ -12,6 +12,8 @@
 //! they are slower than the rest of the suite, but they are the only coverage that proves the
 //! encoding in `schema.rs` actually compiles and that a verdict means what it claims.
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -1797,6 +1799,9 @@ fn nextest_workspace_keeps_runtime_only_in_packages_with_emitted_mutants_on_repe
     }
 }
 
+/// All peers compile `a/src/shared.rs` except `embed` and `bytes` (data only)
+/// and `without` (unrelated). `parts/shared.rs` and `entry/shared.rs` are
+/// lookalikes that expose incorrect include and custom crate-root lookups.
 fn shared_guard_workspace() -> TempDir {
     let dir = workspace("");
     write_fixture(
@@ -1997,11 +2002,19 @@ fn nextest_workspace_keeps_runtime_through_logical_module_symlinks() {
                 "#![deny(unused_crate_dependencies)]\nmod alias; pub const SOURCE: &str = include_str!(\"../../a/src/shared.rs\");",
             ),
             ("src/actual.rs", "pub mod shared;"),
+            // Only the logical alias compiles the shared source. Following the
+            // physical directory instead would leave it embedded only as data.
             ("src/alias/shared.rs", "include!(\"../../../a/src/shared.rs\");"),
             ("src/actual/shared.rs", "pub fn unrelated() {}"),
         ],
     );
-    std::os::unix::fs::symlink("actual.rs", package.join("src/alias.rs")).unwrap();
+    if let Err(cause) = symlink("actual.rs", package.join("src/alias.rs")) {
+        if cause.kind() == std::io::ErrorKind::Unsupported {
+            eprintln!("stepping aside: the fixture filesystem does not support symlinks");
+            return;
+        }
+        panic!("could not create the logical module symlink: {cause}");
+    }
     let cache = TempDir::new().unwrap();
     let (code, output) = session(
         &dir,

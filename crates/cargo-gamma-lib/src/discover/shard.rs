@@ -3,40 +3,166 @@
 
 //! Assigning a mutant to one shard of a split run, stably across runs and shard counts.
 
+use core::fmt;
 use core::num::NonZeroU32;
+use std::borrow::Cow;
 
-pub(crate) fn validate_weights(count: u32, weights: &[u32]) -> Result<(), &'static str> {
-    if weights.is_empty() {
-        return Ok(());
-    }
-    if usize::try_from(count).ok() != Some(weights.len()) {
-        return Err("the number of shard weights must equal the shard count");
-    }
-    if weights.contains(&0) {
-        return Err("shard weights must all be positive");
-    }
-    weights
-        .iter()
-        .try_fold(0_u32, |sum, weight| sum.checked_add(*weight))
-        .ok_or("the sum of shard weights exceeds u32::MAX")?;
-    Ok(())
+use crate::elements::ShardInfo;
+use crate::error::{Error, error};
+
+#[derive(Debug, PartialEq, Eq)]
+enum WeightFailure {
+    Count { expected: u32, supplied: usize },
+    Zero { index: usize },
+    Overflow { index: usize },
 }
 
-pub(crate) fn weighted_shard_of(id: &str, count: NonZeroU32, weights: &[u32]) -> u32 {
-    if weights.is_empty() {
-        return shard_of(id, count);
+impl fmt::Display for WeightFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Count { expected, supplied } => write!(
+                f,
+                "the number of shard weights must equal the shard count: expected {expected}, got {supplied}"
+            ),
+            Self::Zero { index } => write!(f, "shard weights must all be positive: weight at index {index} is zero"),
+            Self::Overflow { index } => write!(f, "the sum of shard weights exceeds u32::MAX at index {index}"),
+        }
     }
-    let total = weights.iter().copied().sum();
-    let slot = shard_of(id, NonZeroU32::new(total).expect("validated shard weights are positive"));
-    let mut end = 0;
-    let index = weights
-        .iter()
-        .position(|weight| {
-            end += weight;
-            slot < end
-        })
-        .expect("validated weight ranges cover every virtual slot");
-    u32::try_from(index).expect("validated weight count fits u32")
+}
+
+#[ohno::error]
+#[display("{reason}")]
+pub(crate) struct InvalidWeights {
+    reason: WeightFailure,
+}
+
+impl From<InvalidWeights> for Error {
+    fn from(cause: InvalidWeights) -> Self {
+        Self::from_diagnostic(cause.to_string(), cause).usage()
+    }
+}
+
+/// Returns the number of virtual slots, one per shard when no weights were specified.
+pub(crate) fn validate_weights(count: u32, weights: &[u32]) -> Result<u32, InvalidWeights> {
+    if weights.is_empty() {
+        return Ok(count);
+    }
+    if usize::try_from(count).ok() != Some(weights.len()) {
+        return Err(InvalidWeights::new(WeightFailure::Count {
+            expected: count,
+            supplied: weights.len(),
+        }));
+    }
+    if let Some(index) = weights.iter().position(|weight| *weight == 0) {
+        return Err(InvalidWeights::new(WeightFailure::Zero { index }));
+    }
+    weights.iter().enumerate().try_fold(0_u32, |sum, (index, weight)| {
+        sum.checked_add(*weight)
+            .ok_or_else(|| InvalidWeights::new(WeightFailure::Overflow { index }))
+    })
+}
+
+/// A validated physical shard and its raw weights, in zero-based shard-index order.
+#[derive(Debug)]
+pub(crate) struct Partition<'a> {
+    count: u32,
+    index: u32,
+    weights: Cow<'a, [u32]>,
+    slots: ShardSlots,
+}
+
+impl<'a> Partition<'a> {
+    pub(crate) fn resolve(count: Option<u32>, index: Option<u32>, weights: Cow<'a, [u32]>) -> crate::Result<Option<Self>> {
+        let count = if count.is_none() && !weights.is_empty() {
+            // #[gamma::skip(try.propagate_to_unwrap, tag = "native-boundary", reason = "Conversion failure requires more than u32::MAX weights, occupying at least 16GiB. A boundary test must not allocate this vector.")]
+            Some(u32::try_from(weights.len()).map_err(|cause| error!("too many shard weights").caused_by(cause).usage())?)
+        } else {
+            count
+        };
+        let Some(count) = count else {
+            return match index {
+                None => Ok(None),
+                Some(index) => Err(error!(
+                    "a shard index of {index} was set without a shard count; a shard is both, so pass `--shard-count` or set `count` in the `[shard]` table"
+                )
+                .usage()),
+            };
+        };
+        let total = validate_weights(count, &weights)?;
+        let Some(index) = index else {
+            return Err(error!(
+                "a shard count of {count} was set without a shard index; a shard is both, so pass `--shard-index` or set `index` in the `[shard]` table"
+            )
+            .usage());
+        };
+        if count == 0 {
+            return Err(error!("a shard count of 0 divides the population into nothing; it must be at least 1").usage());
+        }
+        if count > crate::merge::MAX_SHARDS {
+            return Err(error!(
+                "a shard count of {count} is more than the {} a merge will account for; a rotation that large cannot be merged back together",
+                crate::merge::MAX_SHARDS
+            )
+            .usage());
+        }
+        if index >= count {
+            return Err(error!(
+                "shard index {index} is out of range for a shard count of {count}; valid indices are 0..{}",
+                count - 1
+            )
+            .usage());
+        }
+
+        // Empty weights preserve the count-only partition. Raw weights define contiguous
+        // ranges: scaling them changes the hash width and can change assignments.
+        let (start, width) = if weights.is_empty() {
+            (index, 1)
+        } else {
+            let index = usize::try_from(index).expect("the index is below the validated weight list length");
+            (weights[..index].iter().sum(), weights[index])
+        };
+        let slots = ShardSlots {
+            total: NonZeroU32::new(total).expect("a positive shard count and positive weights guarantee at least one slot"),
+            start,
+            end: start + width,
+        };
+        Ok(Some(Self {
+            count,
+            index,
+            weights,
+            slots,
+        }))
+    }
+
+    pub(crate) const fn pair(&self) -> (u32, u32) {
+        (self.count, self.index)
+    }
+
+    pub(crate) const fn slots(&self) -> ShardSlots {
+        self.slots
+    }
+
+    pub(crate) fn into_info(self) -> ShardInfo {
+        ShardInfo {
+            count: self.count,
+            index: self.index,
+            weights: self.weights.into_owned(),
+        }
+    }
+}
+
+/// Only the selected range is needed while scanning, regardless of the number of weights.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShardSlots {
+    total: NonZeroU32,
+    start: u32,
+    end: u32,
+}
+
+impl ShardSlots {
+    pub(super) fn contains(self, id: &str) -> bool {
+        (self.start..self.end).contains(&shard_of(id, self.total))
+    }
 }
 
 /// Assigns a mutant to a shard.
@@ -113,27 +239,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_ranges_partition_virtual_slots_and_preserve_equal_assignments() {
+    fn absent_and_all_one_weights_preserve_unweighted_assignments() {
         let count = NonZeroU32::new(2).unwrap();
-        let slots = NonZeroU32::new(4).unwrap();
-        let mut totals = [0_usize; 2];
-        for value in 0..10_000 {
-            let id = format!("{value:012x}");
-            let assigned = weighted_shard_of(&id, count, &[3, 1]);
-            assert_eq!(assigned, u32::from(shard_of(&id, slots) == 3));
-            totals[usize::try_from(assigned).unwrap()] += 1;
-            assert_eq!(weighted_shard_of(&id, count, &[1, 1]), shard_of(&id, count));
-            assert_eq!(weighted_shard_of(&id, count, &[]), shard_of(&id, count));
+        for weights in [&[1, 1][..], &[]] {
+            for index in 0..count.get() {
+                let shard = Partition::resolve(Some(count.get()), Some(index), weights.into()).unwrap().unwrap();
+                for value in 0..10_000 {
+                    let id = format!("{value:012x}");
+                    assert_eq!(shard.slots().contains(&id), shard_of(&id, count) == index);
+                }
+            }
         }
-        assert!((7_200..7_800).contains(&totals[0]), "{totals:?}");
-        assert_eq!(totals.iter().sum::<usize>(), 10_000);
+    }
+
+    #[test]
+    fn weighted_ranges_partition_every_virtual_slot() {
+        for (weights, owners) in [(&[3, 1][..], &[0, 0, 0, 1][..]), (&[2, 3, 2][..], &[0, 0, 1, 1, 1, 2, 2][..])] {
+            let slots = NonZeroU32::new(u32::try_from(owners.len()).unwrap()).unwrap();
+            let shards: Vec<_> = (0..u32::try_from(weights.len()).unwrap())
+                .map(|index| Partition::resolve(None, Some(index), weights.into()).unwrap().unwrap().slots())
+                .collect();
+            let mut totals = vec![0_usize; weights.len()];
+            let mut seen = vec![false; owners.len()];
+            for value in 0..10_000 {
+                let id = format!("{value:012x}");
+                let slot = usize::try_from(shard_of(&id, slots)).unwrap();
+                seen[slot] = true;
+                for (index, shard) in shards.iter().enumerate() {
+                    let selected = shard.contains(&id);
+                    assert_eq!(selected, index == owners[slot], "{id} in slot {slot}");
+                    totals[index] += usize::from(selected);
+                }
+            }
+            assert!(seen.iter().all(|seen| *seen));
+            if weights == [3, 1] {
+                assert!((7_200..7_800).contains(&totals[0]), "{totals:?}");
+            }
+            assert_eq!(totals.iter().sum::<usize>(), 10_000);
+        }
+    }
+
+    #[test]
+    fn validates_shard_weight_count_values_and_sum() {
+        use core::error::Error as _;
+
         validate_weights(2, &[u32::MAX - 1, 1]).unwrap();
-        for (weights, error) in [
-            (&[0, 1][..], "shard weights must all be positive"),
-            (&[1][..], "the number of shard weights must equal the shard count"),
-            (&[u32::MAX, 1][..], "the sum of shard weights exceeds u32::MAX"),
+        for (weights, error, detail) in [
+            (&[0, 1][..], WeightFailure::Zero { index: 0 }, "index 0"),
+            (&[1][..], WeightFailure::Count { expected: 2, supplied: 1 }, "expected 2, got 1"),
+            (&[u32::MAX, 1][..], WeightFailure::Overflow { index: 1 }, "index 1"),
         ] {
-            assert_eq!(validate_weights(2, weights), Err(error));
+            assert_eq!(validate_weights(2, weights).unwrap_err().reason, error);
+            let failure = Partition::resolve(Some(2), Some(0), weights.into()).unwrap_err();
+            assert!(failure.is_usage());
+            assert!(failure.message().contains(detail), "{failure}");
+            assert_eq!(failure.source().unwrap().downcast_ref::<InvalidWeights>().unwrap().reason, error);
         }
     }
 

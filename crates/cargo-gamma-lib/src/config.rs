@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 
-use camino::{Utf8Path, Utf8PathBuf};
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 
@@ -42,7 +42,7 @@ pub struct Config {
     /// Ordered hints inputs, relative to the workspace root.
     pub hints_files: Vec<Utf8PathBuf>,
 
-    /// Hints publication destination, relative to the workspace root.
+    /// Destination for `run --update-hints`, `hints`, and `hints --cleanup`, relative to the workspace root.
     pub hints_output: Option<Utf8PathBuf>,
 
     /// The mutator selector list, as it would be written after `--mutators`.
@@ -174,7 +174,7 @@ fn size(text: Option<&str>) -> Option<u64> {
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Shard {
-    /// Relative capacities in shard-index order.
+    /// Virtual-slot counts in shard-index order. The list length supplies `count` when omitted.
     pub weights: Vec<u32>,
     /// How many shards to divide the mutants into.
     pub count: Option<u32>,
@@ -307,13 +307,25 @@ impl Config {
         Ok(config)
     }
 
-    /// Range-checks the numeric keys.
+    /// Validates settings shared by normal and resumed runs.
     ///
     /// The command line checks the same values through its own parsers, but a setting can arrive
     /// from either place and only one of the two would otherwise be guarded.
     fn validate(&self) -> Result<(), String> {
         /// A key, its value if set, and the range check that applies to it.
         type Check = (&'static str, Option<f64>, fn(&str, f64) -> Result<f64, String>);
+
+        if let Some(output) = &self.hints_output
+            && (output.as_str().is_empty()
+                || output
+                    .components()
+                    .any(|part| !matches!(part, Utf8Component::Normal(_) | Utf8Component::CurDir)))
+        {
+            return Err(
+                "hints-output must be a workspace-relative path without `..`. To share a file outside the workspace, use --hints-output."
+                    .into(),
+            );
+        }
 
         let checks: [Check; 6] = [
             ("test-timeout-multiplier", self.test_timeout_multiplier, bounds::factor),
@@ -492,11 +504,8 @@ impl Config {
         select.features.all_features = select.features.all_features || self.all_features.unwrap_or(false);
         select.features.no_default_features = select.features.no_default_features || self.no_default_features.unwrap_or(false);
 
-        // Merged one field at a time on purpose, so that a count in the file and an index on the
-        // command line make a whole shard between them — the split every CI matrix wants, since
-        // the width is shared and the index is not. That the pair must end up whole is checked
-        // afterwards, by `SelectArgs::shard`, on these effective values rather than on either
-        // source alone.
+        // A CI job can supply its index separately from the shared count or weights.
+        // `SelectArgs::shard` validates the effective count and index after the merge.
         select.shard_count = select.shard_count.or(self.shard.count);
         select.shard_index = select.shard_index.or(self.shard.index);
         if select.shard_weights.is_empty() {
@@ -810,33 +819,60 @@ mod miri_tests {
 #[cfg(not(miri))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    #[test]
-    fn hints_and_weight_lists_use_cli_replacement_instead_of_appending_configuration() {
-        let config: Config =
-            toml::from_str("hints-files = ['ci.yaml', 'shared.yaml']\nhints-output = 'local.yaml'\n[shard]\nweights = [3, 1]\nindex = 1\n")
-                .unwrap();
-        let mut args = RunArgs::default();
-        config.apply(&mut args).unwrap();
-        assert_eq!(args.hints_files, [Utf8PathBuf::from("ci.yaml"), Utf8PathBuf::from("shared.yaml")]);
-        assert_eq!(args.hints_output.as_deref(), Some(Utf8Path::new("local.yaml")));
-        assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
-        let mut cli = RunArgs {
-            hints_files: vec!["override.yaml".into()],
-            hints_output: Some("output.yaml".into()),
-            ..RunArgs::default()
-        };
-        cli.select.shard_weights = vec![1, 2];
-        config.apply(&mut cli).unwrap();
-        assert_eq!(cli.hints_files, [Utf8PathBuf::from("override.yaml")]);
-        assert_eq!(cli.hints_output.as_deref(), Some(Utf8Path::new("output.yaml")));
-        assert_eq!(cli.select.shard_weights, [1, 2]);
-    }
-
     use tempfile::TempDir;
 
     use super::*;
     use crate::commands::{BuildLimitArgs, FeatureArgs, MeasureArgs};
     use crate::exec::{IncrementalMode, MemoryControl};
+
+    #[test]
+    fn cli_hints_inputs_replace_the_configured_list() {
+        let config: Config = toml::from_str("hints-files = ['ci.yaml', 'shared.yaml']").unwrap();
+        let mut args = RunArgs::default();
+        config.apply(&mut args).unwrap();
+        assert_eq!(args.hints_files, [Utf8PathBuf::from("ci.yaml"), Utf8PathBuf::from("shared.yaml")]);
+        let mut cli = RunArgs {
+            hints_files: vec!["override.yaml".into()],
+            ..RunArgs::default()
+        };
+        config.apply(&mut cli).unwrap();
+        assert_eq!(cli.hints_files, [Utf8PathBuf::from("override.yaml")]);
+    }
+
+    #[test]
+    fn empty_hints_output_is_invalid_for_fresh_and_resumed_runs() {
+        let text = "hints-output = ''";
+        for result in [Config::parse(text), Config::parse_reporting_gates(text)] {
+            assert!(result.unwrap_err().contains("hints-output"));
+        }
+    }
+
+    #[test]
+    fn cli_hints_output_overrides_the_configured_destination() {
+        let config: Config = toml::from_str("hints-output = 'local.yaml'").unwrap();
+        let mut args = RunArgs::default();
+        config.apply(&mut args).unwrap();
+        assert_eq!(args.hints_output.as_deref(), Some(Utf8Path::new("local.yaml")));
+        let mut cli = RunArgs {
+            hints_output: Some("output.yaml".into()),
+            ..RunArgs::default()
+        };
+        config.apply(&mut cli).unwrap();
+        assert_eq!(cli.hints_output.as_deref(), Some(Utf8Path::new("output.yaml")));
+    }
+
+    #[test]
+    fn cli_shard_weights_replace_the_configured_partition() {
+        let config: Config = toml::from_str("[shard]\nweights = [3, 1]\nindex = 1\n").unwrap();
+        let mut args = RunArgs::default();
+        config.apply(&mut args).unwrap();
+        assert_eq!(args.select.shard_weights, [3, 1]);
+        assert_eq!(args.select.shard().unwrap(), Some((2, 1)));
+        let mut cli = RunArgs::default();
+        cli.select.shard_weights = vec![1, 2];
+        config.apply(&mut cli).unwrap();
+        assert_eq!(cli.select.shard_weights, [1, 2]);
+    }
 
     fn select_args(dir: &Utf8Path) -> SelectArgs {
         SelectArgs {

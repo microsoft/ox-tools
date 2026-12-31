@@ -113927,7 +113927,7 @@ files:
     test: enum_break_defaults_require_a_default_implementation
   - package: cargo-gamma-engine
     target: test:source
-    test: identity_discovery_retains_narrow_selection_ids_without_changing_campaign_deduplication
+    test: identity_discovery_retains_narrow_selection_ids
   - package: cargo-gamma-engine
     target: test:source
     test: identity_discovery_still_deduplicates_replacements_within_each_mutator
@@ -139710,7 +139710,7 @@ files:
     test: ops::collect::tests::the_fused_pass_reports_the_same_fault_as_check_stated_and_collects_nothing
   - package: cargo-gamma-engine
     target: test:source
-    test: identity_discovery_retains_narrow_selection_ids_without_changing_campaign_deduplication
+    test: identity_discovery_retains_narrow_selection_ids
   mutants:
   - id: 0d858b1c514f
     killer: 4
@@ -163434,7 +163434,7 @@ files:
     test: config::tests::foreign_project_detection_distinguishes_every_marker_combination
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: config::tests::hints_and_weight_lists_use_cli_replacement_instead_of_appending_configuration
+    test: config::tests::cli_hints_inputs_replace_the_configured_list
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: config::tests::recovered_whole_test_binaries_remains_disabled_without_an_explicit_request
@@ -168494,7 +168494,7 @@ files:
     test: discover::hints::tests::cleanup_preserves_configured_error_payload_identities
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::hints::tests::cleanup_preserves_cross_file_default_and_selection_dependent_return_identities
+    test: discover::hints::tests::cleanup_preserves_cross_file_default_identities
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: discover::hints::tests::cleanup_propagates_containment_refusal_with_the_source_label_on_every_platform
@@ -168990,7 +168990,7 @@ files:
   killers:
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::hints::tests::cleanup_preserves_cross_file_default_and_selection_dependent_return_identities
+    test: discover::hints::tests::cleanup_preserves_cross_file_default_identities
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: discover::hints::tests::no_op_incremental_promotion_preserves_the_original_generation_metadata
@@ -175339,7 +175339,7 @@ files:
     test: discover::shard::tests::survivor_jump_hash_assignments_match_fixed_vectors_across_small_and_wide_rotations
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::shard::tests::weighted_ranges_partition_virtual_slots_and_preserve_equal_assignments
+    test: discover::shard::tests::weighted_ranges_partition_every_virtual_slot
   - package: cargo-gamma-lib
     target: test:cli
     test: shards_partition_the_mutants_exactly
@@ -225190,7 +225190,7 @@ files:
     test: exec::workspace::tests::hints_destination_claim_propagates_scripted_inspection_failure_and_allows_retry
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: exec::workspace::tests::hints_destination_claim_respects_an_existing_protocol_lock_and_owner_marker
+    test: exec::workspace::tests::hints_destination_claim_rejects_a_mismatched_owner_marker
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: exec::workspace::tests::hints_destination_claim_returns_link_and_foreign_writer_refusals
@@ -231337,7 +231337,7 @@ files:
   killers:
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: merge::incoming::survivor_tests::survivor_incoming_schema_accessors_preserve_the_version_and_the_validators_closed_major_set
+    test: merge::incoming::survivor_tests::incoming_reports_preserve_supported_schema_versions
   - package: cargo-gamma-lib
     target: test:gate
     test: a_merge_that_scored_nothing_exits_gate_failed
@@ -301057,7 +301057,7 @@ generalized:
     test: equivalent_defaults_are_omitted_after_scoped_local_macro_uses
   - package: cargo-gamma-engine
     target: test:source
-    test: identity_discovery_retains_narrow_selection_ids_without_changing_campaign_deduplication
+    test: identity_discovery_retains_narrow_selection_ids
   - package: cargo-gamma-engine
     target: test:source
     test: identity_discovery_still_deduplicates_replacements_within_each_mutator
@@ -307771,7 +307771,7 @@ generalized:
     test: config::tests::foreign_project_detection_distinguishes_every_marker_combination
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: config::tests::hints_and_weight_lists_use_cli_replacement_instead_of_appending_configuration
+    test: config::tests::cli_hints_inputs_replace_the_configured_list
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: config::tests::recovered_whole_test_binaries_remains_disabled_without_an_explicit_request
@@ -308263,7 +308263,7 @@ generalized:
     test: discover::hints::tests::cleanup_preserves_configured_error_payload_identities
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::hints::tests::cleanup_preserves_cross_file_default_and_selection_dependent_return_identities
+    test: discover::hints::tests::cleanup_preserves_cross_file_default_identities
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: discover::hints::tests::cleanup_propagates_containment_refusal_with_the_source_label_on_every_platform
@@ -308878,7 +308878,7 @@ generalized:
     test: discover::shard::tests::survivor_jump_hash_assignments_match_fixed_vectors_across_small_and_wide_rotations
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: discover::shard::tests::weighted_ranges_partition_virtual_slots_and_preserve_equal_assignments
+    test: discover::shard::tests::weighted_ranges_partition_every_virtual_slot
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: discover::survey::resource_evidence_tests::declaration_body_generations_are_separate_from_mutant_and_instrumentation_files
@@ -313819,7 +313819,7 @@ generalized:
     test: exec::workspace::tests::hints_destination_claim_propagates_scripted_inspection_failure_and_allows_retry
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: exec::workspace::tests::hints_destination_claim_respects_an_existing_protocol_lock_and_owner_marker
+    test: exec::workspace::tests::hints_destination_claim_rejects_a_mismatched_owner_marker
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: exec::workspace::tests::hints_destination_claim_returns_link_and_foreign_writer_refusals
@@ -314182,7 +314182,7 @@ generalized:
     test: html::tests::the_csp_hashes_only_the_embedded_executable_scripts_and_allows_offline_styles
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
-    test: merge::incoming::survivor_tests::survivor_incoming_schema_accessors_preserve_the_version_and_the_validators_closed_major_set
+    test: merge::incoming::survivor_tests::incoming_reports_preserve_supported_schema_versions
   - package: cargo-gamma-lib
     target: lib:cargo_gamma_lib
     test: merge::lineage::tests::relational_ordering_is_total_across_borrowed_and_inline_lineages

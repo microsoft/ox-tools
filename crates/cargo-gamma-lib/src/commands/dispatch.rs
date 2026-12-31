@@ -14,14 +14,16 @@ use super::clean::clean;
 use super::cli::{Cli, Command, HintsArgs, SelectArgs};
 use super::completions::completions;
 use super::explain::explain;
-use super::hints::hints;
+use super::hints::{hints, promote, validate_automatic_output};
 use super::host::Host;
 use super::list::list;
 use super::merge::merge;
 use super::run::{configure, run_session};
 use super::suppress::suppress;
 use super::unsuppress::unsuppress_with_cargo;
+use crate::commands::RunArgs;
 use crate::config::Config;
+use crate::discover::Partition;
 use crate::report::{Styler, encode_controls};
 
 /// The multiple of each test binary's baseline duration a mutant is allowed when nothing says otherwise.
@@ -317,7 +319,7 @@ fn implies_run(args: &[OsString]) -> bool {
 /// whether that is an error or a degradation based on whether the user asked for one.
 #[cfg(target_os = "linux")]
 #[cfg_attr(coverage_nightly, coverage(off))]
-fn relaunch_for_memory_control<H: Host>(host: &H, args: &super::cli::RunArgs) -> Option<i32> {
+fn relaunch_for_memory_control<H: Host>(host: &H, args: &RunArgs) -> Option<i32> {
     use crate::exec::relaunch;
 
     if !host.may_replace_process() || args.measure.no_relaunch || relaunch::relaunched() {
@@ -347,8 +349,12 @@ pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate
 
     match cli.command {
         Command::Run(mut args) => {
+            let explicit_output = args.hints_output.is_some();
             configure(&mut args)?;
-            check_run_shard(&args)?;
+            let partition = check_run_shard(&args)?;
+            if args.update_hints && !explicit_output {
+                validate_automatic_output(&args)?;
+            }
 
             #[cfg(target_os = "linux")]
             if !args.resume_testing
@@ -363,9 +369,10 @@ pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate
                 return Ok(code);
             }
 
-            let campaign = run_session(host, &args, args.progress, styler);
-            let promotion = promotion_args(&args);
-            finish_run_command(host, campaign, args.update_hints, styler, |host| hints(host, &promotion, styler))
+            let campaign = run_session(host, &args, partition, args.progress, styler);
+            finish_run_command(host, campaign, args.update_hints, styler, |host| {
+                promote(host, &promotion_args(&args), explicit_output, styler)
+            })
         }
 
         Command::List(args) => list(host, &args, styler),
@@ -377,7 +384,7 @@ pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate
             let config = Config::resolve(&args.select)?;
             let cargo = config.cargo_options();
             config.apply_selection(&mut args.select)?;
-            check_shard(&args.select)?;
+            let _shard = check_shard(&args.select)?;
             unsuppress_with_cargo(host, &args, styler, &cargo)
         }
 
@@ -391,7 +398,7 @@ pub(super) fn dispatch<H: Host>(host: &mut H, cli: Cli, styler: Styler) -> crate
     }
 }
 
-fn promotion_args(args: &super::cli::RunArgs) -> HintsArgs {
+fn promotion_args(args: &RunArgs) -> HintsArgs {
     HintsArgs {
         dir: args.select.dir.clone(),
         cache_dir: args.measure.cache_dir.clone(),
@@ -442,30 +449,22 @@ fn finish_campaign(
     }
 }
 
-fn check_run_shard(args: &super::cli::RunArgs) -> crate::Result<()> {
+pub(super) fn check_run_shard(args: &RunArgs) -> crate::Result<Option<Partition<'_>>> {
     if args.resume_testing {
-        return Ok(());
+        return Ok(None);
     }
     check_shard(&args.select)
 }
 
 /// Checks the settings that can arrive half from the command line and half from the file.
 ///
-/// The shard count and index are one such setting, and the only one: the count belongs in the
-/// committed configuration, because every job in a matrix has to agree on it, while the index
-/// differs per job and arrives on the command line. Neither source holds the whole pair, so the
-/// check cannot be made while the command line is parsed — which is why the pair is validated by
-/// [`SelectArgs::shard`] rather than by clap.
+/// The `[shard]` table can supply shared weights while each job sets its own index.
+/// Only after merging can [`SelectArgs::shard`] infer the count from the weights
+/// or require an explicit count to match them.
 ///
-/// Made here, immediately after the merge, so that no command that *uses* a shard can reach its work
-/// without it. On `run` in particular that is ahead of the relaunch into a cgroup: a shard nobody
-/// can honour should cost a second, not a second process and a build. `hints` is the one command
-/// that uses no shard at all, and it refuses one outright rather than checking it — see
-/// [`refuse_shard`].
-fn check_shard(select: &SelectArgs) -> crate::Result<()> {
-    let _shard = select.shard()?;
-
-    Ok(())
+/// Validate before `run` can relaunch into a cgroup or start a build.
+fn check_shard(select: &SelectArgs) -> crate::Result<Option<Partition<'_>>> {
+    select.partition()
 }
 
 #[cfg(test)]
@@ -772,6 +771,55 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn only_hints_publishers_refuse_a_redirected_default_output() {
+        let directory = crate::testing::workdir("hints-redirect-");
+        let base = camino::Utf8Path::from_path(directory.path()).unwrap();
+        let root = base.join("workspace");
+        let outside = base.join("outside");
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir(&outside).unwrap();
+        crate::exec::mark_cache_owned_for_test(&root, &cache);
+        let link = crate::discover::hints_path(&root);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        #[cfg(windows)]
+        crate::exec::junction_for_test(&link, &outside);
+
+        let metadata = serde_json::json!({
+            "packages": [], "workspace_members": [], "workspace_root": root,
+            "target_directory": root.join("target"), "version": 1
+        });
+        crate::discover::with_metadata_reader(Box::new(move |_| Ok(serde_json::from_value(metadata.clone()).unwrap())), || {
+            let resume = [
+                "cargo-gamma",
+                "run",
+                "--dir",
+                root.as_str(),
+                "--resume-testing",
+                "--cache-dir",
+                cache.as_str(),
+            ];
+            let cleanup = ["cargo-gamma", "hints", "--dir", root.as_str(), "--cleanup"];
+            let failure = |command: &[&str]| {
+                let cli = Cli::try_parse_from(command.iter().copied()).unwrap();
+                dispatch(&mut TestSink::default(), cli, Styler::new(false)).unwrap_err()
+            };
+            // Without promotion the missing testing checkpoint, not the output, blocks resume.
+            let error = failure(&resume);
+            assert!(!error.is_usage() && error.message().contains("resume testing"), "{error}");
+            let mut update = resume.to_vec();
+            update.push("--update-hints");
+            for command in [&cleanup[..], &update] {
+                let error = failure(command);
+                assert!(error.is_usage() && error.message().contains("hints output"), "{error}");
+                assert!(error.message().contains("outside its permitted root"), "{error}");
+            }
+        });
     }
 
     #[test]

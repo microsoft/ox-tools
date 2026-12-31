@@ -40,6 +40,10 @@ mod project;
 #[doc(inline)]
 pub use project::{write_fixture, write_project};
 
+pub fn clean_hints(hints: &crate::discover::Hints, root: &Utf8Path, policies: &[Vec<String>]) -> crate::Result<crate::discover::Hints> {
+    hints.cleaned(root, policies).map(|(cleaned, _)| cleaned)
+}
+
 /// Removes repository-local Git variables from an owned fixture subprocess.
 #[cfg(not(miri))]
 pub fn clear_git_environment(command: &mut Command) {

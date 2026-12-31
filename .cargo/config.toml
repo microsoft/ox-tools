@@ -5,3 +5,7 @@ rustflags = ["-C", "target-cpu=x86-64-v3"]
 # enable use of modern CPU features on Windows for the benefit of our benchmarks
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# GNU ld overflows R_AARCH64_CALL26 in Gamma's instrumented test binary.
+[target.'cfg(all(target_arch = "aarch64", target_os = "linux", target_env = "gnu", fuzzing_libfuzzer))']
+linker = "scripts/fuzz-linker.sh"

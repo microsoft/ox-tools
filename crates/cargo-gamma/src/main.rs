@@ -1319,8 +1319,11 @@
 //! cargo gamma hints                     # update gamma-hints.yaml
 //! ```
 //!
-//! Later runs read `gamma-hints.yaml` automatically without any command-line flags. Inferred tests
-//! are candidates proposed from related items, files, or observed reachability; an exact killer hint
+//! By default, later runs read `gamma-hints.yaml`. Set `hints-output` in `gamma.toml` to choose
+//! a different file for `cargo gamma hints`, `hints --cleanup`, and `run --update-hints`.
+//! To read that file on later runs, include it in `hints-files`.
+//!
+//! Inferred tests are candidates proposed from related items, files, or observed reachability. An exact killer hint
 //! identifies the previous killer for the same mutant. Three kinds of information are promoted into
 //! the hints file, and none can change an answer:
 //!
@@ -1679,11 +1682,16 @@
 //! cargo gamma run --shard-count 30 --shard-index 7
 //! ```
 //!
-//! Shards are assigned by hashing each mutant's content-addressed identity, and two consequences matter
-//! in practice. A mutant keeps its shard as the code around it changes, so coverage accumulates across
-//! nights instead of resetting whenever somebody edits a file. And raising the shard count moves only
-//! the mutants that have to move, rather than reshuffling everything and throwing away the rotation you
-//! had already paid for.
+//! Gamma assigns each mutant to a shard by hashing its identity. Edits to surrounding code do not
+//! change that assignment. When you increase the shard count without weights, only mutants assigned
+//! to the new shards move.
+//!
+//! Starting with 0.10.0, `merge --json-report` rejects reports with different shard counts,
+//! even without weights. It also rejects different effective weights. A later merge cannot
+//! recover that mismatch from a single JSON report. If you change the shard count or weights,
+//! start a new reporting window for JSON or merge each group separately. You can still compare
+//! results across groups in the console or HTML. Gamma cannot calculate rotation coverage
+//! across groups, and requested score or flaky-test gates fail.
 //!
 //! Keep each night's report and merge the rotation to get a score for the whole population:
 //!

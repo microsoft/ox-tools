@@ -6,7 +6,9 @@ use super::*;
 #[must_use]
 pub fn prepared_report_info(args: &RunArgs, root: Utf8PathBuf) -> Option<crate::elements::RunInfo> {
     let survey = crate::discover::acceptance::native_test_util::checked_survey(root);
-    RecordPreparation::for_run(args, &survey, crate::discover::ContextDigest::default()).report_info
+    let partition = args.select.partition().expect("test arguments must specify a valid partition");
+    let info = run_info_at(args, partition, UNIX_EPOCH);
+    RecordPreparation::for_run(args, &survey, crate::discover::ContextDigest::default(), &info).report_info
 }
 
 pub fn publication_lock(lock: File) -> crate::Result<Option<File>> {
@@ -78,12 +80,7 @@ pub fn resumed_report(
         plan,
         contents.source_root,
         crate::elements::Thresholds::default(),
-        Some(report_info(
-            &RunArgs::default(),
-            contents.retained_info,
-            contents.tests,
-            contents.dropped,
-        )),
+        Some(report_info(contents.retained_info, contents.tests, contents.dropped)),
     )?;
     Ok((report, contents.advice.map(str::to_owned)))
 }
@@ -108,7 +105,8 @@ pub fn resume_with_support<H: Host, E: std::error::Error + Send + Sync + 'static
 }
 
 pub fn measure<H: Host>(host: &mut H, args: &RunArgs, when: When, styler: Styler) -> crate::Result<Recovered> {
-    super::measured(host, args, when, styler).map(|executed| Recovered { plan: executed.plan })
+    let partition = crate::commands::dispatch::check_run_shard(args)?;
+    super::measured(host, args, partition, when, styler).map(|executed| Recovered { plan: executed.plan })
 }
 
 pub fn campaign_preflight(args: &RunArgs, resolve: impl FnOnce() -> crate::Result<Utf8PathBuf>) -> crate::Result<()> {

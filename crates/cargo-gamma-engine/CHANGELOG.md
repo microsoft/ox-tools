@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-30
+
+- ✨ Features
+
+  - cargo-gamma: add layered hints, cleanup, and weighted shards ([#547](https://github.com/microsoft/ox-tools/pull/547))
+
 ## [0.9.3] - 2026-12-17
 
 - 🐛 Bug Fixes

@@ -74,20 +74,17 @@ All instrumented packages use the same bundled runtime.
 Gamma redirects existing dependencies on that runtime while retaining their
 feature configuration.
 It refuses an unrelated dependency that occupies the required crate name.
-Runtime links are validated before instrumentation. Packages without emitted
-mutation guards retain their prepared manifests without an injected dependency,
-including after compiler withdrawals.
-For each guarded file, compiler ownership takes precedence over reporting ownership.
-A reporting package provides fallback ownership when compiler evidence is unavailable for that file or package.
-Another package's readable dependency information does not establish complete ownership.
-Available evidence that establishes data-only use suppresses reporting fallback.
-Proven data-only files retain empty ownership entries even without a compiling peer.
-Ownership analysis resolves ordinary `lib.rs` and `main.rs` modules under their file stems, not as crate roots.
-Proven-inactive modules do not turn embedded data into compiled source. Unknown configuration predicates remain conservative.
-Ownership analysis removes inactive modules before path and namespace checks, including modules in function blocks.
-Module resolution preserves logical symlink paths and compares ownership through physical identities.
-Different logical paths to one source retain ownership conservatively.
-Data macros in proven-active conditional attributes count as embedded inputs. Unknown conditions remain conservative.
+Gamma keeps the injected runtime for each package that compiles a file with
+an emitted mutation guard. These packages are the file's compiler owners.
+The reporting package is the one that Gamma credits with the mutation.
+Gamma also keeps its link if the file lacks ownership records or that
+package lacks compiler evidence. Complete evidence of data-only use, such as
+`include_str!`, does not require a link.
+
+Before instrumentation, Gamma adds links for packages that compile selected
+files. After each compiler withdrawal, Gamma removes only the injections that
+no remaining guard needs. The [compiler exclusion policy](../../cargo-gamma-lib/docs/DESIGN.md#compiler-exclusion-policy)
+describes how Gamma resolves modules and shared files.
 
 The implementation crates for the executable form one versioned unit, not a reusable
 library API.
@@ -258,7 +255,14 @@ Statement deletion uses concrete names such as `stmt.delete_call` and
 A test-only edit can select nothing even if it removes protection for unchanged
 production code. A passing diff campaign makes no claim about those other sites.
 
-Gamma recognizes exact, existing workspace-relative Rust files outside every package
+If an exact, existing workspace-relative Rust file matches `exclude-files` or
+`--exclude-file`, Gamma accepts the exclusion even outside Cargo targets.
+This includes scripts inside package directories and `.rs` links to regular files.
+Gamma skips Cargo's output directory but still matches scripts in other directories named `target`.
+An exclusion cannot excuse a missing file, an unsafe path, or a guessed prefix.
+Exclusions can match scripts even when the current diff does not mention them.
+
+Gamma also recognizes exact, existing workspace-relative Rust files outside every package
 directory.
 Such a file contributes no mutation sites only when Gamma can prove that no
 selected package owns it. A file can belong to a package through `mod`,
@@ -669,9 +673,22 @@ Runs can read an ordered list of hints files.
 Later inputs replace matching exact and generalized hints from earlier inputs.
 Local campaign records retain precedence.
 Input paths never select the publication destination.
+`hints`, `hints --cleanup`, and `run --update-hints` use `hints-output` from the selected configuration
+or `gamma-hints.yaml` if unset. The command-line output path takes precedence.
 All relative hints paths start at the workspace root.
+Configured outputs must use relative paths without `..`.
+Gamma rejects configured or default outputs that resolve outside the workspace.
+Only an explicit `--hints-output` or `hints --output` can select an external destination.
+Runs with an explicit input list omit the suggestion to publish to the default file.
+Publishers in the same physical directory share a nonblocking lock, even before
+the output exists. Gamma reserves `.cargo-gamma-hints/` for this lock.
+After it verifies ownership, Gamma creates a `.gitignore` in that directory to exclude its contents.
+It never replaces an existing `.gitignore`.
+Moving or renaming the workspace does not prevent the next publication.
 
 Explicit hints cleanup uses current source rather than a campaign population.
+It ignores the campaign cache and combines error replacements from the selected
+directory, workspace root, and all workspace members.
 It removes entries for deleted files and obsolete identities in unconditional source.
 It retains uncertain identities in conditionally compiled or unparseable source.
 Nonstandard type annotations, trait bounds, and shadowed standard names also
@@ -679,7 +696,12 @@ retain their files' hints. Package declarations
 affect return and assignment mutations that a file-local scan cannot reproduce.
 Cleanup collects both stated and fallback return mutations and publishes structural
 test-set compaction even when logical record counts do not change.
-Cleanup supports preview and uses the same atomic publication checks as promotion.
+Previews report compaction even when no logical records change.
+Previews lock the workspace but leave the hints file unchanged.
+Cleanup and its preview report the number of distinct files whose hints Gamma retained
+because it could not determine which hints were stale. They omit this notice when the count is zero.
+Cleanup reports a missing file without creating it and refuses incompatible files.
+It uses the same atomic publication checks as promotion.
 
 Completed ledgers retain observed source and outcomes even when conservative
 reuse eligibility is unavailable. Explicit postprocessing validates workspace
@@ -746,7 +768,11 @@ or pre-testing state is an error, never permission to start a fresh run silently
 Shard reports merge by stable identity and source freshness. Incompatible
 weighted partitions are reported even when their physical shard counts match.
 Weights define contiguous virtual-slot ranges over the existing jump hash.
-Absent weights preserve existing assignments. Resume retains the recorded weights.
+Absent weights preserve existing assignments. Explicit all-one weights give the same partition.
+Weight errors report the expected and supplied counts or the zero-based index of the invalid weight.
+Proportional changes to other weights can change assignments. Resume retains the recorded weights.
+Diagnostics keep `config.shard` as `[index, count]`. When the run specifies weights,
+`config.shardWeights` records them in shard-index order.
 Incompatible identity namespaces are not counted together. Missing/inconsistent shards or
 excluded incompatible inputs fail requested score/flaky gates. A shard or
 name-filtered population cannot prove that absent historical mutants were removed.
@@ -754,9 +780,11 @@ Withdrawal requires authoritative complete-population evidence. Source
 presentations and latest sightings are tracked separately so filtering cannot
 silently erase retained results.
 
-For unfiltered source-incompatible verdicts, informational console/HTML output
-remains available, but JSON publication is refused before writes so staged input
-cannot erase incomplete-population evidence.
+When shard counts or effective weights differ, the summary says that rotation
+coverage is unavailable. It gives no percentage or list of missing indices.
+For these partitions or unfiltered source-incompatible verdicts, console and HTML
+output remain available. If the user requests reusable JSON, merge refuses the
+request before writing any output so the next merge cannot lose evidence of the mismatch.
 
 ## Performance improvement areas
 

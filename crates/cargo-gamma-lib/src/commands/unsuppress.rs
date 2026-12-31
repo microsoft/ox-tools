@@ -12,7 +12,7 @@ use super::cli::UnsuppressArgs;
 use super::dispatch::EXIT_OK;
 use super::host::Host;
 use super::suppress::{Written, recoverable, reject_external_sources, reverted};
-use crate::discover::Plan;
+use crate::discover::{Partition, Plan, ShardSlots};
 use crate::error::error;
 use crate::exec::CargoOptions;
 use crate::report::{Styler, quantity};
@@ -60,10 +60,10 @@ fn unsuppress_with_discovery<H: Host>(
     args: &UnsuppressArgs,
     styler: Styler,
     cargo: &CargoOptions,
-    discover: impl FnOnce(&crate::ops::Selection, Option<(u32, u32)>) -> crate::Result<Plan>,
+    discover: impl FnOnce(&crate::ops::Selection, Option<ShardSlots>) -> crate::Result<Plan>,
 ) -> crate::Result<i32> {
     let selection = args.select.selection()?;
-    let before = discover(&selection, args.select.shard()?)?;
+    let before = discover(&selection, args.select.partition()?.as_ref().map(Partition::slots))?;
 
     if before.idle.is_empty() {
         writeln!(
@@ -345,11 +345,11 @@ fn verify_with_discovery<H: Host>(
     removed: usize,
     written: Written,
     styler: Styler,
-    discover: impl FnOnce(&crate::ops::Selection, Option<(u32, u32)>) -> crate::Result<Plan>,
+    discover: impl FnOnce(&crate::ops::Selection, Option<ShardSlots>) -> crate::Result<Plan>,
 ) -> crate::Result<i32> {
     let verified = (|| {
         let selection = args.select.selection()?;
-        let after = discover(&selection, args.select.shard()?)?;
+        let after = discover(&selection, args.select.partition()?.as_ref().map(Partition::slots))?;
 
         Ok(crate::fix::verify(&before.mutants, &after.mutants, &BTreeSet::new()))
     })();
