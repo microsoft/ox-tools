@@ -208,8 +208,8 @@
 //! Tool installation is explicit:
 //!
 //! ```console
-//! just anvil-setup         # install or upgrade every tool and toolchain in the catalog
-//! just anvil-pr-fast-setup # install or upgrade only prerequisites for the fast PR group
+//! just anvil-setup         # install or upgrade catalog Cargo tools and install pinned toolchains and components
+//! just anvil-pr-fast-setup # install or upgrade prerequisites for the fast PR group
 //! ```
 //!
 //! Generated checks validate their prerequisites before executing and provide

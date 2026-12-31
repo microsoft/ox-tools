@@ -2042,21 +2042,25 @@ anvil_nightly_host := shell("rustup run " + rust_nightly + " rustc --print host-
 anvil_nightly_rust_src_dir := anvil_nightly_sysroot / "lib/rustlib/src/rust/library"
 anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nightly_host / "bin" / (if os() == "windows" { "llvm-profdata.exe" } else { "llvm-profdata" })
 
-# cargo-binstall does not currently honor Cargo's [source.crates-io] replace-with redirection,
-# so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
-# fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
-# updates its pinned cargo-binstall version to that release.
-# Always ask Cargo or cargo-binstall to install `>= minimum`, which upgrades a
-# satisfied tool to the latest matching release. Fresh and existing
-# environments therefore pick up matching releases without a cargo-anvil
-# update.
-# `binstall` prefers a prebuilt binary and lets cargo-binstall compile when no
-# binary strategy succeeds; installer mode is caller policy.
+# Install cargo-binstall only when binary mode needs it and it is not already
+# available. Keeping this as a shared prerequisite with identical arguments
+# ensures Just runs it at most once per invocation against the lazily captured
+# `installed_cargo_tools` inventory.
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
 _ensure-binstall required="false":
     {{ if required != "true" { "# cargo-binstall not needed" } else if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
 
+# cargo-binstall does not currently honor Cargo's [source.crates-io] replace-with redirection,
+# so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
+# fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
+# updates its pinned cargo-binstall version to that release.
+# Setup always asks Cargo or cargo-binstall for the latest release that meets
+# the catalog minimum (`>= minimum`). If that release is already installed, the
+# installer skips reinstalling it. Fresh and existing environments therefore
+# pick up matching releases without a cargo-anvil update.
+# `binstall` prefers a prebuilt binary and lets cargo-binstall compile when no
+# binary strategy succeeds; installer mode is caller policy.
 [arg("installer", pattern="^(install|binstall)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]

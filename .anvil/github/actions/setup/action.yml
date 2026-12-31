@@ -84,9 +84,11 @@ runs:
       with:
         # The restore sentinel is never saved. Version-keyed entries are saved
         # after setup and are preferred for this job, then for sibling jobs.
-        key: anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}-restore
+        # A dot terminates the job ID because GitHub job IDs allow hyphens but
+        # not dots, preventing `check` from prefix-matching `check-extra`.
+        key: anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}.restore
         restore-keys: |
-          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}-
+          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}.
           anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-
         # Cargo's install ledgers make cached binaries visible to
         # `cargo install --list`. Build output is deliberately excluded.
@@ -187,12 +189,12 @@ runs:
           *)    just "anvil-$ANVIL_GROUP-setup" binstall ;;
         esac
 
-    # Fingerprint the exact installed Cargo tool headers after setup. Keep this
-    # non-failing and run it even after partial setup failures so useful
-    # progress can be cached for retries.
+    # Fingerprint the exact installed Cargo tool headers in `~/.cargo` after
+    # setup. Keep this non-failing and run it even after partial setup failures
+    # (unless the run was cancelled) so useful progress can be cached for retries.
     - name: Compute cargo cache key
       id: cargo-cache-key
-      if: always()
+      if: ${{ !cancelled() }}
       shell: bash
       working-directory: "."
       env:
@@ -206,8 +208,13 @@ runs:
           echo "should-save=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        KEY_PREFIX="${PRIMARY_KEY%-restore}"
-        INSTALLED="$(cargo install --list 2>/dev/null | tr -d '\r' | grep -E '^[^[:space:]].*:$' | LC_ALL=C sort || true)"
+        KEY_PREFIX="${PRIMARY_KEY%.restore}"
+        if ! RAW_INSTALLED="$(cargo install --list --root "$HOME/.cargo" 2>/dev/null)"; then
+          echo "::warning::Failed to list installed Cargo tools; skipping Cargo cache save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        INSTALLED="$(printf '%s\n' "$RAW_INSTALLED" | tr -d '\r' | grep -E '^[^[:space:]].*:$' | LC_ALL=C sort || true)"
         if [[ -z "$INSTALLED" ]]; then
           echo "should-save=false" >> "$GITHUB_OUTPUT"
           exit 0
@@ -215,11 +222,23 @@ runs:
         echo "Installed Cargo tools:"
         printf '%s\n' "$INSTALLED"
         if command -v sha256sum >/dev/null 2>&1; then
-          INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | sha256sum | cut -c1-16)"
+          if ! INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | sha256sum | cut -c1-16)"; then
+            echo "::warning::Failed to hash installed Cargo tools; skipping Cargo cache save."
+            echo "should-save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        elif command -v shasum >/dev/null 2>&1; then
+          if ! INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | shasum -a 256 | cut -c1-16)"; then
+            echo "::warning::Failed to hash installed Cargo tools; skipping Cargo cache save."
+            echo "should-save=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
         else
-          INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | shasum -a 256 | cut -c1-16)"
+          echo "::warning::No SHA-256 command available; skipping Cargo cache save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
         fi
-        SAVE_KEY="${KEY_PREFIX}-${INSTALLED_HASH}"
+        SAVE_KEY="${KEY_PREFIX}.${INSTALLED_HASH}"
         echo "save-key=${SAVE_KEY}" >> "$GITHUB_OUTPUT"
         if [[ "$MATCHED_KEY" == "$SAVE_KEY" ]]; then
           echo "Cargo cache already matches installed tool versions (${SAVE_KEY}); skipping save."
@@ -229,9 +248,10 @@ runs:
           echo "should-save=true" >> "$GITHUB_OUTPUT"
         fi
 
-    # Save only when installed versions differ from the restored cache entry.
+    # Save whenever a usable save key was computed and it differs from the
+    # restored key (including on a cache miss or a sibling-job restore).
     - name: Save cargo cache
-      if: always() && steps.cargo-cache-key.outputs.should-save == 'true'
+      if: ${{ !cancelled() && steps.cargo-cache-key.outputs.should-save == 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         key: ${{ steps.cargo-cache-key.outputs.save-key }}

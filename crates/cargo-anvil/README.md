@@ -208,8 +208,8 @@ at or above the minimum.
 Tool installation is explicit:
 
 ```console
-just anvil-setup         # install or upgrade every tool and toolchain in the catalog
-just anvil-pr-fast-setup # install or upgrade only prerequisites for the fast PR group
+just anvil-setup         # install or upgrade catalog Cargo tools and install pinned toolchains and components
+just anvil-pr-fast-setup # install or upgrade prerequisites for the fast PR group
 ```
 
 Generated checks validate their prerequisites before executing and provide
@@ -539,7 +539,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb4-xud4h9vi8bLBMrIkgGi_kbCo0bLnWScPcbBTOuKn506mRhZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbNSz46a8VTIQbQa02-wyeDiEbrQa18xBgRbgbS1Gl1HTKe_RhZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

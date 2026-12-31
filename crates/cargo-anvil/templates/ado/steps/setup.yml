@@ -31,22 +31,25 @@ steps:
       )
       $fingerprint = if ($parts.Count -eq 0) { 'none' } else { $parts -join '-' }
       Write-Host "##vso[task.setvariable variable=anvil_toolchain_fingerprint]$fingerprint"
-      $period = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+      $period = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
       Write-Host "##vso[task.setvariable variable=anvil_cache_period]$period"
     workingDirectory: @ANVIL_WORKSPACE_DIR_ADO_JSON@
     displayName: anvil setup (fingerprint Cargo inputs)
 
   # Daily UTC cache tiering is a workaround for Azure DevOps Cache@2 limitations
   # that prevent switching to a new cache key during a job, unlike GitHub
-  # Actions' split restore/save. Cache@2 has one pre-evaluated key and one
-  # post-job save hook, so the first job each day persists newly installed
-  # versions while group-specific and generation-wide restoreKeys provide warm
-  # fallbacks.
+  # Actions' split restore/save. Cache@2 evaluates one primary key before setup
+  # and saves only on a successful job that missed that key. On an exact miss,
+  # restoreKeys tries older entries for the same setup group before falling back
+  # across groups; the first successful job without an exact hit populates that
+  # group's daily key, and upgrades after an exact hit stay local to the job.
+  # TODO: replace the multiline Cache@2 `path:` with a single-directory path in
+  # the dedicated follow-up PR (Cache@2 treats `path` as one literal directory).
   - task: Cache@2
     inputs:
-      key: 'anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ coalesce(parameters.group, ''full'') }}" | "$(anvil_cache_period)"'
+      key: 'anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ iif(eq(parameters.group, ''''), ''all'', format(''group-{0}'', parameters.group)) }}" | "$(anvil_cache_period)"'
       restoreKeys: |
-        anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ coalesce(parameters.group, 'full') }}"
+        anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ iif(eq(parameters.group, ''), 'all', format('group-{0}', parameters.group)) }}"
         anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just
       path: |
         $(HOME)/.cargo/registry/cache/

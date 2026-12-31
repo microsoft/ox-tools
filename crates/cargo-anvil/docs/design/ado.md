@@ -200,12 +200,15 @@ then any group in the same cache generation.
 Daily cache tiering is a workaround for Azure DevOps `Cache@2` limitations that
 prevent switching to a new cache key during a job, unlike GitHub Actions' split
 restore/save. `Cache@2` evaluates its key before setup and its post-job hook can
-save only under that key on a miss. The UTC date (`yyyy-MM-dd`) creates a new
-primary tier each day while `restoreKeys` still restores the prior day's warm
-cache. The first run for each group that day persists its updated tools; later
-runs hit that day's entry. A release published during the day is installed on
-subsequent jobs and persisted on the next UTC day's first run. Per-group keys
-also prevent the smaller `impact` setup from shadowing a larger setup group.
+save only on a successful job that missed that key. The UTC date (`yyyy-MM-dd`)
+creates a new primary tier each day; on an exact miss, `restoreKeys` tries
+matching older entries for the same setup group before falling back across
+groups. The first successful job for a group without an exact hit populates that
+group's daily key, while later jobs hit that entry and any upgrades installed
+after an exact hit stay local to the job until a subsequent UTC day's first
+successful miss persists them. Per-group keys also prevent the smaller `impact`
+setup from shadowing a larger setup group and keep full-catalog setup distinct
+from `group: full`.
 
 Absent Cargo configuration files do not prevent cache lookup. Manifest and
 lockfile changes do not invalidate installed tools. Build outputs, rustup

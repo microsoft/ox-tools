@@ -61,6 +61,12 @@ fn workspace_catalog() -> Catalog {
         .unwrap()
 }
 
+/// Minimal YAML value tree used to decode generated CI templates in tests.
+///
+/// Decoding the rendered YAML verifies the actual task input values after YAML
+/// escaping — in particular, single-quoted scalars (`key`) and literal blocks
+/// (`restoreKeys`) require different apostrophe representations, which raw
+/// substring matching cannot reliably distinguish.
 #[derive(Debug)]
 enum YamlValue {
     Scalar(String),
@@ -68,6 +74,8 @@ enum YamlValue {
     Mapping(Vec<(Self, Self)>),
 }
 
+/// Decodes a generated YAML fixture into a [`YamlValue`] tree so tests can
+/// assert post-escaping task inputs rather than raw YAML formatting.
 fn parse_rendered_yaml(rendered: &str) -> YamlValue {
     #[derive(Debug)]
     enum Container {
@@ -164,7 +172,7 @@ fn public_builtin_bodies_are_usable_without_workspace_rendering() {
 }
 
 #[test]
-fn rendered_ci_and_container_setup_always_upgrade() {
+fn rendered_ci_and_container_setup_use_expected_commands_and_cache_settings() {
     let mut repository = MemoryRepository::default();
     repository.insert(
         "Cargo.toml",
@@ -191,20 +199,12 @@ fn rendered_ci_and_container_setup_always_upgrade() {
                 "anvil-v5-",
                 "id: cargo-cache-key",
                 "steps.cargo-cache-key.outputs.should-save == 'true'",
+                "!cancelled()",
             ][..],
         ),
         (
             ".anvil/ado/steps/setup.yml",
-            &[
-                "just anvil-setup",
-                "just anvil-${{ parameters.group }}-setup",
-                "anvil-v6",
-                "anvil_cache_period",
-                "Daily UTC cache tiering",
-                "ToUniversalTime().ToString('yyyy-MM-dd')",
-                "restoreKeys:",
-                "coalesce(parameters.group, ''full'')",
-            ][..],
+            &["just anvil-setup", "just anvil-${{ parameters.group }}-setup"][..],
         ),
         (".anvil/github/actions/impact/action.yml", &["group: impact"][..]),
         (".anvil/ado/steps/impact.yml", &["group: impact"][..]),
@@ -216,9 +216,49 @@ fn rendered_ci_and_container_setup_always_upgrade() {
         }
     }
 
-    let (key, restore_keys) = ado_cache_inputs(&repository.files[".anvil/ado/steps/setup.yml"]);
-    assert!(key.contains("coalesce(parameters.group, 'full')"), "{key}");
-    assert!(!key.contains("coalesce(parameters.group, ''full'')"), "{key}");
+    let container = &repository.files[".anvil/container/Dockerfile"];
+    assert!(container.contains("just anvil-setup binstall"));
+}
+
+#[test]
+fn rendered_ado_setup_tiers_cargo_cache_by_group_and_utc_day() {
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::Ado];
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    let rendered = &io.files[".anvil/ado/steps/setup.yml"];
+    let document = parse_rendered_yaml(rendered);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(&document, "steps") else {
+        panic!("expected steps sequence");
+    };
+
+    let fingerprint_index = steps
+        .iter()
+        .position(|step| {
+            yaml_mapping_field_opt(step, "displayName").is_some_and(|name| yaml_scalar(name) == "anvil setup (fingerprint Cargo inputs)")
+        })
+        .unwrap();
+    let cache_index = steps
+        .iter()
+        .position(|step| yaml_mapping_field_opt(step, "task").is_some_and(|task| yaml_scalar(task) == "Cache@2"))
+        .unwrap();
+    assert!(fingerprint_index < cache_index, "cache period must be published before Cache@2");
+
+    let fingerprint_script = yaml_scalar(yaml_mapping_field(&steps[fingerprint_index], "pwsh"));
+    assert!(
+        fingerprint_script.contains("ToUniversalTime().ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)"),
+        "{fingerprint_script}"
+    );
+    assert!(
+        fingerprint_script.contains("##vso[task.setvariable variable=anvil_cache_period]$period"),
+        "{fingerprint_script}"
+    );
+
+    let (key, restore_keys) = ado_cache_inputs(rendered);
+    let group_segment = r#""${{ iif(eq(parameters.group, ''), 'all', format('group-{0}', parameters.group)) }}""#;
+    assert!(key.starts_with("anvil-v6 | "), "{key}");
+    assert!(key.contains(group_segment), "{key}");
     let restore_lines = restore_keys.lines().collect::<Vec<_>>();
     assert_eq!(restore_lines.len(), 2, "{restore_keys}");
     assert_eq!(
@@ -228,14 +268,42 @@ fn rendered_ci_and_container_setup_always_upgrade() {
     );
     assert_eq!(
         restore_lines[1],
-        restore_lines[0]
-            .strip_suffix(r#" | "${{ coalesce(parameters.group, 'full') }}""#)
-            .unwrap(),
+        restore_lines[0].strip_suffix(&format!(" | {group_segment}")).unwrap(),
         "{restore_keys}"
     );
+}
 
-    let container = &repository.files[".anvil/container/Dockerfile"];
-    assert!(container.contains("just anvil-setup binstall"));
+#[test]
+fn github_cache_key_delimiters_prevent_job_id_prefix_collisions() {
+    let mut io = repository();
+    let mut options = UpdateOptions::default();
+    options.backends = vec![Backend::GitHub];
+    update(&Catalog::anvil(), &options, &mut io).unwrap();
+
+    let document = parse_rendered_yaml(&io.files[".anvil/github/actions/setup/action.yml"]);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(yaml_mapping_field(&document, "runs"), "steps") else {
+        panic!("expected runs.steps sequence");
+    };
+    let restore_step = steps
+        .iter()
+        .find(|step| yaml_mapping_field_opt(step, "id").is_some_and(|id| yaml_scalar(id) == "cargo-cache"))
+        .unwrap();
+    let with = yaml_mapping_field(restore_step, "with");
+    let primary_key = yaml_scalar(yaml_mapping_field(with, "key"));
+    let restore_keys = yaml_scalar(yaml_mapping_field(with, "restore-keys")).lines().collect::<Vec<_>>();
+
+    assert!(primary_key.ends_with("-${{ github.job }}.restore"), "{primary_key}");
+    assert_eq!(restore_keys.len(), 2, "{restore_keys:?}");
+    assert_eq!(restore_keys[0], primary_key.strip_suffix("restore").unwrap(), "{restore_keys:?}");
+
+    // Substituting overlapping job IDs confirms `check`'s same-job prefix cannot
+    // match a saved key for `check-extra`.
+    let check_prefix = restore_keys[0].replace("${{ github.job }}", "check");
+    let check_extra_save_key = format!("{}0123456789abcdef", restore_keys[0].replace("${{ github.job }}", "check-extra"));
+    assert!(
+        !check_extra_save_key.starts_with(&check_prefix),
+        "{check_prefix} vs {check_extra_save_key}"
+    );
 }
 
 #[test]
@@ -603,11 +671,10 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         assert!(body.contains("working-directory: \"sources/Rust workspace\""), "{body}");
     }
     let setup = &io.files[".anvil/ado/steps/setup.yml"];
+    let (cache_key, _) = ado_cache_inputs(setup);
     assert_eq!(
-        setup.lines().find(|line| line.trim_start().starts_with("key:")),
-        Some(
-            "      key: 'anvil-v6 | \"$(Agent.OS)\" | \"$(Agent.OSArchitecture)\" | \"$(anvil_toolchain_fingerprint)\" | .anvil/setup.just | \"${{ coalesce(parameters.group, ''full'') }}\" | \"$(anvil_cache_period)\"'"
-        )
+        cache_key,
+        r#"anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ iif(eq(parameters.group, ''), 'all', format('group-{0}', parameters.group)) }}" | "$(anvil_cache_period)""#
     );
     let fingerprint = setup
         .split("    displayName: anvil setup (fingerprint Cargo inputs)")
