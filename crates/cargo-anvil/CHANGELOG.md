@@ -2,15 +2,24 @@
 
 ## [Unreleased]
 
-## [0.39.0] - 2026-12-30
+## [0.39.0] - 2026-12-31
 
 - ✨ Features
 
-  - cargo-anvil: always upgrade setup tools and key CI caches by installed versions or UTC day
+  - cargo-anvil: always upgrade tools in anvil-setup and key CI caches by installed versions
+  - cargo-anvil: upgrade tools by default in anvil-setup and add --no-upgrade
 
 - 🐛 Bug Fixes
 
   - cargo-anvil: compare PRs against the base commit GitHub actually uses for checks ([#538](https://github.com/microsoft/ox-tools/pull/538))
+
+- 📚 Documentation
+
+  - cargo-anvil: align anvil-setup upgrade and --no-upgrade rationale
+
+- ✔️ Tasks
+
+  - cargo-anvil: refresh 0.39.0 changelog
 
 ## [0.38.1] - 2026-12-30
 
