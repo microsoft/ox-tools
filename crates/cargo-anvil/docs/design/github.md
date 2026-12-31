@@ -175,8 +175,9 @@ architecture, Cargo configuration and toolchain files at both the repository
 and selected workspace roots, the catalog minimums hashed from
 `.anvil/setup.just`, and job. The key does not include resolved tool versions,
 so warm caches preserve earlier-installed binaries. Generated setup and impact
-actions pass `--no-upgrade`, keeping those binaries across runs within a cache
-generation. Cold or evicted caches,
+actions pass `--no-upgrade`, keeping cached binaries across runs within a cache
+generation because any installed version satisfying `>= minimum` is acceptable
+in CI. Cold or evicted caches,
 and separate OS or architecture matrix legs on the same commit, can resolve
 newer releases matching the `>=` minimum. Deleting the Actions cache forces
 fresh resolution. Both legacy and TOML configuration filenames participate

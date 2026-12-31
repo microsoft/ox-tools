@@ -195,8 +195,9 @@ toolchain files at both the repository and selected workspace roots, and the
 catalog minimums hashed from `.anvil/setup.just`. The key does not include
 resolved tool versions, so warm caches preserve earlier-installed binaries.
 The generated `steps/setup.yml` and `steps/impact.yml` pass `--no-upgrade`, so
-warm `Cache@2` runs preserve those binaries without recompiling after an
-upstream tool release. Cold or expired caches, and separate OS or architecture
+warm `Cache@2` runs preserve cached binaries without recompiling after an
+upstream tool release—any version satisfying `>= minimum` is acceptable in CI.
+Cold or expired caches, and separate OS or architecture
 matrix legs on the same commit, can resolve newer releases matching the `>=`
 minimum. Absent Cargo configuration files do not prevent cache lookup. Manifest
 and lockfile changes do not invalidate installed tools. Build outputs, rustup
