@@ -6,7 +6,6 @@
 
 # Install optional prerequisites for the release observation group.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-release-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-each-install installer no_upgrade) \
-    (anvil-tool-cargo-ark-install installer no_upgrade)
+anvil-pr-release-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-ark-install installer)

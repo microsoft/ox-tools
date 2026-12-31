@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-audit` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-audit-setup installer="install" no_upgrade="false": (anvil-tool-cargo-audit-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-audit-setup installer="install": (anvil-tool-cargo-audit-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-audit` recipe.
 [group("anvil-setup")]

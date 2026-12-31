@@ -202,10 +202,8 @@ repository.
 Cargo catalog tools use inclusive minimum versions. `just anvil-setup` is
 the primary mechanism for installing and upgrading catalog tools, so initial
 and repeat runs behave consistently: both resolve the latest available
-release at or above each minimum. `--no-upgrade` skips tools that already
-satisfy the minimum; generated CI workflows use that mode to preserve warm
-caches where any version meeting the minimum is acceptable. Validation
-accepts any installed version at or above the minimum.
+release at or above each minimum. Validation accepts any installed version
+at or above the minimum.
 
 Tool installation is explicit:
 
@@ -541,7 +539,7 @@ More detailed design and operational guidance is available in the
 This crate was developed as part of <a href="../..">The Oxidizer Project</a>. Browse this crate's <a href="https://github.com/microsoft/ox-tools/tree/main/crates/cargo-anvil">source code</a>.
 </sub>
 
- [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQbLzHcRTLJNdkbnT3AHeSRoQgb9Qqy46CX9JAbmDcVsS6tT9thZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
+ [__cargo_doc2readme_dependencies_info]: ggGmYW0CYXZlMC43LjNhdIQblRYhli3L8qob_NSi_WYo69wbWnMVqZw3jJwb3u56HnT6RDphYvRhcoQb4-xud4h9vi8bLBMrIkgGi_kbCo0bLnWScPcbBTOuKn506mRhZIGDa2NhcmdvLWFudmlsZjAuMzkuMGtjYXJnb19hbnZpbA
  [__link0]: https://github.com/casey/just
  [__link1]: https://rust-lang.github.io/rustfmt/
  [__link10]: https://www.conventionalcommits.org/

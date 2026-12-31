@@ -7,8 +7,7 @@
 # Install the declared public MSRV.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-msrv-test-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
 
 [private]

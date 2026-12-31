@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-mutants-diff` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-mutants-diff-setup installer="install" no_upgrade="false": (anvil-tool-cargo-gamma-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-mutants-diff-setup installer="install": (anvil-tool-cargo-gamma-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-mutants-diff` recipe.
 [group("anvil-setup")]

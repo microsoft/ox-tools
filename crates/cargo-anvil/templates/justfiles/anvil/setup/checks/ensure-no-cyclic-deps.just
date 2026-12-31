@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-ensure-no-cyclic-deps` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-ensure-no-cyclic-deps-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-cyclic-deps-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-ensure-no-cyclic-deps-setup installer="install": (anvil-tool-cargo-ensure-no-cyclic-deps-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-ensure-no-cyclic-deps` recipe.
 [group("anvil-setup")]

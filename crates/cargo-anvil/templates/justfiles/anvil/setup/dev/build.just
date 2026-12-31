@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-build-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-build-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]

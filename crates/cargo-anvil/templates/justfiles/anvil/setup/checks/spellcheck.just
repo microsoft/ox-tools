@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-spellcheck-setup installer="install" no_upgrade="false": (anvil-tool-cargo-spellotron-install installer no_upgrade)
+anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellotron-install installer)
 
 # Validate prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]

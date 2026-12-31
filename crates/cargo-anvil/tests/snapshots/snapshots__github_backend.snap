@@ -1624,21 +1624,11 @@ outputs:
 runs:
   using: composite
   steps:
-    # anvil-setup with group=none bootstraps the rust toolchain +
-    # just + binstall + cache, but skips the full catalog install.
-    # We follow it with the two tools used by the shared recipe. This keeps the
-    # impact stage lean -- it's
-    # the critical-path gating dep for every PR-tier group job.
+    # Install only the two tools used by the shared impact recipe, while also
+    # bootstrapping the toolchain, Just, cargo-binstall, and Cargo cache.
     - uses: ./.anvil/github/actions/setup
       with:
-        group: none
-    - name: Install impact tools
-      shell: bash
-      env:
-        JUST_VERBOSE: "1"
-      run: |
-        just anvil-tool-cargo-each-install binstall --no-upgrade
-        just anvil-tool-cargo-delta-install binstall --no-upgrade
+        group: impact
     - name: Compute impact
       id: compute
       shell: bash
@@ -1947,8 +1937,7 @@ inputs:
           `just anvil-setup` -- use for local "give me everything"
           flows.
         - "none": skip tool installation entirely; just restore the
-          Cargo cache and bootstrap just + binstall. Used by
-          anvil-impact, which installs cargo-each and cargo-delta afterwards.
+          Cargo cache and bootstrap just + binstall.
         - a name containing only lowercase letters, digits, and hyphens:
           install only that group's prerequisites via
           `just anvil-<group>-setup`.
@@ -2017,11 +2006,12 @@ runs:
       id: cargo-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        # The job suffix avoids concurrent saves; the prefix shares completed
-        # caches across sibling jobs without crossing catalog/toolchain changes.
-        key: anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}
+        # The restore sentinel is never saved. Version-keyed entries are saved
+        # after setup and are preferred for this job, then for sibling jobs.
+        key: anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}-restore
         restore-keys: |
-          anvil-v4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-
+          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-${{ github.job }}-
+          anvil-v5-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.cargo/config', '.cargo/config.toml', 'rust-toolchain', 'rust-toolchain.toml', '.anvil/setup.just') }}-
         # Cargo's install ledgers make cached binaries visible to
         # `cargo install --list`. Build output is deliberately excluded.
         path: |
@@ -2117,17 +2107,58 @@ runs:
 
         case "$ANVIL_GROUP" in
           none) echo "anvil-setup: group=none, skipping tool install" ;;
-          "")   just anvil-setup binstall --no-upgrade ;;
-          *)    just "anvil-$ANVIL_GROUP-setup" binstall --no-upgrade ;;
+          "")   just anvil-setup binstall ;;
+          *)    just "anvil-$ANVIL_GROUP-setup" binstall ;;
         esac
 
-    # Save partial installs even when setup fails so later runs do not repeat
-    # the entire cold bootstrap.
+    # Fingerprint the exact installed Cargo tool headers after setup. Keep this
+    # non-failing and run it even after partial setup failures so useful
+    # progress can be cached for retries.
+    - name: Compute cargo cache key
+      id: cargo-cache-key
+      if: always()
+      shell: bash
+      working-directory: "."
+      env:
+        ANVIL_CACHE_PRIMARY_KEY: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+        ANVIL_CACHE_MATCHED_KEY: ${{ steps.cargo-cache.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+        PRIMARY_KEY="${ANVIL_CACHE_PRIMARY_KEY}"
+        MATCHED_KEY="${ANVIL_CACHE_MATCHED_KEY}"
+        if [[ -z "$PRIMARY_KEY" ]]; then
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        KEY_PREFIX="${PRIMARY_KEY%-restore}"
+        INSTALLED="$(cargo install --list 2>/dev/null | tr -d '\r' | grep -E '^[^[:space:]].*:$' | LC_ALL=C sort || true)"
+        if [[ -z "$INSTALLED" ]]; then
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "Installed Cargo tools:"
+        printf '%s\n' "$INSTALLED"
+        if command -v sha256sum >/dev/null 2>&1; then
+          INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | sha256sum | cut -c1-16)"
+        else
+          INSTALLED_HASH="$(printf '%s\n' "$INSTALLED" | shasum -a 256 | cut -c1-16)"
+        fi
+        SAVE_KEY="${KEY_PREFIX}-${INSTALLED_HASH}"
+        echo "save-key=${SAVE_KEY}" >> "$GITHUB_OUTPUT"
+        if [[ "$MATCHED_KEY" == "$SAVE_KEY" ]]; then
+          echo "Cargo cache already matches installed tool versions (${SAVE_KEY}); skipping save."
+          echo "should-save=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "Cargo cache key changed (${MATCHED_KEY:-<miss>} -> ${SAVE_KEY}); will save."
+          echo "should-save=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Save only when installed versions differ from the restored cache entry.
     - name: Save cargo cache
-      if: always() && steps.cargo-cache.outputs.cache-hit != 'true'
+      if: always() && steps.cargo-cache-key.outputs.should-save == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+        key: ${{ steps.cargo-cache-key.outputs.save-key }}
         # Build output remains excluded.
         path: |
           ~/.cargo/registry/cache/
@@ -2601,12 +2632,10 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
 # fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
 # updates its pinned cargo-binstall version to that release.
-# By default, always ask Cargo or cargo-binstall to install `>= minimum`, which
-# upgrades a satisfied tool to the latest matching release. Pass `--no-upgrade`
-# to skip registry work when an installed version already satisfies the minimum,
-# preserving warm CI caches and supporting offline setup. When a tool is
-# missing or below the minimum, install `>= minimum` so fresh or outdated
-# environments pick up the latest matching release without a cargo-anvil update.
+# Always ask Cargo or cargo-binstall to install `>= minimum`, which upgrades a
+# satisfied tool to the latest matching release. Fresh and existing
+# environments therefore pick up matching releases without a cargo-anvil
+# update.
 # `binstall` prefers a prebuilt binary and lets cargo-binstall compile when no
 # binary strategy succeeds; installer mode is caller policy.
 [private]
@@ -2614,11 +2643,10 @@ _ensure-binstall required="false":
     {{ if required != "true" { "# cargo-binstall not needed" } else if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
 
 [arg("installer", pattern="^(install|binstall)$")]
-[arg("no_upgrade", pattern="^(true|false)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" no_upgrade="false" extracted=(if no_upgrade == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if no_upgrade != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name): (_ensure-binstall (if installer == "binstall" { if satisfied == "true" { "false" } else { "true" } } else { "false" }))
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
+_install-tool name minimum installer="install" source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name): (_ensure-binstall (if installer == "binstall" { "true" } else { "false" }))
+    {{ if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
 # so source annotations are ignored and an unchanged inventory means that the
@@ -2630,8 +2658,7 @@ _check-tool name minimum enabled="true" extracted=(if enabled == "true" { replac
 # Install cargo-each with the Cargo available to the setup caller.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-each-install installer="install" no_upgrade="false": (_install-tool "cargo-each" cargo_each_version installer no_upgrade)
+anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)
 
 [group("anvil-setup")]
 [private]
@@ -2670,8 +2697,7 @@ _install-component toolchain component:
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-component-default-clippy-install installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (_install-component "default" "clippy")
+anvil-component-default-clippy-install installer="install": (anvil-tool-cargo-each-install installer) (_install-component "default" "clippy")
 
 [group("anvil-setup")]
 [private]
@@ -2680,8 +2706,7 @@ anvil-component-default-clippy-validate-prereqs: anvil-tool-cargo-each-validate-
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-component-default-rustfmt-install installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (_install-component "default" "rustfmt")
+anvil-component-default-rustfmt-install installer="install": (anvil-tool-cargo-each-install installer) (_install-component "default" "rustfmt")
 
 [group("anvil-setup")]
 [private]
@@ -2727,30 +2752,26 @@ anvil-component-nightly-llvm-tools-validate-prereqs: anvil-toolchain-nightly-val
 # Cargo subcommands.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-aprz-install installer="install" no_upgrade="false": (_install-tool "cargo-aprz" cargo_aprz_version installer no_upgrade)
+anvil-tool-cargo-aprz-install installer="install": (_install-tool "cargo-aprz" cargo_aprz_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-aprz-validate-prereqs: (_check-tool "cargo-aprz" cargo_aprz_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ark-install installer="install" no_upgrade="false": (_install-tool "cargo-ark" cargo_ark_version installer no_upgrade)
+anvil-tool-cargo-ark-install installer="install": (_install-tool "cargo-ark" cargo_ark_version installer)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-audit-install installer="install" no_upgrade="false": (_install-tool "cargo-audit" cargo_audit_version installer no_upgrade)
+anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-bolero-install installer="install" no_upgrade="false":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }} {{ no_upgrade }}
+anvil-tool-cargo-bolero-install installer="install":
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
@@ -2758,72 +2779,63 @@ anvil-tool-cargo-bolero-validate-prereqs:
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-careful-install installer="install" no_upgrade="false": (_install-tool "cargo-careful" cargo_careful_version installer no_upgrade)
+anvil-tool-cargo-careful-install installer="install": (_install-tool "cargo-careful" cargo_careful_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-careful-validate-prereqs: (_check-tool "cargo-careful" cargo_careful_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-check-external-types-install installer="install" no_upgrade="false": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer no_upgrade)
+anvil-tool-cargo-check-external-types-install installer="install": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-check-external-types-validate-prereqs: (_check-tool "cargo-check-external-types" cargo_check_external_types_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-coverage-gate-install installer="install" no_upgrade="false": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer no_upgrade)
+anvil-tool-cargo-coverage-gate-install installer="install": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-coverage-gate-validate-prereqs: (_check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-delta-install installer="install" no_upgrade="false": (_install-tool "cargo-delta" cargo_delta_version installer no_upgrade)
+anvil-tool-cargo-delta-install installer="install": (_install-tool "cargo-delta" cargo_delta_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-delta-validate-prereqs: (_check-tool "cargo-delta" cargo_delta_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-deny-install installer="install" no_upgrade="false": (_install-tool "cargo-deny" cargo_deny_version installer no_upgrade)
+anvil-tool-cargo-deny-install installer="install": (_install-tool "cargo-deny" cargo_deny_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-deny-validate-prereqs: (_check-tool "cargo-deny" cargo_deny_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-doc2readme-install installer="install" no_upgrade="false": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer no_upgrade)
+anvil-tool-cargo-doc2readme-install installer="install": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-doc2readme-validate-prereqs: (_check-tool "cargo-doc2readme" cargo_doc2readme_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (_check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-default-features-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-default-features-install installer="install": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (_check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-test-features-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-test-features-install installer="install": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
 
 [group("anvil-setup")]
 [private]
@@ -2831,72 +2843,63 @@ anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (_check-tool "cargo-e
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-hack-install installer="install" no_upgrade="false": (_install-tool "cargo-hack" cargo_hack_version installer no_upgrade)
+anvil-tool-cargo-hack-install installer="install": (_install-tool "cargo-hack" cargo_hack_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-hack-validate-prereqs: (_check-tool "cargo-hack" cargo_hack_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-heather-install installer="install" no_upgrade="false": (_install-tool "cargo-heather" cargo_heather_version installer no_upgrade)
+anvil-tool-cargo-heather-install installer="install": (_install-tool "cargo-heather" cargo_heather_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-heather-validate-prereqs: (_check-tool "cargo-heather" cargo_heather_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-llvm-cov-install installer="install" no_upgrade="false": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer no_upgrade)
+anvil-tool-cargo-llvm-cov-install installer="install": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-llvm-cov-validate-prereqs: (_check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-gamma-install installer="install" no_upgrade="false": (_install-tool "cargo-gamma" cargo_gamma_version installer no_upgrade)
+anvil-tool-cargo-gamma-install installer="install": (_install-tool "cargo-gamma" cargo_gamma_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-gamma-validate-prereqs: (_check-tool "cargo-gamma" cargo_gamma_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-nextest-install installer="install" no_upgrade="false": (_install-tool "cargo-nextest" cargo_nextest_version installer no_upgrade)
+anvil-tool-cargo-nextest-install installer="install": (_install-tool "cargo-nextest" cargo_nextest_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-nextest-validate-prereqs: (_check-tool "cargo-nextest" cargo_nextest_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-sort-install installer="install" no_upgrade="false": (_install-tool "cargo-sort" cargo_sort_version installer no_upgrade)
+anvil-tool-cargo-sort-install installer="install": (_install-tool "cargo-sort" cargo_sort_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-spellotron-install installer="install" no_upgrade="false": (_install-tool "cargo-spellotron" cargo_spellotron_version installer no_upgrade)
+anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-udeps-install installer="install" no_upgrade="false": (_install-tool "cargo-udeps" cargo_udeps_version installer no_upgrade)
+anvil-tool-cargo-udeps-install installer="install": (_install-tool "cargo-udeps" cargo_udeps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-udeps-validate-prereqs: (_check-tool "cargo-udeps" cargo_udeps_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-unused-deps-install installer="install" no_upgrade="false": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer no_upgrade)
+anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)
@@ -2937,10 +2940,9 @@ cargo_unused_deps_version := "0.3.4"
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-setup installer="install" no_upgrade="false": \
-    (anvil-pr-fast-setup installer no_upgrade) \
-    (anvil-pr-slow-setup installer no_upgrade)
+anvil-pr-setup installer="install": \
+    (anvil-pr-fast-setup installer) \
+    (anvil-pr-slow-setup installer)
 
 # Validate prerequisites for the `anvil-pr` recipe.
 [private]
@@ -2950,12 +2952,11 @@ anvil-pr-validate-prereqs: \
 
 # Install prerequisites for the `anvil-scheduled` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-setup installer="install" no_upgrade="false": \
-    (anvil-scheduled-test-setup installer no_upgrade) \
-    (anvil-scheduled-advisories-setup installer no_upgrade) \
-    (anvil-scheduled-runtime-analysis-setup installer no_upgrade) \
-    (anvil-scheduled-exhaustive-setup installer no_upgrade)
+anvil-scheduled-setup installer="install": \
+    (anvil-scheduled-test-setup installer) \
+    (anvil-scheduled-advisories-setup installer) \
+    (anvil-scheduled-runtime-analysis-setup installer) \
+    (anvil-scheduled-exhaustive-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled` recipe.
 [private]
@@ -2967,10 +2968,9 @@ anvil-scheduled-validate-prereqs: \
 
 # Install prerequisites for the `anvil-full` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-full-setup installer="install" no_upgrade="false": \
-    (anvil-pr-setup installer no_upgrade) \
-    (anvil-scheduled-setup installer no_upgrade)
+anvil-full-setup installer="install": \
+    (anvil-pr-setup installer) \
+    (anvil-scheduled-setup installer)
 
 # Validate prerequisites for the `anvil-full` recipe.
 [private]
@@ -2978,14 +2978,17 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools used to compute impact.
+[private]
+anvil-impact-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-delta-install installer)
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-setup installer="install" no_upgrade="false": \
-    (anvil-full-setup installer no_upgrade) \
-    (anvil-audit-setup installer no_upgrade) \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-pr-release-setup installer no_upgrade)
+anvil-setup installer="install": \
+    (anvil-full-setup installer) \
+    (anvil-audit-setup installer) \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-pr-release-setup installer)
 
 # Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]
@@ -2994,8 +2997,7 @@ anvil-validate-prereqs: anvil-full-validate-prereqs anvil-audit-validate-prereqs
 # Install prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-build-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-build-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-build` recipe.
 [group("anvil-setup")]
@@ -3005,8 +3007,7 @@ anvil-build-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo
 # Install prerequisites for the `anvil-aprz` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-aprz-setup installer="install" no_upgrade="false": (anvil-tool-cargo-aprz-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-aprz-setup installer="install": (anvil-tool-cargo-aprz-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-aprz` recipe.
 [group("anvil-setup")]
@@ -3016,8 +3017,7 @@ anvil-aprz-validate-prereqs: anvil-tool-cargo-aprz-validate-prereqs anvil-tool-c
 # Install prerequisites for the `anvil-audit` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-audit-setup installer="install" no_upgrade="false": (anvil-tool-cargo-audit-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-audit-setup installer="install": (anvil-tool-cargo-audit-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-audit` recipe.
 [group("anvil-setup")]
@@ -3027,8 +3027,7 @@ anvil-audit-validate-prereqs: anvil-tool-cargo-audit-validate-prereqs anvil-tool
 # Install prerequisites for the `anvil-bench` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-bench-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-bench-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-bench` recipe.
 [group("anvil-setup")]
@@ -3038,8 +3037,7 @@ anvil-bench-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo
 # Install prerequisites for the `anvil-bolero` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-bolero-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-bolero-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-bolero-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-bolero-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-bolero` recipe.
 [group("anvil-setup")]
@@ -3049,8 +3047,7 @@ anvil-bolero-validate-prereqs: anvil-toolchain-nightly-validate-prereqs anvil-to
 # Install prerequisites for the `anvil-careful` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-careful-setup installer="install" no_upgrade="false": anvil-component-nightly-rust-src-install (anvil-tool-cargo-careful-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-careful-setup installer="install": anvil-component-nightly-rust-src-install (anvil-tool-cargo-careful-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-careful` recipe.
 [group("anvil-setup")]
@@ -3060,8 +3057,7 @@ anvil-careful-validate-prereqs: anvil-component-nightly-rust-src-validate-prereq
 # Install prerequisites for the `anvil-cargo-hack` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-cargo-hack-setup installer="install" no_upgrade="false": (anvil-tool-cargo-hack-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-cargo-hack-setup installer="install": (anvil-tool-cargo-hack-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-cargo-hack` recipe.
 [group("anvil-setup")]
@@ -3071,8 +3067,7 @@ anvil-cargo-hack-validate-prereqs: anvil-tool-cargo-hack-validate-prereqs anvil-
 # Install prerequisites for the `anvil-cargo-sort` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-cargo-sort-setup installer="install" no_upgrade="false": (anvil-tool-cargo-sort-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-cargo-sort-setup installer="install": (anvil-tool-cargo-sort-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-cargo-sort` recipe.
 [group("anvil-setup")]
@@ -3082,8 +3077,7 @@ anvil-cargo-sort-validate-prereqs: anvil-tool-cargo-sort-validate-prereqs anvil-
 # Install prerequisites for the `anvil-check-all-targets` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-check-all-targets-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-check-all-targets-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-check-all-targets` recipe.
 [group("anvil-setup")]
@@ -3093,8 +3087,7 @@ anvil-check-all-targets-validate-prereqs: anvil-tool-rustc-validate-prereqs anvi
 # Install prerequisites for the `anvil-clippy` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-clippy-setup installer="install" no_upgrade="false": (anvil-component-default-clippy-install installer no_upgrade)
+anvil-clippy-setup installer="install": (anvil-component-default-clippy-install installer)
 
 # Validate prerequisites for the `anvil-clippy` recipe.
 [group("anvil-setup")]
@@ -3104,8 +3097,7 @@ anvil-clippy-validate-prereqs: anvil-component-default-clippy-validate-prereqs a
 # Install prerequisites for the `anvil-deny` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-deny-setup installer="install" no_upgrade="false": (anvil-tool-cargo-deny-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-deny-setup installer="install": (anvil-tool-cargo-deny-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-deny` recipe.
 [group("anvil-setup")]
@@ -3115,8 +3107,7 @@ anvil-deny-validate-prereqs: anvil-tool-cargo-deny-validate-prereqs anvil-tool-c
 # Install prerequisites for the `anvil-deny-test-features` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-deny-test-features-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-test-features-install installer no_upgrade)
+anvil-deny-test-features-setup installer="install": (anvil-tool-cargo-ensure-no-test-features-install installer)
 
 # Validate prerequisites for the `anvil-deny-test-features` recipe.
 [group("anvil-setup")]
@@ -3126,8 +3117,7 @@ anvil-deny-test-features-validate-prereqs: anvil-tool-cargo-ensure-no-test-featu
 # Install prerequisites for the `anvil-doc-build` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-doc-build-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-doc-build-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-doc-build` recipe.
 [group("anvil-setup")]
@@ -3137,8 +3127,7 @@ anvil-doc-build-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-c
 # Install prerequisites for the `anvil-doc-test` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-doc-test-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-doc-test-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-doc-test` recipe.
 [group("anvil-setup")]
@@ -3148,8 +3137,7 @@ anvil-doc-test-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-ca
 # Install prerequisites for the `anvil-ensure-no-cyclic-deps` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-ensure-no-cyclic-deps-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-cyclic-deps-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-ensure-no-cyclic-deps-setup installer="install": (anvil-tool-cargo-ensure-no-cyclic-deps-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-ensure-no-cyclic-deps` recipe.
 [group("anvil-setup")]
@@ -3159,8 +3147,7 @@ anvil-ensure-no-cyclic-deps-validate-prereqs: anvil-tool-cargo-ensure-no-cyclic-
 # Install prerequisites for the `anvil-ensure-no-default-features` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-ensure-no-default-features-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-default-features-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-ensure-no-default-features-setup installer="install": (anvil-tool-cargo-ensure-no-default-features-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-ensure-no-default-features` recipe.
 [group("anvil-setup")]
@@ -3170,8 +3157,7 @@ anvil-ensure-no-default-features-validate-prereqs: anvil-tool-cargo-ensure-no-de
 # Install prerequisites for the `anvil-examples` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-examples-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-examples-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-examples` recipe.
 [group("anvil-setup")]
@@ -3181,8 +3167,7 @@ anvil-examples-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-ca
 # Install prerequisites for the `anvil-external-types` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-external-types-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-external-types-install (anvil-tool-cargo-check-external-types-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-external-types-setup installer="install": anvil-toolchain-nightly-external-types-install (anvil-tool-cargo-check-external-types-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-external-types` recipe.
 [group("anvil-setup")]
@@ -3191,8 +3176,7 @@ anvil-external-types-validate-prereqs: anvil-toolchain-nightly-external-types-va
 
 # Install prerequisites for the `anvil-fmt` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-fmt-setup installer="install" no_upgrade="false": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-fmt` recipe.
 [private]
@@ -3201,8 +3185,7 @@ anvil-fmt-validate-prereqs: anvil-component-nightly-rustfmt-validate-prereqs anv
 # Install prerequisites for the `anvil-license-headers` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-license-headers-setup installer="install" no_upgrade="false": (anvil-tool-cargo-heather-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-license-headers-setup installer="install": (anvil-tool-cargo-heather-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-license-headers` recipe.
 [group("anvil-setup")]
@@ -3212,8 +3195,7 @@ anvil-license-headers-validate-prereqs: anvil-tool-cargo-heather-validate-prereq
 # Install prerequisites for the `anvil-llvm-cov` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-llvm-cov-setup installer="install" no_upgrade="false": anvil-component-nightly-llvm-tools-install (anvil-tool-cargo-llvm-cov-install installer no_upgrade) (anvil-tool-cargo-nextest-install installer no_upgrade) (anvil-tool-cargo-coverage-gate-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-llvm-cov-setup installer="install": anvil-component-nightly-llvm-tools-install (anvil-tool-cargo-llvm-cov-install installer) (anvil-tool-cargo-nextest-install installer) (anvil-tool-cargo-coverage-gate-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-llvm-cov` recipe.
 [group("anvil-setup")]
@@ -3223,8 +3205,7 @@ anvil-llvm-cov-validate-prereqs: anvil-component-nightly-llvm-tools-validate-pre
 # Install prerequisites for the `anvil-loom` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-loom-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (anvil-tool-cargo-nextest-install installer no_upgrade)
+anvil-loom-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-nextest-install installer)
 
 # Validate prerequisites for the `anvil-loom` recipe.
 [group("anvil-setup")]
@@ -3233,8 +3214,7 @@ anvil-loom-validate-prereqs: anvil-tool-rustc-validate-prereqs anvil-tool-cargo-
 
 # Install prerequisites and prepare the sysroot for the `anvil-miri` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-miri-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-miri-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
     cargo +{{ rust_nightly }} miri setup
 
 # Validate prerequisites for the `anvil-miri` recipe.
@@ -3244,8 +3224,7 @@ anvil-miri-validate-prereqs: anvil-component-nightly-miri-validate-prereqs anvil
 # Install prerequisites for the `anvil-miri-race-coverage` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-miri-race-coverage-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-miri-race-coverage-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-miri-race-coverage` recipe.
 [group("anvil-setup")]
@@ -3255,8 +3234,7 @@ anvil-miri-race-coverage-validate-prereqs: anvil-component-nightly-miri-validate
 # Install prerequisites for the `anvil-miri-strict-provenance` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-miri-strict-provenance-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-miri-strict-provenance-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-miri-strict-provenance` recipe.
 [group("anvil-setup")]
@@ -3266,8 +3244,7 @@ anvil-miri-strict-provenance-validate-prereqs: anvil-component-nightly-miri-vali
 # Install prerequisites for the `anvil-miri-tree-borrows` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-miri-tree-borrows-setup installer="install" no_upgrade="false": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-miri-tree-borrows-setup installer="install": anvil-component-nightly-miri-install anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-miri-tree-borrows` recipe.
 [group("anvil-setup")]
@@ -3277,8 +3254,7 @@ anvil-miri-tree-borrows-validate-prereqs: anvil-component-nightly-miri-validate-
 # Install the declared public MSRV.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-msrv-test-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-msrv-test-setup installer="install": (anvil-tool-cargo-each-install installer)
     {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup
 
 [private]
@@ -3298,8 +3274,7 @@ _anvil-msrv-test-validate-prereqs:
 # Install prerequisites for the `anvil-mutants-diff` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-mutants-diff-setup installer="install" no_upgrade="false": (anvil-tool-cargo-gamma-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-mutants-diff-setup installer="install": (anvil-tool-cargo-gamma-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-mutants-diff` recipe.
 [group("anvil-setup")]
@@ -3309,8 +3284,7 @@ anvil-mutants-diff-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs anv
 # Install prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-mutants-full-setup installer="install" no_upgrade="false": (anvil-tool-cargo-gamma-install installer no_upgrade)
+anvil-mutants-full-setup installer="install": (anvil-tool-cargo-gamma-install installer)
 
 # Validate prerequisites for the `anvil-mutants-full` recipe.
 [group("anvil-setup")]
@@ -3320,8 +3294,7 @@ anvil-mutants-full-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs
 # PR-title validation is a Just expression; there is no tool to install.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-title-setup installer="install" no_upgrade="false":
+anvil-pr-title-setup installer="install":
 
 # Validate prerequisites for the `anvil-pr-title` recipe.
 [group("anvil-setup")]
@@ -3331,8 +3304,7 @@ anvil-pr-title-validate-prereqs:
 # Install prerequisites for the `anvil-readme-check` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-readme-check-setup installer="install" no_upgrade="false": (anvil-tool-cargo-doc2readme-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-readme-check-setup installer="install": (anvil-tool-cargo-doc2readme-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-readme-check` recipe.
 [group("anvil-setup")]
@@ -3342,8 +3314,7 @@ anvil-readme-check-validate-prereqs: anvil-tool-cargo-doc2readme-validate-prereq
 # Install prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-spellcheck-setup installer="install" no_upgrade="false": (anvil-tool-cargo-spellotron-install installer no_upgrade)
+anvil-spellcheck-setup installer="install": (anvil-tool-cargo-spellotron-install installer)
 
 # Validate prerequisites for the `anvil-spellcheck` recipe.
 [group("anvil-setup")]
@@ -3353,8 +3324,7 @@ anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs
 # Install prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-udeps-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-udeps-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-udeps-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-udeps-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-udeps` recipe.
 [group("anvil-setup")]
@@ -3364,8 +3334,7 @@ anvil-udeps-validate-prereqs: anvil-toolchain-nightly-validate-prereqs anvil-too
 # Install prerequisites for the `anvil-unused-deps` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-unused-deps-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-unused-deps-install installer no_upgrade)
+anvil-unused-deps-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-unused-deps-install installer)
 
 # Validate prerequisites for the `anvil-unused-deps` recipe.
 [group("anvil-setup")]
@@ -3374,24 +3343,23 @@ anvil-unused-deps-validate-prereqs: anvil-toolchain-nightly-validate-prereqs anv
 
 # Install prerequisites for the `anvil-pr-fast` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-fast-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-fmt-setup installer no_upgrade) \
-    (anvil-clippy-setup installer no_upgrade) \
-    (anvil-cargo-sort-setup installer no_upgrade) \
-    (anvil-license-headers-setup installer no_upgrade) \
-    (anvil-ensure-no-cyclic-deps-setup installer no_upgrade) \
-    (anvil-ensure-no-default-features-setup installer no_upgrade) \
-    (anvil-deny-test-features-setup installer no_upgrade) \
-    (anvil-doc-build-setup installer no_upgrade) \
-    (anvil-readme-check-setup installer no_upgrade) \
-    (anvil-spellcheck-setup installer no_upgrade) \
-    (anvil-pr-title-setup installer no_upgrade) \
-    (anvil-deny-setup installer no_upgrade) \
-    (anvil-unused-deps-setup installer no_upgrade) \
-    (anvil-udeps-setup installer no_upgrade) \
-    (anvil-external-types-setup installer no_upgrade)
+anvil-pr-fast-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-fmt-setup installer) \
+    (anvil-clippy-setup installer) \
+    (anvil-cargo-sort-setup installer) \
+    (anvil-license-headers-setup installer) \
+    (anvil-ensure-no-cyclic-deps-setup installer) \
+    (anvil-ensure-no-default-features-setup installer) \
+    (anvil-deny-test-features-setup installer) \
+    (anvil-doc-build-setup installer) \
+    (anvil-readme-check-setup installer) \
+    (anvil-spellcheck-setup installer) \
+    (anvil-pr-title-setup installer) \
+    (anvil-deny-setup installer) \
+    (anvil-unused-deps-setup installer) \
+    (anvil-udeps-setup installer) \
+    (anvil-external-types-setup installer)
 
 # Validate prerequisites for the `anvil-pr-fast` recipe.
 [private]
@@ -3415,10 +3383,9 @@ anvil-pr-fast-validate-prereqs: \
 
 # Install prerequisites for the `anvil-pr-msrv` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-msrv-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-msrv-test-setup installer no_upgrade)
+anvil-pr-msrv-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-msrv-test-setup installer)
 
 # Validate prerequisites for the `anvil-pr-msrv` recipe.
 [private]
@@ -3428,13 +3395,12 @@ anvil-pr-msrv-validate-prereqs: \
 
 # Install prerequisites for the `anvil-pr-slow` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-slow-setup installer="install" no_upgrade="false": \
-    (anvil-pr-test-setup installer no_upgrade) \
-    (anvil-pr-msrv-setup installer no_upgrade) \
-    (anvil-pr-fuzzing-setup installer no_upgrade) \
-    (anvil-pr-mutants-setup installer no_upgrade) \
-    (anvil-pr-miri-setup installer no_upgrade)
+anvil-pr-slow-setup installer="install": \
+    (anvil-pr-test-setup installer) \
+    (anvil-pr-msrv-setup installer) \
+    (anvil-pr-fuzzing-setup installer) \
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]
@@ -3447,12 +3413,11 @@ anvil-pr-slow-validate-prereqs: \
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-test-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-llvm-cov-setup installer no_upgrade) \
-    (anvil-doc-test-setup installer no_upgrade) \
-    (anvil-examples-setup installer no_upgrade)
+anvil-pr-test-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-llvm-cov-setup installer) \
+    (anvil-doc-test-setup installer) \
+    (anvil-examples-setup installer)
 
 # Validate prerequisites for the `anvil-pr-test` recipe.
 [private]
@@ -3464,9 +3429,8 @@ anvil-pr-test-validate-prereqs: \
 
 # Install prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-fuzzing-setup installer="install" no_upgrade="false":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }} anvil-bolero-setup {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }}
+anvil-pr-fuzzing-setup installer="install":
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup {{ installer }}
 
 # Validate prerequisites for the `anvil-pr-fuzzing` recipe.
 [private]
@@ -3475,10 +3439,9 @@ anvil-pr-fuzzing-validate-prereqs:
 
 # Install prerequisites for the `anvil-pr-mutants` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-mutants-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-mutants-diff-setup installer no_upgrade)
+anvil-pr-mutants-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-mutants-diff-setup installer)
 
 # Validate prerequisites for the `anvil-pr-mutants` recipe.
 [private]
@@ -3488,10 +3451,9 @@ anvil-pr-mutants-validate-prereqs: \
 
 # Install prerequisites for the `anvil-pr-miri` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-miri-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-miri-setup installer no_upgrade)
+anvil-pr-miri-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-miri` recipe.
 [private]
@@ -3501,20 +3463,18 @@ anvil-pr-miri-validate-prereqs: \
 
 # Install optional prerequisites for the release observation group.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-release-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-each-install installer no_upgrade) \
-    (anvil-tool-cargo-ark-install installer no_upgrade)
+anvil-pr-release-setup installer="install": \
+    (anvil-tool-cargo-each-install installer) \
+    (anvil-tool-cargo-ark-install installer)
 
 # Install prerequisites for the `anvil-scheduled-test` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-test-setup installer="install" no_upgrade="false": \
-    (anvil-check-all-targets-setup installer no_upgrade) \
-    (anvil-llvm-cov-setup installer no_upgrade) \
-    (anvil-doc-test-setup installer no_upgrade) \
-    (anvil-examples-setup installer no_upgrade) \
-    (anvil-bolero-setup installer no_upgrade)
+anvil-scheduled-test-setup installer="install": \
+    (anvil-check-all-targets-setup installer) \
+    (anvil-llvm-cov-setup installer) \
+    (anvil-doc-test-setup installer) \
+    (anvil-examples-setup installer) \
+    (anvil-bolero-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-test` recipe.
 [private]
@@ -3527,11 +3487,10 @@ anvil-scheduled-test-validate-prereqs: \
 
 # Install prerequisites for the `anvil-scheduled-advisories` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-advisories-setup installer="install" no_upgrade="false": \
-    (anvil-deny-setup installer no_upgrade) \
-    (anvil-aprz-setup installer no_upgrade) \
-    (anvil-clippy-setup installer no_upgrade)
+anvil-scheduled-advisories-setup installer="install": \
+    (anvil-deny-setup installer) \
+    (anvil-aprz-setup installer) \
+    (anvil-clippy-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-advisories` recipe.
 [private]
@@ -3542,14 +3501,13 @@ anvil-scheduled-advisories-validate-prereqs: \
 
 # Install prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-runtime-analysis-setup installer="install" no_upgrade="false": \
-    (anvil-miri-setup installer no_upgrade) \
-    (anvil-miri-tree-borrows-setup installer no_upgrade) \
-    (anvil-miri-strict-provenance-setup installer no_upgrade) \
-    (anvil-miri-race-coverage-setup installer no_upgrade) \
-    (anvil-careful-setup installer no_upgrade) \
-    (anvil-loom-setup installer no_upgrade)
+anvil-scheduled-runtime-analysis-setup installer="install": \
+    (anvil-miri-setup installer) \
+    (anvil-miri-tree-borrows-setup installer) \
+    (anvil-miri-strict-provenance-setup installer) \
+    (anvil-miri-race-coverage-setup installer) \
+    (anvil-careful-setup installer) \
+    (anvil-loom-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-runtime-analysis` recipe.
 [private]
@@ -3563,11 +3521,10 @@ anvil-scheduled-runtime-analysis-validate-prereqs: \
 
 # Install prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-exhaustive-setup installer="install" no_upgrade="false": \
-    (anvil-mutants-full-setup installer no_upgrade) \
-    (anvil-cargo-hack-setup installer no_upgrade) \
-    (anvil-bench-setup installer no_upgrade)
+anvil-scheduled-exhaustive-setup installer="install": \
+    (anvil-mutants-full-setup installer) \
+    (anvil-cargo-hack-setup installer) \
+    (anvil-bench-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled-exhaustive` recipe.
 [private]

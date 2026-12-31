@@ -38,12 +38,10 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # so binstall falls back to cargo install on failure. TODO: remove the `|| source_command`
 # fallback once https://github.com/cargo-bins/cargo-binstall/pull/3008 ships and cargo-anvil
 # updates its pinned cargo-binstall version to that release.
-# By default, always ask Cargo or cargo-binstall to install `>= minimum`, which
-# upgrades a satisfied tool to the latest matching release. Pass `--no-upgrade`
-# to skip registry work when an installed version already satisfies the minimum,
-# preserving warm CI caches and supporting offline setup. When a tool is
-# missing or below the minimum, install `>= minimum` so fresh or outdated
-# environments pick up the latest matching release without a cargo-anvil update.
+# Always ask Cargo or cargo-binstall to install `>= minimum`, which upgrades a
+# satisfied tool to the latest matching release. Fresh and existing
+# environments therefore pick up matching releases without a cargo-anvil
+# update.
 # `binstall` prefers a prebuilt binary and lets cargo-binstall compile when no
 # binary strategy succeeds; installer mode is caller policy.
 [private]
@@ -51,11 +49,10 @@ _ensure-binstall required="false":
     {{ if required != "true" { "# cargo-binstall not needed" } else if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
 
 [arg("installer", pattern="^(install|binstall)$")]
-[arg("no_upgrade", pattern="^(true|false)$")]
 [env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
-_install-tool name minimum installer="install" no_upgrade="false" extracted=(if no_upgrade == "true" { replace_regex(installed_cargo_tools, ('(?ms)\A.*^' + name + ' v([^\s:\r\n]+)(?: \([^\r\n]+\))?:\r?$.*\z'), '$1') } else { "" }) found=(if no_upgrade != "true" { "false" } else if extracted == installed_cargo_tools { "false" } else { "true" }) installed=(if found == "true" { extracted } else { "" }) satisfied=(if found == "true" { semver_matches(installed, ">=" + minimum) } else { "false" }) source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name): (_ensure-binstall (if installer == "binstall" { if satisfied == "true" { "false" } else { "true" } } else { "false" }))
-    {{ if satisfied == "true" { "# " + name + " " + installed + " satisfies >= " + minimum } else if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
+_install-tool name minimum installer="install" source_command=("cargo install --locked --version \">=" + minimum + "\" " + name) binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name): (_ensure-binstall (if installer == "binstall" { "true" } else { "false" }))
+    {{ if installer == "install" { source_command } else { binary_command + " || " + source_command } }}
 # Fail before a check starts when a required Cargo tool is missing or too old.
 # The version extraction follows the cargo_binstall_version header convention,
 # so source annotations are ignored and an unchanged inventory means that the
@@ -67,8 +64,7 @@ _check-tool name minimum enabled="true" extracted=(if enabled == "true" { replac
 # Install cargo-each with the Cargo available to the setup caller.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-each-install installer="install" no_upgrade="false": (_install-tool "cargo-each" cargo_each_version installer no_upgrade)
+anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)
 
 [group("anvil-setup")]
 [private]
@@ -107,8 +103,7 @@ _install-component toolchain component:
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-component-default-clippy-install installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (_install-component "default" "clippy")
+anvil-component-default-clippy-install installer="install": (anvil-tool-cargo-each-install installer) (_install-component "default" "clippy")
 
 [group("anvil-setup")]
 [private]
@@ -117,8 +112,7 @@ anvil-component-default-clippy-validate-prereqs: anvil-tool-cargo-each-validate-
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-component-default-rustfmt-install installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade) (_install-component "default" "rustfmt")
+anvil-component-default-rustfmt-install installer="install": (anvil-tool-cargo-each-install installer) (_install-component "default" "rustfmt")
 
 [group("anvil-setup")]
 [private]
@@ -164,30 +158,26 @@ anvil-component-nightly-llvm-tools-validate-prereqs: anvil-toolchain-nightly-val
 # Cargo subcommands.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-aprz-install installer="install" no_upgrade="false": (_install-tool "cargo-aprz" cargo_aprz_version installer no_upgrade)
+anvil-tool-cargo-aprz-install installer="install": (_install-tool "cargo-aprz" cargo_aprz_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-aprz-validate-prereqs: (_check-tool "cargo-aprz" cargo_aprz_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ark-install installer="install" no_upgrade="false": (_install-tool "cargo-ark" cargo_ark_version installer no_upgrade)
+anvil-tool-cargo-ark-install installer="install": (_install-tool "cargo-ark" cargo_ark_version installer)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-audit-install installer="install" no_upgrade="false": (_install-tool "cargo-audit" cargo_audit_version installer no_upgrade)
+anvil-tool-cargo-audit-install installer="install": (_install-tool "cargo-audit" cargo_audit_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-audit-validate-prereqs: (_check-tool "cargo-audit" cargo_audit_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-bolero-install installer="install" no_upgrade="false":
-    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }} {{ no_upgrade }}
+anvil-tool-cargo-bolero-install installer="install":
+    {{ bolero_command_prefix }}{{ anvil_just_command }} --justfile {{ quote(justfile()) }} _install-tool cargo-bolero {{ cargo_bolero_version }} {{ installer }}
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-bolero-validate-prereqs:
@@ -195,72 +185,63 @@ anvil-tool-cargo-bolero-validate-prereqs:
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-careful-install installer="install" no_upgrade="false": (_install-tool "cargo-careful" cargo_careful_version installer no_upgrade)
+anvil-tool-cargo-careful-install installer="install": (_install-tool "cargo-careful" cargo_careful_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-careful-validate-prereqs: (_check-tool "cargo-careful" cargo_careful_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-check-external-types-install installer="install" no_upgrade="false": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer no_upgrade)
+anvil-tool-cargo-check-external-types-install installer="install": (_install-tool "cargo-check-external-types" cargo_check_external_types_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-check-external-types-validate-prereqs: (_check-tool "cargo-check-external-types" cargo_check_external_types_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-coverage-gate-install installer="install" no_upgrade="false": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer no_upgrade)
+anvil-tool-cargo-coverage-gate-install installer="install": (_install-tool "cargo-coverage-gate" cargo_coverage_gate_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-coverage-gate-validate-prereqs: (_check-tool "cargo-coverage-gate" cargo_coverage_gate_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-delta-install installer="install" no_upgrade="false": (_install-tool "cargo-delta" cargo_delta_version installer no_upgrade)
+anvil-tool-cargo-delta-install installer="install": (_install-tool "cargo-delta" cargo_delta_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-delta-validate-prereqs: (_check-tool "cargo-delta" cargo_delta_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-deny-install installer="install" no_upgrade="false": (_install-tool "cargo-deny" cargo_deny_version installer no_upgrade)
+anvil-tool-cargo-deny-install installer="install": (_install-tool "cargo-deny" cargo_deny_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-deny-validate-prereqs: (_check-tool "cargo-deny" cargo_deny_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-doc2readme-install installer="install" no_upgrade="false": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer no_upgrade)
+anvil-tool-cargo-doc2readme-install installer="install": (_install-tool "cargo-doc2readme" cargo_doc2readme_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-doc2readme-validate-prereqs: (_check-tool "cargo-doc2readme" cargo_doc2readme_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-cyclic-deps-install installer="install": (_install-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-ensure-no-cyclic-deps-validate-prereqs: (_check-tool "cargo-ensure-no-cyclic-deps" cargo_ensure_no_cyclic_deps_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-default-features-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-default-features-install installer="install": (_install-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-ensure-no-default-features-validate-prereqs: (_check-tool "cargo-ensure-no-default-features" cargo_ensure_no_default_features_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-ensure-no-test-features-install installer="install" no_upgrade="false": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer no_upgrade)
+anvil-tool-cargo-ensure-no-test-features-install installer="install": (_install-tool "cargo-ensure-no-test-features" cargo_ensure_no_test_features_version installer)
 
 [group("anvil-setup")]
 [private]
@@ -268,72 +249,63 @@ anvil-tool-cargo-ensure-no-test-features-validate-prereqs: (_check-tool "cargo-e
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-hack-install installer="install" no_upgrade="false": (_install-tool "cargo-hack" cargo_hack_version installer no_upgrade)
+anvil-tool-cargo-hack-install installer="install": (_install-tool "cargo-hack" cargo_hack_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-hack-validate-prereqs: (_check-tool "cargo-hack" cargo_hack_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-heather-install installer="install" no_upgrade="false": (_install-tool "cargo-heather" cargo_heather_version installer no_upgrade)
+anvil-tool-cargo-heather-install installer="install": (_install-tool "cargo-heather" cargo_heather_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-heather-validate-prereqs: (_check-tool "cargo-heather" cargo_heather_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-llvm-cov-install installer="install" no_upgrade="false": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer no_upgrade)
+anvil-tool-cargo-llvm-cov-install installer="install": (_install-tool "cargo-llvm-cov" cargo_llvm_cov_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-llvm-cov-validate-prereqs: (_check-tool "cargo-llvm-cov" cargo_llvm_cov_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-gamma-install installer="install" no_upgrade="false": (_install-tool "cargo-gamma" cargo_gamma_version installer no_upgrade)
+anvil-tool-cargo-gamma-install installer="install": (_install-tool "cargo-gamma" cargo_gamma_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-gamma-validate-prereqs: (_check-tool "cargo-gamma" cargo_gamma_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-nextest-install installer="install" no_upgrade="false": (_install-tool "cargo-nextest" cargo_nextest_version installer no_upgrade)
+anvil-tool-cargo-nextest-install installer="install": (_install-tool "cargo-nextest" cargo_nextest_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-nextest-validate-prereqs: (_check-tool "cargo-nextest" cargo_nextest_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-sort-install installer="install" no_upgrade="false": (_install-tool "cargo-sort" cargo_sort_version installer no_upgrade)
+anvil-tool-cargo-sort-install installer="install": (_install-tool "cargo-sort" cargo_sort_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-sort-validate-prereqs: (_check-tool "cargo-sort" cargo_sort_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-spellotron-install installer="install" no_upgrade="false": (_install-tool "cargo-spellotron" cargo_spellotron_version installer no_upgrade)
+anvil-tool-cargo-spellotron-install installer="install": (_install-tool "cargo-spellotron" cargo_spellotron_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-spellotron-validate-prereqs: (_check-tool "cargo-spellotron" cargo_spellotron_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-udeps-install installer="install" no_upgrade="false": (_install-tool "cargo-udeps" cargo_udeps_version installer no_upgrade)
+anvil-tool-cargo-udeps-install installer="install": (_install-tool "cargo-udeps" cargo_udeps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-udeps-validate-prereqs: (_check-tool "cargo-udeps" cargo_udeps_version)
 
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-tool-cargo-unused-deps-install installer="install" no_upgrade="false": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer no_upgrade)
+anvil-tool-cargo-unused-deps-install installer="install": (_install-tool "cargo-unused-deps" cargo_unused_deps_version installer)
 [group("anvil-setup")]
 [private]
 anvil-tool-cargo-unused-deps-validate-prereqs: (_check-tool "cargo-unused-deps" cargo_unused_deps_version)

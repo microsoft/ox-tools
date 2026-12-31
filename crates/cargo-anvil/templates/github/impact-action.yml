@@ -23,21 +23,11 @@ outputs:
 runs:
   using: composite
   steps:
-    # anvil-setup with group=none bootstraps the rust toolchain +
-    # just + binstall + cache, but skips the full catalog install.
-    # We follow it with the two tools used by the shared recipe. This keeps the
-    # impact stage lean -- it's
-    # the critical-path gating dep for every PR-tier group job.
+    # Install only the two tools used by the shared impact recipe, while also
+    # bootstrapping the toolchain, Just, cargo-binstall, and Cargo cache.
     - uses: ./.anvil/github/actions/setup
       with:
-        group: none
-    - name: Install impact tools
-      shell: bash
-      env:
-        JUST_VERBOSE: "1"
-      run: |
-        just anvil-tool-cargo-each-install binstall --no-upgrade
-        just anvil-tool-cargo-delta-install binstall --no-upgrade
+        group: impact
     - name: Compute impact
       id: compute
       shell: bash

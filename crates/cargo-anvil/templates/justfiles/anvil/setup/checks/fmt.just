@@ -6,8 +6,7 @@
 
 # Install prerequisites for the `anvil-fmt` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-fmt-setup installer="install" no_upgrade="false": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-fmt` recipe.
 [private]

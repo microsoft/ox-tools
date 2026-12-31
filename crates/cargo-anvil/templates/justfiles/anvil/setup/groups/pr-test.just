@@ -6,12 +6,11 @@
 
 # Install prerequisites for the `anvil-pr-test` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-test-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-llvm-cov-setup installer no_upgrade) \
-    (anvil-doc-test-setup installer no_upgrade) \
-    (anvil-examples-setup installer no_upgrade)
+anvil-pr-test-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-llvm-cov-setup installer) \
+    (anvil-doc-test-setup installer) \
+    (anvil-examples-setup installer)
 
 # Validate prerequisites for the `anvil-pr-test` recipe.
 [private]

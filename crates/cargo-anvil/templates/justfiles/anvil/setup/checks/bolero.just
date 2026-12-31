@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-bolero` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-bolero-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-bolero-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-bolero-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-bolero-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-bolero` recipe.
 [group("anvil-setup")]

@@ -191,19 +191,26 @@ cargo-binstall.
 ## Caching
 
 Cache identity includes OS, architecture, optional Cargo configuration and
-toolchain files at both the repository and selected workspace roots, and the
-catalog minimums hashed from `.anvil/setup.just`. The key does not include
-resolved tool versions, so warm caches preserve earlier-installed binaries.
-The generated `steps/setup.yml` and `steps/impact.yml` pass `--no-upgrade`, so
-warm `Cache@2` runs preserve cached binaries without recompiling after an
-upstream tool release—any version satisfying `>= minimum` is acceptable in CI.
-Cold or expired caches, and separate OS or architecture
-matrix legs on the same commit, can resolve newer releases matching the `>=`
-minimum. Absent Cargo configuration files do not prevent cache lookup. Manifest
-and lockfile changes do not invalidate installed tools. Build outputs, rustup
+toolchain files at both the repository and selected workspace roots, the
+catalog minimums hashed from `.anvil/setup.just`, the setup group, and a UTC
+date. Setup always installs or upgrades to the latest release matching each
+`>= minimum`. The `anvil-v6` cache uses two restore tiers: the same group first,
+then any group in the same cache generation.
+
+Daily cache tiering is a workaround for Azure DevOps `Cache@2` limitations that
+prevent switching to a new cache key during a job, unlike GitHub Actions' split
+restore/save. `Cache@2` evaluates its key before setup and its post-job hook can
+save only under that key on a miss. The UTC date (`yyyy-MM-dd`) creates a new
+primary tier each day while `restoreKeys` still restores the prior day's warm
+cache. The first run for each group that day persists its updated tools; later
+runs hit that day's entry. A release published during the day is installed on
+subsequent jobs and persisted on the next UTC day's first run. Per-group keys
+also prevent the smaller `impact` setup from shadowing a larger setup group.
+
+Absent Cargo configuration files do not prevent cache lookup. Manifest and
+lockfile changes do not invalidate installed tools. Build outputs, rustup
 toolchains, and impact artifacts are not cached. Check steps disable incremental
-compilation. The setup template exposes no cache-namespace override, so cached
-binaries persist until the cache expires or `.anvil/setup.just` changes.
+compilation. The setup template exposes no cache-namespace override.
 
 The root pipeline controls service connections, variable groups, and approval
 gates. Keep scheduled-only credentials out of PR pipelines; compliance

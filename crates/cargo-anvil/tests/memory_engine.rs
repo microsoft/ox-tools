@@ -21,6 +21,7 @@ use cargo_anvil::{
 };
 use memory::MemoryRepository;
 use ohno::{AppError, app_err};
+use saphyr_parser::{Event, Parser};
 
 const HISTORICAL_HOST: &str = include_str!("fixtures/update-0.20.1/gitattributes");
 const HISTORICAL_LOCK: &str = include_str!("fixtures/update-0.20.1/anvil.lock");
@@ -60,6 +61,92 @@ fn workspace_catalog() -> Catalog {
         .unwrap()
 }
 
+#[derive(Debug)]
+enum YamlValue {
+    Scalar(String),
+    Sequence(Vec<Self>),
+    Mapping(Vec<(Self, Self)>),
+}
+
+fn parse_rendered_yaml(rendered: &str) -> YamlValue {
+    #[derive(Debug)]
+    enum Container {
+        Sequence(Vec<YamlValue>),
+        Mapping(Vec<YamlValue>),
+    }
+
+    fn append(stack: &mut [Container], root: &mut Option<YamlValue>, value: YamlValue) {
+        match stack.last_mut() {
+            Some(Container::Sequence(children) | Container::Mapping(children)) => children.push(value),
+            None => *root = Some(value),
+        }
+    }
+
+    let mut stack = Vec::new();
+    let mut root = None;
+    for event in Parser::new_from_str(rendered) {
+        match event.unwrap().0 {
+            Event::Scalar(value, ..) => append(&mut stack, &mut root, YamlValue::Scalar(value.into_owned())),
+            Event::SequenceStart(..) => stack.push(Container::Sequence(Vec::new())),
+            Event::MappingStart(..) => stack.push(Container::Mapping(Vec::new())),
+            Event::SequenceEnd | Event::MappingEnd => {
+                let container = stack.pop().unwrap();
+                let value = match container {
+                    Container::Sequence(children) => YamlValue::Sequence(children),
+                    Container::Mapping(children) => {
+                        let mut children = children.into_iter();
+                        let mut fields = Vec::new();
+                        while let Some(key) = children.next() {
+                            fields.push((key, children.next().unwrap()));
+                        }
+                        YamlValue::Mapping(fields)
+                    }
+                };
+                append(&mut stack, &mut root, value);
+            }
+            _ => {}
+        }
+    }
+    root.unwrap()
+}
+
+fn yaml_mapping_field_opt<'a>(value: &'a YamlValue, name: &str) -> Option<&'a YamlValue> {
+    let YamlValue::Mapping(fields) = value else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(key, _)| matches!(key, YamlValue::Scalar(key) if key == name))
+        .map(|(_, value)| value)
+}
+
+fn yaml_mapping_field<'a>(value: &'a YamlValue, name: &str) -> &'a YamlValue {
+    yaml_mapping_field_opt(value, name).unwrap()
+}
+
+fn yaml_scalar(value: &YamlValue) -> &str {
+    let YamlValue::Scalar(value) = value else {
+        panic!("expected YAML scalar");
+    };
+    value
+}
+
+fn ado_cache_inputs(rendered: &str) -> (String, String) {
+    let document = parse_rendered_yaml(rendered);
+    let YamlValue::Sequence(steps) = yaml_mapping_field(&document, "steps") else {
+        panic!("expected steps sequence");
+    };
+    let step = steps
+        .iter()
+        .find(|step| yaml_mapping_field_opt(step, "task").is_some_and(|task| yaml_scalar(task) == "Cache@2"))
+        .unwrap();
+    let inputs = yaml_mapping_field(step, "inputs");
+    (
+        yaml_scalar(yaml_mapping_field(inputs, "key")).to_owned(),
+        yaml_scalar(yaml_mapping_field(inputs, "restoreKeys")).to_owned(),
+    )
+}
+
 #[test]
 fn public_builtin_bodies_are_usable_without_workspace_rendering() {
     let delta = region::delta();
@@ -77,7 +164,7 @@ fn public_builtin_bodies_are_usable_without_workspace_rendering() {
 }
 
 #[test]
-fn rendered_ci_and_container_setup_pass_no_upgrade() {
+fn rendered_ci_and_container_setup_always_upgrade() {
     let mut repository = MemoryRepository::default();
     repository.insert(
         "Cargo.toml",
@@ -98,32 +185,29 @@ fn rendered_ci_and_container_setup_pass_no_upgrade() {
     let contracts = [
         (
             ".anvil/github/actions/setup/action.yml",
-            [
-                "just anvil-setup binstall --no-upgrade",
-                "just \"anvil-$ANVIL_GROUP-setup\" binstall --no-upgrade",
-            ],
+            &[
+                "just anvil-setup binstall",
+                "just \"anvil-$ANVIL_GROUP-setup\" binstall",
+                "anvil-v5-",
+                "id: cargo-cache-key",
+                "steps.cargo-cache-key.outputs.should-save == 'true'",
+            ][..],
         ),
         (
             ".anvil/ado/steps/setup.yml",
-            [
-                "just anvil-setup --no-upgrade",
-                "just anvil-${{ parameters.group }}-setup --no-upgrade",
-            ],
+            &[
+                "just anvil-setup",
+                "just anvil-${{ parameters.group }}-setup",
+                "anvil-v6",
+                "anvil_cache_period",
+                "Daily UTC cache tiering",
+                "ToUniversalTime().ToString('yyyy-MM-dd')",
+                "restoreKeys:",
+                "coalesce(parameters.group, ''full'')",
+            ][..],
         ),
-        (
-            ".anvil/github/actions/impact/action.yml",
-            [
-                "just anvil-tool-cargo-each-install binstall --no-upgrade",
-                "just anvil-tool-cargo-delta-install binstall --no-upgrade",
-            ],
-        ),
-        (
-            ".anvil/ado/steps/impact.yml",
-            [
-                "just anvil-tool-cargo-each-install install --no-upgrade",
-                "just anvil-tool-cargo-delta-install install --no-upgrade",
-            ],
-        ),
+        (".anvil/github/actions/impact/action.yml", &["group: impact"][..]),
+        (".anvil/ado/steps/impact.yml", &["group: impact"][..]),
     ];
     for (path, expected) in contracts {
         let rendered = &repository.files[path];
@@ -132,9 +216,26 @@ fn rendered_ci_and_container_setup_pass_no_upgrade() {
         }
     }
 
+    let (key, restore_keys) = ado_cache_inputs(&repository.files[".anvil/ado/steps/setup.yml"]);
+    assert!(key.contains("coalesce(parameters.group, 'full')"), "{key}");
+    assert!(!key.contains("coalesce(parameters.group, ''full'')"), "{key}");
+    let restore_lines = restore_keys.lines().collect::<Vec<_>>();
+    assert_eq!(restore_lines.len(), 2, "{restore_keys}");
+    assert_eq!(
+        restore_lines[0],
+        key.strip_suffix(r#" | "$(anvil_cache_period)""#).unwrap(),
+        "{restore_keys}"
+    );
+    assert_eq!(
+        restore_lines[1],
+        restore_lines[0]
+            .strip_suffix(r#" | "${{ coalesce(parameters.group, 'full') }}""#)
+            .unwrap(),
+        "{restore_keys}"
+    );
+
     let container = &repository.files[".anvil/container/Dockerfile"];
     assert!(container.contains("just anvil-setup binstall"));
-    assert!(!container.contains("just anvil-setup binstall --no-upgrade"));
 }
 
 #[test]
@@ -486,7 +587,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     let cache = setup.split_once("    - name: Restore cargo cache\n").unwrap().1;
     let cache = cache.split("\n    - name:").next().unwrap();
-    assert_eq!(cache.matches("hashFiles(").count(), 2);
+    assert_eq!(cache.matches("hashFiles(").count(), 3);
     for expression in cache.split("hashFiles(").skip(1) {
         let inputs = expression.split_once(')').unwrap().0;
         for root in ["", "sources/", "sources/Rust workspace/"] {
@@ -505,7 +606,7 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
     assert_eq!(
         setup.lines().find(|line| line.trim_start().starts_with("key:")),
         Some(
-            "      key: 'anvil-v5 | \"$(Agent.OS)\" | \"$(Agent.OSArchitecture)\" | \"$(anvil_toolchain_fingerprint)\" | .anvil/setup.just'"
+            "      key: 'anvil-v6 | \"$(Agent.OS)\" | \"$(Agent.OSArchitecture)\" | \"$(anvil_toolchain_fingerprint)\" | .anvil/setup.just | \"${{ coalesce(parameters.group, ''full'') }}\" | \"$(anvil_cache_period)\"'"
         )
     );
     let fingerprint = setup
@@ -547,10 +648,10 @@ fn nested_workspace_bootstrap_and_recursive_recipes_preserve_the_selected_roots(
         );
     }
     assert!(just.contains("cargo install --locked"), "{just}");
-    assert!(tools.contains("pwsh: just anvil-setup --no-upgrade"), "{tools}");
+    assert!(tools.contains("pwsh: just anvil-setup"), "{tools}");
     let setup = &io.files[".anvil/setup.just"];
     for target in [
-        r#"anvil-tool-cargo-delta-install {{ installer }}{{ if no_upgrade == "true" { " --no-upgrade" } else { "" } }} anvil-bolero-setup"#,
+        r"anvil-tool-cargo-delta-install {{ installer }} anvil-bolero-setup",
         "anvil-tool-cargo-delta-validate-prereqs anvil-bolero-validate-prereqs",
         "_install-tool cargo-bolero",
         "_check-tool cargo-bolero",
@@ -583,7 +684,7 @@ fn nested_workspace_cache_inputs_escape_github_expression_strings() {
     let setup = &io.files[".anvil/github/actions/setup/action.yml"];
     for name in [".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"] {
         for directory in ["parent''s directory", "parent''s directory/Rust''s workspace"] {
-            assert_eq!(setup.matches(&format!("'./{directory}/{name}'")).count(), 2);
+            assert_eq!(setup.matches(&format!("'./{directory}/{name}'")).count(), 3);
         }
     }
     assert!(

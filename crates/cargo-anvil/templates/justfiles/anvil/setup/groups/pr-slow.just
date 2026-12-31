@@ -6,13 +6,12 @@
 
 # Install prerequisites for the `anvil-pr-slow` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-slow-setup installer="install" no_upgrade="false": \
-    (anvil-pr-test-setup installer no_upgrade) \
-    (anvil-pr-msrv-setup installer no_upgrade) \
-    (anvil-pr-fuzzing-setup installer no_upgrade) \
-    (anvil-pr-mutants-setup installer no_upgrade) \
-    (anvil-pr-miri-setup installer no_upgrade)
+anvil-pr-slow-setup installer="install": \
+    (anvil-pr-test-setup installer) \
+    (anvil-pr-msrv-setup installer) \
+    (anvil-pr-fuzzing-setup installer) \
+    (anvil-pr-mutants-setup installer) \
+    (anvil-pr-miri-setup installer)
 
 # Validate prerequisites for the `anvil-pr-slow` recipe.
 [private]

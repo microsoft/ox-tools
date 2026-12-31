@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-careful` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-careful-setup installer="install" no_upgrade="false": anvil-component-nightly-rust-src-install (anvil-tool-cargo-careful-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-careful-setup installer="install": anvil-component-nightly-rust-src-install (anvil-tool-cargo-careful-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-careful` recipe.
 [group("anvil-setup")]

@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-aprz` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-aprz-setup installer="install" no_upgrade="false": (anvil-tool-cargo-aprz-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-aprz-setup installer="install": (anvil-tool-cargo-aprz-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-aprz` recipe.
 [group("anvil-setup")]

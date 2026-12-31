@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-cargo-sort` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-cargo-sort-setup installer="install" no_upgrade="false": (anvil-tool-cargo-sort-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-cargo-sort-setup installer="install": (anvil-tool-cargo-sort-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-cargo-sort` recipe.
 [group("anvil-setup")]

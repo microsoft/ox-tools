@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-unused-deps` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-unused-deps-setup installer="install" no_upgrade="false": anvil-toolchain-nightly-install (anvil-tool-cargo-unused-deps-install installer no_upgrade)
+anvil-unused-deps-setup installer="install": anvil-toolchain-nightly-install (anvil-tool-cargo-unused-deps-install installer)
 
 # Validate prerequisites for the `anvil-unused-deps` recipe.
 [group("anvil-setup")]

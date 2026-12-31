@@ -7,8 +7,7 @@
 # PR-title validation is a Just expression; there is no tool to install.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-title-setup installer="install" no_upgrade="false":
+anvil-pr-title-setup installer="install":
 
 # Validate prerequisites for the `anvil-pr-title` recipe.
 [group("anvil-setup")]

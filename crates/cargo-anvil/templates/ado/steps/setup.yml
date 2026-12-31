@@ -31,16 +31,23 @@ steps:
       )
       $fingerprint = if ($parts.Count -eq 0) { 'none' } else { $parts -join '-' }
       Write-Host "##vso[task.setvariable variable=anvil_toolchain_fingerprint]$fingerprint"
+      $period = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+      Write-Host "##vso[task.setvariable variable=anvil_cache_period]$period"
     workingDirectory: @ANVIL_WORKSPACE_DIR_ADO_JSON@
     displayName: anvil setup (fingerprint Cargo inputs)
 
-  # Restore Cargo's registry and installed binaries before bootstrapping Just,
-  # so warm ADO jobs do not compile Just again before reaching the cache.
-  # Rustup toolchains are not stored under Cargo home, so the selected compiler
-  # version does not affect this cache's contents.
+  # Daily UTC cache tiering is a workaround for Azure DevOps Cache@2 limitations
+  # that prevent switching to a new cache key during a job, unlike GitHub
+  # Actions' split restore/save. Cache@2 has one pre-evaluated key and one
+  # post-job save hook, so the first job each day persists newly installed
+  # versions while group-specific and generation-wide restoreKeys provide warm
+  # fallbacks.
   - task: Cache@2
     inputs:
-      key: 'anvil-v5 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just'
+      key: 'anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ coalesce(parameters.group, ''full'') }}" | "$(anvil_cache_period)"'
+      restoreKeys: |
+        anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just | "${{ coalesce(parameters.group, 'full') }}"
+        anvil-v6 | "$(Agent.OS)" | "$(Agent.OSArchitecture)" | "$(anvil_toolchain_fingerprint)" | .anvil/setup.just
       path: |
         $(HOME)/.cargo/registry/cache/
         $(HOME)/.cargo/registry/index/
@@ -90,12 +97,12 @@ steps:
       - pwsh: 'Write-Host "anvil-setup: group=none, skipping tool install"'
         displayName: anvil setup (group=none -- skip tool install)
   - ${{ elseif eq(parameters.group, '') }}:
-      - pwsh: just anvil-setup --no-upgrade
+      - pwsh: just anvil-setup
         displayName: anvil setup (install full catalog)
         env:
           JUST_VERBOSE: "1"
   - ${{ else }}:
-      - pwsh: just anvil-${{ parameters.group }}-setup --no-upgrade
+      - pwsh: just anvil-${{ parameters.group }}-setup
         displayName: anvil setup (install ${{ parameters.group }} prerequisites)
         env:
           JUST_VERBOSE: "1"

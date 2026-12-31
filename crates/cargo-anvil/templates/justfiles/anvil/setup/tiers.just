@@ -6,10 +6,9 @@
 
 # Install prerequisites for the `anvil-pr` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-setup installer="install" no_upgrade="false": \
-    (anvil-pr-fast-setup installer no_upgrade) \
-    (anvil-pr-slow-setup installer no_upgrade)
+anvil-pr-setup installer="install": \
+    (anvil-pr-fast-setup installer) \
+    (anvil-pr-slow-setup installer)
 
 # Validate prerequisites for the `anvil-pr` recipe.
 [private]
@@ -19,12 +18,11 @@ anvil-pr-validate-prereqs: \
 
 # Install prerequisites for the `anvil-scheduled` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-scheduled-setup installer="install" no_upgrade="false": \
-    (anvil-scheduled-test-setup installer no_upgrade) \
-    (anvil-scheduled-advisories-setup installer no_upgrade) \
-    (anvil-scheduled-runtime-analysis-setup installer no_upgrade) \
-    (anvil-scheduled-exhaustive-setup installer no_upgrade)
+anvil-scheduled-setup installer="install": \
+    (anvil-scheduled-test-setup installer) \
+    (anvil-scheduled-advisories-setup installer) \
+    (anvil-scheduled-runtime-analysis-setup installer) \
+    (anvil-scheduled-exhaustive-setup installer)
 
 # Validate prerequisites for the `anvil-scheduled` recipe.
 [private]
@@ -36,10 +34,9 @@ anvil-scheduled-validate-prereqs: \
 
 # Install prerequisites for the `anvil-full` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-full-setup installer="install" no_upgrade="false": \
-    (anvil-pr-setup installer no_upgrade) \
-    (anvil-scheduled-setup installer no_upgrade)
+anvil-full-setup installer="install": \
+    (anvil-pr-setup installer) \
+    (anvil-scheduled-setup installer)
 
 # Validate prerequisites for the `anvil-full` recipe.
 [private]
@@ -47,14 +44,17 @@ anvil-full-validate-prereqs: \
     anvil-pr-validate-prereqs \
     anvil-scheduled-validate-prereqs
 
+# Install the tools used to compute impact.
+[private]
+anvil-impact-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-delta-install installer)
+
 # Install every tool and component in the anvil catalog.
 [group("anvil-setup")]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-setup installer="install" no_upgrade="false": \
-    (anvil-full-setup installer no_upgrade) \
-    (anvil-audit-setup installer no_upgrade) \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-pr-release-setup installer no_upgrade)
+anvil-setup installer="install": \
+    (anvil-full-setup installer) \
+    (anvil-audit-setup installer) \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-pr-release-setup installer)
 
 # Validate required tools and components, not advisory release prerequisites.
 [group("anvil-setup")]

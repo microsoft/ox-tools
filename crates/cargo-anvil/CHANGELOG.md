@@ -6,7 +6,7 @@
 
 - ✨ Features
 
-  - cargo-anvil: upgrade tools by default in anvil-setup and add --no-upgrade
+  - cargo-anvil: always upgrade setup tools and key CI caches by installed versions or UTC day
 
 - 🐛 Bug Fixes
 

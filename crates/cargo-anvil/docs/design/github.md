@@ -173,17 +173,19 @@ silently degrades later checks.
 Cargo binaries, install ledgers, and registry downloads are cached by OS,
 architecture, Cargo configuration and toolchain files at both the repository
 and selected workspace roots, the catalog minimums hashed from
-`.anvil/setup.just`, and job. The key does not include resolved tool versions,
-so warm caches preserve earlier-installed binaries. Generated setup and impact
-actions pass `--no-upgrade`, keeping cached binaries across runs within a cache
-generation because any installed version satisfying `>= minimum` is acceptable
-in CI. Cold or evicted caches,
-and separate OS or architecture matrix legs on the same commit, can resolve
-newer releases matching the `>=` minimum. Deleting the Actions cache forces
-fresh resolution. Both legacy and TOML configuration filenames participate
-when present. Jobs can restore other jobs' installs within the same cache
-generation. `Cargo.lock` changes do not invalidate installed tools. Build
-outputs and impact artifacts are not part of this cache.
+`.anvil/setup.just`, and job. Restore uses an `anvil-v5-...-restore` sentinel
+that is never saved, with fallbacks first to the same job and then to any
+sibling job in the same cache generation. Setup always installs or upgrades to
+the latest release matching each `>= minimum`. Afterward, `cargo install --list`
+crate headers are sorted and SHA-256 hashed to key a conditional cache save on
+the exact installed tool versions. A warm matching entry is not uploaded again;
+an entry upgraded by setup is saved under its new key. This split restore/save
+allows the next run to restore upstream releases immediately, including after
+the impact setup installs both `cargo-each` and `cargo-delta`. Both legacy and
+TOML configuration filenames participate when present. Jobs can restore other
+jobs' installs within the same cache generation. `Cargo.lock` changes do not
+invalidate installed tools. Build outputs and impact artifacts are not part of
+this cache.
 
 The test and MSRV jobs enable disk cleanup on GitHub-hosted runners, removing
 unused preinstalled non-Rust toolchains. Cleanup is disabled by default in the

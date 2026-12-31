@@ -6,10 +6,9 @@
 
 # Install prerequisites for the `anvil-pr-msrv` recipe.
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-pr-msrv-setup installer="install" no_upgrade="false": \
-    (anvil-tool-cargo-delta-install installer no_upgrade) \
-    (anvil-msrv-test-setup installer no_upgrade)
+anvil-pr-msrv-setup installer="install": \
+    (anvil-tool-cargo-delta-install installer) \
+    (anvil-msrv-test-setup installer)
 
 # Validate prerequisites for the `anvil-pr-msrv` recipe.
 [private]

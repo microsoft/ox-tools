@@ -7,7 +7,6 @@
 //! End-to-end contracts for the generated recipe surface.
 
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -491,7 +490,7 @@ fn formatting_dispatches_explicit_package_including_root_without_impact() {
         r#"cargo +{{ rust_nightly }} each --workspace --keep-going -- cargo +{{ rust_nightly }} fmt --manifest-path '{manifest}' --package '{name}' {{ if fix == "true" { "" } else { "--check" } }}"#
     ));
     assert!(setup.contains(
-        r#"anvil-fmt-setup installer="install" no_upgrade="false": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer no_upgrade)"#
+        r#"anvil-fmt-setup installer="install": anvil-component-nightly-rustfmt-install (anvil-tool-cargo-each-install installer)"#
     ));
     assert!(
         setup.contains(
@@ -556,16 +555,14 @@ fn spellcheck_runs_spellotron_without_user_configuration() {
     assert!(spellcheck.contains(
         "anvil-spellcheck: anvil-spellcheck-validate-prereqs\n    cargo spellotron --no-user-config check {{ quote(justfile_directory()) }}\n"
     ));
-    assert!(setup.contains(
-        "anvil-spellcheck-setup installer=\"install\" no_upgrade=\"false\": (anvil-tool-cargo-spellotron-install installer no_upgrade)\n"
-    ));
+    assert!(setup.contains("anvil-spellcheck-setup installer=\"install\": (anvil-tool-cargo-spellotron-install installer)\n"));
     assert!(setup.contains("anvil-spellcheck-validate-prereqs: anvil-tool-cargo-spellotron-validate-prereqs\n"));
     assert!(tools.contains(
-        "anvil-tool-cargo-spellotron-install installer=\"install\" no_upgrade=\"false\": (_install-tool \"cargo-spellotron\" cargo_spellotron_version installer no_upgrade)"
+        "anvil-tool-cargo-spellotron-install installer=\"install\": (_install-tool \"cargo-spellotron\" cargo_spellotron_version installer)"
     ));
 }
 #[test]
-fn setup_uses_lazy_inventory_and_minimum_install_policy() {
+fn setup_uses_lazy_inventory_and_always_upgrade_install_policy() {
     let generated = generated();
     let recipes = &generated.setup;
     for contract in [
@@ -574,8 +571,8 @@ fn setup_uses_lazy_inventory_and_minimum_install_policy() {
         r#"source_command=("cargo install --locked --version \">=" + minimum + "\" " + name)"#,
         r#"binary_command=(cargo_binstall_command + " --no-confirm --locked --version \">=" + minimum + "\" " + name)"#,
         r#"binary_command + " || " + source_command"#,
-        r#"anvil-tool-cargo-each-install installer="install" no_upgrade="false": (_install-tool "cargo-each" cargo_each_version installer no_upgrade)"#,
-        r#"[arg("no_upgrade", long="no-upgrade", value="true")]"#,
+        r#"anvil-tool-cargo-each-install installer="install": (_install-tool "cargo-each" cargo_each_version installer)"#,
+        r#"anvil-impact-setup installer="install": (anvil-tool-cargo-each-install installer) (anvil-tool-cargo-delta-install installer)"#,
     ] {
         assert!(recipes.contains(contract), "missing setup contract: {contract}");
     }
@@ -620,32 +617,7 @@ fn check_tool_accepts_registry_annotated_inventory() {
 
 #[test]
 #[serial]
-fn install_tool_skips_registry_annotated_satisfied_version() {
-    if !recipe_tools_available() {
-        return;
-    }
-
-    let generated = generated();
-    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n";
-    let output = run_just_with_inventory(
-        generated.temp.path(),
-        inventory,
-        &["--dry-run", "_install-tool", "cargo-each", "0.9.0", "install", "true"],
-    );
-    let output_text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    assert!(output.status.success(), "{output_text}");
-    assert!(output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"));
-    assert!(!output_text.contains("cargo install"));
-}
-
-#[test]
-#[serial]
-fn install_tool_upgrades_satisfied_version_by_default() {
+fn install_tool_always_upgrades_satisfied_version() {
     if !recipe_tools_available() {
         return;
     }
@@ -682,7 +654,7 @@ fn install_tool_upgrades_satisfied_version_by_default() {
 
 #[test]
 #[serial]
-fn no_upgrade_installs_missing_or_below_minimum_tools() {
+fn install_tool_always_installs_missing_or_below_minimum_tools() {
     if !recipe_tools_available() {
         return;
     }
@@ -696,7 +668,7 @@ fn no_upgrade_installs_missing_or_below_minimum_tools() {
             let output = run_just_with_inventory(
                 generated.temp.path(),
                 inventory,
-                &["--dry-run", "_install-tool", "cargo-each", "0.9.0", installer, "true"],
+                &["--dry-run", "_install-tool", "cargo-each", "0.9.0", installer],
             );
             let output_text = format!(
                 "{}{}",
@@ -724,89 +696,17 @@ fn no_upgrade_installs_missing_or_below_minimum_tools() {
 
 #[test]
 #[serial]
-fn setup_recipes_thread_no_upgrade_flag() {
+fn anvil_setup_deduplicates_binstall_bootstrap() {
     if !recipe_tools_available() {
         return;
     }
 
     let generated = generated();
-    let inventory = "cargo-each v0.9.0 (registry `sparse+https://packagefeedproxy.microsoft.io/cargo/index/`):\n    cargo-each\n";
-    let cases: &[(&[&str], bool)] = &[
-        (&["--dry-run", "anvil-tool-cargo-each-install", "--no-upgrade"], true),
-        (&["--dry-run", "anvil-tool-cargo-each-install", "binstall", "--no-upgrade"], true),
-        (&["--dry-run", "anvil-tool-cargo-each-install", "--no-upgrade", "binstall"], true),
-        (&["--dry-run", "anvil-tool-cargo-each-install"], false),
-        (&["--dry-run", "anvil-clippy-setup", "--no-upgrade"], true),
-    ];
-    for (arguments, skips) in cases {
-        let output = run_just_with_inventory(generated.temp.path(), inventory, arguments);
-        let output_text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        assert!(output.status.success(), "{output_text}");
-        assert_eq!(
-            output_text.contains("# cargo-each 0.9.0 satisfies >= 0.9.0"),
-            *skips,
-            "{output_text}"
-        );
-        assert_eq!(
-            output_text.contains("cargo install --locked --version \">="),
-            !skips,
-            "{output_text}"
-        );
-    }
-}
-
-#[test]
-#[serial]
-fn anvil_setup_bootstraps_binstall_only_for_unsatisfied_tools() {
-    if !recipe_tools_available() {
-        return;
-    }
-
-    let generated = generated();
-    let mut satisfied_inventory = String::new();
-    for (tool, version) in [
-        ("cargo-aprz", "1.2.2"),
-        ("cargo-ark", "0.3.0"),
-        ("cargo-audit", "0.22.2"),
-        ("cargo-bolero", "0.13.5"),
-        ("cargo-careful", "0.4.10"),
-        ("cargo-check-external-types", "0.5.0"),
-        ("cargo-coverage-gate", "0.7.6"),
-        ("cargo-delta", "0.5.1"),
-        ("cargo-deny", "0.20.2"),
-        ("cargo-doc2readme", "0.7.3"),
-        ("cargo-each", "0.9.0"),
-        ("cargo-ensure-no-cyclic-deps", "0.2.0"),
-        ("cargo-ensure-no-default-features", "1.1.1"),
-        ("cargo-ensure-no-test-features", "0.1.0"),
-        ("cargo-gamma", "0.9.3"),
-        ("cargo-hack", "0.6.45"),
-        ("cargo-heather", "0.3.0"),
-        ("cargo-llvm-cov", "0.9.1"),
-        ("cargo-nextest", "0.9.150"),
-        ("cargo-sort", "2.1.4"),
-        ("cargo-spellotron", "0.1.2"),
-        ("cargo-udeps", "0.1.61"),
-        ("cargo-unused-deps", "0.3.4"),
-    ] {
-        writeln!(satisfied_inventory, "{tool} v{version}:\n    {tool}").unwrap();
-    }
-    let mixed_inventory = satisfied_inventory.replace("cargo-each v0.9.0:", "cargo-each v0.8.0:");
-
     for (name, inventory, expected) in [
-        ("fully satisfied", satisfied_inventory.as_str(), 0),
-        ("mixed satisfied and unsatisfied", mixed_inventory.as_str(), 1),
+        ("missing", "", 1),
+        ("available", "cargo-binstall v1.26.2:\n    cargo-binstall\n", 0),
     ] {
-        let output = run_just_with_inventory(
-            generated.temp.path(),
-            inventory,
-            &["--dry-run", "anvil-setup", "binstall", "--no-upgrade"],
-        );
+        let output = run_just_with_inventory(generated.temp.path(), inventory, &["--dry-run", "anvil-setup", "binstall"]);
         let output_text = command_output(&output);
 
         assert!(output.status.success(), "{name}: {output_text}");
@@ -827,64 +727,37 @@ fn setup_dry_runs_evaluate_recursive_commands_exactly() {
 
     let generated = generated();
     let root = generated.temp.path();
-    for (recipe, extra, command) in [
+    for (recipe, command) in [
         (
             "anvil-pr-fuzzing-setup",
-            "",
             "anvil-tool-cargo-delta-install install anvil-bolero-setup install",
         ),
-        (
-            "anvil-pr-fuzzing-setup",
-            "--no-upgrade",
-            "anvil-tool-cargo-delta-install install --no-upgrade anvil-bolero-setup install --no-upgrade",
-        ),
-        (
-            "anvil-tool-cargo-bolero-install",
-            "",
-            "_install-tool cargo-bolero 0.13.5 install false",
-        ),
-        (
-            "anvil-tool-cargo-bolero-install",
-            "--no-upgrade",
-            "_install-tool cargo-bolero 0.13.5 install true",
-        ),
+        ("anvil-tool-cargo-bolero-install", "_install-tool cargo-bolero 0.13.5 install"),
     ] {
-        let mut arguments = vec!["--dry-run", recipe];
-        if !extra.is_empty() {
-            arguments.push(extra);
-        }
-        let output = run_just_with_inventory(root, "", &arguments);
+        let arguments = ["--dry-run", recipe];
+        let output = run_just_with_inventory(root, "", arguments.as_slice());
         let output_text = command_output(&output);
 
-        assert!(output.status.success(), "{recipe} {extra}: {output_text}");
-        assert_eq!(output_text.trim(), evaluated_recursive_command(root, command), "{recipe} {extra}");
+        assert!(output.status.success(), "{recipe}: {output_text}");
+        assert_eq!(output_text.trim(), evaluated_recursive_command(root, command), "{recipe}");
     }
 
-    for (extra, command) in [
-        ("", "anvil-tool-cargo-delta-install install anvil-bolero-setup install"),
-        (
-            "--no-upgrade",
-            "anvil-tool-cargo-delta-install install --no-upgrade anvil-bolero-setup install --no-upgrade",
-        ),
-    ] {
-        let mut arguments = vec!["--dry-run", "anvil-setup"];
-        if !extra.is_empty() {
-            arguments.push(extra);
-        }
-        let output = run_just_with_inventory(root, "", &arguments);
-        let output_text = command_output(&output);
-        let recursive_lines = output_text
-            .lines()
-            .filter(|line| line.contains(" anvil-bolero-setup "))
-            .collect::<Vec<_>>();
+    let output = run_just_with_inventory(root, "", &["--dry-run", "anvil-setup"]);
+    let output_text = command_output(&output);
+    let recursive_lines = output_text
+        .lines()
+        .filter(|line| line.contains(" anvil-bolero-setup "))
+        .collect::<Vec<_>>();
 
-        assert!(output.status.success(), "anvil-setup {extra}: {output_text}");
-        assert_eq!(
-            recursive_lines,
-            vec![evaluated_recursive_command(root, command)],
-            "anvil-setup {extra}"
-        );
-    }
+    assert!(output.status.success(), "anvil-setup: {output_text}");
+    assert_eq!(
+        recursive_lines,
+        vec![evaluated_recursive_command(
+            root,
+            "anvil-tool-cargo-delta-install install anvil-bolero-setup install"
+        )],
+        "anvil-setup"
+    );
 }
 
 #[test]
@@ -1002,7 +875,7 @@ fn msrv_recipes_use_only_the_declared_root_version() {
             .contains("rustup run \" + quote(workspace_rust_version) + \" rustc --version")
     );
     assert!(generated.setup.contains(
-        "anvil-msrv-test-setup installer=\"install\" no_upgrade=\"false\": (anvil-tool-cargo-each-install installer no_upgrade)\n    \
+        "anvil-msrv-test-setup installer=\"install\": (anvil-tool-cargo-each-install installer)\n    \
          {{ just_executable() }} --justfile {{ quote(justfile()) }} _anvil-msrv-test-setup"
     ));
     assert!(generated.setup.contains(
@@ -1022,8 +895,8 @@ fn msrv_recipes_use_only_the_declared_root_version() {
 fn miri_setup_includes_the_cargo_each_driver() {
     let setup = generated().setup;
     assert!(setup.contains(
-        "anvil-miri-setup installer=\"install\" no_upgrade=\"false\": anvil-component-nightly-miri-install \
-         anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer no_upgrade)"
+        "anvil-miri-setup installer=\"install\": anvil-component-nightly-miri-install \
+         anvil-component-nightly-rust-src-install (anvil-tool-cargo-each-install installer)"
     ));
     assert!(setup.contains(
         "anvil-miri-validate-prereqs: anvil-component-nightly-miri-validate-prereqs \
@@ -1036,8 +909,8 @@ fn miri_setup_includes_the_cargo_each_driver() {
 fn mutation_diff_setup_includes_the_impact_driver() {
     let setup = generated().setup;
     assert!(setup.contains(
-        "anvil-mutants-diff-setup installer=\"install\" no_upgrade=\"false\": (anvil-tool-cargo-gamma-install installer no_upgrade) \
-         (anvil-tool-cargo-each-install installer no_upgrade)"
+        "anvil-mutants-diff-setup installer=\"install\": (anvil-tool-cargo-gamma-install installer) \
+         (anvil-tool-cargo-each-install installer)"
     ));
     assert!(setup.contains(
         "anvil-mutants-diff-validate-prereqs: anvil-tool-cargo-gamma-validate-prereqs \

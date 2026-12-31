@@ -92,8 +92,6 @@ just anvil-container just anvil-pr
 ```console
 just anvil-setup
 just anvil-setup binstall
-just anvil-setup --no-upgrade
-just anvil-setup binstall --no-upgrade
 just anvil-validate-prereqs
 ```
 
@@ -104,18 +102,13 @@ GitHub setup uses `binstall`; ADO uses source installation.
 
 Cargo tools use inclusive catalog minimum versions (`>=X.Y.Z`). `anvil-setup`
 is the primary mechanism for users to install and upgrade catalog tools, so
-initial and repeat runs behave consistently: by default, setup runs
+initial and repeat runs behave consistently: setup runs
 `cargo install` or `cargo binstall` with `--locked --version ">=X.Y.Z"` even
 when an installed version already satisfies that minimum, upgrading local tools
 to the latest matching crates.io release (Cargo and cargo-binstall skip
-reinstalling when the latest release is already installed). Pass `--no-upgrade`
-to skip installation whenever an installed version already satisfies the
-minimum; generated CI workflows use that mode to preserve warm caches because
-any cached version at or above the minimum is acceptable in CI, and it also
-avoids registry lookups on offline runs. When a tool is missing or below the
-minimum, both modes install the latest release matching `>=X.Y.Z`, so fresh or
-outdated environments can adopt newer tools without waiting for a `cargo-anvil`
-release. This policy assumes catalog Cargo tools generally remain
+reinstalling when the latest release is already installed). Fresh and existing
+environments therefore adopt newer matching tools without waiting for a
+`cargo-anvil` release. This policy assumes catalog Cargo tools generally remain
 backward-compatible, except where a tool is coupled to a pinned nightly's
 unstable schema (see [Nightly pinning](#nightly-pinning)). `cargo install` does
 not filter candidates by `rust-version`, so a source install using an older
@@ -123,10 +116,9 @@ workspace toolchain can fail if a newer tool release raises its MSRV.
 
 Minimum versions are recorded in `.anvil/setup.just`. Unlike SHA-pinned actions
 and bootstrap binaries and date-pinned nightlies, `>=` resolution installs the
-latest matching crates.io release on every default setup run (and on cold or
-outdated `--no-upgrade` runs); `--locked` locks that resolved release's
-`Cargo.lock`. Bootstrap utilities such as cargo-binstall are not covered by that
-catalog policy. Setup recognizes cargo-binstall either from Cargo's install inventory or from an explicitly supplied prebuilt
+latest matching crates.io release on every setup run; `--locked` locks that
+resolved release's `Cargo.lock`. Bootstrap utilities such as cargo-binstall are
+not covered by that catalog policy. Setup recognizes cargo-binstall either from Cargo's install inventory or from an explicitly supplied prebuilt
 executable path. The generated container uses the latter for its pinned binary,
 and setup invokes that exact path rather than relying on Cargo subcommand
 discovery through `PATH`.
@@ -145,9 +137,8 @@ MSRV group still installs and tests the declared minimum separately.
 ### System prerequisites
 
 Spellcheck setup installs or upgrades cargo-spellotron to the latest release at
-or above the catalog minimum; `--no-upgrade` preserves an already-satisfied
-installation. A source build needs a C compiler, the same one ordinary Rust
-linking uses.
+or above the catalog minimum. A source build needs a C compiler, the same one
+ordinary Rust linking uses.
 
 Repository-specific native libraries and services must be provisioned by the
 repository's own setup; local and self-hosted environments remain responsible

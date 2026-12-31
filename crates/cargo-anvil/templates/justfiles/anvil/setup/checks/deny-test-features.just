@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-deny-test-features` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-deny-test-features-setup installer="install" no_upgrade="false": (anvil-tool-cargo-ensure-no-test-features-install installer no_upgrade)
+anvil-deny-test-features-setup installer="install": (anvil-tool-cargo-ensure-no-test-features-install installer)
 
 # Validate prerequisites for the `anvil-deny-test-features` recipe.
 [group("anvil-setup")]

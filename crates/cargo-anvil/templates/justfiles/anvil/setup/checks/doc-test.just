@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-doc-test` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-doc-test-setup installer="install" no_upgrade="false": (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-doc-test-setup installer="install": (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-doc-test` recipe.
 [group("anvil-setup")]

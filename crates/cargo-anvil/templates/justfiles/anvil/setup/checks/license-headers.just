@@ -7,8 +7,7 @@
 # Install prerequisites for the `anvil-license-headers` recipe.
 [group("anvil-setup")]
 [private]
-[arg("no_upgrade", long="no-upgrade", value="true")]
-anvil-license-headers-setup installer="install" no_upgrade="false": (anvil-tool-cargo-heather-install installer no_upgrade) (anvil-tool-cargo-each-install installer no_upgrade)
+anvil-license-headers-setup installer="install": (anvil-tool-cargo-heather-install installer) (anvil-tool-cargo-each-install installer)
 
 # Validate prerequisites for the `anvil-license-headers` recipe.
 [group("anvil-setup")]
