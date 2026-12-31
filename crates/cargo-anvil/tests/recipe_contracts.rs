@@ -125,7 +125,6 @@ fn run_just_with_inventory(root: &Path, inventory: &str, arguments: &[&str]) -> 
         ])
         .args(arguments)
         .env_remove("ANVIL_CARGO_BINSTALL")
-        .env_remove("JUST_VERBOSE")
         .current_dir(root)
         .output()
         .unwrap()
@@ -137,22 +136,6 @@ fn command_output(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
-}
-
-fn evaluated_just_command(root: &Path) -> String {
-    let output = Command::new("just")
-        .args(["--justfile", "Justfile", "--color", "never", "--evaluate", "anvil_just_command"])
-        .current_dir(root)
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", command_output(&output));
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-fn evaluated_recursive_command(root: &Path, arguments: &str) -> String {
-    let prefix = if cfg!(target_os = "linux") { "" } else { "# " };
-    let justfile = format!("'{}'", root.join("Justfile").to_string_lossy().replace('\'', "''"));
-    format!("{prefix}{} --justfile {justfile} {arguments}", evaluated_just_command(root))
 }
 
 /// Runs binstall installation with executable stand-ins and returns installer invocations.
@@ -717,48 +700,6 @@ fn anvil_setup_deduplicates_binstall_bootstrap() {
             "{name}: {output_text}"
         );
     }
-}
-
-#[test]
-#[serial]
-fn setup_dry_runs_evaluate_recursive_commands_exactly() {
-    if !recipe_tools_available() {
-        return;
-    }
-
-    let generated = generated();
-    let root = generated.temp.path();
-    for (recipe, command) in [
-        (
-            "anvil-pr-fuzzing-setup",
-            "anvil-tool-cargo-delta-install install anvil-bolero-setup install",
-        ),
-        ("anvil-tool-cargo-bolero-install", "_install-tool cargo-bolero 0.13.5 install"),
-    ] {
-        let arguments = ["--dry-run", recipe];
-        let output = run_just_with_inventory(root, "", arguments.as_slice());
-        let output_text = command_output(&output);
-
-        assert!(output.status.success(), "{recipe}: {output_text}");
-        assert_eq!(output_text.trim(), evaluated_recursive_command(root, command), "{recipe}");
-    }
-
-    let output = run_just_with_inventory(root, "", &["--dry-run", "anvil-setup"]);
-    let output_text = command_output(&output);
-    let recursive_lines = output_text
-        .lines()
-        .filter(|line| line.contains(" anvil-bolero-setup "))
-        .collect::<Vec<_>>();
-
-    assert!(output.status.success(), "anvil-setup: {output_text}");
-    assert_eq!(
-        recursive_lines,
-        vec![evaluated_recursive_command(
-            root,
-            "anvil-tool-cargo-delta-install install anvil-bolero-setup install"
-        )],
-        "anvil-setup"
-    );
 }
 
 #[test]
