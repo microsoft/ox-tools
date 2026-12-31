@@ -2052,6 +2052,7 @@ anvil_nightly_llvm_profdata := anvil_nightly_sysroot / "lib/rustlib" / anvil_nig
 # update.
 # `binstall` prefers a prebuilt binary and lets cargo-binstall compile when no
 # binary strategy succeeds; installer mode is caller policy.
+[env("RUSTUP_TOOLCHAIN", anvil_cargo_install_toolchain)]
 [private]
 _ensure-binstall required="false":
     {{ if required != "true" { "# cargo-binstall not needed" } else if cargo_binstall_found == "true" { "# cargo-binstall already available" } else { "cargo install --locked cargo-binstall" } }}
